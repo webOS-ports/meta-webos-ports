@@ -54,10 +54,7 @@ WEBOS_BLUETOOTH_PAIRING_IO_CAPABILITY ??= "DisplayYesNo"
 # changes as commits, the two patches this recipe used to apply among them.
 # Plain SRCREV: submission tags are a webosose convention.
 PV = "1.0.0-79+git"
-# herrie/bluetooth2-migration until its pull request is merged:
-# /device/connect, /device/disconnect and Just Works prompts.
-SRCREV = "872d928bf92d7a5908f0f5119aae59d69211792e"
-WEBOS_GIT_PARAM_BRANCH = "herrie/bluetooth2-migration"
+SRCREV = "b2687d054becec3e850c3eccd69c9de01c758a1a"
 PR = "r13"
 
 inherit webos_component

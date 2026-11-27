@@ -15,7 +15,7 @@ inherit pkgconfig
 
 PE = "5"
 PV = "0.4.0-1+git"
-SRCREV = "ee826582cca6c44212514e87fed6d77341311763"
+SRCREV = "81432425f2bed84a0120ae8247bdc31cb22fd840"
 
 # This app is developed on qml-based, not master.
 WEBOS_GIT_PARAM_BRANCH = "qml-based"
