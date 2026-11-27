@@ -6,7 +6,8 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=eb723b61539feef013de476e68b5c50a"
 DEPENDS = "luna-service2 glib-2.0 json-c zlib"
 
 PV = "2.0.0-3+git"
-SRCREV = "d72b6132e68a984e98685af78fc6dd7038b051e1"
+PR = "r1"
+SRCREV = "370f970bc1b635c383d580e31202a9e77024c4ca"
 
 inherit webos_ports_ose_repo
 inherit webos_cmake

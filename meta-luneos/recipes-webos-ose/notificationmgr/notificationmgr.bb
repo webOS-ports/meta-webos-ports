@@ -12,7 +12,7 @@ LIC_FILES_CHKSUM = " \
 
 DEPENDS = "glib-2.0 luna-service2 libpbnjson pmloglib boost libxml++-5.0 glibmm"
 
-SRCREV = "0d25e736750204e0c34e36c4159e8d6c3031e395"
+SRCREV = "bae339f64c2e60dcfdd325caa3b544622b1cfade"
 
 PV = "1.0.0-29"
 
