@@ -1,0 +1,437 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] dummy_netd: Drop the OEM networks of a client that has
+ exited
+
+netmgrd never destroys its OEM networks. When it restarts, the new
+instance creates new networks and adds r_rmnet_data0/1 to them, but the
+interfaces are still in the old instance's networks, so every
+addInterfaceToOemNetwork fails with ALREADY_EXISTS and iWLAN never comes
+back up until dummy_netd is restarted too. The new networks also get
+new netIds, so netmgrd's packet mark moves away from 0xf0033.
+
+Remember the binder sender pid of createOemNetwork, and before creating
+a network destroy the ones whose creator has exited, with their rules
+and routes. The freed netIds are handed out again, so a restarted
+netmgrd gets the same networks and marks as after a boot. Networks of
+an unknown client (pid 0), or with no pid_alive op, are never reaped.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ dummy_netd.c            |  18 ++++-
+ oem_network.c           |  25 +++++++
+ oem_network.h           |  10 +++
+ unit/test_oem_network.c | 158 ++++++++++++++++++++++++++++++++++++----
+ 4 files changed, 194 insertions(+), 17 deletions(-)
+
+diff --git a/dummy_netd.c b/dummy_netd.c
+index 6caea2b..b789553 100644
+--- a/dummy_netd.c
++++ b/dummy_netd.c
+@@ -40,6 +40,8 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <errno.h>
++#include <signal.h>
++#include <sys/types.h>
+ #include <net/if.h>
+ 
+ #define BINDER_DEVICE "/dev/binder"
+@@ -163,11 +165,22 @@ netd_ifindex(
+     return if_nametoindex(ifname);
+ }
+ 
++static
++gboolean
++netd_pid_alive(
++    gint pid,
++    void* user_data)
++{
++    /* EPERM still means it exists */
++    return kill(pid, 0) == 0 || errno != ESRCH;
++}
++
+ static const OemOps netd_oem_ops = {
+     netd_exec,
+     netd_sysctl_write,
+     netd_sysctl_read,
+-    netd_ifindex
++    netd_ifindex,
++    netd_pid_alive
+ };
+ 
+ static
+@@ -209,7 +222,8 @@ netd_oem_transact(
+             guint32 mark = 0;
+             GBinderLocalReply* reply = gbinder_local_object_new_reply(obj);
+ 
+-            st = oem_networks_create(oem, &handle, &mark);
++            st = oem_networks_create(oem,
++                gbinder_remote_request_sender_pid(req), &handle, &mark);
+             gbinder_local_reply_append_int32(reply, GBINDER_STATUS_OK);
+             gbinder_local_reply_append_int64(reply, handle);
+             gbinder_local_reply_append_int32(reply, mark);
+diff --git a/oem_network.c b/oem_network.c
+index 07e54b5..63544e4 100644
+--- a/oem_network.c
++++ b/oem_network.c
+@@ -52,6 +52,7 @@ typedef struct oem_iface {
+ 
+ typedef struct oem_net {
+     guint id;
++    gint pid;           /* the client that created it, 0 if unknown */
+     GPtrArray* ifaces;  /* OemIface */
+ } OemNet;
+ 
+@@ -371,17 +372,41 @@ oem_networks_flush_stale(
+     }
+ }
+ 
++/* Destroys the networks of clients that have exited */
++static
++void
++oem_networks_reap(
++    OemNetworks* self)
++{
++    if (!self->ops.pid_alive) {
++        return;
++    }
++    for (guint i = 0; i < G_N_ELEMENTS(self->nets); i++) {
++        const OemNet* net = self->nets[i];
++
++        if (net && net->pid > 0 &&
++            !self->ops.pid_alive(net->pid, self->user_data)) {
++            GINFO("OEM network %u: client %d is gone", net->id, net->pid);
++            oem_networks_destroy(self, (((guint64) net->id) << 32) |
++                OEM_HANDLE_MAGIC);
++        }
++    }
++}
++
+ OEM_STATUS
+ oem_networks_create(
+     OemNetworks* self,
++    gint pid,
+     guint64* handle,
+     guint32* mark)
+ {
++    oem_networks_reap(self);
+     for (guint i = 0; i < G_N_ELEMENTS(self->nets); i++) {
+         if (!self->nets[i]) {
+             OemNet* net = g_new0(OemNet, 1);
+ 
+             net->id = OEM_NETID_FIRST + i;
++            net->pid = pid;
+             net->ifaces = g_ptr_array_new();
+             self->nets[i] = net;
+             *handle = (((guint64) net->id) << 32) | OEM_HANDLE_MAGIC;
+diff --git a/oem_network.h b/oem_network.h
+index 3976573..eb569f0 100644
+--- a/oem_network.h
++++ b/oem_network.h
+@@ -89,12 +89,15 @@ typedef gboolean (*OemSysctlFunc)(const char* path, const char* value,
+ typedef char* (*OemSysctlReadFunc)(const char* path, void* user_data);
+ /* Interface index, 0 if there's no such interface */
+ typedef guint (*OemIfIndexFunc)(const char* ifname, void* user_data);
++/* Whether the process with this pid still exists */
++typedef gboolean (*OemPidAliveFunc)(gint pid, void* user_data);
+ 
+ typedef struct oem_ops {
+     OemExecFunc exec;
+     OemSysctlFunc sysctl;
+     OemSysctlReadFunc sysctl_read;
+     OemIfIndexFunc ifindex;
++    OemPidAliveFunc pid_alive;  /* NULL: networks are never reaped */
+ } OemOps;
+ 
+ typedef struct oem_networks OemNetworks;
+@@ -115,9 +118,16 @@ void
+ oem_networks_flush_stale(
+     OemNetworks* self);
+ 
++/*
++ * A new network for the client with this pid (0 if unknown). Networks
++ * whose client has exited are destroyed first: netmgrd never destroys
++ * its networks, so after a restart its interfaces would otherwise still
++ * be in the old ones and every addInterfaceToOemNetwork would fail.
++ */
+ OEM_STATUS
+ oem_networks_create(
+     OemNetworks* self,
++    gint pid,
+     guint64* handle,
+     guint32* mark);
+ 
+diff --git a/unit/test_oem_network.c b/unit/test_oem_network.c
+index 84e4969..40b1ecd 100644
+--- a/unit/test_oem_network.c
++++ b/unit/test_oem_network.c
+@@ -15,6 +15,7 @@ typedef struct test_env {
+     int calls;
+     int flush_left;         /* stale rules for the del-by-priority loop */
+     gboolean sysctl_fail;
++    gint dead_pid;          /* pid_alive() says this one has exited */
+ } TestEnv;
+ 
+ static
+@@ -78,8 +79,24 @@ test_ifindex(
+     return 0;
+ }
+ 
++static
++gboolean
++test_pid_alive(
++    gint pid,
++    void* user_data)
++{
++    const TestEnv* env = user_data;
++
++    return pid != env->dead_pid;
++}
++
+ static const OemOps test_ops = {
+-    test_exec, test_sysctl, test_sysctl_read, test_ifindex
++    test_exec, test_sysctl, test_sysctl_read, test_ifindex, test_pid_alive
++};
++
++/* No pid_alive(): nothing is ever reaped */
++static const OemOps test_ops_no_reap = {
++    test_exec, test_sysctl, test_sysctl_read, test_ifindex, NULL
+ };
+ 
+ #define V4F "/proc/sys/net/ipv4/ip_forward"
+@@ -137,11 +154,11 @@ test_create(
+ 
+     test_env_init(&env);
+     oem = oem_networks_new(&test_ops, FALSE, &env);
+-    g_assert_cmpint(oem_networks_create(oem, &h1, &m1), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h1, &m1), == ,OEM_STATUS_OK);
+     /* netId 50, libandroid_net's 0xcafed00d, netd's 0xf0000 | netId */
+     g_assert_cmphex(h1, == ,G_GUINT64_CONSTANT(0x32cafed00d));
+     g_assert_cmphex(m1, == ,0xf0032);
+-    g_assert_cmpint(oem_networks_create(oem, &h2, &m2), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h2, &m2), == ,OEM_STATUS_OK);
+     g_assert_cmphex(h2, == ,G_GUINT64_CONSTANT(0x33cafed00d));
+     g_assert_cmphex(m2, == ,0xf0033);
+     g_assert_cmpuint(env.cmds->len, == ,0);
+@@ -149,7 +166,7 @@ test_create(
+     g_assert_cmpint(oem_networks_destroy(oem, h1), == ,
+         OEM_STATUS_NO_NETWORK);
+     /* The freed id gets reused */
+-    g_assert_cmpint(oem_networks_create(oem, &h1, &m1), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h1, &m1), == ,OEM_STATUS_OK);
+     g_assert_cmphex(h1, == ,G_GUINT64_CONSTANT(0x32cafed00d));
+     oem_networks_free(oem);
+     test_env_deinit(&env);
+@@ -168,10 +185,10 @@ test_exhaust(
+     test_env_init(&env);
+     oem = oem_networks_new(&test_ops, FALSE, &env);
+     for (guint i = OEM_NETID_FIRST; i <= OEM_NETID_LAST; i++) {
+-        g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++        g_assert_cmpint(oem_networks_create(oem, 0, &h, &m), == ,OEM_STATUS_OK);
+         g_assert_cmpuint(h >> 32, == ,i);
+     }
+-    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,
++    g_assert_cmpint(oem_networks_create(oem, 0, &h, &m), == ,
+         OEM_STATUS_UNKNOWN_ERROR);
+     g_assert_cmphex(h, == ,0);
+     g_assert_cmphex(m, == ,0);
+@@ -191,7 +208,7 @@ test_bad_handle(
+ 
+     test_env_init(&env);
+     oem = oem_networks_new(&test_ops, FALSE, &env);
+-    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h, &m), == ,OEM_STATUS_OK);
+     g_assert_cmpint(oem_networks_add_interface(oem, 0, NM_IF), == ,
+         OEM_STATUS_NO_NETWORK);
+     g_assert_cmpint(oem_networks_add_interface(oem, h ^ 1, NM_IF), == ,
+@@ -221,7 +238,7 @@ test_bringup(
+ 
+     test_env_init(&env);
+     oem = oem_networks_new(&test_ops, FALSE, &env);
+-    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h, &m), == ,OEM_STATUS_OK);
+     g_assert_cmpint(oem_networks_add_interface(oem, h, NM_IF), == ,
+         OEM_STATUS_OK);
+     g_assert(test_has(&env, "ip -4 rule add iif lo fwmark 0x10032/0x1ffff "
+@@ -317,7 +334,7 @@ test_forward_own_table(
+ 
+     test_env_init(&env);
+     oem = oem_networks_new(&test_ops, FALSE, &env);
+-    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h, &m), == ,OEM_STATUS_OK);
+     g_assert_cmpint(oem_networks_add_interface(oem, h, NM_IF), == ,
+         OEM_STATUS_OK);
+     /* Into an OEM interface: its own table */
+@@ -355,7 +372,7 @@ test_forward_two_tables(
+ 
+     test_env_init(&env);
+     oem = oem_networks_new(&test_ops, FALSE, &env);
+-    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h, &m), == ,OEM_STATUS_OK);
+     g_assert_cmpint(oem_networks_add_interface(oem, h, "r_rmnet_data1"), == ,
+         OEM_STATUS_OK);
+     g_ptr_array_set_size(env.cmds, 0);
+@@ -389,8 +406,8 @@ test_iface_other_network(
+ 
+     test_env_init(&env);
+     oem = oem_networks_new(&test_ops, FALSE, &env);
+-    g_assert_cmpint(oem_networks_create(oem, &h1, &m), == ,OEM_STATUS_OK);
+-    g_assert_cmpint(oem_networks_create(oem, &h2, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h1, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h2, &m), == ,OEM_STATUS_OK);
+     g_assert_cmpint(oem_networks_add_interface(oem, h1, NM_IF), == ,
+         OEM_STATUS_OK);
+     g_assert_cmpint(oem_networks_add_interface(oem, h2, NM_IF), == ,
+@@ -482,7 +499,7 @@ test_invalid_args(
+ 
+     test_env_init(&env);
+     oem = oem_networks_new(&test_ops, FALSE, &env);
+-    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h, &m), == ,OEM_STATUS_OK);
+     g_assert_cmpint(oem_networks_add_interface(oem, h, NULL), == ,
+         OEM_STATUS_INVALID_ARGUMENTS);
+     for (guint i = 0; i < G_N_ELEMENTS(bad_if); i++) {
+@@ -512,7 +529,7 @@ test_invalid_args(
+     {
+         guint64 h2;
+ 
+-        g_assert_cmpint(oem_networks_create(oem, &h2, &m), == ,OEM_STATUS_OK);
++        g_assert_cmpint(oem_networks_create(oem, 0, &h2, &m), == ,OEM_STATUS_OK);
+         g_assert_cmpint(oem_networks_add_interface(oem, h2, NM_IF), == ,
+             OEM_STATUS_ALREADY_EXISTS);
+         g_assert_cmpint(oem_networks_remove_interface(oem, h2, NM_IF), == ,
+@@ -539,7 +556,7 @@ test_exec_failure(
+ 
+     test_env_init(&env);
+     oem = oem_networks_new(&test_ops, FALSE, &env);
+-    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h, &m), == ,OEM_STATUS_OK);
+     /* The third rule fails: everything is rolled back, nothing recorded */
+     env.fail_at = 2;
+     g_assert_cmpint(oem_networks_add_interface(oem, h, NM_IF), == ,
+@@ -649,6 +666,114 @@ test_flush_stale(
+     test_env_deinit(&env);
+ }
+ 
++/* netmgrd restarted: the old instance's networks go, their interfaces
++ * can join the new instance's network */
++static
++void
++test_reap_dead_client(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h1, h2, h3;
++    guint32 m1, m2, m3;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, 100, &h1, &m1), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 100, &h2, &m2), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_interface(oem, h2, NM_IF), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_route(oem, h2, NM_IF,
++        "fd95:d1e:12::/128", ""), == ,OEM_STATUS_OK);
++    env.dead_pid = 100;
++    g_ptr_array_set_size(env.cmds, 0);
++    g_assert_cmpint(oem_networks_create(oem, 200, &h3, &m3), == ,
++        OEM_STATUS_OK);
++    /* Both old networks are gone, with the interface's rules and route */
++    g_assert(test_has(&env,
++        "ip -6 route del fd95:d1e:12::/128 dev r_rmnet_data0 table 1012"));
++    g_assert(test_has(&env, "ip -4 rule del iif lo fwmark 0x10033/0x1ffff "
++        "lookup 1012 priority 12500"));
++    g_assert(test_has(&env, "ip -6 rule del iif lo oif r_rmnet_data0 "
++        "lookup 1012 priority 12600"));
++    /* The freed netIds are handed out again, lowest first; the other
++     * one is gone */
++    g_assert_cmphex(h3, == ,h1);
++    g_assert_cmpint(oem_networks_destroy(oem, h2), == ,
++        OEM_STATUS_NO_NETWORK);
++    g_assert_cmphex(m3, == ,m1);
++    g_assert_cmpint(oem_networks_add_interface(oem, h3, NM_IF), == ,
++        OEM_STATUS_OK);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++/* A live client's networks stay, and so does the conflict */
++static
++void
++test_reap_live_client(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h1, h2;
++    guint32 m;
++
++    test_env_init(&env);
++    env.dead_pid = 999;
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, 100, &h1, &m), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_interface(oem, h1, NM_IF), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 200, &h2, &m), == ,
++        OEM_STATUS_OK);
++    g_assert_cmphex(h2, != ,h1);
++    g_assert_cmpint(oem_networks_add_interface(oem, h2, NM_IF), == ,
++        OEM_STATUS_ALREADY_EXISTS);
++    g_assert_cmpint(oem_networks_destroy(oem, h1), == ,OEM_STATUS_OK);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++/* Unknown pids (0), and no pid_alive() at all, never reap */
++static
++void
++test_reap_no_op(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h1, h2;
++    guint32 m;
++
++    test_env_init(&env);
++    env.dead_pid = 0;
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h1, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 0, &h2, &m), == ,OEM_STATUS_OK);
++    g_assert_cmphex(h2, != ,h1);
++    g_assert_cmpint(oem_networks_destroy(oem, h1), == ,OEM_STATUS_OK);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++
++    test_env_init(&env);
++    env.dead_pid = 100;
++    oem = oem_networks_new(&test_ops_no_reap, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, 100, &h1, &m), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, 200, &h2, &m), == ,
++        OEM_STATUS_OK);
++    g_assert_cmphex(h2, != ,h1);
++    g_assert_cmpint(oem_networks_destroy(oem, h1), == ,OEM_STATUS_OK);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -665,5 +790,8 @@ int main(int argc, char* argv[])
+     g_test_add_func("/oem/ip_forward", test_ip_forward);
+     g_test_add_func("/oem/ip_forward_fail", test_ip_forward_fail);
+     g_test_add_func("/oem/flush_stale", test_flush_stale);
++    g_test_add_func("/oem/reap_dead_client", test_reap_dead_client);
++    g_test_add_func("/oem/reap_live_client", test_reap_live_client);
++    g_test_add_func("/oem/reap_no_op", test_reap_no_op);
+     return g_test_run();
+ }
