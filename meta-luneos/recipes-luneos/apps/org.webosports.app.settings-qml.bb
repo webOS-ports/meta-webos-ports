@@ -15,11 +15,10 @@ inherit pkgconfig
 
 PE = "5"
 PV = "0.4.0-1+git"
-SRCREV = "80f56cd0b4e36459be7f07cd8cc1243959090b95"
-# 80f56cd0 is on herrie/vowifi (org.webosports.app.settings PR #190), not yet merged into qml-based; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/vowifi"
+SRCREV = "81432425f2bed84a0120ae8247bdc31cb22fd840"
 
 # This app is developed on qml-based, not master.
+WEBOS_GIT_PARAM_BRANCH = "qml-based"
 
 WEBOS_REPO_NAME = "org.webosports.app.settings"
 

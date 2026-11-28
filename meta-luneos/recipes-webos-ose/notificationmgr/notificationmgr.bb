@@ -12,9 +12,7 @@ LIC_FILES_CHKSUM = " \
 
 DEPENDS = "glib-2.0 luna-service2 libpbnjson pmloglib boost libxml++-5.0 glibmm"
 
-SRCREV = "297f154061fe448189433ad8f68e65871740eb35"
-# 297f1540 is on herrie/toast-replay (notificationmgr PR #8), not yet merged into webOS-ports/webOS-OSE; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/toast-replay"
+SRCREV = "bae339f64c2e60dcfdd325caa3b544622b1cfade"
 
 PV = "1.0.0-29"
 
