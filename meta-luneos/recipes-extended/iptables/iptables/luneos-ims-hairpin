@@ -31,6 +31,17 @@
 # the default routes from router advertisements keep working with
 # forwarding on.
 #
+# ipsec_mon's table is not enough on its own. It holds a route only for
+# the P-CSCFs whose rules it asked netd for, misses some of the ones the
+# IMS stack then registers with, and drops routes again while they are in
+# use. A looped packet for a P-CSCF missing from it has no route, and the
+# registration fails all the same (Unihertz Titan, mtkradioex 1.9, 28 Nov
+# 2026: the Wi-Fi PDN came and went every 25 s). So a second table per
+# wlan, 9000 + its ifindex, behind a second rule per ccmni, holds one
+# route for each P-CSCF the kernel has an IPsec transport policy for -
+# the sec-agree with it. "luneos-ims-hairpin watch", run by
+# luneos-ims-pcscf-routes.service, keeps it in step with the policies.
+#
 # Run by luneos-ims-hairpin.service, which udev starts whenever a wlan
 # interface appears. Elsewhere - no ipsec_mon, or another IPsec version -
 # it changes nothing.
@@ -38,6 +49,9 @@
 set -u
 
 PRIO=25000
+# The second rule and its table, filled by "watch"
+PCSCF_PRIO=25001
+PCSCF_TABLE_BASE=9000
 GETPROP=/android/system/bin/getprop
 IPSEC_MON=/android/vendor/bin/ipsec_mon
 # ipsec_mon sets the property when it starts, which can be after wlan0 appears.
@@ -60,12 +74,58 @@ if [ "$version" != 2.0 ]; then
     exit 0
 fi
 
-tables=
-for w in /sys/class/net/wlan*; do
-    [ -r "$w/ifindex" ] || continue
-    read -r idx < "$w/ifindex" || continue
-    tables="$tables $((1000 + idx))"
-done
+# "dev table" for each wlan, with the table base given
+wlan_tables() {
+    for w in /sys/class/net/wlan*; do
+        [ -r "$w/ifindex" ] || continue
+        read -r idx < "$w/ifindex" || continue
+        echo "${w##*/} $(($1 + idx))"
+    done
+}
+
+# The P-CSCFs: the destinations of the outbound IPsec transport policies
+# for a single host (sec-agree), not those of the ePDG tunnel.
+pcscfs() {
+    ip xfrm policy list dir out 2>/dev/null | awk '
+        /^src / { dst = $4; full = (dst ~ /\/128$/ || dst ~ /\/32$/);
+            sub(/\/[0-9]+$/, "", dst); next }
+        /mode transport/ { if (full && dst != "") seen[dst] = 1 }
+        END { for (d in seen) print d }'
+}
+
+# Make each wlan's P-CSCF table hold exactly a route per P-CSCF.
+sync_pcscf_routes() {
+    want=$(pcscfs | sort | tr '\n' ' ')
+    wlan_tables "$PCSCF_TABLE_BASE" | while read -r dev table; do
+        for p in $want; do
+            case "$p" in *:*) fam=-6 ;; *) fam=-4 ;; esac
+            ip "$fam" route replace "$p" dev "$dev" table "$table" 2>/dev/null
+        done
+        for fam in -4 -6; do
+            ip "$fam" route show table "$table" 2>/dev/null |
+                awk '{ print $1 }' | while read -r r; do
+                    case " $want " in *" $r "*) continue ;; esac
+                    ip "$fam" route del "$r" table "$table" 2>/dev/null
+                done
+        done
+    done
+}
+
+if [ "${1:-}" = watch ]; then
+    log "keeping the P-CSCF routes in step with the IPsec policies"
+    sync_pcscf_routes
+    # One line per policy added, "Deleted ..." and "Flushed ..." otherwise;
+    # resync on each. Exits, for systemd to restart it, if ip does.
+    ip xfrm monitor policy | while read -r line; do
+        case "$line" in
+            src\ *|Deleted\ *|Flushed*) sync_pcscf_routes ;;
+        esac
+    done
+    exit 1
+fi
+
+tables=$(wlan_tables 1000 | awk '{ print $2 }' | tr '\n' ' ')
+pcscf_tables=$(wlan_tables "$PCSCF_TABLE_BASE" | awk '{ print $2 }' | tr '\n' ' ')
 [ -n "$tables" ] || exit 0
 
 ccmnis=
@@ -77,25 +137,32 @@ done
 [ -n "$ccmnis" ] || exit 0
 
 rc=0
-for fam in -4 -6; do
-    # Ours: no "to". Drop those for a wlan that has gone or changed index.
-    ip "$fam" rule show pref "$PRIO" 2>/dev/null |
-        sed -n 's|^[0-9]*:[[:space:]]*from all fwmark 0/0xffff iif \([^ ]*\) lookup \([0-9]*\)[[:space:]]*$|\1 \2|p' |
-        while read -r iif table; do
-            case " $tables " in *" $table "*) continue ;; esac
-            ip "$fam" rule del pref "$PRIO" iif "$iif" fwmark 0x0/0xffff lookup "$table"
-        done
-    for table in $tables; do
-        for iif in $ccmnis; do
-            ip "$fam" rule show pref "$PRIO" iif "$iif" lookup "$table" 2>/dev/null |
-                grep -q " to " && continue
-            ip "$fam" rule show pref "$PRIO" iif "$iif" lookup "$table" 2>/dev/null |
-                grep -q . && continue
-            ip "$fam" rule add pref "$PRIO" iif "$iif" fwmark 0x0/0xffff lookup "$table" ||
-                rc=1
+# rules PRIO "TABLES": a rule per ccmni and table at PRIO, and none for a
+# table not given
+rules() {
+    for fam in -4 -6; do
+        # Ours: no "to". Drop those for a wlan that has gone or changed index.
+        ip "$fam" rule show pref "$1" 2>/dev/null |
+            sed -n 's|^[0-9]*:[[:space:]]*from all fwmark 0/0xffff iif \([^ ]*\) lookup \([0-9]*\)[[:space:]]*$|\1 \2|p' |
+            while read -r iif table; do
+                case " $2 " in *" $table "*) continue ;; esac
+                ip "$fam" rule del pref "$1" iif "$iif" fwmark 0x0/0xffff lookup "$table"
+            done
+        for table in $2; do
+            for iif in $ccmnis; do
+                ip "$fam" rule show pref "$1" iif "$iif" lookup "$table" 2>/dev/null |
+                    grep -q " to " && continue
+                ip "$fam" rule show pref "$1" iif "$iif" lookup "$table" 2>/dev/null |
+                    grep -q . && continue
+                ip "$fam" rule add pref "$1" iif "$iif" fwmark 0x0/0xffff lookup "$table" ||
+                    rc=1
+            done
         done
     done
-done
+}
+rules "$PRIO" "$tables"
+rules "$PCSCF_PRIO" "$pcscf_tables"
+sync_pcscf_routes
 
 if [ -d /proc/sys/net/ipv6/conf ]; then
     for f in /proc/sys/net/ipv6/conf/*/accept_ra; do
@@ -105,5 +172,5 @@ if [ -d /proc/sys/net/ipv6/conf ]; then
     echo 1 > /proc/sys/net/ipv6/conf/all/forwarding || rc=1
 fi
 
-log "IMS packets looped back on$ccmnis routed to table(s)$tables"
+log "IMS packets looped back on$ccmnis routed to table(s) $tables$pcscf_tables"
 exit $rc

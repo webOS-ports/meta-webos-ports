@@ -12,6 +12,7 @@ SRC_URI += " \
     file://ip6tables-devmode.conf \
     file://luneos-ims-hairpin \
     file://luneos-ims-hairpin.service \
+    file://luneos-ims-pcscf-routes.service \
     file://85-luneos-ims-hairpin.rules \
 "
 
@@ -36,14 +37,17 @@ do_install:append() {
     install -m 0755 ${UNPACKDIR}/luneos-ims-hairpin ${D}${sbindir}/luneos-ims-hairpin
     install -m 0644 ${UNPACKDIR}/luneos-ims-hairpin.service \
         ${D}${systemd_system_unitdir}/luneos-ims-hairpin.service
+    install -m 0644 ${UNPACKDIR}/luneos-ims-pcscf-routes.service \
+        ${D}${systemd_system_unitdir}/luneos-ims-pcscf-routes.service
     install -D -m 0644 ${UNPACKDIR}/85-luneos-ims-hairpin.rules \
         ${D}${nonarch_base_libdir}/udev/rules.d/85-luneos-ims-hairpin.rules
     sed -i -e 's,@SBINDIR@,${sbindir},g' -e 's,@RULESDIR@,${IPTABLES_RULES_DIR},g' \
         ${D}${sbindir}/luneos-devmode-firewall \
         ${D}${systemd_system_unitdir}/luneos-ims-hairpin.service \
+        ${D}${systemd_system_unitdir}/luneos-ims-pcscf-routes.service \
         ${D}${systemd_system_unitdir}/ip*tables.service.d/luneos-devmode.conf
-    if grep -q "@[A-Z]*@" ${D}${sbindir}/luneos-devmode-firewall ${D}${systemd_system_unitdir}/luneos-ims-hairpin.service ${D}${systemd_system_unitdir}/ip*tables.service.d/luneos-devmode.conf; then
-        bbfatal "luneos-devmode-firewall, luneos-ims-hairpin.service or the drop-ins still have an @VAR@"
+    if grep -q "@[A-Z]*@" ${D}${sbindir}/luneos-devmode-firewall ${D}${systemd_system_unitdir}/luneos-ims-hairpin.service ${D}${systemd_system_unitdir}/luneos-ims-pcscf-routes.service ${D}${systemd_system_unitdir}/ip*tables.service.d/luneos-devmode.conf; then
+        bbfatal "luneos-devmode-firewall, the luneos-ims services or the drop-ins still have an @VAR@"
     fi
 }
 
@@ -71,6 +75,7 @@ FILES:${PN} += " \
     ${sbindir}/luneos-devmode-firewall \
     ${sbindir}/luneos-ims-hairpin \
     ${systemd_system_unitdir}/luneos-ims-hairpin.service \
+    ${systemd_system_unitdir}/luneos-ims-pcscf-routes.service \
     ${nonarch_base_libdir}/udev/rules.d/85-luneos-ims-hairpin.rules \
     ${systemd_system_unitdir}/iptables.service.d \
     ${systemd_system_unitdir}/ip6tables.service.d \
@@ -92,4 +97,4 @@ RDEPENDS:${PN} += " \
 # Bumped when the rules or scripts shipped from here change, so installed
 # images pick them up on upgrade: the base recipe's revision does not move
 # for it.
-PR = "r6"
+PR = "r7"
