@@ -16,7 +16,7 @@ inherit pkgconfig
 COMPATIBLE_MACHINE = "^halium$"
 
 SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=feature/forky/ubports-sync;protocol=https"
-SRCREV = "e58141a691f397ee6fd2f84d330b862efdd69a2b"
+SRCREV = "22ebedd809d19c175af74f9606b79df911687d6f"
 
 PV = "1.2.3+git"
 PR = "r1"
