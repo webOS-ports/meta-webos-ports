@@ -7,7 +7,7 @@ require webruntime-repo${REPO_VERSION}.inc
 
 PROVIDES = "virtual/webruntime"
 
-PR = "${INC_PR}.0"
+PR = "${INC_PR}.1"
 
 # webruntime-common.inc inherits webos_enhanced_submissions, which exists to
 # sanity-check git SRC_URIs against the submission tag in WEBOS_VERSION. 151 is

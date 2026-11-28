@@ -17,8 +17,10 @@ WEBRUNTIME_REPO_VERSION = "158"
 # name=chromium is load-bearing, see webruntime-repo_151.inc. lfs=0: the upstream
 # tarball carries third_party/litert's prebuilt binaries as Git LFS pointers
 # with no objects behind them, and nothing here uses them.
-SRC_URI = "git://github.com/webos-ports/chromium158.git;protocol=https;branch=main;name=chromium;lfs=0"
-SRCREV = "0c58d33f17157bb87c67f668d94619ca94bb0d29"
+# herrie/angle-opt-in-only, pull request #2 (native EGL/GLES2 the default
+# again: on sargo ANGLE drew no BGRA tiles), until it merges; then back to main.
+SRC_URI = "git://github.com/webos-ports/chromium158.git;protocol=https;branch=herrie/angle-opt-in-only;name=chromium;lfs=0"
+SRCREV = "707614ab9ffbbd28c0222104cafb1b42434c28ba"
 
 # The prebuilt toolchains below are too big for GitHub (100 MiB per file), so
 # they stay out of the repo and come from the release tarball of the same
