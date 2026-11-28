@@ -42,7 +42,7 @@ except Exception: print("")' "$1" 2>/dev/null
 }
 _is_true() { [ "$1" = "True" ] || [ "$1" = "true" ]; }
 _toast() { _luna com.webos.notification/createToast \
-    "$(_json sourceId "$SRC_ID" message "$1")" >/dev/null 2>&1 || true; }
+    "$(_json sourceId "$SRC_ID" title "Streaming DRM" message "$1")" >/dev/null 2>&1 || true; }
 _close_alert() {
     _id=$(cat "$RUN/alert" 2>/dev/null || true)
     [ -n "$_id" ] && _luna com.webos.notification/closeAlert "$(_json alertId "$_id")" >/dev/null 2>&1
@@ -56,7 +56,48 @@ _alert() {
         "$(_json sourceId "$SRC_ID" title "$1" message "$2" buttons "@$3")")
     printf '%s' "$_r" | sed -n 's/.*"alertId" *: *"\([^"]*\)".*/\1/p' > "$RUN/alert" 2>/dev/null || true
 }
-_mb() { python3 -I -c 'import sys; n=int(sys.argv[1] or 0); print("%d MB" % max(1, round(n/1e6)))' "$1" 2>/dev/null; }
+# Progress is shown by the shared dashboard (org.webosports.app.progress), not
+# by alerts: an alert cannot update in place, it can only be closed and posted
+# again, and every post pops a banner. The dashboard is a floating window the
+# shell keeps in the notification list and redraws from this state file, which
+# we rewrite whole (temp + rename) so a reader never sees half of one. pid is
+# ours, so a run that is killed does not leave the bar standing forever.
+#   _state <state> <percent|-1> <detail> <received> <total>
+_state() {
+    mkdir -p "$RUN" 2>/dev/null || true
+    python3 -I -c '
+import json, os, sys
+run, state, pct, detail, recv, tot, pid = sys.argv[1:8]
+st = {"state": state, "title": "Streaming DRM (Widevine)", "pid": int(pid)}
+try:
+    st["percent"] = int(pct)
+except ValueError:
+    pass
+if detail:
+    st["detail"] = detail
+try:
+    if int(recv) >= 0:
+        st["received"] = int(recv)
+except ValueError:
+    pass
+try:
+    if int(tot) > 0:
+        st["total"] = int(tot)
+except ValueError:
+    pass
+tmp = os.path.join(run, "progress.json.tmp")
+dst = os.path.join(run, "progress.json")
+with open(tmp, "w") as f:
+    json.dump(st, f)
+os.replace(tmp, dst)
+' "$RUN" "$1" "${2:--1}" "${3:-}" "${4:-0}" "${5:-0}" "$$" 2>/dev/null || true
+}
+# Bring up the dashboard on the state file we just started writing.
+_launch_dash() {
+    _luna com.webos.applicationManager/launch \
+        "$(_json id org.webosports.app.progress \
+                 params "@$(_json state "$RUN/progress.json")")" >/dev/null 2>&1 || true
+}
 
 # --- preconditions -----------------------------------------------------------
 case "$(uname -m)" in
@@ -103,33 +144,36 @@ total=$(curl -fsSIL "$DEB_URL" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="con
 [ -n "${total:-}" ] && [ "$total" -gt 0 ] 2>/dev/null || total=142000000
 
 _close_alert
-_toast "Downloading streaming DRM (Widevine)..."
 log "downloading $DEB_URL"
+_state active 0 "" 0 "$total"
+_launch_dash
 curl -fL --retry 3 --connect-timeout 30 -o chrome.deb "$DEB_URL" >/dev/null 2>&1 &
 cpid=$!
 while kill -0 "$cpid" 2>/dev/null; do
     cur=0; [ -f chrome.deb ] && cur=$(wc -c < chrome.deb 2>/dev/null)
     [ -n "$cur" ] || cur=0
     pct=$(( cur * 100 / total )); [ "$pct" -gt 100 ] && pct=100
-    _alert "Streaming DRM" "Downloading Widevine: ${pct}% ($(_mb "$cur") of about $(_mb "$total"))." "[$(_json label OK buttonType ok)]"
-    sleep 4
+    _state active "$pct" "" "$cur" "$total"
+    sleep 1
 done
 wait "$cpid"; rc=$?
 if [ "$rc" -ne 0 ] || [ ! -s chrome.deb ]; then
-    _close_alert; _toast "Could not download streaming DRM. Check your connection; it will try again."
+    _state failed -1 "Download failed" 0 "$total"
+    _toast "Could not download streaming DRM. Check your connection; it will try again."
     log "download failed (rc=$rc)"; exit 1
 fi
 
 log "extracting Widevine CDM"
+_state active 100 "Installing" "$total" "$total"
 ar x chrome.deb
 data="$(ls data.tar.* 2>/dev/null | head -n 1)"
-[ -n "$data" ] || { _close_alert; _toast "The streaming DRM download was not usable."; exit 1; }
+[ -n "$data" ] || { _state failed -1 "Download was not usable" 0 "$total"; _toast "The streaming DRM download was not usable."; exit 1; }
 mkdir x
 tar -C x -xf "$data" ./opt/google/chrome/WidevineCdm 2>/dev/null \
     || tar -C x -xf "$data" opt/google/chrome/WidevineCdm 2>/dev/null || true
 SRC="x/opt/google/chrome/WidevineCdm"
 [ -f "$SRC/_platform_specific/$PLAT/libwidevinecdm.so" ] \
-    || { _close_alert; _toast "Streaming DRM could not be installed."; log "WidevineCdm not found in the package"; exit 1; }
+    || { _state failed -1 "Could not be installed" 0 "$total"; _toast "Streaming DRM could not be installed."; log "WidevineCdm not found in the package"; exit 1; }
 
 log "installing to $WV_DIR"
 mkdir -p "$WV_DIR/_platform_specific/$PLAT"
@@ -138,6 +182,7 @@ cp "$SRC/manifest.json" "$WV_DIR/manifest.json.new"; chmod 0644 "$WV_DIR/manifes
 if [ -f "$SRC/LICENSE" ]; then cp "$SRC/LICENSE" "$WV_DIR/LICENSE"; chmod 0644 "$WV_DIR/LICENSE"; fi
 
 _close_alert
+_state done 100 "" "$total" "$total"
 ver="$(sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' "$WV_DIR/manifest.json" 2>/dev/null | head -n 1)"
 _toast "Streaming DRM is ready. Restart the browser to watch Netflix and other protected video."
 log "done (CDM ${ver:-unknown})"
