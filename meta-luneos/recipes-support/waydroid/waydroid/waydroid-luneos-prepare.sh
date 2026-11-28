@@ -544,19 +544,33 @@ refresh_container_config() {
 # session. The Android container already keeps both for the same reason
 # (android-system's lxc-config).
 #
+# Once lxc.namespace.keep is set at all, LXC 4.0 clones every namespace not on
+# the list - the user namespace included, even with no lxc.idmap, which it
+# otherwise skips. The container then starts as an unmapped root and the
+# kernel refuses it a procfs:
+#
+#   lxc-start: waydroid: utils.c: safe_mount: Device or resource busy -
+#       Failed to mount "proc" onto "/usr/lib/lxc/rootfs/proc"
+#
+# That is the Titan Pocket, which has CONFIG_USER_NS but not CONFIG_IPC_NS:
+# "keep = ipc" alone broke every start. Waydroid never maps ids, so whenever
+# anything is kept, the host's user namespace is kept with it.
+#
 # Derived from /proc/self/ns rather than listed per device, and written after
 # refresh_container_config, which regenerates the config from scratch.
 keep_missing_namespaces() {
     cfg=/var/lib/waydroid/lxc/waydroid/config
     [ -f "$cfg" ] || return 0
     keep=""
-    for ns in ipc user; do
-        [ -e "/proc/self/ns/$ns" ] || keep="$keep $ns"
-    done
+    if [ ! -e /proc/self/ns/ipc ]; then
+        keep=" ipc user"
+    elif [ ! -e /proc/self/ns/user ]; then
+        keep=" user"
+    fi
     sed -i '/^lxc\.namespace\.keep[[:space:]]*=/d' "$cfg" || return 1
     [ -n "$keep" ] || return 0
     echo "lxc.namespace.keep =$keep" >> "$cfg" || return 1
-    log "kernel lacks the$keep namespace(s); container keeps the host's"
+    log "container keeps the host's$keep namespace(s), as the kernel lacks some"
 }
 
 rc=0
