@@ -16,18 +16,11 @@ DEPENDS = "glib-2.0 libgbinder libglibutil systemd"
 inherit pkgconfig systemd
 
 # Upstream master, ea3e678 being the merge of the DNS proxy (mer-hybris PR #9).
-# The patches are from the fork at github.com/Herrie82/dummy_netd. They are
-# not pushed or submitted yet, and the fork also has the host tests
-# (tests/), which are not carried here because nothing in them is built or
-# installed.
+# The patches are mer-hybris/dummy_netd#10 without its host tests, which
+# nothing here builds or installs.
 SRC_URI = "git://github.com/mer-hybris/dummy_netd.git;branch=master;protocol=https \
-    file://0001-dummy_netd-Let-the-build-choose-where-the-DNS-proxy-.patch \
-    file://0002-dummy_netd-Refuse-getaddrinfo-hints-that-are-not-num.patch \
-    file://0003-dummy_netd-Report-DNS-proxy-errors-with-g_strerror.patch \
-    file://0004-dummy_netd-Create-the-DNS-proxy-socket-with-its-mode.patch \
-    file://0005-dummy_netd-Forget-the-DNS-listener-source-once-it-is.patch \
-    file://0006-dummy_netd-Walk-getaddrinfo-results-through-a-const-.patch \
-    file://0007-dummy_netd-Declare-the-DNS-proxy-in-a-header.patch \
+    file://0001-dummy_netd-Fix-DNS-proxy-error-handling.patch \
+    file://0002-dummy_netd-Create-the-DNS-proxy-socket-with-its-mode.patch \
 "
 
 PV = "1.0.4+git"
