@@ -10,6 +10,9 @@ SRC_URI += " \
     file://luneos-devmode-firewall \
     file://iptables-devmode.conf \
     file://ip6tables-devmode.conf \
+    file://luneos-ims-hairpin \
+    file://luneos-ims-hairpin.service \
+    file://85-luneos-ims-hairpin.rules \
 "
 
 do_install:append() {
@@ -28,11 +31,19 @@ do_install:append() {
         install -D -m 0644 ${UNPACKDIR}/ip6tables-devmode.conf \
             ${D}${systemd_system_unitdir}/ip6tables.service.d/luneos-devmode.conf
     fi
+    # Wi-Fi calling on MediaTek modems that loop IMS back on ccmni; started
+    # by udev only, and a no-op elsewhere. See luneos-ims-hairpin.
+    install -m 0755 ${UNPACKDIR}/luneos-ims-hairpin ${D}${sbindir}/luneos-ims-hairpin
+    install -m 0644 ${UNPACKDIR}/luneos-ims-hairpin.service \
+        ${D}${systemd_system_unitdir}/luneos-ims-hairpin.service
+    install -D -m 0644 ${UNPACKDIR}/85-luneos-ims-hairpin.rules \
+        ${D}${nonarch_base_libdir}/udev/rules.d/85-luneos-ims-hairpin.rules
     sed -i -e 's,@SBINDIR@,${sbindir},g' -e 's,@RULESDIR@,${IPTABLES_RULES_DIR},g' \
         ${D}${sbindir}/luneos-devmode-firewall \
+        ${D}${systemd_system_unitdir}/luneos-ims-hairpin.service \
         ${D}${systemd_system_unitdir}/ip*tables.service.d/luneos-devmode.conf
-    if grep -q "@[A-Z]*@" ${D}${sbindir}/luneos-devmode-firewall ${D}${systemd_system_unitdir}/ip*tables.service.d/luneos-devmode.conf; then
-        bbfatal "luneos-devmode-firewall or its drop-ins still have an @VAR@"
+    if grep -q "@[A-Z]*@" ${D}${sbindir}/luneos-devmode-firewall ${D}${systemd_system_unitdir}/luneos-ims-hairpin.service ${D}${systemd_system_unitdir}/ip*tables.service.d/luneos-devmode.conf; then
+        bbfatal "luneos-devmode-firewall, luneos-ims-hairpin.service or the drop-ins still have an @VAR@"
     fi
 }
 
@@ -58,6 +69,9 @@ PACKAGE_ARCH:qemuall = "${MACHINE_ARCH}"
 
 FILES:${PN} += " \
     ${sbindir}/luneos-devmode-firewall \
+    ${sbindir}/luneos-ims-hairpin \
+    ${systemd_system_unitdir}/luneos-ims-hairpin.service \
+    ${nonarch_base_libdir}/udev/rules.d/85-luneos-ims-hairpin.rules \
     ${systemd_system_unitdir}/iptables.service.d \
     ${systemd_system_unitdir}/ip6tables.service.d \
 "
@@ -66,6 +80,7 @@ FILES:${PN} += " \
 # without one of them iptables-restore refuses the whole table (and the
 # fallback without conntrack needs tcp, udp and icmp too).
 RDEPENDS:${PN} += " \
+    iproute2-ip \
     ${PN}-module-xt-conntrack \
     ${PN}-module-xt-policy \
     ${PN}-module-xt-tcp \
@@ -77,4 +92,4 @@ RDEPENDS:${PN} += " \
 # Bumped when the rules or scripts shipped from here change, so installed
 # images pick them up on upgrade: the base recipe's revision does not move
 # for it.
-PR = "r5"
+PR = "r6"

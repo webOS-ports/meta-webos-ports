@@ -1,0 +1,109 @@
+#!/bin/sh
+# Wi-Fi calling (VoWiFi) on MediaTek modems whose IMS IPsec is "2.0", in
+# place of what Android's netd does for the vendor's ipsec_mon.
+#
+# There the IMS stack's SIP signalling, protected by its own IPsec SAs (the
+# sec-agree with the P-CSCF), leaves on the IMS PDN's ccmni interface even
+# while IMS is on Wi-Fi. The modem loops it straight back in on the same
+# ccmni, and the AP has to route it on into the ePDG tunnel on wlan0.
+# ipsec_mon keeps the routes for that in table 1000 + wlan0's ifindex and
+# asks for the rest through netd and the netutils wrappers:
+#
+#   ip -6 rule add to <P-CSCF> iif ccmniN fwmark 0x0/0xffff lookup <table> prio 25000
+#   ndc ipfwd enable ...
+#
+# On LuneOS there is no netd, and the Halium system's AOSP netutils-wrapper
+# refuses that ip rule ("Unexpected command"). Without the rule the looped
+# packet has no route, the kernel answers it with an ICMPv6 "no route",
+# which goes into the tunnel instead, and the protected REGISTER never
+# reaches the P-CSCF: IMS registration over Wi-Fi fails at sec-agree, the
+# modem drops and re-attaches the Wi-Fi PDN every 25 s, and while Wi-Fi is
+# on there is no VoLTE either (Titan Pocket, 28 Nov 2026).
+#
+# So, for each wlan interface, one rule per ccmni interface pointing at that
+# wlan's table, and IPv6 forwarding. A rule with no "to" covers every
+# P-CSCF ipsec_mon puts in the table; a destination not in it falls through
+# to the main table as before, and packets for this host never get here
+# (the local table is looked up first). Forwarding is IPv6 only: ip_forward
+# is connman's, for tethering. The firewall's FORWARD chain lets through
+# only what leaves through an IPsec tunnel from ccmni to wlan (see
+# luneos-devmode-firewall), and accept_ra goes to 2 first so that SLAAC and
+# the default routes from router advertisements keep working with
+# forwarding on.
+#
+# Run by luneos-ims-hairpin.service, which udev starts whenever a wlan
+# interface appears. Elsewhere - no ipsec_mon, or another IPsec version -
+# it changes nothing.
+
+set -u
+
+PRIO=25000
+GETPROP=/android/system/bin/getprop
+IPSEC_MON=/android/vendor/bin/ipsec_mon
+# ipsec_mon sets the property when it starts, which can be after wlan0 appears.
+WAIT=${LUNEOS_IMS_HAIRPIN_WAIT:-120}
+
+log() { echo "${0##*/}: $*"; }
+
+[ -x "$IPSEC_MON" ] && [ -x "$GETPROP" ] || exit 0
+
+version=
+i=0
+while [ "$i" -lt "$WAIT" ]; do
+    version=$("$GETPROP" vendor.net.ims.ipsec.version 2>/dev/null)
+    [ -n "$version" ] && break
+    sleep 1
+    i=$((i + 1))
+done
+if [ "$version" != 2.0 ]; then
+    [ -n "$version" ] || log "no vendor.net.ims.ipsec.version after ${WAIT}s; nothing to do"
+    exit 0
+fi
+
+tables=
+for w in /sys/class/net/wlan*; do
+    [ -r "$w/ifindex" ] || continue
+    read -r idx < "$w/ifindex" || continue
+    tables="$tables $((1000 + idx))"
+done
+[ -n "$tables" ] || exit 0
+
+ccmnis=
+for c in /sys/class/net/ccmni*; do
+    [ -e "$c" ] || continue
+    case "${c##*/}" in ccmni-lan) continue ;; esac
+    ccmnis="$ccmnis ${c##*/}"
+done
+[ -n "$ccmnis" ] || exit 0
+
+rc=0
+for fam in -4 -6; do
+    # Ours: no "to". Drop those for a wlan that has gone or changed index.
+    ip "$fam" rule show pref "$PRIO" 2>/dev/null |
+        sed -n 's|^[0-9]*:[[:space:]]*from all fwmark 0/0xffff iif \([^ ]*\) lookup \([0-9]*\)[[:space:]]*$|\1 \2|p' |
+        while read -r iif table; do
+            case " $tables " in *" $table "*) continue ;; esac
+            ip "$fam" rule del pref "$PRIO" iif "$iif" fwmark 0x0/0xffff lookup "$table"
+        done
+    for table in $tables; do
+        for iif in $ccmnis; do
+            ip "$fam" rule show pref "$PRIO" iif "$iif" lookup "$table" 2>/dev/null |
+                grep -q " to " && continue
+            ip "$fam" rule show pref "$PRIO" iif "$iif" lookup "$table" 2>/dev/null |
+                grep -q . && continue
+            ip "$fam" rule add pref "$PRIO" iif "$iif" fwmark 0x0/0xffff lookup "$table" ||
+                rc=1
+        done
+    done
+done
+
+if [ -d /proc/sys/net/ipv6/conf ]; then
+    for f in /proc/sys/net/ipv6/conf/*/accept_ra; do
+        read -r v < "$f" 2>/dev/null || continue
+        [ "$v" = 1 ] && { echo 2 > "$f" || rc=1; }
+    done
+    echo 1 > /proc/sys/net/ipv6/conf/all/forwarding || rc=1
+fi
+
+log "IMS packets looped back on$ccmnis routed to table(s)$tables"
+exit $rc
