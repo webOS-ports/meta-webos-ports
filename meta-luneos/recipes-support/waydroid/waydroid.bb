@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r27"
+PR = "r28"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -75,9 +75,10 @@ RDEPENDS:${PN} += "${WAYDROID_IMAGE_RDEPENDS} lxc python3-gbinder python3-pygobj
 # notificationmgr and downloadmgr, the JSON both answer in, zipfile for the
 # images and the look inside them, shlex for the launcher's summary of the
 # plan, and flock so that two taps do not ask twice. zipfile was needed before
-# too and only happened to be on the image.
+# too and only happened to be on the image. Its progress shows in the shared
+# dashboard app (org.webosports.app.progress), launched with the state file.
 RDEPENDS:${PN} += "luna-service2 python3-json python3-compression python3-shell \
-    util-linux-flock"
+    util-linux-flock org.webosports.app.progress"
 # downloadmgr does the transfer when it is there; without it Waydroid falls
 # back to fetching the images itself, as upstream does, with no progress shown.
 RRECOMMENDS:${PN} += "luna-downloadmgr"
@@ -163,8 +164,6 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-app.sh \
     file://waydroid-luneos-download.sh \
     file://waydroid-luneos-init.service \
-    file://waydroid-download-dashboard/appinfo.json \
-    file://waydroid-download-dashboard/qml/main.qml \
     file://waydroid-luneos-launchd \
     file://waydroid-luneos-launchd.service \
     file://waydroid-luneos-thaw \
@@ -248,16 +247,6 @@ do_install() {
     # Not in WEBOS_SYSTEMD_SERVICE: that would have it enabled, and it is
     # started on demand only. See the unit.
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-init.service ${D}${systemd_system_unitdir}
-
-    # The download's dashboard in the notification list; see its main.qml. A
-    # QML app of its own, so webos_app_generate_security_files gives it a
-    # role and permissions from its appinfo like any other app here. It shows
-    # Waydroid's icon, which install_luneos has just put in place.
-    dash=${D}${webos_applicationsdir}/org.webosports.app.waydroid.download
-    install -d $dash/qml
-    install -m 0644 ${UNPACKDIR}/waydroid-download-dashboard/appinfo.json $dash/
-    install -m 0644 ${UNPACKDIR}/waydroid-download-dashboard/qml/main.qml $dash/qml/
-    install -m 0644 ${D}${webos_applicationsdir}/Waydroid/icon.png $dash/
 }
 
 # Device specifics for waydroid-luneos-prepare. Only machines that need one
@@ -274,7 +263,6 @@ FILES:${PN} += " \
     ${datadir}/polkit-1 \
     ${prefix}/libexec \
     ${webos_applicationsdir}/Waydroid \
-    ${webos_applicationsdir}/org.webosports.app.waydroid.download \
 "
 
 # Usage
