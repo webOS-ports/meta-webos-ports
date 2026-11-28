@@ -52,4 +52,5 @@ do_install() {
 
 # Tools the on-device script uses: curl (download), ar (split the .deb), tar + xz
 # (unpack it). luna-send, used by the opt-in wrapper, is part of the base system.
-RDEPENDS:${PN} = "curl tar xz binutils"
+# org.webosports.app.progress shows the download in the notification list.
+RDEPENDS:${PN} = "curl tar xz binutils org.webosports.app.progress"
