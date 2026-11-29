@@ -1,5 +1,5 @@
 SUMMARY = "Google Drive connector for Synergy DOCUMENTS"
-DESCRIPTION = "Google Drive account type (OAuth2 + PKCE with a client secret) and its com.palm.service.gdrive service. Documents only: Google Photos cannot be reached without the interactive Picker."
+DESCRIPTION = "Google Drive account type (OAuth2 + PKCE, through the user's own Google client) and its com.palm.service.gdrive service. Documents only: Google Photos cannot be reached without the interactive Picker."
 
 require cloud-synergy-connector.inc
 
@@ -10,3 +10,6 @@ CLOUD_TEMPLATE = "com.palm.gdrive"
 CLOUD_ACCOUNT_DIR = "account"
 # config.js names its placeholders after the service, not the directory.
 CLOUD_SECRET_NAME = "GDRIVE"
+# Each user signs in through a Google client of their own (Google caps an unverified app with the
+# restricted drive scope at 100 users); GDRIVE_CLIENT_ID/_SECRET, when set, are a fallback.
+CLOUD_USER_CLIENT = "1"
