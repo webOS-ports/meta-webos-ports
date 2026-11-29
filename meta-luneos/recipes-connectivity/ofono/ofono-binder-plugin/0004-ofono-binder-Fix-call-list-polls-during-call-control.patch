@@ -1,38 +1,282 @@
 From: Herman van Hazendonk <github.com@herrie.org>
-Subject: [PATCH] unit: test when binder_voicecall asks for the call list
+Subject: [PATCH] [ofono-binder] Fix call list polls during call control and
+ unlisted dials
 
-There was no test for binder_voicecall.c. Run the real thing against
-an imitation of the radio service which behaves the way libmtk-ril.so
-does: if a getCurrentCalls request finds two held calls, or a held
-call and a held conference, the test fails the way the calls did.
+- Don't poll the call list while a call control request (swap, hangup,
+  answer, conference, ...) is pending, as Android's pollCallsWhenSafe()
+  doesn't. A poll during a swap can see both calls held, and the
+  MediaTek RIL then hangs up all calls (seen on the MT6739 Mindphone).
+  A poll asked for meanwhile goes out with the response, or after 5 s.
+- An extension may list a dial only once it rings, and until then a
+  hangup found nothing to hang up and reported success. Remember the
+  id oFono gives the dial, and hang it up through the extension, or by
+  id over IRadio if the extension won't.
 
-The swap is played back in the order seen on the Mindphone. The other
-tests cover the ways it can end (error, failed transaction, no response
-at all, a late response), the other call control requests, and what must
-stay as it was: incoming calls, dial and DTMF don't wait for anything.
+[unit] Add unit_voicecall, a fake radio that hangs up calls the way the
+MediaTek RIL does, and a call extension that lists dials late.
 
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
 Upstream-Status: Pending
 ---
+ src/binder_voicecall.c               |  115 +-
  unit/Makefile                        |    1 +
+ unit/coverage/run                    |    3 +-
  unit/unit_voicecall/Makefile         |    6 +
- unit/unit_voicecall/unit_voicecall.c | 1719 ++++++++++++++++++++++++++
- 3 files changed, 1726 insertions(+)
+ unit/unit_voicecall/unit_voicecall.c | 2226 ++++++++++++++++++++++++++
+ 5 files changed, 2346 insertions(+), 5 deletions(-)
  create mode 100644 unit/unit_voicecall/Makefile
  create mode 100644 unit/unit_voicecall/unit_voicecall.c
 
+diff --git a/src/binder_voicecall.c b/src/binder_voicecall.c
+index a82eac6..a22f217 100644
+--- a/src/binder_voicecall.c
++++ b/src/binder_voicecall.c
+@@ -47,6 +47,9 @@
+ 
+ #define VOICECALL_BLOCK_TIMEOUT_MS (5*1000)
+ 
++/* How long a call list poll may wait for a call control response */
++#define VOICECALL_CLCC_DEFER_TIMEOUT_MS (5*1000)
++
+ enum binder_voicecall_events {
+     VOICECALL_EVENT_CALL_STATE_CHANGED,
+     VOICECALL_EVENT_SUPP_SVC_NOTIFICATION,
+@@ -88,10 +91,14 @@ typedef struct binder_voicecall {
+     GUtilInts* remote_hangup_reasons;
+     RadioRequest* dtmf_req;
+     RadioRequest* clcc_poll_req;
++    guint clcc_ops;      /* Number of outstanding call control requests */
++    guint clcc_defer_id; /* Timeout, non-zero while polls are being held */
++    gboolean clcc_wanted; /* A poll was held and is yet to be sent */
+     guint ext_send_dtmf_id;
+     gboolean use_start_stop_dtmf;
+     guint dtmf_timer_id;
+     guint ext_req_id;
++    guint ext_dial_id; /* oFono's id of a dial the extension hasn't listed */
+     GSList* ext_hangups;
+     gulong ext_event[VOICECALL_EXT_EVENT_COUNT];
+     gulong voice_event[VOICECALL_EVENT_COUNT];
+@@ -716,6 +723,12 @@ binder_voicecall_set_calls(
+ 
+     g_slist_free_full(self->calls, binder_voicecall_info_free);
+     self->calls = list;
++
++    if (self->ext_dial_id &&
++        binder_voicecall_find_call_link_with_id(self, self->ext_dial_id)) {
++        /* The dial is listed now, it's hung up like any other call */
++        self->ext_dial_id = 0;
++    }
+ }
+ 
+ static
+@@ -796,17 +809,71 @@ void
+ binder_voicecall_clcc_poll(
+     BinderVoiceCall* self)
+ {
+-    if (!self->clcc_poll_req) {
++    if (self->clcc_defer_id) {
++        DBG_(self, "holding the poll, %u request(s) pending", self->clcc_ops);
++        self->clcc_wanted = TRUE;
++    } else if (!self->clcc_poll_req) {
+         RadioRequest* req = radio_request_new2(self->voice_g,
+             self->api->voice_get_current_calls_req, NULL,
+             binder_voicecall_clcc_poll_cb, NULL, self);
+ 
+         radio_request_set_retry(req, BINDER_RETRY_MS, -1);
+         radio_request_set_retry_func(req, binder_voicecall_clcc_retry);
++        self->clcc_wanted = FALSE;
+         self->clcc_poll_req = radio_request_try_submit(req);
+     }
+ }
+ 
++static
++gboolean
++binder_voicecall_clcc_defer_timeout(
++    gpointer user_data)
++{
++    BinderVoiceCall* self = user_data;
++
++    ofono_warn("%u call control request(s) unanswered, polling calls anyway",
++        self->clcc_ops);
++    self->clcc_defer_id = 0;
++    if (self->clcc_wanted) {
++        binder_voicecall_clcc_poll(self);
++    }
++    return G_SOURCE_REMOVE;
++}
++
++/*
++ * No call list polls while a call control request is pending, as Android's
++ * pollCallsWhenSafe(): a list caught mid-swap has both calls held.
++ */
++static
++void
++binder_voicecall_clcc_defer_begin(
++    BinderVoiceCall* self)
++{
++    self->clcc_ops++;
++    gutil_source_remove(self->clcc_defer_id);
++    self->clcc_defer_id = g_timeout_add(VOICECALL_CLCC_DEFER_TIMEOUT_MS,
++        binder_voicecall_clcc_defer_timeout, self);
++
++    /* It could retry mid-operation, and its result is obsolete anyway */
++    if (self->clcc_poll_req) {
++        radio_request_drop(self->clcc_poll_req);
++        self->clcc_poll_req = NULL;
++        self->clcc_wanted = TRUE;
++    }
++}
++
++static
++void
++binder_voicecall_clcc_defer_end(
++    BinderVoiceCall* self)
++{
++    GASSERT(self->clcc_ops > 0);
++    if (!--self->clcc_ops) {
++        gutil_source_remove(self->clcc_defer_id);
++        self->clcc_defer_id = 0;
++    }
++}
++
+ static
+ void
+ binder_voicecall_cbd_destroy(
+@@ -847,6 +914,15 @@ binder_voicecall_request_submitted(
+     binder_voicecall_request_started(cbd);
+ }
+ 
++static
++void
++binder_voicecall_radio_request_submitted(
++    BinderVoiceCallCbData* cbd)
++{
++    binder_voicecall_request_started(cbd);
++    binder_voicecall_clcc_defer_begin(cbd->self);
++}
++
+ static
+ void
+ binder_voicecall_request_completed(
+@@ -891,6 +967,8 @@ binder_voicecall_cbd_complete(
+ {
+     BinderVoiceCallCbData* data = user_data;
+ 
++    /* This is also where a failed or timed out request ends up */
++    binder_voicecall_clcc_defer_end(data->self);
+     binder_voicecall_clcc_poll(data->self);
+     binder_voicecall_request_completed(data, status == RADIO_TX_STATUS_OK &&
+         error == RADIO_ERROR_NONE);
+@@ -985,7 +1063,7 @@ binder_voicecall_request_submit(
+     if (binder_submit_request2(self->voice_g, code,
+         binder_voicecall_cbd_complete,
+         binder_voicecall_cbd_destroy, binder_voicecall_cbd_ref(cbd))) {
+-        binder_voicecall_request_started(cbd);
++        binder_voicecall_radio_request_submitted(cbd);
+     }
+ }
+ 
+@@ -1050,6 +1128,9 @@ binder_voicecall_ext_dial_cb(
+         self->cb = NULL;
+         self->data = NULL;
+         if (result == BINDER_EXT_CALL_RESULT_OK) {
++            /* Not listed yet: oFono has it under the next free id */
++            self->ext_dial_id =
++                (guint)ofono_voicecall_get_next_callid(self->vc);
+             cb(binder_error_ok(&err), cbdata);
+         } else {
+             cb(binder_error_failure(&err), cbdata);
+@@ -1103,6 +1184,8 @@ binder_voicecall_dial(
+     ofono_info("dialing \"%s\"", phstr);
+     DBG_(self, "%s,%d,0", phstr, clir);
+ 
++    self->ext_dial_id = 0;
++
+     binder_ext_call_cancel(self->ext, self->ext_req_id);
+     if (binder_voicecall_can_ext_dial(self)) {
+         self->ext_req_id = binder_ext_call_dial(self->ext, phstr, ph->type,
+@@ -1175,7 +1258,7 @@ binder_voicecall_submit_hangup_req(
+ 
+     /* Request data will be unref'ed when the request is done */
+     if (radio_request_submit(req)) {
+-        binder_voicecall_request_started(cbd);
++        binder_voicecall_radio_request_submitted(cbd);
+     }
+     radio_request_unref(req);
+ }
+@@ -1297,6 +1380,29 @@ binder_voicecall_hangup(
+         }
+     }
+ 
++    if (self->ext_dial_id) {
++        const guint id = self->ext_dial_id;
++        BinderVoiceCallInfo dial;
++
++        /* A dial that nothing lists yet */
++        memset(&dial, 0, sizeof(dial));
++        dial.oc.id = id;
++        dial.oc.status = OFONO_CALL_STATUS_DIALING;
++        dial.oc.direction = OFONO_CALL_DIRECTION_MOBILE_ORIGINATED;
++        dial.ext = self->ext;
++        if (!filter || filter(&dial)) {
++            if (!cbd) {
++                cbd = binder_voicecall_cbd_new(self, cb, data);
++            }
++            DBG_(self, "hanging up unlisted ext dial id %u", id);
++            if (!binder_voicecall_ext_hangup(self, &dial,
++                BINDER_EXT_CALL_HANGUP_TERMINATE, cbd)) {
++                DBG_(self, "hanging up call with id %u", id);
++                binder_voicecall_submit_hangup_req(vc, id, cbd);
++            }
++        }
++    }
++
+     if (cbd) {
+         /* Release our reference (if any) */
+         binder_voicecall_cbd_unref(cbd);
+@@ -1837,7 +1943,7 @@ binder_voicecall_private_chat(
+     DBG_(self, "Private chat with id %d", cid);
+     gbinder_writer_append_int32(&writer, cid);
+     if (radio_request_submit(req)) {
+-        binder_voicecall_request_started(cbd);
++        binder_voicecall_radio_request_submitted(cbd);
+     }
+     radio_request_unref(req);
+     binder_voicecall_cbd_unref(cbd);
+@@ -2309,6 +2415,7 @@ binder_voicecall_remove(
+     g_slist_free_full(self->calls, binder_voicecall_info_free);
+ 
+     gutil_source_remove(self->dtmf_timer_id);
++    gutil_source_remove(self->clcc_defer_id);
+     radio_request_drop(self->dtmf_req);
+     radio_request_drop(self->clcc_poll_req);
+ 
 diff --git a/unit/Makefile b/unit/Makefile
-index 1d1572d..1f8e08e 100644
+index f34195e..40c85ff 100644
 --- a/unit/Makefile
 +++ b/unit/Makefile
-@@ -13,6 +13,7 @@ all:
- 	@$(MAKE) -C unit_radio_caps $*
+@@ -15,6 +15,7 @@ all:
+ 	@$(MAKE) -C unit_sim_card $*
  	@$(MAKE) -C unit_sim_settings $*
  	@$(MAKE) -C unit_util $*
 +	@$(MAKE) -C unit_voicecall $*
  
  clean: unitclean
  	rm -f coverage/*.gcov
+diff --git a/unit/coverage/run b/unit/coverage/run
+index dfe1e69..1f9f17f 100755
+--- a/unit/coverage/run
++++ b/unit/coverage/run
+@@ -14,7 +14,8 @@ unit_radio_caps \
+ unit_sim \
+ unit_sim_card \
+ unit_sim_settings \
+-unit_util"
++unit_util \
++unit_voicecall"
+ 
+ function err() {
+     echo "*** ERROR!" $1
 diff --git a/unit/unit_voicecall/Makefile b/unit/unit_voicecall/Makefile
 new file mode 100644
 index 0000000..b77ef45
@@ -47,10 +291,10 @@ index 0000000..b77ef45
 +include ../common/Makefile
 diff --git a/unit/unit_voicecall/unit_voicecall.c b/unit/unit_voicecall/unit_voicecall.c
 new file mode 100644
-index 0000000..fbd665f
+index 0000000..98f6cad
 --- /dev/null
 +++ b/unit/unit_voicecall/unit_voicecall.c
-@@ -0,0 +1,1719 @@
+@@ -0,0 +1,2226 @@
 +/*
 + *  oFono - Open Source Telephony - binder based adaptation
 + *
@@ -66,11 +310,7 @@ index 0000000..fbd665f
 + *  GNU General Public License for more details.
 + */
 +
-+/*
-+ * Runs the real binder_voicecall.c against a small imitation of the radio
-+ * service. There's no binder here, no ofonod and no modem. The timeouts are
-+ * fired by the tests, so nothing depends on how fast the test machine is.
-+ */
++/* binder_voicecall.c on a fake radio; the tests fire the timeouts */
 +
 +#include <glib.h>
 +#include <gutil_misc.h>
@@ -82,6 +322,9 @@ index 0000000..fbd665f
 +#define gutil_source_remove test_source_remove
 +
 +#include "binder_voicecall.c"
++
++#include "binder_ext_call_impl.h"
++#include "binder_ext_slot_impl.h"
 +
 +#include <radio_client.h>
 +
@@ -302,12 +545,7 @@ index 0000000..fbd665f
 +    RadioRequest* req)
 +{
 +    if (test.submit_fails) {
-+        /*
-+         * The real thing calls destroy for such a request too, which is one
-+         * unref too many for BinderVoiceCallCbData. That's a separate problem
-+         * from what's being tested here, so don't trip over it.
-+         */
-+        req->destroy = NULL;
++        /* Like the real thing, destroy is still called when it's freed */
 +        return FALSE;
 +    }
 +    if (req->code == RADIO_REQ_GET_CURRENT_CALLS) {
@@ -773,7 +1011,8 @@ index 0000000..fbd665f
 + *==========================================================================*/
 +
 +void
-+ofono_debug(
++ofono_dbg(
++    const struct ofono_debug_desc* desc,
 +    const char* format,
 +    ...)
 +{
@@ -903,6 +1142,14 @@ index 0000000..fbd665f
 +    struct ofono_voicecall* vc,
 +    const ofono_bool_t play_tone)
 +{
++}
++
++int
++ofono_voicecall_get_next_callid(
++    struct ofono_voicecall* vc)
++{
++    /* oFono's core gives a dial it has to make up the lowest free id */
++    return 1;
 +}
 +
 +void
@@ -1064,12 +1311,13 @@ index 0000000..fbd665f
 +
 +static
 +void
-+test_start(
-+    void)
++test_start_with(
++    BinderExtSlot* ext)
 +{
 +    memset(&test, 0, sizeof(test));
 +    test.vc = (struct ofono_voicecall*) &test;
 +    test.ofono = (struct ofono_modem*) &test;
++    test.modem.ext = ext;
 +    test.modem.clients.voice_client = &test.client;
 +    test.modem.clients.network_client = &test.client;
 +    test.modem.log_prefix = "";
@@ -1083,6 +1331,14 @@ index 0000000..fbd665f
 +    g_assert_cmpuint(test.polls, == , 1);
 +    test_answer_poll();
 +    test.polls = 0;
++}
++
++static
++void
++test_start(
++    void)
++{
++    test_start_with(NULL);
 +}
 +
 +static
@@ -1118,11 +1374,7 @@ index 0000000..fbd665f
 +    g_assert(!test.timers);
 +}
 +
-+/*
-+ * The swap as it happened at 15:06:54 on 2026-10-31. Call 1 is put on hold
-+ * first, the RIL says that the calls have changed, and it takes a moment
-+ * for the other call to come out of hold.
-+ */
++/* The swap in the order the Mindphone did it: call 1 held first */
 +static
 +void
 +test_swap_half_way(
@@ -1397,9 +1649,41 @@ index 0000000..fbd665f
 +    test.submit_fails = FALSE;
 +    g_assert(!test.timers);
 +
++    /* oFono core is told, once, and the callback data is freed once */
++    g_assert_cmpuint(test.cb_failed, == , 1);
++    g_assert_cmpuint(test.cb_ok, == , 0);
++
 +    test_state_changed();
 +    g_assert_cmpuint(test.polls, == , 1);
 +    test_answer_poll();
++    test_finish();
++}
++
++static
++void
++test_submit_failed_hangup(
++    void)
++{
++    test_start_two_calls();
++    test.submit_fails = TRUE;
++    test.driver->release_specific(test.vc, 1, test_cb, NULL);
++    test.driver->hangup_all(test.vc, test_cb, NULL);
++    test.submit_fails = FALSE;
++    g_assert_cmpuint(test.cb_failed, == , 2);
++    g_assert_cmpuint(test.cb_ok, == , 0);
++    test_finish();
++}
++
++static
++void
++test_submit_failed_private_chat(
++    void)
++{
++    test_start_two_calls();
++    test.submit_fails = TRUE;
++    test.driver->private_chat(test.vc, 1, test_cb, NULL);
++    test.submit_fails = FALSE;
++    g_assert_cmpuint(test.cb_failed, == , 1);
 +    test_finish();
 +}
 +
@@ -1722,6 +2006,460 @@ index 0000000..fbd665f
 +
 +#define TEST_(name) "/voicecall/" name
 +
++/*==========================================================================*
++ * A call extension that lists a dial only when the test says so, the way
++ * the MediaTek one lists an IMS dial only once it rings
++ *==========================================================================*/
++
++typedef GObjectClass TestExtCallClass;
++typedef struct test_ext_call {
++    GObject parent;
++    const BinderExtCallInfo* calls[TEST_MAX_CALLS + 1];
++    BinderExtCallInfo info[TEST_MAX_CALLS];
++    BinderExtCallFunc calls_changed;
++    void* calls_changed_data;
++    gboolean refuse_hangup;
++    guint dials;
++    guint hangups;
++    guint last_hangup_id;  /* The call id of the last hangup */
++    guint last_req_id;
++    /* The one request in flight */
++    guint req_id;
++    BinderExtCallResultFunc complete;
++    GDestroyNotify destroy;
++    void* user_data;
++} TestExtCall;
++
++typedef BinderExtSlotClass TestExtSlotClass;
++typedef struct test_ext_slot {
++    BinderExtSlot parent;
++    TestExtCall* call;
++} TestExtSlot;
++
++static void test_ext_call_iface_init(BinderExtCallInterface* iface);
++G_DEFINE_TYPE_WITH_CODE(TestExtCall, test_ext_call, G_TYPE_OBJECT,
++G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_CALL, test_ext_call_iface_init))
++G_DEFINE_TYPE(TestExtSlot, test_ext_slot, BINDER_EXT_TYPE_SLOT)
++
++#define TEST_TYPE_EXT_CALL test_ext_call_get_type()
++#define TEST_EXT_CALL(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, \
++    TEST_TYPE_EXT_CALL, TestExtCall)
++#define TEST_TYPE_EXT_SLOT test_ext_slot_get_type()
++#define TEST_EXT_SLOT(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, \
++    TEST_TYPE_EXT_SLOT, TestExtSlot)
++
++static
++const BinderExtCallInfo* const*
++test_ext_call_get_calls(
++    BinderExtCall* ext)
++{
++    return TEST_EXT_CALL(ext)->calls;
++}
++
++static
++guint
++test_ext_call_start(
++    TestExtCall* self,
++    BinderExtCallResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    g_assert(!self->req_id);
++    self->req_id = ++self->last_req_id;
++    self->complete = complete;
++    self->destroy = destroy;
++    self->user_data = user_data;
++    return self->req_id;
++}
++
++static
++guint
++test_ext_call_dial(
++    BinderExtCall* ext,
++    const char* number,
++    BINDER_EXT_TOA toa,
++    BINDER_EXT_CALL_CLIR clir,
++    BINDER_EXT_CALL_DIAL_FLAGS flags,
++    BinderExtCallResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    TestExtCall* self = TEST_EXT_CALL(ext);
++
++    self->dials++;
++    return test_ext_call_start(self, complete, destroy, user_data);
++}
++
++static
++guint
++test_ext_call_hangup(
++    BinderExtCall* ext,
++    guint call_id,
++    BINDER_EXT_CALL_HANGUP_REASON reason,
++    BINDER_EXT_CALL_HANGUP_FLAGS flags,
++    BinderExtCallResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    TestExtCall* self = TEST_EXT_CALL(ext);
++
++    self->hangups++;
++    self->last_hangup_id = call_id;
++    return self->refuse_hangup ? 0 :
++        test_ext_call_start(self, complete, destroy, user_data);
++}
++
++static
++void
++test_ext_call_cancel(
++    BinderExtCall* ext,
++    guint id)
++{
++    TestExtCall* self = TEST_EXT_CALL(ext);
++
++    if (self->req_id == id) {
++        GDestroyNotify destroy = self->destroy;
++
++        self->req_id = 0;
++        self->complete = NULL;
++        self->destroy = NULL;
++        if (destroy) {
++            destroy(self->user_data);
++        }
++    }
++}
++
++static
++gulong
++test_ext_call_add_calls_changed_handler(
++    BinderExtCall* ext,
++    BinderExtCallFunc handler,
++    void* user_data)
++{
++    TestExtCall* self = TEST_EXT_CALL(ext);
++
++    self->calls_changed = handler;
++    self->calls_changed_data = user_data;
++    return 1;
++}
++
++static
++void
++test_ext_call_remove_handler(
++    BinderExtCall* ext,
++    gulong id)
++{
++    TestExtCall* self = TEST_EXT_CALL(ext);
++
++    if (id == 1) {
++        self->calls_changed = NULL;
++        self->calls_changed_data = NULL;
++    }
++}
++
++static
++void
++test_ext_call_iface_init(
++    BinderExtCallInterface* iface)
++{
++    iface->version = BINDER_EXT_CALL_INTERFACE_VERSION;
++    iface->get_calls = test_ext_call_get_calls;
++    iface->dial = test_ext_call_dial;
++    iface->hangup = test_ext_call_hangup;
++    iface->cancel = test_ext_call_cancel;
++    iface->add_calls_changed_handler = test_ext_call_add_calls_changed_handler;
++    iface->remove_handler = test_ext_call_remove_handler;
++}
++
++static
++void
++test_ext_call_init(
++    TestExtCall* self)
++{
++}
++
++static
++void
++test_ext_call_class_init(
++    TestExtCallClass* klass)
++{
++}
++
++static
++gpointer
++test_ext_slot_get_interface(
++    BinderExtSlot* slot,
++    GType type)
++{
++    TestExtSlot* self = TEST_EXT_SLOT(slot);
++
++    return (type == BINDER_EXT_TYPE_CALL) ? self->call : NULL;
++}
++
++static
++void
++test_ext_slot_init(
++    TestExtSlot* self)
++{
++    self->call = g_object_new(TEST_TYPE_EXT_CALL, NULL);
++}
++
++static
++void
++test_ext_slot_finalize(
++    GObject* object)
++{
++    g_object_unref(TEST_EXT_SLOT(object)->call);
++    G_OBJECT_CLASS(test_ext_slot_parent_class)->finalize(object);
++}
++
++static
++void
++test_ext_slot_class_init(
++    TestExtSlotClass* klass)
++{
++    klass->get_interface = test_ext_slot_get_interface;
++    G_OBJECT_CLASS(klass)->finalize = test_ext_slot_finalize;
++}
++
++/* The extension answers the request in flight */
++static
++void
++test_ext_complete(
++    TestExtCall* ext,
++    BINDER_EXT_CALL_RESULT result)
++{
++    BinderExtCallResultFunc complete = ext->complete;
++    GDestroyNotify destroy = ext->destroy;
++    void* user_data = ext->user_data;
++
++    g_assert(ext->req_id);
++    ext->req_id = 0;
++    ext->complete = NULL;
++    ext->destroy = NULL;
++    if (complete) {
++        complete(BINDER_EXT_CALL(ext), result, user_data);
++    }
++    if (destroy) {
++        destroy(user_data);
++    }
++}
++
++/* The extension lists `count` calls, with ids from 1 */
++static
++void
++test_ext_list(
++    TestExtCall* ext,
++    guint count,
++    BINDER_EXT_CALL_STATE state)
++{
++    guint i;
++
++    g_assert_cmpuint(count, <= , TEST_MAX_CALLS);
++    memset(ext->calls, 0, sizeof(ext->calls));
++    for (i = 0; i < count; i++) {
++        BinderExtCallInfo* ci = ext->info + i;
++
++        memset(ci, 0, sizeof(*ci));
++        ci->call_id = i + 1;
++        ci->type = BINDER_EXT_CALL_TYPE_VOICE;
++        ci->state = state;
++        ci->flags = BINDER_EXT_CALL_FLAG_IMS;
++        ci->number = "0612345678";
++        ext->calls[i] = ci;
++    }
++    g_assert(ext->calls_changed);
++    ext->calls_changed(BINDER_EXT_CALL(ext), ext->calls_changed_data);
++}
++
++/* Starts the driver with the extension, which has dialed and listed none */
++static
++TestExtSlot*
++test_start_ext_dial(
++    void)
++{
++    TestExtSlot* slot = g_object_new(TEST_TYPE_EXT_SLOT, NULL);
++    struct ofono_phone_number ph;
++
++    memset(&ph, 0, sizeof(ph));
++    test_start_with((BinderExtSlot*)slot);
++    g_assert(slot->call->calls_changed);
++
++    test.driver->dial(test.vc, &ph, OFONO_CLIR_OPTION_DEFAULT, test_cb, NULL);
++    g_assert_cmpuint(slot->call->dials, == , 1);
++    g_assert(!test_find_pending(RADIO_REQ_DIAL));
++    test_ext_complete(slot->call, BINDER_EXT_CALL_RESULT_OK);
++    g_assert_cmpuint(test.cb_ok, == , 1);
++    test.cb_ok = 0;
++    return slot;
++}
++
++static
++void
++test_finish_ext(
++    TestExtSlot* slot)
++{
++    g_assert(!slot->call->req_id);
++    test_finish();
++    g_object_unref(slot);
++}
++
++/*==========================================================================*
++ * ext_dial_hangup: a dial the extension doesn't list yet can be hung up
++ *==========================================================================*/
++
++static
++void
++test_ext_dial_hangup(
++    gconstpointer data)
++{
++    const gboolean all = GPOINTER_TO_INT(data);
++    TestExtSlot* slot = test_start_ext_dial();
++    TestExtCall* ext = slot->call;
++
++    /* Nothing lists the dial, oFono's core holds it as call 1 */
++    if (all) {
++        test.driver->hangup_all(test.vc, test_cb, NULL);
++    } else {
++        test.driver->hangup_active(test.vc, test_cb, NULL);
++    }
++
++    /* It goes to the extension, and the hangup waits for it */
++    g_assert_cmpuint(ext->hangups, == , 1);
++    g_assert_cmpuint(ext->last_hangup_id, == , 1);
++    g_assert_cmpuint(test.cb_ok, == , 0);
++    g_assert(!test_find_pending(RADIO_REQ_HANGUP));
++    test_ext_complete(ext, BINDER_EXT_CALL_RESULT_OK);
++    g_assert_cmpuint(test.cb_ok, == , 1);
++    g_assert_cmpuint(test.cb_failed, == , 0);
++    test_finish_ext(slot);
++}
++
++/*==========================================================================*
++ * ext_dial_listed: once listed, the dial is hung up once, as listed
++ *==========================================================================*/
++
++static
++void
++test_ext_dial_listed(
++    void)
++{
++    TestExtSlot* slot = test_start_ext_dial();
++    TestExtCall* ext = slot->call;
++
++    test_ext_list(ext, 1, BINDER_EXT_CALL_STATE_ALERTING);
++    g_assert_cmpuint(test.last_status, == , OFONO_CALL_STATUS_ALERTING);
++    test.driver->hangup_active(test.vc, test_cb, NULL);
++    g_assert_cmpuint(ext->hangups, == , 1);
++    g_assert_cmpuint(ext->last_hangup_id, == , 1);
++    test_ext_complete(ext, BINDER_EXT_CALL_RESULT_OK);
++    g_assert_cmpuint(test.cb_ok, == , 1);
++
++    /* Gone from the list, it's not hung up again */
++    test_ext_list(ext, 0, BINDER_EXT_CALL_STATE_INVALID);
++    test_fail_last_cause();
++    g_assert_cmpuint(test.disconnected, == , 1);
++    test.driver->hangup_all(test.vc, test_cb, NULL);
++    g_assert_cmpuint(ext->hangups, == , 1);
++    g_assert_cmpuint(test.cb_ok, == , 2);
++    test_finish_ext(slot);
++}
++
++/*==========================================================================*
++ * ext_dial_refused: the extension won't, IRadio hangs the dial up by id
++ *==========================================================================*/
++
++static
++void
++test_ext_dial_refused(
++    void)
++{
++    TestExtSlot* slot = test_start_ext_dial();
++    TestExtCall* ext = slot->call;
++
++    ext->refuse_hangup = TRUE;
++    test.driver->hangup_active(test.vc, test_cb, NULL);
++    g_assert_cmpuint(ext->hangups, == , 1);
++    g_assert(test_find_pending(RADIO_REQ_HANGUP));
++    g_assert_cmpuint(test.cb_ok, == , 0);
++    test_respond_ok(RADIO_REQ_HANGUP);
++    g_assert_cmpuint(test.cb_ok, == , 1);
++    test_answer_poll();
++    test_finish_ext(slot);
++}
++
++/*==========================================================================*
++ * ext_dial_held: releasing the held calls leaves the dial alone
++ *==========================================================================*/
++
++static
++void
++test_ext_dial_held(
++    void)
++{
++    TestExtSlot* slot = test_start_ext_dial();
++    TestExtCall* ext = slot->call;
++
++    /* The one hangup that filters the dial out */
++    binder_voicecall_hangup(test.vc, binder_voicecall_hangup_filter_held,
++        test_cb, NULL);
++    g_assert_cmpuint(ext->hangups, == , 0);
++    g_assert(!test_find_pending(RADIO_REQ_HANGUP));
++    g_assert_cmpuint(test.cb_ok, == , 1);
++    test_finish_ext(slot);
++}
++
++/*==========================================================================*
++ * ext_dial_listed_first: listed before the dial completes, hung up once
++ *==========================================================================*/
++
++static
++void
++test_ext_dial_listed_first(
++    void)
++{
++    TestExtSlot* slot = g_object_new(TEST_TYPE_EXT_SLOT, NULL);
++    TestExtCall* ext = slot->call;
++    struct ofono_phone_number ph;
++
++    memset(&ph, 0, sizeof(ph));
++    test_start_with((BinderExtSlot*)slot);
++    test.driver->dial(test.vc, &ph, OFONO_CLIR_OPTION_DEFAULT, test_cb, NULL);
++    test_ext_list(ext, 1, BINDER_EXT_CALL_STATE_DIALING);
++    test_ext_complete(ext, BINDER_EXT_CALL_RESULT_OK);
++    test.driver->hangup_active(test.vc, test_cb, NULL);
++    g_assert_cmpuint(ext->hangups, == , 1);
++    g_assert(!test_find_pending(RADIO_REQ_HANGUP));
++    test_ext_complete(ext, BINDER_EXT_CALL_RESULT_OK);
++    g_assert_cmpuint(test.cb_ok, == , 2);
++    test_finish_ext(slot);
++}
++
++/*==========================================================================*
++ * ext_dial_failed: a dial that failed leaves nothing to hang up
++ *==========================================================================*/
++
++static
++void
++test_ext_dial_failed(
++    void)
++{
++    TestExtSlot* slot = test_start_ext_dial();
++    TestExtCall* ext = slot->call;
++    struct ofono_phone_number ph;
++
++    /* The next dial fails. The earlier one isn't oFono's any more. */
++    memset(&ph, 0, sizeof(ph));
++    test.driver->dial(test.vc, &ph, OFONO_CLIR_OPTION_DEFAULT, test_cb, NULL);
++    test_ext_complete(ext, BINDER_EXT_CALL_RESULT_ERROR);
++    g_assert_cmpuint(test.cb_failed, == , 1);
++
++    test.driver->hangup_all(test.vc, test_cb, NULL);
++    g_assert_cmpuint(ext->hangups, == , 0);
++    g_assert_cmpuint(test.cb_ok, == , 1);
++    test_finish_ext(slot);
++}
++
 +int main(int argc, char* argv[])
 +{
 +    char** paths = g_new0(char*, G_N_ELEMENTS(test_ops) + 1);
@@ -1744,6 +2482,9 @@ index 0000000..fbd665f
 +    g_test_add_func(TEST_("mpty"), test_mpty);
 +    g_test_add_func(TEST_("poll_in_flight"), test_poll_in_flight);
 +    g_test_add_func(TEST_("submit_failed"), test_submit_failed);
++    g_test_add_func(TEST_("submit_failed_hangup"), test_submit_failed_hangup);
++    g_test_add_func(TEST_("submit_failed_private_chat"),
++        test_submit_failed_private_chat);
 +    g_test_add_func(TEST_("hangup_all"), test_hangup_all);
 +    g_test_add_func(TEST_("hangup_all_slow"), test_hangup_all_slow);
 +    for (i = 0; i < G_N_ELEMENTS(test_ops); i++) {
@@ -1758,6 +2499,16 @@ index 0000000..fbd665f
 +    g_test_add_func(TEST_("dtmf"), test_dtmf);
 +    g_test_add_func(TEST_("remove_pending"), test_remove_pending);
 +    g_test_add_func(TEST_("remote_hangup"), test_remote_hangup);
++    g_test_add_data_func(TEST_("ext_dial_hangup_active"),
++        GINT_TO_POINTER(FALSE), test_ext_dial_hangup);
++    g_test_add_data_func(TEST_("ext_dial_hangup_all"),
++        GINT_TO_POINTER(TRUE), test_ext_dial_hangup);
++    g_test_add_func(TEST_("ext_dial_listed"), test_ext_dial_listed);
++    g_test_add_func(TEST_("ext_dial_refused"), test_ext_dial_refused);
++    g_test_add_func(TEST_("ext_dial_held"), test_ext_dial_held);
++    g_test_add_func(TEST_("ext_dial_failed"), test_ext_dial_failed);
++    g_test_add_func(TEST_("ext_dial_listed_first"),
++        test_ext_dial_listed_first);
 +    ret = g_test_run();
 +    g_strfreev(paths);
 +    return ret;
