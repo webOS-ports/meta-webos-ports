@@ -46,6 +46,10 @@ do_install[vardeps] += "${CLOUD_SECRET_NAME}_CLIENT_ID ${CLOUD_SECRET_NAME}_CLIE
 # "1" where the provider takes a public PKCE client and the connector signs in without a secret
 # (_cloudcore/node oauth.js treats an unfilled one as none), so its placeholder left is no warning.
 CLOUD_SECRET_OPTIONAL ?= "0"
+# "1" where the user brings an OAuth client of their own and gives it in the sign-in
+# (Config.USER_CLIENT, _cloudcore/node clients.js): a builder's client is only a fallback, so
+# both placeholders left are no warning.
+CLOUD_USER_CLIENT ?= "0"
 
 # The bus files are the connector's own, in cloud/<name>/files/sysbus/ (role, services.d entry,
 # api-permissions, groups and client permissions, checked by tests/unit/cloudbus.test.js). They
@@ -80,8 +84,11 @@ do_install() {
     fill_secret ${CLOUD_SECRET_NAME}_CLIENT_ID "${CLOUD_CLIENT_ID}"
     fill_secret ${CLOUD_SECRET_NAME}_CLIENT_SECRET "${CLOUD_CLIENT_SECRET}"
     left=$(grep -o '"PLACEHOLDER_[A-Z0-9_]*"' $cfg | tr -d '"' | tr '\n' ' ' || true)
-    if [ "${CLOUD_SECRET_OPTIONAL}" = "1" ]; then
+    if [ "${CLOUD_SECRET_OPTIONAL}" = "1" ] || [ "${CLOUD_USER_CLIENT}" = "1" ]; then
         left=$(echo "$left" | sed "s/PLACEHOLDER_${CLOUD_SECRET_NAME}_CLIENT_SECRET //")
+    fi
+    if [ "${CLOUD_USER_CLIENT}" = "1" ]; then
+        left=$(echo "$left" | sed "s/PLACEHOLDER_${CLOUD_SECRET_NAME}_CLIENT_ID //")
     fi
     if [ -n "$left" ]; then
         bbwarn "${CLOUD_SERVICE} is built with $left- set them to sign in to this account type"
