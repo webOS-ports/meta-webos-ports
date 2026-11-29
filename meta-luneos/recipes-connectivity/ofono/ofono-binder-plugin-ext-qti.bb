@@ -19,11 +19,13 @@ SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder
     file://0001-qti_radio_ext_hidl-fix-the-cancelModifyCall-response.patch \
     file://0002-qti_oem_hook-also-send-the-ATeL-UI-status-over-HIDL-.patch \
     file://0003-qti_radio_ext_aidl-print-the-handover-parcel-size-wi.patch \
+    file://0004-qti_radio_ext_hidl-list-the-Pixel-imsext-interface-i.patch \
+    file://0005-qti_radio_ext-HIDL-call-responses-use-SUCCESS-0.patch \
 "
 SRCREV = "71b9d419c3628b10208b04d0e5117f33815a1ac6"
 
 PV = "0.0.1+git"
-PR = "r0"
+PR = "r1"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
