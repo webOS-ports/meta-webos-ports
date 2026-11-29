@@ -1,0 +1,44 @@
+# Copyright (c) 2026 Herman van Hazendonk <github.com@herrie.org>
+
+SUMMARY = "Qualcomm extension for ofono-binder-plugin"
+DESCRIPTION = "Connects ofono-binder-plugin to vendor.qti.hardware.radio.ims \
+(IImsRadio, HIDL 1.0-1.2 or AIDL) for voice over LTE and SMS over IMS on \
+Qualcomm devices."
+HOMEPAGE = "https://gitlab.com/ubports/development/core/hybris-support/ofono-binder-plugin-ext-qti"
+LICENSE = "GPL-2.0-only & BSD-3-Clause"
+LIC_FILES_CHKSUM = "file://LICENSE;md5=570a9b3749dd0463a1778803b12a6dce"
+SECTION = "webos/support"
+
+DEPENDS = "ofono libofonobinderpluginext libgbinder libgbinder-radio libglibutil glib-2.0"
+
+inherit pkgconfig
+
+COMPATIBLE_MACHINE = "^halium$"
+
+SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder-plugin-ext-qti.git;branch=main;protocol=https \
+    file://0001-qti_radio_ext_hidl-fix-the-cancelModifyCall-response.patch \
+    file://0002-qti_oem_hook-also-send-the-ATeL-UI-status-over-HIDL-.patch \
+    file://0003-qti_radio_ext_aidl-print-the-handover-parcel-size-wi.patch \
+"
+SRCREV = "71b9d419c3628b10208b04d0e5117f33815a1ac6"
+
+PV = "0.0.1+git"
+PR = "r0"
+
+CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
+LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
+
+EXTRA_OEMAKE = "KEEP_SYMBOLS=1 CROSS_COMPILE=${TARGET_PREFIX} CC='${CC}' PLUGINDIR=${libdir}/ofono/plugins"
+PARALLEL_MAKE = ""
+
+# Upstream's qti.conf ("[Settings] extPlugin = qti") is not installed, for the
+# same reason as ext-mtk's mtk.conf: the package goes into every Halium image,
+# and luneos-device-config's 40-ofono-binder switches an extension on only
+# where the device's deviceinfo asks for it (deviceinfo_binder_ext_plugin).
+do_install() {
+    oe_runmake install DESTDIR=${D}
+}
+
+FILES:${PN} += "${libdir}/ofono/plugins/qtibinderpluginext.so"
+
+RDEPENDS:${PN} += "ofono-binder-plugin"
