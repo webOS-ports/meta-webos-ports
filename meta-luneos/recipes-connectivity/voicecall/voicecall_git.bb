@@ -5,7 +5,7 @@ LIC_FILES_CHKSUM = "file://src/main.cpp;beginline=1;endline=18;md5=a513bca9b1708
 DEPENDS += "qtbase qtmultimedia qtpositioning libqofono"
 
 PV = "0.9.0+git"
-SRCREV = "ae99f39867569f691d2d909a75468ec5fa1b7d63"
+SRCREV = "648ff950747c572091ba40327afb1aea22955ba8"
 
 inherit qt6-qmake
 inherit systemd
@@ -17,29 +17,20 @@ SRC_URI = "git://github.com/sailfishos/voicecall.git;protocol=https;branch=maste
            file://voicecall-manager.perm.json \
            file://voicecall-manager.manifest.json \
            file://0001-voicecall-Support-building-against-Qt-6.patch \
-           file://0002-cellbroadcast-Build-cell-broadcast-support-without-m.patch \
+           file://0002-voicecall-Build-without-mlite-and-ssu-sysinfo.patch \
            file://0003-voicecall-Report-an-ended-incoming-call-as-disconnec.patch \
            file://0004-voicecall-Implement-merge-and-split-in-the-ofono-plu.patch \
-           file://0005-voicecall-Only-use-Q_MOC_INCLUDE-on-Qt-6.patch \
-           file://0006-voicecall-Build-warning-clean-against-Qt-6.patch \
-           file://0007-build-Build-warning-clean-with-GCC-and-Clang.patch \
-           file://0008-voicecall-Forget-a-provider-s-calls-when-the-provide.patch \
-           file://0009-voicecall-Don-t-keep-plugins-that-failed-to-configur.patch \
-           file://0010-playback-manager-Don-t-un-mute-the-microphone-when-m.patch \
-           file://0011-oneshot-Don-t-follow-user-controlled-links-when-movi.patch \
-           file://0012-commhistory-Log-missed-calls-and-call-start-times-co.patch \
-           file://0013-ofono-Fix-call-state-direction-duration-and-start-ti.patch \
-           file://0014-telepathy-Fix-farstream-callback-lifetimes-DTMF-and-.patch \
-           file://0015-declarative-Fix-recordings-reconnection-and-conferen.patch \
-           file://0016-cellbroadcast-Keep-suppressed-and-dismissed-alerts-d.patch \
-           file://0017-tests-Add-a-hardening-harness-sanitizers-valgrind-an.patch \
-           file://0018-ofono-Test-merge-and-split-also-with-two-modems.patch \
-           file://0019-ofono-Make-providers-for-modems-that-exist-when-voic.patch \
-           file://0020-voicecall-Keep-an-ended-call-on-D-Bus-until-its-last.patch \
-           file://0021-cellbroadcast-Keep-the-alerts-oFono-sends-without-up.patch \
-           file://0022-tests-Leave-the-D-Bus-test-out-of-the-TSan-run.patch \
-           file://0023-tests-Drop-the-analysis-findings-the-last-fixes-took.patch \
-           file://0024-voicecall-Say-whether-a-call-is-carried-over-IMS.patch \
+           file://0005-build-Build-warning-clean-with-GCC-and-Clang.patch \
+           file://0006-voicecall-Forget-a-provider-s-calls-when-it-goes-awa.patch \
+           file://0007-plugins-Don-t-un-mute-the-microphone-with-the-speake.patch \
+           file://0008-ofono-Fix-call-reporting-make-providers-for-existing.patch \
+           file://0009-telepathy-Fix-farstream-callback-lifetimes-DTMF-and-.patch \
+           file://0010-declarative-Fix-recordings-reconnection-and-conferen.patch \
+           file://0011-cellbroadcast-Keep-suppressed-alerts-down-keep-alert.patch \
+           file://0012-tests-Add-a-hardening-harness-sanitizers-valgrind-an.patch \
+           file://0013-voicecall-Keep-an-ended-call-on-D-Bus-until-its-last.patch \
+           file://0014-voicecall-Say-whether-a-call-is-carried-over-IMS.patch \
+           file://0015-oneshot-Don-t-follow-user-controlled-links-when-movi.patch \
 "
 
 #enable debugging in voicecall. This is now merged upstream so we don't need patches anymore to enable this for each individual file.

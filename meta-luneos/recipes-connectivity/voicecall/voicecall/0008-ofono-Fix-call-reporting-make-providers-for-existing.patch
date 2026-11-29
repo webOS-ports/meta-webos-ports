@@ -1,57 +1,43 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Herman van Hazendonk <github.com@herrie.org>
-Date: Wed, 11 Nov 2026 07:15:22 +0100
-Subject: [PATCH] [ofono] Fix call state, direction, duration and start time
- reporting.
+Date: Sat, 28 Nov 2026 17:29:10 +0100
+Subject: [PATCH] [ofono] Fix call reporting, make providers for existing
+ modems, test merge and split.
 
-- A call let through by the call filter reported STATUS_INCOMING again
-  once it ended, as "disconnected" fell into the filter mapping. Every
-  incoming call goes through it when no filter plugin is loaded, so MCE
-  went back to "ringing" and commhistory never saw the call end. Only
-  map "disconnected" to the filter's verdict for ignored and rejected
-  calls.
-- Calls waiting behind another call were reported as outgoing, so they
-  were logged as dialled. ofono's "waiting" is mobile terminated as
-  well. Decide the direction once: ofono coming back mid-call made the
-  handler valid again in state "active".
-- durationChanged() carried the duration in milliseconds, truncated to
-  int, while duration() is in seconds. The QML duration jumped to a
-  thousand times the right value on the first tick.
-- startedAt() parsed ofono's StartTime with an empty format and was
-  never valid, and startedAtChanged() was never emitted. Parse the ISO
-  8601 time with its +HHMM offset and emit on changes.
-- Asynchronous dial failures were dropped: dialComplete() wasn't
-  connected and the provider's error() was never emitted.
-- When the modem lost its VoiceCallManager interface, calls still
-  waiting for their properties were kept with a pointer to the deleted
-  manager, used later by answer(), hold() and sendDtmf(). Delete them
-  with it, and hold the manager in a QPointer. A repeated callAdded for
-  such a call created a second handler.
-- A call whose properties were known when its handler was created was
-  never announced: the handler signalled validity from its constructor,
-  before the provider connected to it.
-
-Add a unit test of the provider and handler against stand-ins for the
-libqofono classes.
+- Waiting calls are incoming; direction is decided once.
+- durationChanged() in seconds, like duration().
+- Parse StartTime and emit startedAtChanged().
+- Report asynchronous dial failures.
+- Delete pending calls with their VoiceCallManager.
+- Announce calls whose properties were known at creation.
+- Follow modemsChanged(): modems that exist when voicecall-manager
+  starts got no provider, so no calls until a modem came or went.
+- Add tst_ofonoprovider, against libqofono stand-ins; it covers merge
+  and split, also with two modems.
 
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Upstream-Status: Submitted [https://github.com/sailfishos/voicecall/pull/33]
 ---
- .../ofono/src/ofonovoicecallhandler.cpp       |  73 +++--
+ .../ofono/src/ofonovoicecallhandler.cpp       |  70 ++-
  .../ofono/src/ofonovoicecallhandler.h         |   3 +
- .../ofono/src/ofonovoicecallprovider.cpp      |  45 ++-
+ .../ofono/src/ofonovoicecallprovider.cpp      |  43 +-
  .../ofono/src/ofonovoicecallprovider.h        |   1 +
+ .../src/ofonovoicecallproviderfactory.cpp     |  22 +-
+ .../ofono/src/ofonovoicecallproviderfactory.h |   3 +
  rpm/voicecall-qt5.spec                        |   1 +
- tests/fakes/ofono/fake_qofono.h               | 186 +++++++++++
+ tests/fakes/ofono/fake_qofono.h               | 247 +++++++++
+ tests/fakes/ofono/qofonomanager.h             |   2 +
  tests/fakes/ofono/qofonomodem.h               |   2 +
  tests/fakes/ofono/qofonovoicecall.h           |   2 +
  tests/fakes/ofono/qofonovoicecallmanager.h    |   2 +
- tests/ofono.pro                               |  33 ++
+ tests/ofono.pro                               |  37 ++
  tests/tests.pro                               |   3 +-
  tests/tests.xml                               |   3 +
- tests/tst_ofonoprovider.cpp                   | 298 ++++++++++++++++++
- 13 files changed, 618 insertions(+), 34 deletions(-)
+ tests/tst_ofonoprovider.cpp                   | 523 ++++++++++++++++++
+ 16 files changed, 927 insertions(+), 37 deletions(-)
  create mode 100644 tests/fakes/ofono/fake_qofono.h
+ create mode 100644 tests/fakes/ofono/qofonomanager.h
  create mode 100644 tests/fakes/ofono/qofonomodem.h
  create mode 100644 tests/fakes/ofono/qofonovoicecall.h
  create mode 100644 tests/fakes/ofono/qofonovoicecallmanager.h
@@ -59,7 +45,7 @@ Upstream-Status: Submitted [https://github.com/sailfishos/voicecall/pull/33]
  create mode 100644 tests/tst_ofonoprovider.cpp
 
 diff --git a/plugins/providers/ofono/src/ofonovoicecallhandler.cpp b/plugins/providers/ofono/src/ofonovoicecallhandler.cpp
-index 2a23aea..13fdbc0 100644
+index 66076bf..6247aa3 100644
 --- a/plugins/providers/ofono/src/ofonovoicecallhandler.cpp
 +++ b/plugins/providers/ofono/src/ofonovoicecallhandler.cpp
 @@ -26,6 +26,7 @@
@@ -79,13 +65,12 @@ index 2a23aea..13fdbc0 100644
      { /* ... */ }
  
      OfonoVoiceCallHandler *q_ptr;
-@@ -44,13 +45,16 @@ public:
+@@ -44,13 +45,15 @@ public:
  
      OfonoVoiceCallProvider *provider;
  
 -    QOfonoVoiceCallManager *ofonoVoiceCallManager;
-+    // Owned by the provider, which deletes it when the modem loses its
-+    // VoiceCallManager interface.
++    // Owned by the provider
 +    QPointer<QOfonoVoiceCallManager> ofonoVoiceCallManager;
      QOfonoVoiceCall *ofonoVoiceCall;
  
@@ -97,7 +82,7 @@ index 2a23aea..13fdbc0 100644
      bool filterHasRun = false;
      AbstractVoiceCallHandler::VoiceCallFilterAction filterAction = AbstractVoiceCallHandler::ACTION_CONTINUE;
  };
-@@ -68,6 +72,9 @@ OfonoVoiceCallHandler::OfonoVoiceCallHandler(const QString &handlerId, const QSt
+@@ -68,6 +71,9 @@ OfonoVoiceCallHandler::OfonoVoiceCallHandler(const QString &handlerId, const QSt
      QObject::connect(d->ofonoVoiceCall, SIGNAL(multipartyChanged(bool)), SIGNAL(multipartyChanged(bool)));
  
      QObject::connect(d->ofonoVoiceCall, SIGNAL(stateChanged(QString)), SLOT(onStatusChanged()));
@@ -107,7 +92,7 @@ index 2a23aea..13fdbc0 100644
  
      QObject::connect(d->ofonoVoiceCall, SIGNAL(validChanged(bool)), SLOT(onValidChanged(bool)));
      if (d->ofonoVoiceCall->isValid()) {
-@@ -86,14 +93,26 @@ void OfonoVoiceCallHandler::onValidChanged(bool isValid)
+@@ -86,14 +92,24 @@ void OfonoVoiceCallHandler::onValidChanged(bool isValid)
  {
      Q_D(OfonoVoiceCallHandler);
  
@@ -115,10 +100,8 @@ index 2a23aea..13fdbc0 100644
 -        // Properties are now ready
 -        d->isIncoming = d->ofonoVoiceCall->state() == QLatin1String("incoming");
 +    if (isValid && !d->directionKnown) {
-+        // Properties are now ready. A call waiting behind another one is
-+        // mobile terminated as well. The direction can't change, so don't
-+        // recompute it when ofono comes back mid-call (it would say
-+        // "active" by then).
++        // Waiting calls are incoming too. Not recomputed when oFono comes
++        // back mid-call, where the state would say "active".
 +        const QString state = d->ofonoVoiceCall->state();
 +        d->isIncoming = state == QLatin1String("incoming") || state == QLatin1String("waiting");
 +        d->directionKnown = true;
@@ -137,7 +120,7 @@ index 2a23aea..13fdbc0 100644
  QString OfonoVoiceCallHandler::path() const
  {
      TRACE
-@@ -134,7 +153,7 @@ QDateTime OfonoVoiceCallHandler::startedAt() const
+@@ -134,7 +150,7 @@ QDateTime OfonoVoiceCallHandler::startedAt() const
      TRACE
      Q_D(const OfonoVoiceCallHandler);
      DEBUG_T("CALL START TIME: %s", qPrintable(d->ofonoVoiceCall->startTime()));
@@ -146,7 +129,7 @@ index 2a23aea..13fdbc0 100644
  }
  
  int OfonoVoiceCallHandler::duration() const
-@@ -220,10 +239,12 @@ void OfonoVoiceCallHandler::answer()
+@@ -217,10 +233,12 @@ void OfonoVoiceCallHandler::answer()
  {
      TRACE
      Q_D(OfonoVoiceCallHandler);
@@ -162,7 +145,7 @@ index 2a23aea..13fdbc0 100644
  }
  
  void OfonoVoiceCallHandler::hangup()
-@@ -235,14 +256,14 @@ void OfonoVoiceCallHandler::hangup()
+@@ -232,14 +250,14 @@ void OfonoVoiceCallHandler::hangup()
  
  void OfonoVoiceCallHandler::hold(bool on)
  {
@@ -180,7 +163,7 @@ index 2a23aea..13fdbc0 100644
  }
  
  void OfonoVoiceCallHandler::deflect(const QString &target)
-@@ -256,7 +277,8 @@ void OfonoVoiceCallHandler::sendDtmf(const QString &tones)
+@@ -253,7 +271,8 @@ void OfonoVoiceCallHandler::sendDtmf(const QString &tones)
  {
      TRACE
      Q_D(OfonoVoiceCallHandler);
@@ -190,7 +173,7 @@ index 2a23aea..13fdbc0 100644
  }
  
  void OfonoVoiceCallHandler::filter(VoiceCallFilterAction action)
-@@ -290,7 +312,8 @@ void OfonoVoiceCallHandler::merge(const QString &callHandle)
+@@ -282,7 +301,8 @@ void OfonoVoiceCallHandler::merge(const QString &callHandle)
      TRACE
      Q_D(OfonoVoiceCallHandler);
  
@@ -200,7 +183,7 @@ index 2a23aea..13fdbc0 100644
          d->provider->reportCallControlError(QStringLiteral("CreateMultiparty: no connection to the modem"));
          return;
      }
-@@ -317,7 +340,7 @@ void OfonoVoiceCallHandler::merge(const QString &callHandle)
+@@ -309,7 +329,7 @@ void OfonoVoiceCallHandler::merge(const QString &callHandle)
          return;
      }
  
@@ -208,8 +191,8 @@ index 2a23aea..13fdbc0 100644
 +    manager->createMultiparty();
  }
  
- /*
-@@ -330,7 +353,8 @@ void OfonoVoiceCallHandler::split()
+ // PrivateChat: this call stays active, the rest goes on hold
+@@ -318,7 +338,8 @@ void OfonoVoiceCallHandler::split()
      TRACE
      Q_D(OfonoVoiceCallHandler);
  
@@ -219,7 +202,7 @@ index 2a23aea..13fdbc0 100644
          d->provider->reportCallControlError(QStringLiteral("PrivateChat: no connection to the modem"));
          return;
      }
-@@ -340,7 +364,7 @@ void OfonoVoiceCallHandler::split()
+@@ -328,7 +349,7 @@ void OfonoVoiceCallHandler::split()
          return;
      }
  
@@ -228,7 +211,7 @@ index 2a23aea..13fdbc0 100644
  }
  
  void OfonoVoiceCallHandler::timerEvent(QTimerEvent *event)
-@@ -351,7 +375,8 @@ void OfonoVoiceCallHandler::timerEvent(QTimerEvent *event)
+@@ -339,7 +360,8 @@ void OfonoVoiceCallHandler::timerEvent(QTimerEvent *event)
      // Whilst call is active, increase duration by a second each second.
      if (isOngoing() && event->timerId() == d->durationTimerId) {
          d->duration += d->elapsedTimer.restart();
@@ -238,7 +221,7 @@ index 2a23aea..13fdbc0 100644
      }
  }
  
-@@ -372,3 +397,15 @@ void OfonoVoiceCallHandler::onStatusChanged()
+@@ -360,3 +382,15 @@ void OfonoVoiceCallHandler::onStatusChanged()
  
      emit statusChanged(status());
  }
@@ -269,7 +252,7 @@ index 0af5415..76bd0c2 100644
      AbstractVoiceCallProvider* provider() const override;
  
 diff --git a/plugins/providers/ofono/src/ofonovoicecallprovider.cpp b/plugins/providers/ofono/src/ofonovoicecallprovider.cpp
-index f730738..3790bd4 100644
+index f730738..011049b 100644
 --- a/plugins/providers/ofono/src/ofonovoicecallprovider.cpp
 +++ b/plugins/providers/ofono/src/ofonovoicecallprovider.cpp
 @@ -50,6 +50,7 @@ public:
@@ -299,18 +282,17 @@ index f730738..3790bd4 100644
  }
  
  // errorMessage() starts with the oFono method, which is how clients tell them apart.
-@@ -187,6 +190,10 @@ void OfonoVoiceCallProvider::interfacesChanged(const QStringList &interfaces)
+@@ -187,6 +190,9 @@ void OfonoVoiceCallProvider::interfacesChanged(const QStringList &interfaces)
      if (!hasVoiceCallManager && d->ofonoManager) {
          foreach (QString handler, d->voiceCalls.keys())
              onCallRemoved(handler);
-+        // Calls still waiting for their properties go too; they hold the
-+        // manager that is deleted next.
++        // Pending calls too: they hold the manager deleted next
 +        qDeleteAll(d->invalidVoiceCalls);
 +        d->invalidVoiceCalls.clear();
          delete d->ofonoManager;
          d->ofonoManager = 0;
      } else if (hasVoiceCallManager && !d->ofonoManager) {
-@@ -198,30 +205,39 @@ void OfonoVoiceCallProvider::onCallAdded(const QString &call)
+@@ -198,30 +204,38 @@ void OfonoVoiceCallProvider::onCallAdded(const QString &call)
  {
      TRACE
      Q_D(OfonoVoiceCallProvider);
@@ -322,8 +304,7 @@ index f730738..3790bd4 100644
      OfonoVoiceCallHandler *handler = new OfonoVoiceCallHandler(d->manager->generateHandlerId(), call, this, d->ofonoManager);
      d->invalidVoiceCalls.insert(call, handler);
      QObject::connect(handler, SIGNAL(validChanged(bool)), SLOT(onVoiceCallHandlerValidChanged(bool)));
-+    // The handler announces validity from its constructor if the call's
-+    // properties were already known, before the connection above existed.
++    // The constructor may already have announced validity
 +    if (handler->isValid())
 +        addValidCall(handler);
  }
@@ -361,7 +342,7 @@ index f730738..3790bd4 100644
      }
  }
  
-@@ -229,14 +245,13 @@ void OfonoVoiceCallProvider::onCallRemoved(const QString &call)
+@@ -229,14 +243,13 @@ void OfonoVoiceCallProvider::onCallRemoved(const QString &call)
  {
      TRACE
      Q_D(OfonoVoiceCallProvider);
@@ -390,21 +371,85 @@ index 0cdc57e..e11091c 100644
      class OfonoVoiceCallProviderPrivate *d_ptr;
  
      Q_DECLARE_PRIVATE(OfonoVoiceCallProvider)
+diff --git a/plugins/providers/ofono/src/ofonovoicecallproviderfactory.cpp b/plugins/providers/ofono/src/ofonovoicecallproviderfactory.cpp
+index 7f5d79e..194d173 100644
+--- a/plugins/providers/ofono/src/ofonovoicecallproviderfactory.cpp
++++ b/plugins/providers/ofono/src/ofonovoicecallproviderfactory.cpp
+@@ -87,12 +87,12 @@ bool OfonoVoiceCallProviderFactory::configure(VoiceCallManagerInterface *manager
+ 
+     QObject::connect(d->ofonoModemManager, SIGNAL(modemAdded(QString)), SLOT(onModemAdded(QString)));
+     QObject::connect(d->ofonoModemManager, SIGNAL(modemRemoved(QString)), SLOT(onModemRemoved(QString)));
++    // Modems that already exist only come with modemsChanged()
++    QObject::connect(d->ofonoModemManager, SIGNAL(modemsChanged(QStringList)), SLOT(onModemsChanged(QStringList)));
+ 
+     d->isConfigured = true;
+ 
+-    foreach (QString modemPath, d->ofonoModemManager->modems()) {
+-        this->onModemAdded(modemPath);
+-    }
++    onModemsChanged(d->ofonoModemManager->modems());
+ 
+     return true;
+ }
+@@ -139,6 +139,22 @@ void OfonoVoiceCallProviderFactory::onModemAdded(const QString &modemPath)
+     }
+ }
+ 
++void OfonoVoiceCallProviderFactory::onModemsChanged(const QStringList &modemPaths)
++{
++    TRACE
++    Q_D(OfonoVoiceCallProviderFactory);
++
++    const QStringList known = d->providers.keys();
++    for (const QString &modemPath : known) {
++        if (!modemPaths.contains(modemPath))
++            onModemRemoved(modemPath);
++    }
++    for (const QString &modemPath : modemPaths) {
++        if (!d->providers.contains(modemPath))
++            onModemAdded(modemPath);
++    }
++}
++
+ void OfonoVoiceCallProviderFactory::onModemRemoved(const QString &modemPath)
+ {
+     TRACE
+diff --git a/plugins/providers/ofono/src/ofonovoicecallproviderfactory.h b/plugins/providers/ofono/src/ofonovoicecallproviderfactory.h
+index 3200b41..461b7fb 100644
+--- a/plugins/providers/ofono/src/ofonovoicecallproviderfactory.h
++++ b/plugins/providers/ofono/src/ofonovoicecallproviderfactory.h
+@@ -23,6 +23,8 @@
+ 
+ #include <abstractvoicecallmanagerplugin.h>
+ 
++#include <QStringList>
++
+ class OfonoVoiceCallProviderFactory : public AbstractVoiceCallManagerPlugin
+ {
+     Q_OBJECT
+@@ -45,6 +47,7 @@ public Q_SLOTS:
+ protected Q_SLOTS:
+     void onModemAdded(const QString &modemPath);
+     void onModemRemoved(const QString &modemPath);
++    void onModemsChanged(const QStringList &modemPaths);
+ 
+ private:
+     class OfonoVoiceCallProviderFactoryPrivate *d_ptr;
 diff --git a/rpm/voicecall-qt5.spec b/rpm/voicecall-qt5.spec
-index ada6aea..59b7beb 100644
+index 7cf6ab2..e3a8e01 100644
 --- a/rpm/voicecall-qt5.spec
 +++ b/rpm/voicecall-qt5.spec
-@@ -167,3 +167,4 @@ fi
+@@ -168,3 +168,4 @@ fi
  /opt/tests/voicecall/filter
  /opt/tests/voicecall/cellbroadcast
  /opt/tests/voicecall/manager
 +/opt/tests/voicecall/ofono
 diff --git a/tests/fakes/ofono/fake_qofono.h b/tests/fakes/ofono/fake_qofono.h
 new file mode 100644
-index 0000000..0987eb2
+index 0000000..49dd963
 --- /dev/null
 +++ b/tests/fakes/ofono/fake_qofono.h
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,247 @@
 +/*
 + * This file is a part of the Voice Call Manager project
 + *
@@ -419,9 +464,7 @@ index 0000000..0987eb2
 +#define FAKE_QOFONO_H
 +
 +/*
-+ * Stand-ins for the parts of libqofono the ofono provider uses. Each object
-+ * registers itself under its D-Bus path so a test can find the instance the
-+ * provider created and drive it; "requests" records what was asked of it.
++ * libqofono stand-ins, found by D-Bus path; "requests" records calls.
 + */
 +
 +#include <QHash>
@@ -525,7 +568,8 @@ index 0000000..0987eb2
 +    }
 +
 +    void setModemPath(const QString &path) { m_path = path; }
-+    bool isValid() const { return true; }
++    // Reads a member, so a call through a dangling or null pointer fails
++    bool isValid() const { return valid; }
 +    QStringList getCalls() const { return calls; }
 +    QString errorMessage() const { return error; }
 +
@@ -539,6 +583,7 @@ index 0000000..0987eb2
 +    QStringList calls;
 +    QString error;
 +    QStringList requests;
++    bool valid = true;
 +
 +Q_SIGNALS:
 +    void callAdded(const QString &call);
@@ -590,7 +635,76 @@ index 0000000..0987eb2
 +    QStringList m_interfaces = initialInterfaces();
 +};
 +
++class QOfonoManager : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit QOfonoManager(QObject *parent = 0) : QObject(parent), m_modems(initialModems()) { last() = this; }
++    ~QOfonoManager() { if (last() == this) last() = 0; }
++
++    static QOfonoManager *&last()
++    {
++        static QOfonoManager *manager = 0;
++        return manager;
++    }
++    // Modems the next manager already knows when it is created
++    static QStringList &initialModems()
++    {
++        static QStringList modems;
++        return modems;
++    }
++
++    QStringList modems() const { return m_modems; }
++
++    // Test controls, emitting what libqofono does in each case
++    void getModemsReply(const QStringList &modems)
++    {
++        m_modems = modems;
++        m_modems.sort();
++        emit modemsChanged(m_modems);
++    }
++    void addModem(const QString &path)
++    {
++        m_modems.append(path);
++        m_modems.sort();
++        emit modemAdded(path);
++        emit modemsChanged(m_modems);
++    }
++    void removeModem(const QString &path)
++    {
++        if (m_modems.removeOne(path)) {
++            emit modemRemoved(path);
++            emit modemsChanged(m_modems);
++        }
++    }
++    void ofonoGone()
++    {
++        const QStringList modems = m_modems;
++        for (const QString &path : modems)
++            emit modemRemoved(path);
++        m_modems.clear();
++        emit modemsChanged(m_modems);
++    }
++
++Q_SIGNALS:
++    void modemAdded(const QString &path);
++    void modemRemoved(const QString &path);
++    void modemsChanged(const QStringList &modems);
++
++private:
++    QStringList m_modems;
++};
++
 +#endif // FAKE_QOFONO_H
+diff --git a/tests/fakes/ofono/qofonomanager.h b/tests/fakes/ofono/qofonomanager.h
+new file mode 100644
+index 0000000..8873f73
+--- /dev/null
++++ b/tests/fakes/ofono/qofonomanager.h
+@@ -0,0 +1,2 @@
++// Test stand-in, see fake_qofono.h
++#include "fake_qofono.h"
 diff --git a/tests/fakes/ofono/qofonomodem.h b/tests/fakes/ofono/qofonomodem.h
 new file mode 100644
 index 0000000..8873f73
@@ -617,10 +731,10 @@ index 0000000..8873f73
 +#include "fake_qofono.h"
 diff --git a/tests/ofono.pro b/tests/ofono.pro
 new file mode 100644
-index 0000000..92711f2
+index 0000000..6bcd8b8
 --- /dev/null
 +++ b/tests/ofono.pro
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,37 @@
 +TEMPLATE = app
 +TARGET = tst_ofonoprovider
 +QT += core testlib
@@ -630,6 +744,7 @@ index 0000000..92711f2
 +MOC_DIR = $$OUT_PWD/.moc/ofono
 +
 +PROVIDER = ../plugins/providers/ofono/src
++DEFINES += PLUGIN_NAME=\\\"voicecall-ofono-plugin\\\"
 +
 +# fakes/ofono stands in for libqofono
 +INCLUDEPATH += fakes/ofono fakes ../src ../lib/src $$PROVIDER
@@ -638,10 +753,12 @@ index 0000000..92711f2
 +    fakes/ofono/fake_qofono.h \
 +    ../lib/src/abstractvoicecallhandler.h \
 +    ../lib/src/abstractvoicecallprovider.h \
++    ../lib/src/abstractvoicecallmanagerplugin.h \
 +    ../lib/src/voicecallmanagerinterface.h \
 +    ../src/voicecallmanager.h \
 +    $$PROVIDER/ofonovoicecallhandler.h \
-+    $$PROVIDER/ofonovoicecallprovider.h
++    $$PROVIDER/ofonovoicecallprovider.h \
++    $$PROVIDER/ofonovoicecallproviderfactory.h
 +
 +SOURCES += \
 +    tst_ofonoprovider.cpp \
@@ -649,7 +766,8 @@ index 0000000..92711f2
 +    ../lib/src/common.cpp \
 +    ../src/voicecallmanager.cpp \
 +    $$PROVIDER/ofonovoicecallhandler.cpp \
-+    $$PROVIDER/ofonovoicecallprovider.cpp
++    $$PROVIDER/ofonovoicecallprovider.cpp \
++    $$PROVIDER/ofonovoicecallproviderfactory.cpp
 +
 +target.path = /opt/tests/voicecall/ofono
 +
@@ -685,10 +803,10 @@ index f0464d9..8f15643 100644
  </testdefinition>
 diff --git a/tests/tst_ofonoprovider.cpp b/tests/tst_ofonoprovider.cpp
 new file mode 100644
-index 0000000..43e38c4
+index 0000000..5fc5f38
 --- /dev/null
 +++ b/tests/tst_ofonoprovider.cpp
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,523 @@
 +/*
 + * This file is a part of the Voice Call Manager project
 + *
@@ -714,6 +832,7 @@ index 0000000..43e38c4
 +
 +#include "ofonovoicecallhandler.h"
 +#include "ofonovoicecallprovider.h"
++#include "ofonovoicecallproviderfactory.h"
 +#include "voicecallmanager.h"
 +
 +#include "fake_qofono.h"
@@ -747,10 +866,23 @@ index 0000000..43e38c4
 +    void duplicateCallAddedIgnored();
 +    void interfaceLossDeletesPendingCalls();
 +    void callValidAtCreationAnnounced();
++    void mergeJoinsActiveAndHeld();
++    void mergeNeedsActiveAndHeld();
++    void mergeFailureReported();
++    void splitNeedsConference();
++    void callControlAfterInterfaceLoss();
++    void mergeAcrossModemsRefused();
++    void modemLossLeavesOtherModem();
++    void factoryTakesModemsListedLater();
++    void factoryTakesModemsKnownAtStart();
++    void factoryFollowsModemChanges();
 +
 +private:
-+    OfonoVoiceCallProvider *createProvider();
++    OfonoVoiceCallProvider *createProvider(const char *modemPath = ModemPath);
 +    OfonoVoiceCallHandler *addValidCall(const QString &path, const QString &state);
++    static OfonoVoiceCallHandler *addValidCall(OfonoVoiceCallProvider *provider,
++                                               QOfonoVoiceCallManager *manager,
++                                               const QString &path, const QString &state);
 +
 +    VoiceCallManager *m_manager = 0;
 +    OfonoVoiceCallProvider *m_provider = 0;
@@ -760,6 +892,7 @@ index 0000000..43e38c4
 +{
 +    QOfonoModem::initialInterfaces() = QStringList() << QStringLiteral("org.ofono.VoiceCallManager");
 +    QOfonoVoiceCall::presetStates().clear();
++    QOfonoManager::initialModems().clear();
 +    m_manager = new VoiceCallManager;
 +    m_provider = createProvider();
 +}
@@ -772,21 +905,28 @@ index 0000000..43e38c4
 +    m_manager = 0;
 +}
 +
-+OfonoVoiceCallProvider *tst_OfonoProvider::createProvider()
++OfonoVoiceCallProvider *tst_OfonoProvider::createProvider(const char *modemPath)
 +{
-+    OfonoVoiceCallProvider *provider = new OfonoVoiceCallProvider(QLatin1String(ModemPath), m_manager);
++    OfonoVoiceCallProvider *provider = new OfonoVoiceCallProvider(QLatin1String(modemPath), m_manager);
 +    m_manager->appendProvider(provider);
 +    return provider;
 +}
 +
 +OfonoVoiceCallHandler *tst_OfonoProvider::addValidCall(const QString &path, const QString &state)
 +{
-+    emit QOfonoVoiceCallManager::last()->callAdded(path);
++    return addValidCall(m_provider, QOfonoVoiceCallManager::last(), path, state);
++}
++
++OfonoVoiceCallHandler *tst_OfonoProvider::addValidCall(OfonoVoiceCallProvider *provider,
++                                                       QOfonoVoiceCallManager *manager,
++                                                       const QString &path, const QString &state)
++{
++    emit manager->callAdded(path);
 +    QOfonoVoiceCall *call = QOfonoVoiceCall::instances().value(path);
 +    if (!call)
 +        return 0;
 +    call->becomeValid(state);
-+    foreach (AbstractVoiceCallHandler *handler, m_provider->voiceCalls()) {
++    foreach (AbstractVoiceCallHandler *handler, provider->voiceCalls()) {
 +        OfonoVoiceCallHandler *ofonoHandler = qobject_cast<OfonoVoiceCallHandler *>(handler);
 +        if (ofonoHandler && ofonoHandler->path() == path)
 +            return ofonoHandler;
@@ -807,8 +947,7 @@ index 0000000..43e38c4
 +    QCOMPARE(handler->status(), H::STATUS_INCOMING);
 +}
 +
-+// A call the filter let through used to report STATUS_INCOMING again when
-+// it ended, so plugins saw it ringing instead of disconnected.
++// An answered incoming call ends as disconnected
 +void tst_OfonoProvider::continuedCallEndsDisconnected()
 +{
 +    OfonoVoiceCallHandler *handler = addValidCall(QStringLiteral("/ril_0/voicecall01"),
@@ -843,8 +982,7 @@ index 0000000..43e38c4
 +    QCOMPARE(handler->status(), H::STATUS_REJECTED);
 +}
 +
-+// A call waiting behind another one is mobile terminated: it was logged as
-+// outgoing and counted as dialled.
++// A waiting call is incoming
 +void tst_OfonoProvider::waitingCallIsIncoming()
 +{
 +    addValidCall(QStringLiteral("/ril_0/voicecall01"), QStringLiteral("active"));
@@ -950,8 +1088,7 @@ index 0000000..43e38c4
 +    QCOMPARE(m_provider->voiceCalls().count(), 1);
 +}
 +
-+// A call still waiting for its properties outlived the VoiceCallManager it
-+// pointed at.
++// A pending call does not outlive its VoiceCallManager
 +void tst_OfonoProvider::interfaceLossDeletesPendingCalls()
 +{
 +    addValidCall(QStringLiteral("/ril_0/voicecall01"), QStringLiteral("active"));
@@ -982,6 +1119,212 @@ index 0000000..43e38c4
 +    QCOMPARE(added.count(), 1);
 +    QCOMPARE(m_provider->voiceCalls().count(), 1);
 +    QVERIFY(m_provider->voiceCalls().first()->isIncoming());
++}
++
++// merge() only for the modem's active and held calls
++void tst_OfonoProvider::mergeJoinsActiveAndHeld()
++{
++    OfonoVoiceCallHandler *active = addValidCall(QStringLiteral("/ril_0/voicecall01"),
++                                                 QStringLiteral("active"));
++    OfonoVoiceCallHandler *held = addValidCall(QStringLiteral("/ril_0/voicecall02"),
++                                               QStringLiteral("held"));
++    QVERIFY(active && held);
++    QSignalSpy errors(m_provider, SIGNAL(error(QString)));
++
++    active->merge(held->handlerId());
++    QCOMPARE(QOfonoVoiceCallManager::last()->requests, QStringList() << QStringLiteral("createMultiparty"));
++    held->merge(active->handlerId());
++    QCOMPARE(QOfonoVoiceCallManager::last()->requests.count(QStringLiteral("createMultiparty")), 2);
++    QCOMPARE(errors.count(), 0);
++}
++
++void tst_OfonoProvider::mergeNeedsActiveAndHeld()
++{
++    OfonoVoiceCallHandler *first = addValidCall(QStringLiteral("/ril_0/voicecall01"),
++                                                QStringLiteral("active"));
++    OfonoVoiceCallHandler *second = addValidCall(QStringLiteral("/ril_0/voicecall02"),
++                                                 QStringLiteral("dialing"));
++    QVERIFY(first && second);
++    QSignalSpy errors(m_provider, SIGNAL(error(QString)));
++
++    first->merge(second->handlerId());
++    first->merge(first->handlerId());
++    first->merge(QStringLiteral("no-such-call"));
++    QCOMPARE(errors.count(), 3);
++    QVERIFY(errors.at(0).at(0).toString().startsWith(QLatin1String("CreateMultiparty:")));
++    QVERIFY(QOfonoVoiceCallManager::last()->requests.isEmpty());
++}
++
++void tst_OfonoProvider::mergeFailureReported()
++{
++    QSignalSpy errors(m_provider, SIGNAL(error(QString)));
++    QOfonoVoiceCallManager *manager = QOfonoVoiceCallManager::last();
++    manager->error = QStringLiteral("CreateMultiparty: org.ofono.Error.Failed");
++    emit manager->createMultipartyComplete(true, QStringList());
++    QCOMPARE(errors.count(), 0);
++    emit manager->createMultipartyComplete(false, QStringList());
++    emit manager->privateChatComplete(false, QStringList());
++    QCOMPARE(errors.count(), 2);
++    QCOMPARE(errors.at(0).at(0).toString(), manager->error);
++}
++
++void tst_OfonoProvider::splitNeedsConference()
++{
++    const QString path = QStringLiteral("/ril_0/voicecall01");
++    OfonoVoiceCallHandler *handler = addValidCall(path, QStringLiteral("active"));
++    QVERIFY(handler);
++    QSignalSpy errors(m_provider, SIGNAL(error(QString)));
++
++    handler->split();
++    QCOMPARE(errors.count(), 1);
++    QVERIFY(QOfonoVoiceCallManager::last()->requests.isEmpty());
++
++    QOfonoVoiceCall::instances().value(path)->multipartyCall = true;
++    handler->split();
++    QCOMPARE(errors.count(), 1);
++    QCOMPARE(QOfonoVoiceCallManager::last()->requests, QStringList() << QStringLiteral("privateChat:") + path);
++}
++
++// Call control between the manager's and the handler's deletion
++void tst_OfonoProvider::callControlAfterInterfaceLoss()
++{
++    QPointer<OfonoVoiceCallHandler> active = addValidCall(QStringLiteral("/ril_0/voicecall01"),
++                                                          QStringLiteral("active"));
++    QPointer<OfonoVoiceCallHandler> held = addValidCall(QStringLiteral("/ril_0/voicecall02"),
++                                                        QStringLiteral("held"));
++    QVERIFY(active && held);
++    const QString heldId = held->handlerId();
++
++    QOfonoModem::last()->changeInterfaces(QStringList());
++    QVERIFY(!QOfonoVoiceCallManager::last());
++    QSignalSpy errors(m_provider, SIGNAL(error(QString)));
++    QVERIFY(active);
++    active->merge(heldId);
++    active->split();
++    active->hold(true);
++    active->sendDtmf(QStringLiteral("1"));
++    QCOMPARE(errors.count(), 2);
++    QCoreApplication::sendPostedEvents(Q_NULLPTR, QEvent::DeferredDelete);
++    QVERIFY(!active && !held);
++}
++
++// Dual SIM: calls on different modems can't be joined
++void tst_OfonoProvider::mergeAcrossModemsRefused()
++{
++    QOfonoVoiceCallManager *manager0 = QOfonoVoiceCallManager::last();
++    OfonoVoiceCallProvider *provider1 = createProvider("/ril_1");
++    QOfonoVoiceCallManager *manager1 = QOfonoVoiceCallManager::last();
++    QVERIFY(manager0 && manager1 && manager0 != manager1);
++
++    OfonoVoiceCallHandler *active = addValidCall(m_provider, manager0, QStringLiteral("/ril_0/voicecall01"),
++                                                 QStringLiteral("active"));
++    OfonoVoiceCallHandler *held = addValidCall(provider1, manager1, QStringLiteral("/ril_1/voicecall01"),
++                                               QStringLiteral("held"));
++    QVERIFY(active && held);
++    QVERIFY(active->handlerId() != held->handlerId());
++    QSignalSpy errors0(m_provider, SIGNAL(error(QString)));
++    QSignalSpy errors1(provider1, SIGNAL(error(QString)));
++
++    active->merge(held->handlerId());
++    held->merge(active->handlerId());
++    QCOMPARE(errors0.count(), 1);
++    QCOMPARE(errors1.count(), 1);
++    QVERIFY(manager0->requests.isEmpty());
++    QVERIFY(manager1->requests.isEmpty());
++    delete provider1;
++}
++
++// Dual SIM: one modem losing VoiceCallManager takes only its calls
++void tst_OfonoProvider::modemLossLeavesOtherModem()
++{
++    QOfonoVoiceCallManager *manager0 = QOfonoVoiceCallManager::last();
++    QOfonoModem *modem0 = QOfonoModem::last();
++    OfonoVoiceCallProvider *provider1 = createProvider("/ril_1");
++    QOfonoVoiceCallManager *manager1 = QOfonoVoiceCallManager::last();
++    QOfonoModem *modem1 = QOfonoModem::last();
++    QVERIFY(modem0 != modem1);
++
++    QPointer<OfonoVoiceCallHandler> call0 = addValidCall(m_provider, manager0, QStringLiteral("/ril_0/voicecall01"),
++                                                         QStringLiteral("held"));
++    QPointer<OfonoVoiceCallHandler> call1 = addValidCall(provider1, manager1, QStringLiteral("/ril_1/voicecall01"),
++                                                         QStringLiteral("active"));
++    QVERIFY(call0 && call1);
++    QCOMPARE(m_manager->voiceCalls().count(), 2);
++    QCOMPARE(m_manager->activeVoiceCall(), static_cast<AbstractVoiceCallHandler *>(call1.data()));
++
++    QSignalSpy removed(m_manager, SIGNAL(voiceCallRemoved(QString)));
++    modem1->changeInterfaces(QStringList());
++    QCoreApplication::sendPostedEvents(Q_NULLPTR, QEvent::DeferredDelete);
++    QCOMPARE(removed.count(), 1);
++    QVERIFY(!call1);
++    QVERIFY(call0);
++    QCOMPARE(m_manager->voiceCalls().count(), 1);
++    QCOMPARE(m_manager->activeVoiceCall(), static_cast<AbstractVoiceCallHandler *>(call0.data()));
++
++    call0->hold(false);
++    QCOMPARE(manager0->requests, QStringList() << QStringLiteral("swapCalls"));
++    delete provider1;
++}
++
++static QStringList providerIds(VoiceCallManagerInterface *manager)
++{
++    QStringList ids;
++    foreach (AbstractVoiceCallProvider *provider, manager->providers())
++        ids << provider->providerId();
++    ids.sort();
++    return ids;
++}
++
++// Modems that exist at start come with modemsChanged() only
++void tst_OfonoProvider::factoryTakesModemsListedLater()
++{
++    OfonoVoiceCallProviderFactory factory;
++    QVERIFY(factory.initialize());
++    QVERIFY(factory.configure(m_manager));
++    QCOMPARE(providerIds(m_manager), QStringList() << QStringLiteral("ofono-/ril_0"));
++
++    QOfonoManager::last()->getModemsReply(QStringList() << QStringLiteral("/ril_6") << QStringLiteral("/ril_5"));
++    QCOMPARE(providerIds(m_manager), QStringList() << QStringLiteral("ofono-/ril_0")
++             << QStringLiteral("ofono-/ril_5") << QStringLiteral("ofono-/ril_6"));
++}
++
++void tst_OfonoProvider::factoryTakesModemsKnownAtStart()
++{
++    QOfonoManager::initialModems() = QStringList() << QStringLiteral("/ril_5");
++    OfonoVoiceCallProviderFactory factory;
++    QVERIFY(factory.initialize());
++    QVERIFY(factory.configure(m_manager));
++    QCOMPARE(providerIds(m_manager), QStringList() << QStringLiteral("ofono-/ril_0")
++             << QStringLiteral("ofono-/ril_5"));
++}
++
++// One provider per modem, however it comes and goes
++void tst_OfonoProvider::factoryFollowsModemChanges()
++{
++    OfonoVoiceCallProviderFactory factory;
++    QVERIFY(factory.initialize());
++    QVERIFY(factory.configure(m_manager));
++    QOfonoManager *ofono = QOfonoManager::last();
++    QSignalSpy changed(m_manager, SIGNAL(providersChanged()));
++
++    ofono->getModemsReply(QStringList() << QStringLiteral("/ril_5"));
++    ofono->addModem(QStringLiteral("/ril_6"));
++    ofono->getModemsReply(QStringList() << QStringLiteral("/ril_5") << QStringLiteral("/ril_6"));
++    QCOMPARE(providerIds(m_manager), QStringList() << QStringLiteral("ofono-/ril_0")
++             << QStringLiteral("ofono-/ril_5") << QStringLiteral("ofono-/ril_6"));
++    QCOMPARE(changed.count(), 2);
++
++    ofono->removeModem(QStringLiteral("/ril_5"));
++    QCOMPARE(providerIds(m_manager), QStringList() << QStringLiteral("ofono-/ril_0")
++             << QStringLiteral("ofono-/ril_6"));
++
++    ofono->getModemsReply(QStringList() << QStringLiteral("/ril_7"));
++    QCOMPARE(providerIds(m_manager), QStringList() << QStringLiteral("ofono-/ril_0")
++             << QStringLiteral("ofono-/ril_7"));
++
++    ofono->ofonoGone();
++    QCOMPARE(providerIds(m_manager), QStringList() << QStringLiteral("ofono-/ril_0"));
++    QCoreApplication::sendPostedEvents(Q_NULLPTR, QEvent::DeferredDelete);
 +}
 +
 +QTEST_GUILESS_MAIN(tst_OfonoProvider)

@@ -1,48 +1,31 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Herman van Hazendonk <github.com@herrie.org>
-Date: Wed, 11 Nov 2026 07:38:38 +0100
-Subject: [PATCH] [cellbroadcast] Keep suppressed and dismissed alerts down,
- check inputs.
+Date: Sat, 28 Nov 2026 17:29:10 +0100
+Subject: [PATCH] [cellbroadcast] Keep suppressed alerts down, keep alerts
+ without update or category.
 
-- A geofencing trigger moved every suppressed alert it referenced to
-  AwaitingLocation, including alerts suppressed because their channel is
-  off, their display policy is "none" or they are another language's
-  copy, so a location inside the area showed them. Only re-check those
-  that are presentable.
-- An acknowledged alert went back to a location check, and on screen,
-  when the same update arrived in the preferred language with a
-  different area. Only a newer update brings it back.
-- CellBroadcastGeoFence::check() emitted resolved() before returning
-  when the deadline had passed or no position source exists. That
-  re-entered the daemon while it was storing an alert, after which it
-  announced the active alert it had read before, so clients ended on a
-  stale one. Deliver such answers from the event loop; a later check()
-  or cancel() of the alert replaces them, and they replace an earlier
-  pending request.
-- A deadline more than 24.8 days ahead wrapped the timer interval to
-  1 ms, which then fired and restarted location updates continuously.
-- toDouble() accepts "nan" and "inf", for which the range checks all
-  pass and the area test comes out Outside, suppressing the alert,
-  instead of Invalid, which shows it. Require finite values.
-- The attention sound was accepted on a prefix match alone, which
-  "attention-tones/../.." passes. Compare the resolved path.
-
-The store test ran without an application object, so its timers, and
-QTest::qWait() in the geofence tests, never fired; it now uses
-QTEST_GUILESS_MAIN.
+- A trigger re-checks only presentable alerts, not ones switched off.
+- A dismissed alert stays dismissed in another language.
+- The geofence answers from the event loop, never inside check().
+- Deadlines beyond the timer's int range no longer spin.
+- Reject non-finite coordinates, and attention sounds outside their
+  directory.
+- Store alerts without an update number or classification, as oFono's
+  IncomingBroadcast and EmergencyBroadcast send them.
 
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Upstream-Status: Submitted [https://github.com/sailfishos/voicecall/pull/33]
 ---
  src/cellbroadcastcatalog.cpp     |  12 ++
- src/cellbroadcastcatalog.h       |   4 +
+ src/cellbroadcastcatalog.h       |   3 +
  src/cellbroadcastdaemon.cpp      |  12 +-
- src/cellbroadcastgeofence.cpp    |  40 ++++-
- src/cellbroadcastgeofence.h      |   7 +
- src/cellbroadcastgeometry.cpp    |  12 +-
- src/cellbroadcaststore.cpp       |  11 ++
- tests/tst_cellbroadcaststore.cpp | 248 +++++++++++++++++++++++++++++++
- 8 files changed, 326 insertions(+), 20 deletions(-)
+ src/cellbroadcastgeofence.cpp    |  36 +++-
+ src/cellbroadcastgeofence.h      |   5 +
+ src/cellbroadcastgeometry.cpp    |  10 +-
+ src/cellbroadcaststore.cpp       |  22 ++-
+ tests/tst_cellbroadcaststore.cpp | 297 +++++++++++++++++++++++++++++++
+ 8 files changed, 374 insertions(+), 23 deletions(-)
 
 diff --git a/src/cellbroadcastcatalog.cpp b/src/cellbroadcastcatalog.cpp
 index 0f52330..52139ff 100644
@@ -68,16 +51,15 @@ index 0f52330..52139ff 100644
  {
      QStringList steps;
 diff --git a/src/cellbroadcastcatalog.h b/src/cellbroadcastcatalog.h
-index c78c8f9..4a5c950 100644
+index c78c8f9..1c39308 100644
 --- a/src/cellbroadcastcatalog.h
 +++ b/src/cellbroadcastcatalog.h
-@@ -85,6 +85,10 @@ struct CellBroadcastAttentionProfile
+@@ -85,6 +85,9 @@ struct CellBroadcastAttentionProfile
  
      bool isValid() const;
      QString hapticSequence() const;
 +
-+    // Whether soundFile is a regular file inside directory once ".." and
-+    // symbolic links are resolved.
++    // soundFile is a regular file in directory, after resolving ".." and links
 +    bool soundFileWithin(const QString &directory) const;
  };
  
@@ -125,7 +107,7 @@ index ea8eded..9ead476 100644
                     << profile.soundFile;
          return false;
 diff --git a/src/cellbroadcastgeofence.cpp b/src/cellbroadcastgeofence.cpp
-index 35a92f0..9fb72f8 100644
+index 35a92f0..1d4122f 100644
 --- a/src/cellbroadcastgeofence.cpp
 +++ b/src/cellbroadcastgeofence.cpp
 @@ -18,6 +18,7 @@
@@ -136,7 +118,7 @@ index 35a92f0..9fb72f8 100644
  
  CellBroadcastGeoFence::CellBroadcastGeoFence(QObject *parent,
                                               QGeoPositionInfoSource *source)
-@@ -52,13 +53,17 @@ void CellBroadcastGeoFence::check(quint64 alertId, const QString &geometries,
+@@ -52,13 +53,15 @@ void CellBroadcastGeoFence::check(quint64 alertId, const QString &geometries,
      if (!alertId || geometries.isEmpty()) {
          return;
      }
@@ -149,9 +131,7 @@ index 35a92f0..9fb72f8 100644
 -    if (!m_source) {
 -        Q_EMIT resolved(alertId, true, QStringLiteral("location-unavailable"));
 +    if (deadline <= now || !m_source) {
-+        // Emitting here re-entered the daemon in the middle of storing an
-+        // alert, which then announced the active alert it had read before.
-+        // An earlier request for this alert is answered by this one.
++        // Never emit from here: the daemon is still storing the alert
 +        if (m_requests.remove(alertId)) {
 +            updateSource();
 +        }
@@ -160,7 +140,7 @@ index 35a92f0..9fb72f8 100644
          return;
      }
  
-@@ -76,6 +81,7 @@ void CellBroadcastGeoFence::check(quint64 alertId, const QString &geometries,
+@@ -76,6 +79,7 @@ void CellBroadcastGeoFence::check(quint64 alertId, const QString &geometries,
  
  void CellBroadcastGeoFence::cancel(quint64 alertId)
  {
@@ -168,7 +148,7 @@ index 35a92f0..9fb72f8 100644
      if (m_requests.remove(alertId)) {
          updateSource();
      }
-@@ -156,6 +162,20 @@ void CellBroadcastGeoFence::finish(quint64 alertId, bool display, const QString
+@@ -156,6 +160,20 @@ void CellBroadcastGeoFence::finish(quint64 alertId, bool display, const QString
      }
  }
  
@@ -189,15 +169,13 @@ index 35a92f0..9fb72f8 100644
  void CellBroadcastGeoFence::updateSource()
  {
      if (!m_source) {
-@@ -173,8 +193,12 @@ void CellBroadcastGeoFence::updateSource()
+@@ -173,8 +191,10 @@ void CellBroadcastGeoFence::updateSource()
              earliestDeadline = request.deadline;
          }
      }
 -    const int remaining = qMax(1, int(earliestDeadline
 -                                     - QDateTime::currentMSecsSinceEpoch()));
-+    // A deadline more than 24.8 days away does not fit the timer's int and
-+    // used to wrap to 1 ms, waking up continuously until it passed. Waking
-+    // up early is harmless: checkDeadlines() only finishes what is due.
++    // The timer's int holds 24.8 days; waking early is harmless
 +    const qint64 wait = earliestDeadline - QDateTime::currentMSecsSinceEpoch();
 +    const int remaining = int(qBound(qint64(1), wait,
 +                                     qint64(std::numeric_limits<int>::max())));
@@ -205,19 +183,18 @@ index 35a92f0..9fb72f8 100644
      m_source->startUpdates();
  }
 diff --git a/src/cellbroadcastgeofence.h b/src/cellbroadcastgeofence.h
-index d7ea324..389b551 100644
+index d7ea324..9815fcd 100644
 --- a/src/cellbroadcastgeofence.h
 +++ b/src/cellbroadcastgeofence.h
-@@ -27,6 +27,8 @@ public:
+@@ -27,6 +27,7 @@ public:
      explicit CellBroadcastGeoFence(QObject *parent = 0,
                                     QGeoPositionInfoSource *source = 0);
  
-+    // resolved() is never emitted from within check() or cancel(), only
-+    // from the event loop, so a caller may act on its own state first.
++    // resolved() is only emitted from the event loop
      void check(quint64 alertId, const QString &geometries, qint64 deadline,
                 qint64 createdAt);
      void cancel(quint64 alertId);
-@@ -49,11 +51,16 @@ private:
+@@ -49,11 +50,15 @@ private:
  
      QList<quint64> orderedAlertIds() const;
      void finish(quint64 alertId, bool display, const QString &state);
@@ -227,31 +204,28 @@ index d7ea324..389b551 100644
  private:
      QGeoPositionInfoSource *m_source;
      QHash<quint64, Request> m_requests;
-+    // Answers known at check() time, delivered from the event loop; a later
-+    // check() or cancel() of the same alert replaces them.
++    // Answers known at check() time, replaced by a later check() or cancel()
 +    QHash<quint64, quint64> m_deferred;
 +    quint64 m_deferredSerial = 0;
      QTimer m_deadlineTimer;
  };
  
 diff --git a/src/cellbroadcastgeometry.cpp b/src/cellbroadcastgeometry.cpp
-index 517bb86..01d739f 100644
+index 517bb86..5a65a3f 100644
 --- a/src/cellbroadcastgeometry.cpp
 +++ b/src/cellbroadcastgeometry.cpp
-@@ -44,7 +44,11 @@ bool parsePoint(const QString &text, Point *point)
+@@ -44,7 +44,9 @@ bool parsePoint(const QString &text, Point *point)
      bool longitudeOk = false;
      const double latitude = values.at(0).toDouble(&latitudeOk);
      const double longitude = values.at(1).toDouble(&longitudeOk);
 -    if (!latitudeOk || !longitudeOk || latitude < -90.0 || latitude > 90.0
-+    // toDouble() accepts "nan" and "inf", for which every comparison below
-+    // is false: a broadcast's shape would then come out as Outside, and the
-+    // alert suppressed, instead of Invalid.
++    // toDouble() accepts "nan" and "inf"
 +    if (!latitudeOk || !longitudeOk || !qIsFinite(latitude) || !qIsFinite(longitude)
 +            || latitude < -90.0 || latitude > 90.0
              || longitude < -180.0 || longitude > 180.0) {
          return false;
      }
-@@ -106,7 +110,8 @@ CellBroadcastGeometry::Evaluation evaluateCircle(const QStringList &parts,
+@@ -106,7 +108,8 @@ CellBroadcastGeometry::Evaluation evaluateCircle(const QStringList &parts,
      Point center;
      bool radiusOk = false;
      const double radius = parts.at(1).toDouble(&radiusOk);
@@ -261,7 +235,7 @@ index 517bb86..01d739f 100644
          return CellBroadcastGeometry::Invalid;
      }
      const double centerDistance = distance(center, location);
-@@ -163,7 +168,8 @@ CellBroadcastGeometry::Evaluation CellBroadcastGeometry::evaluate(
+@@ -163,7 +166,8 @@ CellBroadcastGeometry::Evaluation CellBroadcastGeometry::evaluate(
          double accuracyMeters)
  {
      Point location = { latitude, longitude };
@@ -272,28 +246,67 @@ index 517bb86..01d739f 100644
          return Invalid;
      }
 diff --git a/src/cellbroadcaststore.cpp b/src/cellbroadcaststore.cpp
-index 9bb8f47..f0498f5 100644
+index 9bb8f47..b4a2a31 100644
 --- a/src/cellbroadcaststore.cpp
 +++ b/src/cellbroadcaststore.cpp
-@@ -810,7 +810,11 @@ CellBroadcastStore::StoreResult CellBroadcastStore::store(
+@@ -121,6 +121,13 @@ QString valueString(const QVariantMap &properties, const char *key)
+     return properties.value(QString::fromLatin1(key)).toString();
+ }
+ 
++// Alerts the catalog doesn't classify (e.g. ETWS) are shown
++QString displayPolicy(const QVariantMap &properties)
++{
++    const QString display = valueString(properties, "CellBroadcastDisplay");
++    return display.isEmpty() ? QStringLiteral("alert") : display;
++}
++
+ int valueInt(const QVariantMap &properties, const char *key, int fallback = -1)
+ {
+     const QVariant value = properties.value(QString::fromLatin1(key));
+@@ -757,7 +764,7 @@ CellBroadcastStore::StoreResult CellBroadcastStore::store(
+         insertAlert.addBindValue(valueString(properties, "CellBroadcastTitle"));
+         insertAlert.addBindValue(valueString(properties, "CellBroadcastAlertLevel"));
+         insertAlert.addBindValue(valueString(properties, "CellBroadcastAttentionPolicy"));
+-        insertAlert.addBindValue(valueString(properties, "CellBroadcastDisplay"));
++        insertAlert.addBindValue(displayPolicy(properties));
+         insertAlert.addBindValue(state);
+         insertAlert.addBindValue(timestamp);
+         insertAlert.addBindValue(timestamp);
+@@ -775,7 +782,8 @@ CellBroadcastStore::StoreResult CellBroadcastStore::store(
+     const bool firstMessage = currentMessageId == 0;
+     const bool newer = orderingResetForCandidate
+             || updateIsNewer(candidateUpdate, currentUpdate);
+-    const bool preferredLanguage = candidateUpdate == currentUpdate
++    // Another language of a held update; -1 means oFono sent no number
++    const bool preferredLanguage = !firstMessage && candidateUpdate == currentUpdate
+             && candidateLanguageScore > currentLanguageScore;
+     QVariantMap jsonProperties(properties);
+     const QString currentRawGeometry = valueString(currentProperties, "Geometries");
+@@ -810,7 +818,10 @@ CellBroadcastStore::StoreResult CellBroadcastStore::store(
                  && (eligible || (state != Active && state != Pending
                                   && state != AwaitingLocation)));
      const bool firstPresentable = state == Suppressed && currentGeoState.isEmpty();
-+    // Another language's copy of a warning the user already dismissed is the
-+    // same warning: only a newer update may bring it back.
++    // Another language of a dismissed warning stays dismissed
 +    const bool acknowledgedVariant = state == Acknowledged && !firstMessage && !newer;
      const bool candidateNeedsGeoCheck = candidateSelected && eligible
 +            && !acknowledgedVariant
              && needsGeoCheck(jsonProperties)
              && (firstMessage || newer || state == AwaitingLocation
                  || (preferredLanguage && (firstPresentable || geometryChanged)));
-@@ -1348,6 +1352,13 @@ QVariantList CellBroadcastStore::geoFenceAlerts(
+@@ -911,7 +922,7 @@ CellBroadcastStore::StoreResult CellBroadcastStore::store(
+         updateAlert.addBindValue(valueString(properties, "CellBroadcastTitle"));
+         updateAlert.addBindValue(valueString(properties, "CellBroadcastAlertLevel"));
+         updateAlert.addBindValue(valueString(properties, "CellBroadcastAttentionPolicy"));
+-        updateAlert.addBindValue(valueString(properties, "CellBroadcastDisplay"));
++        updateAlert.addBindValue(displayPolicy(properties));
+         updateAlert.addBindValue(state);
+         updateAlert.addBindValue(state == AwaitingLocation
+                                  ? QStringLiteral("checking")
+@@ -1348,6 +1359,11 @@ QVariantList CellBroadcastStore::geoFenceAlerts(
  
      for (quint64 alertId : alertIds) {
          const QVariantMap alert = readAlert(alertId);
-+        // Suppressed covers both "outside the area", which a trigger may
-+        // re-check, and "not to be shown at all" (display none, channel off,
-+        // another language's copy), which no location makes presentable.
++        // Only "outside the area" can become presentable
 +        if (alert.value(QStringLiteral("State")).toInt() == Suppressed
 +                && !presentationEligible(alert)) {
 +            continue;
@@ -302,7 +315,7 @@ index 9bb8f47..f0498f5 100644
              result.append(alert);
          }
 diff --git a/tests/tst_cellbroadcaststore.cpp b/tests/tst_cellbroadcaststore.cpp
-index b9ccd7e..92eeab6 100644
+index b9ccd7e..fb78f04 100644
 --- a/tests/tst_cellbroadcaststore.cpp
 +++ b/tests/tst_cellbroadcaststore.cpp
 @@ -23,6 +23,7 @@
@@ -325,7 +338,16 @@ index b9ccd7e..92eeab6 100644
      void stopUpdates() override
      {
      }
-@@ -251,6 +255,7 @@ private Q_SLOTS:
+@@ -239,6 +243,8 @@ private Q_SLOTS:
+     void loadsCategoryPolicy();
+     void loadsAttentionProfiles();
+     void storesBeforePresentation();
++    void storesWhatOfonoSends_data();
++    void storesWhatOfonoSends();
+     void queuesIndependentAlerts();
+     void suppressesDuplicates();
+     void expiresDuplicateIdentities();
+@@ -251,6 +257,7 @@ private Q_SLOTS:
      void presentsUnfilteredLanguages();
      void keepsValidatedGeometryForLanguageVariant();
      void preservesPendingGeoFenceAttentionForLanguageVariant();
@@ -333,7 +355,7 @@ index b9ccd7e..92eeab6 100644
      void preservesValidatedPendingGeoFenceAttentionForLanguageVariant();
      void inheritsMissingGeometryForLanguageVariant();
      void rechecksChangedGeometryForLanguageVariant();
-@@ -265,6 +270,8 @@ private Q_SLOTS:
+@@ -265,6 +272,8 @@ private Q_SLOTS:
      void resolvesGeoFenceOutside();
      void queuesGeoFenceResultWithoutAttention();
      void findsGeoFenceTriggerReferences();
@@ -342,7 +364,7 @@ index b9ccd7e..92eeab6 100644
      void ignoresStaleGeoFenceTriggerReferences();
      void usesLastReceiptForGeoFenceTriggerReferences();
      void isolatesGeoFenceTriggerContext();
-@@ -279,7 +286,13 @@ private Q_SLOTS:
+@@ -279,7 +288,13 @@ private Q_SLOTS:
      void hidesGeofencingTriggers();
      void evaluatesCircleGeometry();
      void evaluatesPolygonGeometry();
@@ -356,13 +378,72 @@ index b9ccd7e..92eeab6 100644
      void waitsForAccurateLocation();
      void ignoresStaleLocation();
      void preservesFreshnessForRepeatedGeoFenceRequest();
-@@ -912,6 +925,41 @@ void TestCellBroadcastStore::preservesPendingGeoFenceAttentionForLanguageVariant
+@@ -603,6 +618,60 @@ void TestCellBroadcastStore::storesBeforePresentation()
+     QCOMPARE(store.alertHistory(0, 20).count(), 1);
+ }
+ 
++// Alerts from oFono's IncomingBroadcast and EmergencyBroadcast carry no
++// update number, serial or PLMN, and must still be kept and shown.
++void TestCellBroadcastStore::storesWhatOfonoSends_data()
++{
++    QTest::addColumn<QVariantMap>("properties");
++
++    QVariantMap base;
++    base.insert(QStringLiteral("ModemPath"), QStringLiteral("/ril_0"));
++    base.insert(QStringLiteral("ReceivedAt"), qint64(1794465000000LL));
++
++    QVariantMap classified(base);
++    classified.insert(QStringLiteral("Topic"), 4370);
++    classified.insert(QStringLiteral("CellBroadcastCategory"), QStringLiteral("presidential"));
++    classified.insert(QStringLiteral("CellBroadcastTitle"), QStringLiteral("Government Alert"));
++    classified.insert(QStringLiteral("CellBroadcastAlertLevel"), QStringLiteral("critical"));
++    classified.insert(QStringLiteral("CellBroadcastAttentionPolicy"),
++                      QStringLiteral("silent-dnd-override"));
++    classified.insert(QStringLiteral("CellBroadcastDisplay"), QStringLiteral("alert"));
++    classified.insert(QStringLiteral("CellBroadcastEnabled"), true);
++    QTest::newRow("catalogued topic") << classified;
++
++    QVariantMap unclassified(base);
++    unclassified.insert(QStringLiteral("Topic"), 50);
++    QTest::newRow("topic not in the catalog") << unclassified;
++
++    QVariantMap etws(base);
++    etws.insert(QStringLiteral("EmergencyType"), QStringLiteral("Earthquake"));
++    etws.insert(QStringLiteral("EmergencyAlert"), true);
++    etws.insert(QStringLiteral("Popup"), true);
++    etws.insert(QStringLiteral("CellBroadcastAlertLevel"), QStringLiteral("critical"));
++    etws.insert(QStringLiteral("CellBroadcastAttentionPolicy"),
++                QStringLiteral("silent-dnd-override"));
++    QTest::newRow("ETWS") << etws;
++}
++
++void TestCellBroadcastStore::storesWhatOfonoSends()
++{
++    QFETCH(QVariantMap, properties);
++    QTemporaryDir directory;
++    CellBroadcastStore store(directory.path() + QStringLiteral("/alerts.sqlite"));
++    QVERIFY(store.isDurable());
++
++    const CellBroadcastStore::StoreResult result = store.store(
++                QStringLiteral("Take shelter"), properties);
++    QVERIFY2(result.stored, qPrintable(store.errorString()));
++    QVERIFY(result.activeChanged);
++    QVERIFY(result.presentationChanged);
++    QCOMPARE(result.activeAlert.value(QStringLiteral("Text")).toString(),
++             QStringLiteral("Take shelter"));
++    QCOMPARE(result.activeAlert.value(QStringLiteral("CellBroadcastDisplay")).toString(),
++             QStringLiteral("alert"));
++    QCOMPARE(store.alertHistory(0, 20).count(), 1);
++}
++
+ void TestCellBroadcastStore::queuesIndependentAlerts()
+ {
+     QTemporaryDir directory;
+@@ -912,6 +981,39 @@ void TestCellBroadcastStore::preservesPendingGeoFenceAttentionForLanguageVariant
               QStringLiteral("Preferred language"));
  }
  
-+// The user dismissed the alert. The same warning in the preferred language,
-+// with its area drawn differently, used to send it back to a location check
-+// and, once inside, back on screen.
++// Another language of a dismissed warning stays dismissed
 +void TestCellBroadcastStore::acknowledgedAlertStaysAcknowledgedForLanguageVariant()
 +{
 +    QTemporaryDir directory;
@@ -398,7 +479,7 @@ index b9ccd7e..92eeab6 100644
  void TestCellBroadcastStore::preservesValidatedPendingGeoFenceAttentionForLanguageVariant()
  {
      QTemporaryDir directory;
-@@ -1330,6 +1378,44 @@ void TestCellBroadcastStore::findsGeoFenceTriggerReferences()
+@@ -1330,6 +1432,42 @@ void TestCellBroadcastStore::findsGeoFenceTriggerReferences()
               stored.alertId);
  }
  
@@ -411,9 +492,7 @@ index b9ccd7e..92eeab6 100644
 +    QTest::newRow("disabled") << "CellBroadcastEnabled" << QVariant(false);
 +}
 +
-+// A trigger used to move any suppressed alert it referenced to
-+// AwaitingLocation, so a location inside the area showed an alert the user
-+// had switched off.
++// A trigger doesn't bring back an alert the user switched off
 +void TestCellBroadcastStore::triggerKeepsIneligibleAlertSuppressed()
 +{
 +    QFETCH(QString, key);
@@ -443,7 +522,7 @@ index b9ccd7e..92eeab6 100644
  void TestCellBroadcastStore::ignoresStaleGeoFenceTriggerReferences()
  {
      QTemporaryDir directory;
-@@ -1817,7 +1903,169 @@ void TestCellBroadcastStore::evaluatesPolygonGeometry()
+@@ -1817,7 +1955,166 @@ void TestCellBroadcastStore::evaluatesPolygonGeometry()
               CellBroadcastGeometry::Invalid);
  }
  
@@ -526,8 +605,7 @@ index b9ccd7e..92eeab6 100644
 +}
 +
  #ifdef HAVE_CELLBROADCAST_GEOFENCE_TESTS
-+// A deadline beyond the timer's int range wrapped to a 1 ms timer that kept
-+// firing, and restarting location updates, until the deadline.
++// A deadline beyond the timer's int range
 +void TestCellBroadcastStore::waitsQuietlyForFarDeadline()
 +{
 +    TestPositionSource source;
@@ -543,8 +621,7 @@ index b9ccd7e..92eeab6 100644
 +    QCOMPARE(resolved.count(), 0);
 +}
 +
-+// check() used to emit resolved() before returning when the deadline had
-+// passed, re-entering the daemon while it was still storing the alert.
++// check() never emits resolved() before returning
 +void TestCellBroadcastStore::resolvesPastDeadlineFromEventLoop()
 +{
 +    TestPositionSource source;
@@ -562,8 +639,7 @@ index b9ccd7e..92eeab6 100644
 +    // Without a position source the answer is deferred the same way
 +    CellBroadcastGeoFence noSource(0, 0);
 +    QSignalSpy unavailable(&noSource, &CellBroadcastGeoFence::resolved);
-+    // createDefaultSource() may find a plugin on the host: only check the
-+    // timing when it did not.
++    // The host may have a position plugin
 +    noSource.check(2, QStringLiteral("circle|-35.3,149.1|1000"), now + 10000, now);
 +    QCOMPARE(unavailable.count(), 0);
 +}

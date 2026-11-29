@@ -1,37 +1,37 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Herman van Hazendonk <github.com@herrie.org>
-Date: Thu, 12 Nov 2026 07:27:19 +0100
+Date: Sat, 28 Nov 2026 17:29:10 +0100
 Subject: [PATCH] [voicecall] Keep an ended call on D-Bus until its last status
  is out.
 
-QtDBus relays an adaptor's signals through a queued connection and
-looks the object's path up only when the relay runs. Unregistering
-/calls/<id> straight from voiceCallRemoved therefore dropped the
-statusChanged("disconnected") that was still queued, so clients
-intermittently never saw the call end after a local hang-up.
+QtDBus looks up an adaptor's path when it relays a queued signal, so
+unregistering the call on removal dropped its last statusChanged. Leave
+deleted handlers to QtDBus, unregister others a second later.
 
-Leave the object registered while its handler lives (Qt's own
-destroyed-cleanup is ordered after the queued relays), and for a
-handler that is kept alive, unregister it a second later unless the
-call came back in the meantime.
+tst_dbusservice is left out of the TSan run: QtDBus's thread is in the
+uninstrumented system Qt.
 
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Upstream-Status: Submitted [https://github.com/sailfishos/voicecall/pull/33]
 ---
- src/dbus/voicecallmanagerdbusservice.cpp |  52 ++++++-
+ src/dbus/voicecallmanagerdbusservice.cpp |  43 +++++-
  tests/dbus.pro                           |  34 +++++
+ tests/hardening/README                   |   3 +
+ tests/hardening/run                      |   6 +
+ tests/hardening/static-analysis.baseline |   3 -
  tests/tests.pro                          |   3 +-
  tests/tests.xml                          |   3 +
- tests/tst_dbusservice.cpp                | 172 +++++++++++++++++++++++
- 5 files changed, 261 insertions(+), 3 deletions(-)
+ tests/tst_dbusservice.cpp                | 168 +++++++++++++++++++++++
+ 8 files changed, 257 insertions(+), 6 deletions(-)
  create mode 100644 tests/dbus.pro
  create mode 100644 tests/tst_dbusservice.cpp
 
 diff --git a/src/dbus/voicecallmanagerdbusservice.cpp b/src/dbus/voicecallmanagerdbusservice.cpp
-index 7e0dbe5..72340ed 100644
+index 53d7641..e235705 100644
 --- a/src/dbus/voicecallmanagerdbusservice.cpp
 +++ b/src/dbus/voicecallmanagerdbusservice.cpp
-@@ -29,6 +29,17 @@
+@@ -29,6 +29,15 @@
  #include <QDBusError>
  #include <QDBusConnection>
  #include <QDBusMetaType>
@@ -41,35 +41,30 @@ index 7e0dbe5..72340ed 100644
 +#include <QTimer>
 +
 +/*
-+ * How long a removed call stays on the bus when its provider keeps the
-+ * handler alive. Calls whose handler is deleted (the ofono provider) leave
-+ * as soon as it is; see onVoiceCallRemoved().
++ * How long a removed call whose handler lives on stays on the bus.
 + */
 +static const int RemovedCallUnregisterDelay = 1000;
  
  class VoiceCallManagerDBusServicePrivate
  {
-@@ -43,6 +54,11 @@ public:
+@@ -43,6 +52,10 @@ public:
  
      VoiceCallManagerInterface *manager;
      VoiceCallManagerDBusAdapter *managerAdapter;
 +
-+    // Handlers registered at /calls/<handlerId>, and those of them removed
-+    // from the manager but still registered.
++    // Registered at /calls/<handlerId>, and those removed but still registered
 +    QHash<QString, QPointer<AbstractVoiceCallHandler> > registered;
 +    QSet<QString> removing;
  };
  
  VoiceCallManagerDBusService::VoiceCallManagerDBusService(QObject *parent)
-@@ -123,6 +139,7 @@ void VoiceCallManagerDBusService::finalize()
+@@ -123,21 +136,47 @@ void VoiceCallManagerDBusService::finalize()
  void VoiceCallManagerDBusService::onVoiceCallAdded(AbstractVoiceCallHandler *handler)
  {
      TRACE
 +    Q_D(VoiceCallManagerDBusService);
  
-     // A provider that goes away and comes back (a telepathy account going
-     // offline and online again) announces its surviving calls again. Adapt
-@@ -130,16 +147,47 @@ void VoiceCallManagerDBusService::onVoiceCallAdded(AbstractVoiceCallHandler *han
+     // A provider coming back re-announces its calls: adapt each only once
      if (!handler->findChild<VoiceCallHandlerDBusAdapter *>(QString(), Qt::FindDirectChildrenOnly))
          new VoiceCallHandlerDBusAdapter(handler);
  
@@ -93,15 +88,9 @@ index 7e0dbe5..72340ed 100644
  
 -    QDBusConnection::sessionBus().unregisterObject("/calls/" + handlerId);
 +    /*
-+     * Not unregisterObject() right away. QtDBus relays an adaptor's signal
-+     * through a queued call to its own thread, which only then looks up the
-+     * paths the object is registered at; unregistered by then, the signal is
-+     * dropped. A call that ends announces its last status ("disconnected")
-+     * and is removed straight after, so its last statusChanged was often
-+     * lost. When the handler is deleted, QtDBus unregisters it itself, through
-+     * the same queue and after the signals already in it, so wait for that.
-+     * Providers that keep the handler alive get it unregistered a little
-+     * later instead.
++     * Unregistering now would drop the signals QtDBus still has queued,
++     * such as the last statusChanged. Deleted handlers are unregistered by
++     * QtDBus after those; others a little later.
 +     */
 +    QPointer<AbstractVoiceCallHandler> handler = d->registered.value(handlerId);
 +    if (!handler) {
@@ -159,8 +148,68 @@ index 0000000..c2575ac
 +target.path = /opt/tests/voicecall/dbus
 +
 +INSTALLS += target
+diff --git a/tests/hardening/README b/tests/hardening/README
+index 8e90d63..053706a 100644
+--- a/tests/hardening/README
++++ b/tests/hardening/README
+@@ -17,6 +17,9 @@ checker and runs every tst_* binary with:
+              is fatal, leaks included
+   tsan       ThreadSanitizer, with ASLR off as TSan needs, and the
+              suppressions in tsan.supp (a race inside Qt at exit)
++             (not tst_dbusservice: QtDBus does its work in a thread
++             of the uninstrumented system Qt, and TSan reports the
++             data that Qt hands over to it)
+   valgrind   memcheck; fails on any error or definite leak
+ 
+ Pass -c once per C++ compiler to build the sanitizer runs with (GCC and
+diff --git a/tests/hardening/run b/tests/hardening/run
+index 75f6e18..2a87cdc 100755
+--- a/tests/hardening/run
++++ b/tests/hardening/run
+@@ -62,6 +62,10 @@ check() {
+     } > "$log" 2>&1 || rc=1
+     if [ $rc = 0 ]; then
+         for t in $(find "$build" -type f -name 'tst_*' -perm -u+x | sort); do
++            case " ${SKIP:-} " in *" $(basename "$t") "*)
++                echo "--- $(basename "$t") not run: $SKIP_WHY" >> "$log"
++                continue;;
++            esac
+             count=$((count + 1))
+             echo "--- $(basename "$t")" >> "$log"
+             # shellcheck disable=SC2086
+@@ -92,6 +96,8 @@ for c in "${CHECKS[@]}"; do
+         done;;
+     tsan)
+         for cc in "${COMPILERS[@]}"; do
++            # QtDBus's thread in the uninstrumented system Qt
++            SKIP="tst_dbusservice" SKIP_WHY="QtDBus' own thread is not instrumented" \
+             check "tsan-$(cc_name "$cc")" "$cc" "$TSAN_FLAGS" \
+                 "setarch $(uname -m) -R $RUNNER" \
+                 TSAN_OPTIONS=halt_on_error=1:suppressions="$TOP_DIR/tests/hardening/tsan.supp"
+diff --git a/tests/hardening/static-analysis.baseline b/tests/hardening/static-analysis.baseline
+index 29f0962..2c4b6d7 100644
+--- a/tests/hardening/static-analysis.baseline
++++ b/tests/hardening/static-analysis.baseline
+@@ -52,9 +52,7 @@ clang-tidy: src/dbus/voicecallhandlerdbusadapter.cpp: returning a constant refer
+   why: QDBusArgument operator>> must return the const QDBusArgument & it was given; Qt's D-Bus marshalling signature
+ cppcheck: plugins/providers/ofono/src/ofonovoicecallhandler.h: Virtual function 'status' is called from constructor 'OfonoVoiceCallHandler(const QString&handlerId,const QString&path,OfonoVoiceCallProvider*provider,QOfonoVoiceCallManager*manager)' at line 73. Dynamic binding is not used. [virtualCallInConstructor]
+   why: the handler classes are not subclassed; the call is meant to reach this class's own implementation
+-cppcheck: plugins/providers/ofono/src/ofonovoicecallprovider.cpp: Condition '!d->ofonoManager->isValid()' is always false [knownConditionTrueFalse]
+   why: false positive: QOfonoManager::isValid() is only declared in the header, cppcheck guesses its value
+-cppcheck: plugins/providers/ofono/src/ofonovoicecallproviderfactory.cpp: Pointer expression 'this' converted to bool is always true. [knownPointerToBool]
+   why: false positive: 'new QOfonoManager(this)' passes the parent, nothing is converted to bool
+ cppcheck: plugins/providers/telepathy/src/callchannelhandler.h: Virtual function 'lineId' is called from constructor 'CallChannelHandler(const QString&id,Tp::CallChannelPtr channel,const QDateTime&userActionTime,TelepathyProvider*provider=0)' at line 103. Dynamic binding is not used. [virtualCallInConstructor]
+   why: the handler classes are not subclassed; the call is meant to reach this class's own implementation
+@@ -124,7 +122,6 @@ fanalyzer: src/dbus/voicecallhandlerdbusadapter.cpp: use of uninitialized value
+   why: false positive of GCC 15's experimental C++ analyzer on Qt implicitly shared temporaries (QString from a literal, QList/QHash copies); the reported paths end in Qt's reference counting
+ fanalyzer: src/dbus/voicecallmanagerdbusadapter.cpp: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+   why: false positive of GCC 15's experimental C++ analyzer on Qt implicitly shared temporaries (QString from a literal, QList/QHash copies); the reported paths end in Qt's reference counting
+-fanalyzer: src/dbus/voicecallmanagerdbusservice.cpp: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+   why: false positive of GCC 15's experimental C++ analyzer on Qt implicitly shared temporaries (QString from a literal, QList/QHash copies); the reported paths end in Qt's reference counting
+ flawfinder: plugins/declarative/src/voicecallaudiorecorder.cpp: [2] (misc) open
+   why: QFile/QSqlDatabase::open(), not open(2): the files are the catalog (root-owned), the database and recordings in the user's own private directory, with sanitised names
 diff --git a/tests/tests.pro b/tests/tests.pro
-index 73ff093..928e78e 100644
+index 4b3dfe0..051f985 100644
 --- a/tests/tests.pro
 +++ b/tests/tests.pro
 @@ -6,8 +6,9 @@ manager.file = manager.pro
@@ -190,10 +239,10 @@ index 1cf3b50..a339f27 100644
        </case>
 diff --git a/tests/tst_dbusservice.cpp b/tests/tst_dbusservice.cpp
 new file mode 100644
-index 0000000..4c56eb0
+index 0000000..081aa73
 --- /dev/null
 +++ b/tests/tst_dbusservice.cpp
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,168 @@
 +/*
 + * This file is a part of the Voice Call Manager project
 + *
@@ -281,8 +330,7 @@ index 0000000..4c56eb0
 +    m_manager = new VoiceCallManager;
 +    m_service = new VoiceCallManagerDBusService;
 +    QVERIFY(m_service->initialize());
-+    // configure() would also take org.nemomobile.voicecall, which the running
-+    // voicecall-manager owns on a device; the calls need only these two.
++    // Not configure(): it takes the service name a device's daemon owns
 +    QVERIFY(connect(m_manager, SIGNAL(voiceCallAdded(AbstractVoiceCallHandler*)),
 +                    m_service, SLOT(onVoiceCallAdded(AbstractVoiceCallHandler*))));
 +    QVERIFY(connect(m_manager, SIGNAL(voiceCallRemoved(QString)),
@@ -303,10 +351,8 @@ index 0000000..4c56eb0
 +    QCoreApplication::sendPostedEvents(Q_NULLPTR, QEvent::DeferredDelete);
 +}
 +
-+// A call that ends reports "disconnected" and is removed straight after.
-+// QtDBus sends an adaptor's signal from its own thread, finding the object's
-+// path only then: unregistered at removal, the last status was often lost.
-+// Many calls, as losing it depended on timing.
++// An ended call's last statusChanged reaches clients (timing-dependent,
++// hence many calls)
 +void tst_DBusService::lastStatusReachesClients()
 +{
 +    const QString sender = QDBusConnection::sessionBus().baseService();
@@ -343,8 +389,7 @@ index 0000000..4c56eb0
 +    QVERIFY(!registered(QStringLiteral("a")));
 +}
 +
-+// A provider that goes away takes its calls off the manager without deleting
-+// them (removeProvider()); the provider may keep them.
++// A provider going away doesn't delete its calls
 +void tst_DBusService::keptHandlerLeavesLater()
 +{
 +    m_provider->addCall(QStringLiteral("kept"), false, H::STATUS_ACTIVE);
@@ -366,6 +411,3 @@ index 0000000..4c56eb0
 +QTEST_GUILESS_MAIN(tst_DBusService)
 +
 +#include "tst_dbusservice.moc"
--- 
-2.53.0
-
