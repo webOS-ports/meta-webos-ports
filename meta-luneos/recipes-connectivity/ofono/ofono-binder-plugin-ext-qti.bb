@@ -21,11 +21,28 @@ SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder
     file://0003-qti_radio_ext_aidl-print-the-handover-parcel-size-wi.patch \
     file://0004-qti_radio_ext_hidl-list-the-Pixel-imsext-interface-i.patch \
     file://0005-qti_radio_ext-HIDL-call-responses-use-SUCCESS-0.patch \
+    file://0006-qti_ims_call-DTMF-and-conference-over-IImsRadio-HIDL.patch \
+    file://0007-qti_ims_call-drop-conference-parties-that-leave-from.patch \
+    file://0008-qti_ims_call-disconnect-from-radio_ext-when-finalize.patch \
+    file://0009-qti_radio_ext-drop-the-callback-objects-when-finaliz.patch \
+    file://0010-qti_ims-really-cancel-a-pending-registration-request.patch \
+    file://0011-qti_ims-disconnect-from-radio_ext-when-finalized.patch \
+    file://0012-qti_ims_sms-disconnect-from-radio_ext-when-finalized.patch \
+    file://0013-qti_ims-judge-the-registration-response-by-the-trans.patch \
+    file://0014-qti_ims_call-let-a-cancelled-swap-stop-its-second-st.patch \
+    file://0015-qti_ims_call-qti_ims_sms-don-t-keep-every-request-id.patch \
+    file://0016-qti_ims_sms-pass-the-report-length-as-the-guint-the-.patch \
+    file://0017-qti_radio_ext_aidl-don-t-spin-on-counts-and-sizes-th.patch \
+    file://0018-qti_radio_ext_hidl-don-t-take-a-failed-registration-.patch \
+    file://0019-qti_ims_sms-hand-the-modem-s-message-reference-to-th.patch \
+    file://0020-qti_ims_call-report-outgoing-IMS-calls-as-outgoing.patch \
+    file://0021-qti_radio_ext_hidl-read-the-ringback-indication-as-a.patch \
+    file://0022-unit-test-the-IMS-call-SMS-and-registration-objects-.patch \
 "
 SRCREV = "71b9d419c3628b10208b04d0e5117f33815a1ac6"
 
 PV = "0.0.1+git"
-PR = "r1"
+PR = "r2"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "

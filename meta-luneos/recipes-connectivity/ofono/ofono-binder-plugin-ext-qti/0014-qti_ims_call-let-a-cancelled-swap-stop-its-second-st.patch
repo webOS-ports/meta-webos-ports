@@ -1,0 +1,140 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qti_ims_call: let a cancelled swap stop its second step
+
+A swap with an active call and a held or incoming one is two requests:
+hold (or hang up) the active call, then resume or answer the other. The
+plugin is given the id of step 1. When step 1 completed, step 2 was
+submitted with the plugin's own complete/destroy/user_data under a new
+id the plugin never learns, so binder_ext_call_cancel() with the swap id
+found nothing to cancel.
+
+binder_voicecall_remove() cancels ext_req_id and frees its
+BinderVoiceCall. If that happens while step 2 is in flight (the modem
+goes offline or the voicecall atom is removed during a swap), step 2
+still completes and binder_voicecall_cbd_ext_complete() writes
+data->self->ext_req_id into the freed BinderVoiceCall. A new swap,
+answer or hangup also cancels the previous ext_req_id first and could
+not stop the old step 2 either.
+
+Submit step 2 with its own complete/destroy that keep the swap data
+alive and forward to the plugin, and map the swap id to step 2's id in
+id_map, which qti_ims_call_cancel() already consults. Step 2's destroy
+drops the mapping and releases the plugin's user_data.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/qti_ims_call.c | 63 ++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 52 insertions(+), 11 deletions(-)
+
+diff --git a/src/qti_ims_call.c b/src/qti_ims_call.c
+index 2490788..5db91fc 100644
+--- a/src/qti_ims_call.c
++++ b/src/qti_ims_call.c
+@@ -101,7 +101,8 @@ typedef struct qti_ims_call_result_request {
+ } QtiImsCallResultRequest;
+ 
+ typedef struct qti_ims_call_swap_second_request {
+-    gboolean step1_success;
++    gboolean step1_success; /* step 2 was submitted, it owns this now */
++    guint id; /* what our caller knows the swap by: step 1's id */
+     BINDER_EXT_CALL_ANSWER_FLAGS answer_flags;
+     guint call_hold;
+     guint call_incoming;
+@@ -771,6 +772,33 @@ qti_ims_call_swap_step_activate(
+     return 0;
+ }
+ 
++static
++void
++qti_ims_call_swap_step2_complete(
++    BinderExtCall* ext,
++    BINDER_EXT_CALL_RESULT result,
++    void* user_data)
++{
++    QtiImsCallSwapSecondRequest *req = (QtiImsCallSwapSecondRequest *)user_data;
++
++    if (req->complete)
++        req->complete(req->ext, result, req->user_data);
++}
++
++static
++void
++qti_ims_call_swap_step2_destroy(
++    gpointer user_data)
++{
++    QtiImsCallSwapSecondRequest *req = (QtiImsCallSwapSecondRequest *)user_data;
++
++    /* The step 2 request still holds its reference to req->ext */
++    g_hash_table_remove(THIS(req->ext)->id_map, ID_KEY(req->id));
++    if (req->destroy)
++        req->destroy(req->user_data);
++    g_free(req);
++}
++
+ static
+ void
+ qti_ims_call_swap_step1_complete(
+@@ -779,6 +807,7 @@ qti_ims_call_swap_step1_complete(
+     void* user_data)
+ {
+     QtiImsCallSwapSecondRequest *req = (QtiImsCallSwapSecondRequest *)user_data;
++    guint step2;
+ 
+     if (result != BINDER_EXT_CALL_RESULT_OK) {
+         DBG("Call swap step 1 operation failed, cancelling further processing");
+@@ -787,12 +816,19 @@ qti_ims_call_swap_step1_complete(
+         return;
+     }
+ 
++    /*
++     * Step 2 gets this structure, so that a cancel of the swap id still
++     * finds the request in flight (id_map) and stops it
++     */
+     req->step1_success = TRUE;
+-
+-    if (!qti_ims_call_swap_step_activate(req->ext, req->answer_flags,
+-                                         req->call_hold, req->call_incoming,
+-                                         req->complete, req->destroy,
+-                                         req->user_data)) {
++    step2 = qti_ims_call_swap_step_activate(req->ext, req->answer_flags,
++        req->call_hold, req->call_incoming,
++        qti_ims_call_swap_step2_complete, qti_ims_call_swap_step2_destroy,
++        req);
++    if (step2) {
++        g_hash_table_insert(THIS(req->ext)->id_map, ID_KEY(req->id),
++            ID_VALUE(step2));
++    } else {
+         // our caller already got an id for the swap, so it still expects
+         // completion; step1 destroy releases its user_data
+         DBG("Call swap step 2 could not be submitted");
+@@ -814,8 +850,9 @@ qti_ims_call_swap_step1_destroy(
+         // not referenced by us, the step 1 request holds the reference.
+         if (req->destroy)
+             req->destroy(req->user_data);
++        g_free(user_data);
+     }
+-    g_free(user_data);
++    /* else step 2 owns it, qti_ims_call_swap_step2_destroy frees it */
+ }
+ 
+ static
+@@ -883,10 +920,14 @@ qti_ims_call_swap(
+                                                destroy, user_data);
+     }
+ 
+-    if (!id && full_swap) {
+-        // not submitted, step1 destroy won't run and our caller keeps
+-        // ownership of its user_data, so only drop the swap data
+-        g_free(user_data);
++    if (full_swap) {
++        if (id) {
++            ((QtiImsCallSwapSecondRequest*)user_data)->id = id;
++        } else {
++            // not submitted, step1 destroy won't run and our caller keeps
++            // ownership of its user_data, so only drop the swap data
++            g_free(user_data);
++        }
+     }
+     return id;
+ }
