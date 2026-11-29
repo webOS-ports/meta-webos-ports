@@ -1,5 +1,10 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 
+# oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
+# carries the same version as the installed one and opkg won't upgrade it.
+# Bump it whenever the patches below change what is built.
+PR = "r1"
+
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
 # Extensions webos-connman-adapter relies on. These replace the webOS OSE
