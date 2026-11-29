@@ -51,6 +51,8 @@ SRC_URI += "file://raster-profile.sh"
 # Devices where the automatic choice is wrong, by nyx device_name.
 SRC_URI += "file://devices/mindset.conf"
 SRC_URI += "file://devices/n2awifi.conf"
+# Pixel 3a: run WAM on ANGLE so WebGL works; see the file.
+SRC_URI += "file://devices/sargo.conf"
 
 WEBOS_SYSTEM_BUS_SKIP_DO_TASKS = "1"
 
