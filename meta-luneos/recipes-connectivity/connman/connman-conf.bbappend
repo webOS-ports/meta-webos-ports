@@ -4,6 +4,11 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 
 EXTENDPRAUTO:append = "webos4"
 
+# oe-core's connman-conf.bb sets no PR. Without one here, a rebuilt package
+# carries the same version as the installed one and opkg won't upgrade it.
+# Bump it whenever main.conf or the files below change what is built.
+PR = "r1"
+
 SRC_URI += " \
     file://main.conf \
 "
