@@ -30,10 +30,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0016-ofono-binder-Tell-oFono-which-calls-are-carried-over.patch \
            file://0017-ofono-binder-Let-IMS-and-XCAP-data-profiles-use-IWLA.patch \
            file://0018-ofono-binder-Report-a-present-card-without-applicati.patch \
+           file://0019-ofono-binder-Hold-SMS-status-reports-that-arrive-bef.patch \
 "
 
 PV = "1.1.42"
-PR = "r11"
+PR = "r12"
 SRCREV = "11a9f8a5d7112aaf973210049e782f95dbdfb63f"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
