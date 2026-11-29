@@ -9,8 +9,8 @@ inherit allarch
 inherit webos_enyojs_application
 inherit webos_app
 
-PV = "2.1.3+git"
-SRCREV = "d72b6132e68a984e98685af78fc6dd7038b051e1"
+PV = "2.1.4+git"
+SRCREV = "370f970bc1b635c383d580e31202a9e77024c4ca"
 
 # Recipe name is the app id, because webos_application derives
 # WEBOS_APPLICATION_NAME from PN and installs into

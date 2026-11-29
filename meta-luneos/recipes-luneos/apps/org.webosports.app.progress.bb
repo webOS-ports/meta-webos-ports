@@ -11,7 +11,7 @@ LICENSE = "GPL-3.0-only"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-3.0-only;md5=c79ff39f19dfec6d293b95dea7b07891"
 PV = "1.0.0+git"
 
-SRCREV = "1e58ade611c449a658ee97c3c856f16a6b0fa79a"
+SRCREV = "8b21682a5ff26d2fb58f74ff18fa0a7021bc69ff"
 
 # The dashboard UI is LuneOS.Components.ProgressDashboard, from luneos-components.
 RDEPENDS:${PN} = "luneos-components"
