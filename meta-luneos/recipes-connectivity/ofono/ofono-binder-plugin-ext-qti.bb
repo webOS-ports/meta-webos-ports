@@ -44,11 +44,12 @@ SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder
     file://0026-qti_radio_ext-track-the-network-IMS-is-registered-ov.patch \
     file://0027-qti_ims-report-which-network-IMS-is-registered-over.patch \
     file://0028-qti_ims_call-flag-the-calls-carried-over-Wi-Fi.patch \
+    file://0029-qti_ims-send-the-IMS-settings-again-after-a-SIM-chan.patch \
 "
 SRCREV = "71b9d419c3628b10208b04d0e5117f33815a1ac6"
 
 PV = "0.0.1+git"
-PR = "r4"
+PR = "r5"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
