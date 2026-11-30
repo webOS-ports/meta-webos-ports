@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+# Keeps the modem on the carrier config (MBN) a SIM needs, on Qualcomm modems
+# that pick one themselves.
+#
+# The modem's MCFG chooses a software config from the card on subscription
+# 0. It does not know every card: on the Pixel 3a a simyo eSIM (KPN, IMSI
+# 20408) gets "WildCard", on which IMS does not register reliably, while
+# "DT_Netherlands_Commercial" gives VoLTE and VoWiFi (30 Nov 2026). Selected
+# by hand, DT_Netherlands_Commercial held across several reboots, but at the
+# boot of 1 Dec 2026 11:07 the modem went back to WildCard by itself (its
+# MCFG log: "prepare to activate new config WildCard on mcfg slot 0").
+# Activating a config also resets the modem's IMS settings, which
+# ofono-binder-plugin-ext-qti sends again.
+#
+# This watches oFono's SIM, and looks every MBN_POLL seconds as well: when
+# the IMSI of MBN_MODEM starts with a prefix from the config file and the
+# active software config of subscription 0 is not the one given for it, it
+# selects and activates that one over QMI PDC. Activation resets the modem,
+# so never with a call up (it waits), and once per loss: if the modem does
+# not keep the config after that, it is left alone until it has been seen
+# active again or the card changes to another one (switching to an empty
+# slot and back is not another card).
+# To keep another config by hand, stop the service first.
+#
+# The config file (written by luneos-device-config from
+# deviceinfo_vowifi_qti_mbn) has one "<IMSI prefix>:<config id in hex>" per
+# line; the ids are those QMI PDC LIST_CONFIGS gives for the configs loaded
+# in the modem.
+#
+# Run by luneos-vowifi-qti-mbn.service, only where the adaptation sets
+# deviceinfo_vowifi_qti_mbn.
+import ctypes
+import fcntl
+import json
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+CONF = os.environ.get('MBN_CONF', '/run/luneos-device/vowifi-qti-mbn')
+MODEM = os.environ.get('MBN_MODEM', '/ril_0')
+# How long to let the modem come back after an activation before checking
+SETTLE = float(os.environ.get('MBN_SETTLE', '45'))
+# How often to look again while waiting (a call up, oFono not ready)
+RETRY = float(os.environ.get('MBN_RETRY', '30'))
+# How often to look anyway: an activation from elsewhere resets the modem
+# without oFono seeing the SIM go (sargo, 2 Dec 2026)
+POLL = float(os.environ.get('MBN_POLL', '300'))
+
+PDC = 0x24
+PDC_GET_SELECTED_CONFIG = 0x22
+PDC_SET_SELECTED_CONFIG = 0x23
+PDC_ACTIVATE_CONFIG = 0x27
+PDC_SW = 1
+SUBSCRIPTION = 0
+
+
+def log(*args):
+    print(*args, flush=True)
+
+
+def parse_conf(text):
+    """[(imsi prefix, config id bytes)], longest prefix first"""
+    pins = []
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.split('#', 1)[0].strip()
+        if not line:
+            continue
+        m = re.fullmatch(r'(\d{5,15}):([0-9A-Fa-f]{2,248})', line)
+        if not m or len(m.group(2)) % 2:
+            log('line %d: not "<IMSI prefix>:<config id in hex>": %r' % (n, line))
+            continue
+        pins.append((m.group(1), bytes.fromhex(m.group(2))))
+    pins.sort(key=lambda p: -len(p[0]))
+    return pins
+
+
+def wanted_config(imsi, pins):
+    """The config id the card needs, or None"""
+    if not imsi:
+        return None
+    for prefix, cid in pins:
+        if imsi.startswith(prefix):
+            return cid
+    return None
+
+
+class Pinner:
+    """What to do for a card, given what the modem has.
+
+    decide() returns 'none', 'wait' (try again later) or 'activate'; after
+    'activate' the caller activates and calls activated()."""
+
+    def __init__(self, pins):
+        self.pins = pins
+        self.tried = None  # (imsi, config id) activated for this card
+
+    def card(self, imsi):
+        """Another card may be tried again. No card at all is not another
+        card: the modem resetting after an activation drops the SIM."""
+        if imsi and self.tried and self.tried[0] != imsi:
+            self.tried = None
+
+    def decide(self, imsi, active, calls):
+        want = wanted_config(imsi, self.pins)
+        if want is None:
+            return 'none'
+        if active is None:
+            return 'wait'  # PDC did not answer
+        if active == want:
+            # Kept (or never lost): losing it later is worth a try again
+            self.tried = None
+            return 'none'
+        if self.tried == (imsi, want):
+            return 'none'  # activated once already, not kept: leave it
+        if calls is None or calls > 0:
+            return 'wait'  # activation resets the modem
+        return 'activate'
+
+    def activated(self, imsi):
+        self.tried = (imsi, wanted_config(imsi, self.pins))
+
+
+# The MSM IPC router (AF_MSM_IPC), as the vendor's QMI clients use it on
+# kernels without QRTR
+AF_MSM_IPC = 27
+IPC_ROUTER_IOCTL_LOOKUP_SERVER = 0xC014C302
+
+
+def ipc_addr(node, port):
+    return struct.pack('<HHBxxxIIxxxx', AF_MSM_IPC, 0, 2, node, port)
+
+
+def lookup(service):
+    """(node, port) of the first server of a QMI service, or None"""
+    n = 4
+    buf = bytearray(struct.pack('<IIiiI', service, 0, n, 0, 0) + bytes(16 * n))
+    with socket.socket(AF_MSM_IPC, socket.SOCK_DGRAM) as s:
+        fcntl.ioctl(s.fileno(), IPC_ROUTER_IOCTL_LOOKUP_SERVER, buf, True)
+    if struct.unpack_from('<i', buf, 12)[0] < 1:
+        return None
+    node, port = struct.unpack_from('<II', buf, 20)
+    return node, port
+
+
+def tlv(t, value):
+    return struct.pack('<BH', t, len(value)) + value
+
+
+def parse_tlvs(buf):
+    out, i = {}, 0
+    while i + 3 <= len(buf):
+        t, n = struct.unpack_from('<BH', buf, i)
+        out[t] = bytes(buf[i + 3:i + 3 + n])
+        i += 3 + n
+    return out
+
+
+def result_ok(tlvs, t):
+    """A QMI result TLV (u16 result, u16 error) or a PDC indication's u16
+    error, as success"""
+    v = tlvs.get(t, b'')
+    if t == 0x02:
+        return len(v) == 4 and struct.unpack('<HH', v) == (0, 0)
+    return len(v) == 2 and struct.unpack('<H', v)[0] == 0
+
+
+class Pdc:
+    """A QMI PDC client: requests whose answer comes as an indication"""
+
+    def __init__(self, node, port):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.sock = socket.socket(AF_MSM_IPC, socket.SOCK_DGRAM)
+        self.addr = ipc_addr(node, port)
+        self.txn = 0
+        self.token = 0
+
+    def close(self):
+        self.sock.close()
+
+    def send(self, msg, body):
+        self.txn = self.txn % 0xffff + 1
+        pkt = struct.pack('<BHHH', 0, self.txn, msg, len(body)) + body
+        b = ctypes.create_string_buffer(pkt, len(pkt))
+        a = ctypes.create_string_buffer(self.addr, len(self.addr))
+        if self.libc.sendto(self.sock.fileno(), b, len(pkt), 0, a,
+                            len(self.addr)) < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+
+    def call(self, msg, body, timeout=5.0):
+        """The indication's TLVs, or None (refused, or no answer)"""
+        self.token += 1
+        self.send(msg, body + tlv(0x10, struct.pack('<I', self.token)))
+        txn = self.txn
+        end = time.monotonic() + timeout
+        while (left := end - time.monotonic()) > 0:
+            if not select.select([self.sock], [], [], left)[0]:
+                break
+            d = self.sock.recv(65536)
+            if len(d) < 7:
+                continue
+            typ, rtxn, rmsg, n = struct.unpack_from('<BHHH', d)
+            if rmsg != msg:
+                continue
+            tlvs = parse_tlvs(d[7:7 + n])
+            if typ == 2 and rtxn == txn and not result_ok(tlvs, 0x02):
+                return None
+            if typ == 4 and tlvs.get(0x10, b'') in (b'', struct.pack('<I', self.token)):
+                return tlvs
+        return None
+
+    def active_config(self):
+        """The active software config id of the subscription, b'' for
+        none, or None when PDC does not say"""
+        ind = self.call(PDC_GET_SELECTED_CONFIG,
+                        tlv(0x01, struct.pack('<I', PDC_SW)) +
+                        tlv(0x11, struct.pack('<I', SUBSCRIPTION)))
+        if ind is None:
+            return None
+        if not result_ok(ind, 0x01):
+            return b''  # none selected (the Mi A1's sub 1: error 0x10)
+        v = ind.get(0x11, b'')
+        return v[1:1 + v[0]] if v and v[0] == len(v) - 1 else b''
+
+    def select_config(self, cid):
+        ind = self.call(PDC_SET_SELECTED_CONFIG,
+                        tlv(0x01, struct.pack('<IB', PDC_SW, len(cid)) + cid) +
+                        tlv(0x11, struct.pack('<I', SUBSCRIPTION)))
+        return ind is not None and result_ok(ind, 0x01)
+
+    def activate(self):
+        ind = self.call(PDC_ACTIVATE_CONFIG,
+                        tlv(0x01, struct.pack('<I', PDC_SW)) +
+                        tlv(0x11, struct.pack('<I', 0)), timeout=15.0)
+        return ind is not None and result_ok(ind, 0x01)
+
+
+def pdc_client():
+    srv = lookup(PDC)
+    return Pdc(*srv) if srv else None
+
+
+def busctl(path, iface, method):
+    """busctl's JSON "data" of an oFono call, or None"""
+    try:
+        out = subprocess.run(['busctl', '--system', '--json=short', 'call',
+                              'org.ofono', path, iface, method],
+                             capture_output=True, text=True, timeout=10,
+                             check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode:
+        return None
+    try:
+        return json.loads(out.stdout).get('data')
+    except ValueError:
+        return None
+
+
+def ofono_imsi():
+    data = busctl(MODEM, 'org.ofono.SimManager', 'GetProperties')
+    try:
+        return data[0]['SubscriberIdentity']['data'] or None
+    except (TypeError, KeyError, IndexError):
+        return None
+
+
+def ofono_calls():
+    """Calls on the modem, None when oFono does not say"""
+    data = busctl(MODEM, 'org.ofono.VoiceCallManager', 'GetCalls')
+    try:
+        return len(data[0])
+    except (TypeError, IndexError):
+        return None
+
+
+def check(pinner):
+    """One look. Returns seconds until the next look is due, or None."""
+    imsi = ofono_imsi()
+    pinner.card(imsi)
+    if wanted_config(imsi, pinner.pins) is None:
+        return None
+    pdc = pdc_client()
+    if pdc is None:
+        log('no PDC service yet')
+        return RETRY
+    try:
+        active = pdc.active_config()
+        what = pinner.decide(imsi, active, ofono_calls())
+        if what == 'wait':
+            return RETRY
+        if what == 'none':
+            return None
+        want = wanted_config(imsi, pinner.pins)
+        log('active config %s, the card needs %s: selecting and activating' %
+            (active.hex() or 'none', want.hex()))
+        # Once per card, whatever happens next
+        pinner.activated(imsi)
+        if not pdc.select_config(want):
+            log('select refused (not loaded in the modem?)')
+            return None
+        if not pdc.activate():
+            log('activate refused')
+            return None
+        log('activated, the modem resets')
+        return SETTLE
+    finally:
+        pdc.close()
+
+
+def monitor():
+    """dbus-monitor on oFono's SIM properties and owner"""
+    return subprocess.Popen(
+        ['dbus-monitor', '--system',
+         "type='signal',interface='org.ofono.SimManager',"
+         "member='PropertyChanged',path='%s'" % MODEM,
+         "type='signal',interface='org.freedesktop.DBus',"
+         "member='NameOwnerChanged',arg0='org.ofono'"],
+        stdout=subprocess.PIPE, text=True, bufsize=1)
+
+
+def main():
+    try:
+        with open(CONF, encoding='utf-8') as f:
+            pins = parse_conf(f.read())
+    except OSError as e:
+        log('no config: %s' % e)
+        return 1
+    if not pins:
+        log('nothing configured')
+        return 1
+    pinner = Pinner(pins)
+    mon = monitor()
+    due = time.monotonic()
+    while True:
+        timeout = max(0.0, due - time.monotonic())
+        if select.select([mon.stdout], [], [], timeout)[0]:
+            line = mon.stdout.readline()
+            if not line:
+                log('dbus-monitor exited')
+                return 1
+            if 'SubscriberIdentity' in line or 'NameOwnerChanged' in line:
+                # Let the rest of the SIM's properties arrive
+                due = min(due, time.monotonic() + 2)
+            continue
+        wait = check(pinner)
+        due = time.monotonic() + (POLL if wait is None else wait)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
