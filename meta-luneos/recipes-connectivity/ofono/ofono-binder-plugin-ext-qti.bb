@@ -41,11 +41,14 @@ SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder
     file://0023-qti_cne-tell-Qualcomm-s-cnd-about-Wi-Fi-for-VoWiFi.patch \
     file://0024-qti_ims-switch-VoWiFi-and-SMS-over-IP-on-through-IIm.patch \
     file://0025-qti_cne-tell-cnd-that-Wi-Fi-is-validated-when-ConnMa.patch \
+    file://0026-qti_radio_ext-track-the-network-IMS-is-registered-ov.patch \
+    file://0027-qti_ims-report-which-network-IMS-is-registered-over.patch \
+    file://0028-qti_ims_call-flag-the-calls-carried-over-Wi-Fi.patch \
 "
 SRCREV = "71b9d419c3628b10208b04d0e5117f33815a1ac6"
 
 PV = "0.0.1+git"
-PR = "r3"
+PR = "r4"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "

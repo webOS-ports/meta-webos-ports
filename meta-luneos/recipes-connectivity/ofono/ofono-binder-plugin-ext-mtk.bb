@@ -17,10 +17,10 @@ COMPATIBLE_MACHINE = "^halium$"
 
 # The last branch of the stack proposed to FuriLabs (their #3 to #11)
 SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=pr/08-hidl-1x-2x-readme;protocol=https"
-SRCREV = "018d881bab243dd2186bd388a39b97d1fc20c780"
+SRCREV = "6520e658d1e2d893bdcde3607dd3506c14752418"
 
 PV = "1.2.3+git"
-PR = "r1"
+PR = "r2"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "

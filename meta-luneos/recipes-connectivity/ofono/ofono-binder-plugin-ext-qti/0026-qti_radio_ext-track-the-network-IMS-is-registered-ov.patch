@@ -1,0 +1,640 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qti_radio_ext: track the network IMS is registered over
+
+Take it from the radio tech of the IImsRadio registration reports, and
+from the target of a completed handover (parsed on AIDL only). Only a
+registered report counts.
+
+IImsRadio HIDL numbers RadioTechType from ANY = 0: qcril's
+convertProtoToHidlRadioTech maps protobuf n to n + 1, LTE to 15, IWLAN
+to 20 and anything else to 21. The internal QTI_RADIO_TECH_TYPE has
+INVALID = 0 first, so HIDL values are moved up by one.
+
+WIFI and IWLAN are Wi-Fi; C_IWLAN (cross-SIM calling) is not, and is
+left unknown.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile                 |   1 +
+ src/qti_radio_ext.c      |  44 ++++++++++++++
+ src/qti_radio_ext.h      |  16 +++++
+ src/qti_radio_ext_aidl.c |   2 +
+ src/qti_radio_ext_hidl.c |   7 ++-
+ src/qti_radio_ext_priv.h |   8 +++
+ src/qti_regtech.c        |  96 ++++++++++++++++++++++++++++++
+ src/qti_regtech.h        |  60 +++++++++++++++++++
+ unit/.gitignore          |   1 +
+ unit/Makefile            |   7 ++-
+ unit/fake_radio_ext.c    |  23 ++++++++
+ unit/fake_radio_ext.h    |   2 +
+ unit/test_regtech.c      | 123 +++++++++++++++++++++++++++++++++++++++
+ 13 files changed, 387 insertions(+), 3 deletions(-)
+ create mode 100644 src/qti_regtech.c
+ create mode 100644 src/qti_regtech.h
+ create mode 100644 unit/test_regtech.c
+
+diff --git a/Makefile b/Makefile
+index 307fe45..5d43162 100644
+--- a/Makefile
++++ b/Makefile
+@@ -47,6 +47,7 @@ SRC = \
+   qti_radio_ext.c \
+   qti_radio_ext_hidl.c \
+   qti_radio_ext_aidl.c \
++  qti_regtech.c \
+   qti_utils.c \
+   qti_conf_info.c \
+   qti_ims_call.c \
+diff --git a/src/qti_radio_ext.c b/src/qti_radio_ext.c
+index 5cc321e..039f22b 100644
+--- a/src/qti_radio_ext.c
++++ b/src/qti_radio_ext.c
+@@ -85,6 +85,7 @@ enum qti_radio_ext_signal {
+     SIGNAL_EXT_CONF_INFO,
+     SIGNAL_EXT_ON_VOICE_DISABLED,
+     SIGNAL_EXT_HANDOVER,
++    SIGNAL_IMS_REGTECH_CHANGED,
+     SIGNAL_COUNT
+ };
+ 
+@@ -97,6 +98,7 @@ enum qti_radio_ext_signal {
+ #define SIGNAL_EXT_CONF_INFO_NAME                   "qti-radio-ext-conf-info"
+ #define SIGNAL_EXT_ON_VOICE_DISABLED_NAME           "qti-radio-ext-on-voice-disabled"
+ #define SIGNAL_EXT_HANDOVER_NAME                    "qti-radio-ext-handover"
++#define SIGNAL_IMS_REGTECH_CHANGED_NAME             "qti-radio-ext-ims-regtech-changed"
+ 
+ static guint qti_radio_ext_signals[SIGNAL_COUNT] = { 0 };
+ 
+@@ -344,6 +346,23 @@ qti_radio_ext_emit_voice_disabled(
+     g_signal_emit(self, qti_radio_ext_signals[SIGNAL_EXT_ON_VOICE_DISABLED], 0);
+ }
+ 
++void
++qti_radio_ext_set_ims_tech(
++    QtiRadioExt* self,
++    QTI_RADIO_TECH_TYPE tech)
++{
++    const QTI_REGTECH was = qti_regtech_of(self->ims_tech);
++    const QTI_REGTECH now = qti_regtech_of(tech);
++
++    self->ims_tech = tech;
++    if (now != was) {
++        ofono_info("%s: IMS registered over %s (radio tech %d)", self->slot,
++            qti_regtech_name(now), tech);
++        g_signal_emit(self, qti_radio_ext_signals[SIGNAL_IMS_REGTECH_CHANGED],
++            0);
++    }
++}
++
+ void
+ qti_radio_ext_emit_handover(
+     QtiRadioExt* self,
+@@ -351,6 +370,9 @@ qti_radio_ext_emit_handover(
+     gint32 src_tech,
+     gint32 target_tech)
+ {
++    /* A handover moves IMS, and its calls, to the target */
++    qti_radio_ext_set_ims_tech(self, qti_regtech_handover(self->ims_tech,
++        type, target_tech));
+     g_signal_emit(self, qti_radio_ext_signals[SIGNAL_EXT_HANDOVER],
+         0, type, src_tech, target_tech);
+ }
+@@ -506,6 +528,24 @@ qti_radio_ext_add_handover_handler(
+         SIGNAL_EXT_HANDOVER_NAME, G_CALLBACK(handler), user_data) : 0;
+ }
+ 
++QTI_REGTECH
++qti_radio_ext_get_ims_regtech(
++    QtiRadioExt* self)
++{
++    return G_LIKELY(self) ? qti_regtech_of(self->ims_tech) :
++        QTI_REGTECH_UNKNOWN;
++}
++
++gulong
++qti_radio_ext_add_ims_regtech_handler(
++    QtiRadioExt* self,
++    QtiRadioExtImsRegTechFunc handler,
++    void* user_data)
++{
++    return (G_LIKELY(self) && G_LIKELY(handler)) ? g_signal_connect(self,
++        SIGNAL_IMS_REGTECH_CHANGED_NAME, G_CALLBACK(handler), user_data) : 0;
++}
++
+ GBinderLocalReply*
+ qti_radio_ext_response(
+     GBinderLocalObject* obj,
+@@ -1188,6 +1228,10 @@ qti_radio_ext_class_init(
+         g_signal_new(SIGNAL_EXT_HANDOVER_NAME, G_OBJECT_CLASS_TYPE(klass),
+             G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
+             3, G_TYPE_INT, G_TYPE_INT, G_TYPE_INT);
++    qti_radio_ext_signals[SIGNAL_IMS_REGTECH_CHANGED] =
++        g_signal_new(SIGNAL_IMS_REGTECH_CHANGED_NAME,
++            G_OBJECT_CLASS_TYPE(klass), G_SIGNAL_RUN_FIRST, 0, NULL, NULL,
++            NULL, G_TYPE_NONE, 0);
+ }
+ 
+ /*
+diff --git a/src/qti_radio_ext.h b/src/qti_radio_ext.h
+index 90d80bc..9c4f4c4 100644
+--- a/src/qti_radio_ext.h
++++ b/src/qti_radio_ext.h
+@@ -23,6 +23,7 @@
+ #include <binder_ext_sms_impl.h>
+ 
+ #include "qti_radio_ext_types.h"
++#include "qti_regtech.h"
+ 
+ #define BINDER_EXT_CALL_STATE_END (BINDER_EXT_CALL_STATE_INVALID - 1)
+ 
+@@ -81,6 +82,10 @@ typedef void (*QtiRadioExtVoiceDisabledFunc)(
+     QtiRadioExt* radio,
+     void* user_data);
+ 
++typedef void (*QtiRadioExtImsRegTechFunc)(
++    QtiRadioExt* radio,
++    void* user_data);
++
+ typedef void (*QtiRadioExtHandoverFunc)(
+     QtiRadioExt* radio,
+     QTI_RADIO_HANDOVER_TYPE type,
+@@ -303,6 +308,17 @@ qti_radio_ext_add_handover_handler(
+     QtiRadioExtHandoverFunc handler,
+     void* user_data);
+ 
++/* The network IMS is registered over, from registrations and handovers */
++QTI_REGTECH
++qti_radio_ext_get_ims_regtech(
++    QtiRadioExt* self);
++
++gulong
++qti_radio_ext_add_ims_regtech_handler(
++    QtiRadioExt* self,
++    QtiRadioExtImsRegTechFunc handler,
++    void* user_data);
++
+ guint
+ qti_radio_ext_acknowledge_sms(
+     QtiRadioExt* self,
+diff --git a/src/qti_radio_ext_aidl.c b/src/qti_radio_ext_aidl.c
+index c456754..b1cae50 100644
+--- a/src/qti_radio_ext_aidl.c
++++ b/src/qti_radio_ext_aidl.c
+@@ -119,6 +119,8 @@ qti_radio_ext_aidl_read_ims_reg_status_info(
+     g_free(uri);
+ 
+     if (success) {
++        qti_radio_ext_set_ims_tech(self, qti_regtech_registration(state,
++            radio_tech));
+         return state;
+     } else {
+         DBG("%s: failed to parse QtiRadioRegInfo", self->slot);
+diff --git a/src/qti_radio_ext_hidl.c b/src/qti_radio_ext_hidl.c
+index 7f75273..292a832 100644
+--- a/src/qti_radio_ext_hidl.c
++++ b/src/qti_radio_ext_hidl.c
+@@ -219,7 +219,12 @@ qti_radio_ext_hidl_parse_reg_info(
+             info->error_code,
+             uri, error_msg);
+ 
+-        return qti_radio_ext_hidl_reg_state_to_internal(info->state);
++        const QTI_RADIO_REG_STATE state =
++            qti_radio_ext_hidl_reg_state_to_internal(info->state);
++
++        qti_radio_ext_set_ims_tech(self, qti_regtech_registration(state,
++            qti_regtech_from_hidl(info->radio_tech)));
++        return state;
+     } else {
+         DBG("%s: failed to parse QtiRadioRegInfo", self->slot);
+         return QTI_RADIO_REG_STATE_FAILED_TO_READ;
+diff --git a/src/qti_radio_ext_priv.h b/src/qti_radio_ext_priv.h
+index b585c68..2431037 100644
+--- a/src/qti_radio_ext_priv.h
++++ b/src/qti_radio_ext_priv.h
+@@ -35,6 +35,7 @@ struct qti_radio_ext {
+     GUtilIdlePool* pool;
+     GHashTable* requests;
+     gboolean voice_enabled;
++    QTI_RADIO_TECH_TYPE ims_tech; /* AIDL numbering */
+ };
+ 
+ extern GLogModule qti_radio_ext_binder_log_module G_GNUC_INTERNAL;
+@@ -89,6 +90,13 @@ void
+ qti_radio_ext_emit_voice_disabled(
+     QtiRadioExt* self) G_GNUC_INTERNAL;
+ 
++/* What a registration report says IMS is on, in AIDL numbering */
++void
++qti_radio_ext_set_ims_tech(
++    QtiRadioExt* self,
++    QTI_RADIO_TECH_TYPE tech) G_GNUC_INTERNAL;
++
++/* The techs in AIDL numbering */
+ void
+ qti_radio_ext_emit_handover(
+     QtiRadioExt* self,
+diff --git a/src/qti_regtech.c b/src/qti_regtech.c
+new file mode 100644
+index 0000000..f122260
+--- /dev/null
++++ b/src/qti_regtech.c
+@@ -0,0 +1,96 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++#include "qti_regtech.h"
++
++/* The last value qcril's HIDL RadioTechType has, IWLAN */
++#define QTI_REGTECH_HIDL_LAST 20
++
++QTI_RADIO_TECH_TYPE
++qti_regtech_from_hidl(
++    guint32 tech)
++{
++    return (tech <= QTI_REGTECH_HIDL_LAST) ?
++        (QTI_RADIO_TECH_TYPE) (tech + 1) : QTI_RADIO_TECH_INVALID;
++}
++
++QTI_REGTECH
++qti_regtech_of(
++    QTI_RADIO_TECH_TYPE tech)
++{
++    switch (tech) {
++    case QTI_RADIO_TECH_WIFI:
++    case QTI_RADIO_TECH_IWLAN:
++        return QTI_REGTECH_WLAN;
++    case QTI_RADIO_TECH_GPRS:
++    case QTI_RADIO_TECH_EDGE:
++    case QTI_RADIO_TECH_UMTS:
++    case QTI_RADIO_TECH_IS95A:
++    case QTI_RADIO_TECH_IS95B:
++    case QTI_RADIO_TECH_RTT_1X:
++    case QTI_RADIO_TECH_EVDO_0:
++    case QTI_RADIO_TECH_EVDO_A:
++    case QTI_RADIO_TECH_HSDPA:
++    case QTI_RADIO_TECH_HSUPA:
++    case QTI_RADIO_TECH_HSPA:
++    case QTI_RADIO_TECH_EVDO_B:
++    case QTI_RADIO_TECH_EHRPD:
++    case QTI_RADIO_TECH_LTE:
++    case QTI_RADIO_TECH_HSPAP:
++    case QTI_RADIO_TECH_GSM:
++    case QTI_RADIO_TECH_TD_SCDMA:
++    case QTI_RADIO_TECH_NR5G:
++        return QTI_REGTECH_CELLULAR;
++    case QTI_RADIO_TECH_INVALID:
++    case QTI_RADIO_TECH_ANY:
++    case QTI_RADIO_TECH_UNKNOWN:
++    /* Cross-SIM calling: IWLAN over the other SIM's data, not Wi-Fi */
++    case QTI_RADIO_TECH_C_IWLAN:
++        break;
++    }
++    return QTI_REGTECH_UNKNOWN;
++}
++
++QTI_RADIO_TECH_TYPE
++qti_regtech_registration(
++    gint32 state,
++    QTI_RADIO_TECH_TYPE tech)
++{
++    return (state == QTI_RADIO_REG_STATE_REGISTERED) ? tech :
++        QTI_RADIO_TECH_INVALID;
++}
++
++QTI_RADIO_TECH_TYPE
++qti_regtech_handover(
++    QTI_RADIO_TECH_TYPE tech,
++    gint32 type,
++    QTI_RADIO_TECH_TYPE target)
++{
++    return (type == QTI_RADIO_HANDOVER_COMPLETE_SUCCESS) ? target : tech;
++}
++
++const char*
++qti_regtech_name(
++    QTI_REGTECH regtech)
++{
++    switch (regtech) {
++    case QTI_REGTECH_CELLULAR:
++        return "cellular";
++    case QTI_REGTECH_WLAN:
++        return "wlan";
++    case QTI_REGTECH_UNKNOWN:
++        break;
++    }
++    return "unknown";
++}
+diff --git a/src/qti_regtech.h b/src/qti_regtech.h
+new file mode 100644
+index 0000000..227abd1
+--- /dev/null
++++ b/src/qti_regtech.h
+@@ -0,0 +1,60 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++#ifndef QTI_REGTECH_H
++#define QTI_REGTECH_H
++
++/* The network IMS is registered over, from the modem's radio tech */
++
++#include <glib.h>
++
++#include "qti_radio_ext_types.h"
++
++typedef enum qti_regtech {
++    QTI_REGTECH_UNKNOWN,
++    QTI_REGTECH_CELLULAR,
++    QTI_REGTECH_WLAN
++} QTI_REGTECH;
++
++/*
++ * IImsRadio HIDL numbers RadioTechType from ANY = 0 (qcril's
++ * convertProtoToHidlRadioTech: LTE 15, IWLAN 20, 21 for anything else);
++ * QTI_RADIO_TECH_TYPE, as on AIDL, has INVALID = 0 first.
++ */
++QTI_RADIO_TECH_TYPE
++qti_regtech_from_hidl(
++    guint32 tech);
++
++QTI_REGTECH
++qti_regtech_of(
++    QTI_RADIO_TECH_TYPE tech);
++
++/* The tech a registration report leaves: none unless registered */
++QTI_RADIO_TECH_TYPE
++qti_regtech_registration(
++    gint32 state,
++    QTI_RADIO_TECH_TYPE tech);
++
++/* The tech a handover leaves: its target once it has completed */
++QTI_RADIO_TECH_TYPE
++qti_regtech_handover(
++    QTI_RADIO_TECH_TYPE tech,
++    gint32 type,
++    QTI_RADIO_TECH_TYPE target);
++
++const char*
++qti_regtech_name(
++    QTI_REGTECH regtech);
++
++#endif /* QTI_REGTECH_H */
+diff --git a/unit/.gitignore b/unit/.gitignore
+index bc7c6c9..12710ff 100644
+--- a/unit/.gitignore
++++ b/unit/.gitignore
+@@ -3,3 +3,4 @@ vgcore.*
+ test_ims_call
+ test_ims_sms
+ test_ims
++test_regtech
+diff --git a/unit/Makefile b/unit/Makefile
+index 3c6533c..e3cfbc5 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -21,7 +21,7 @@ FAKE = fake_radio_ext.c fake_radio_ext.h
+ 
+ TESTS = test_conf_info
+ ifneq ($(SYSROOT),)
+-TESTS += test_ims_call test_ims_sms test_ims test_cne
++TESTS += test_ims_call test_ims_sms test_ims test_cne test_regtech
+ endif
+ 
+ all: $(TESTS)
+@@ -38,6 +38,9 @@ test_ims_sms: test_ims_sms.c ../src/qti_ims_sms.c $(FAKE)
+ test_ims: test_ims.c ../src/qti_ims.c $(FAKE)
+ 	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_ims.c fake_radio_ext.c $(LIBS)
+ 
++test_regtech: test_regtech.c ../src/qti_regtech.c ../src/qti_regtech.h
++	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_regtech.c $(LIBS)
++
+ # The writer type tables against stand-ins for libgbinder's writer
+ test_cne: test_cne.c ../src/qti_cne_msg.c ../src/qti_cne_msg.h ../src/qti_cm.c ../src/qti_cm.h
+ 	$(CC) $(CFLAGS) $(EXT_CFLAGS) -DQTI_CM_NO_OFONO $(shell pkg-config --cflags gio-2.0) -o $@ test_cne.c ../src/qti_cne_msg.c ../src/qti_cm.c $(LIBS) $(shell pkg-config --libs gio-2.0)
+@@ -46,5 +49,5 @@ check: $(TESTS)
+ 	for t in $(TESTS); do ./$$t || exit 1; done
+ 
+ clean:
+-	rm -f test_conf_info test_ims_call test_ims_sms test_ims test_cne
++	rm -f test_conf_info test_ims_call test_ims_sms test_ims test_cne test_regtech
+ .PHONY: all check clean
+diff --git a/unit/fake_radio_ext.c b/unit/fake_radio_ext.c
+index 31a9727..839585c 100644
+--- a/unit/fake_radio_ext.c
++++ b/unit/fake_radio_ext.c
+@@ -133,6 +133,7 @@ struct qti_radio_ext {
+     guint report_acks;
+     guint fail_next;
+     gboolean no_config;
++    QTI_REGTECH regtech;
+ };
+ 
+ enum {
+@@ -145,6 +146,7 @@ enum {
+     SIG_INCOMING_SMS,
+     SIG_SMS_REPORT,
+     SIG_REG_STATUS,
++    SIG_REGTECH,
+     SIG_COUNT
+ };
+ static guint fake_signals[SIG_COUNT];
+@@ -224,6 +226,8 @@ fake_radio_ext_class_init(
+     fake_signals[SIG_SMS_REPORT] = g_signal_new("sms-report", t,
+         G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
+         3, G_TYPE_POINTER, G_TYPE_UINT, G_TYPE_UINT);
++    fake_signals[SIG_REGTECH] = g_signal_new("regtech", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+     fake_signals[SIG_REG_STATUS] = g_signal_new("reg-status", t,
+         G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
+         1, G_TYPE_UINT);
+@@ -634,6 +638,25 @@ gulong qti_radio_ext_add_voice_disabled_handler(QtiRadioExt* self,
+ gulong qti_radio_ext_add_handover_handler(QtiRadioExt* self,
+     QtiRadioExtHandoverFunc handler, void* user_data)
+ { FAKE_CONNECT(handover, "handover"); }
++gulong qti_radio_ext_add_ims_regtech_handler(QtiRadioExt* self,
++    QtiRadioExtImsRegTechFunc handler, void* user_data)
++{ FAKE_CONNECT(regtech, "regtech"); }
++
++QTI_REGTECH
++qti_radio_ext_get_ims_regtech(
++    QtiRadioExt* self)
++{
++    return self ? self->regtech : QTI_REGTECH_UNKNOWN;
++}
++
++void
++fake_radio_ext_set_regtech(
++    QtiRadioExt* self,
++    QTI_REGTECH regtech)
++{
++    self->regtech = regtech;
++    g_signal_emit(self, fake_signals[SIG_REGTECH], 0);
++}
+ 
+ void
+ fake_radio_ext_emit_call_state(
+diff --git a/unit/fake_radio_ext.h b/unit/fake_radio_ext.h
+index 81f1f8c..820e6ba 100644
+--- a/unit/fake_radio_ext.h
++++ b/unit/fake_radio_ext.h
+@@ -60,5 +60,7 @@ void fake_radio_ext_emit_reg_status(QtiRadioExt* radio, guint32 state);
+ void fake_radio_ext_emit_incoming_sms(QtiRadioExt* radio, const void* pdu,
+     guint len);
+ void fake_radio_ext_emit_ringback(QtiRadioExt* radio, gboolean on);
++/* Sets what IMS is registered over and tells the handlers */
++void fake_radio_ext_set_regtech(QtiRadioExt* radio, QTI_REGTECH regtech);
+ 
+ #endif
+diff --git a/unit/test_regtech.c b/unit/test_regtech.c
+new file mode 100644
+index 0000000..c41d3bf
+--- /dev/null
++++ b/unit/test_regtech.c
+@@ -0,0 +1,123 @@
++/*
++ * Host tests for qti_regtech.c: which network IMS is registered over.
++ */
++#include "../src/qti_regtech.c"
++
++/* qcril's HIDL RadioTechType is one below QTI_RADIO_TECH_TYPE */
++static
++void
++test_from_hidl(void)
++{
++    g_assert_cmpint(qti_regtech_from_hidl(0), == ,QTI_RADIO_TECH_ANY);
++    g_assert_cmpint(qti_regtech_from_hidl(1), == ,QTI_RADIO_TECH_UNKNOWN);
++    g_assert_cmpint(qti_regtech_from_hidl(15), == ,QTI_RADIO_TECH_LTE);
++    g_assert_cmpint(qti_regtech_from_hidl(19), == ,QTI_RADIO_TECH_WIFI);
++    g_assert_cmpint(qti_regtech_from_hidl(20), == ,QTI_RADIO_TECH_IWLAN);
++    /* What qcril sends for anything it doesn't know */
++    g_assert_cmpint(qti_regtech_from_hidl(21), == ,QTI_RADIO_TECH_INVALID);
++    g_assert_cmpint(qti_regtech_from_hidl(G_MAXUINT32), == ,
++        QTI_RADIO_TECH_INVALID);
++}
++
++static
++void
++test_of(void)
++{
++    gint32 tech;
++
++    for (tech = QTI_RADIO_TECH_GPRS; tech <= QTI_RADIO_TECH_TD_SCDMA;
++         tech++) {
++        g_assert_cmpint(qti_regtech_of(tech), == ,QTI_REGTECH_CELLULAR);
++    }
++    g_assert_cmpint(qti_regtech_of(QTI_RADIO_TECH_NR5G), == ,
++        QTI_REGTECH_CELLULAR);
++    g_assert_cmpint(qti_regtech_of(QTI_RADIO_TECH_WIFI), == ,
++        QTI_REGTECH_WLAN);
++    g_assert_cmpint(qti_regtech_of(QTI_RADIO_TECH_IWLAN), == ,
++        QTI_REGTECH_WLAN);
++    g_assert_cmpint(qti_regtech_of(QTI_RADIO_TECH_C_IWLAN), == ,
++        QTI_REGTECH_UNKNOWN);
++    g_assert_cmpint(qti_regtech_of(QTI_RADIO_TECH_INVALID), == ,
++        QTI_REGTECH_UNKNOWN);
++    g_assert_cmpint(qti_regtech_of(QTI_RADIO_TECH_ANY), == ,
++        QTI_REGTECH_UNKNOWN);
++    g_assert_cmpint(qti_regtech_of(QTI_RADIO_TECH_UNKNOWN), == ,
++        QTI_REGTECH_UNKNOWN);
++    g_assert_cmpint(qti_regtech_of(42), == ,QTI_REGTECH_UNKNOWN);
++}
++
++/* Sargo's HIDL reports: LTE 15 and IWLAN 20 */
++static
++void
++test_hidl_reports(void)
++{
++    g_assert_cmpint(qti_regtech_of(qti_regtech_registration(
++        QTI_RADIO_REG_STATE_REGISTERED, qti_regtech_from_hidl(15))), == ,
++        QTI_REGTECH_CELLULAR);
++    g_assert_cmpint(qti_regtech_of(qti_regtech_registration(
++        QTI_RADIO_REG_STATE_REGISTERED, qti_regtech_from_hidl(20))), == ,
++        QTI_REGTECH_WLAN);
++}
++
++/* Not registered, IMS is on no network, whatever the report says */
++static
++void
++test_registration(void)
++{
++    g_assert_cmpint(qti_regtech_registration(QTI_RADIO_REG_STATE_REGISTERED,
++        QTI_RADIO_TECH_IWLAN), == ,QTI_RADIO_TECH_IWLAN);
++    g_assert_cmpint(qti_regtech_registration(
++        QTI_RADIO_REG_STATE_NOT_REGISTERED, QTI_RADIO_TECH_IWLAN), == ,
++        QTI_RADIO_TECH_INVALID);
++    g_assert_cmpint(qti_regtech_registration(
++        QTI_RADIO_REG_STATE_REGISTERING, QTI_RADIO_TECH_LTE), == ,
++        QTI_RADIO_TECH_INVALID);
++    g_assert_cmpint(qti_regtech_registration(QTI_RADIO_REG_STATE_INVALID,
++        QTI_RADIO_TECH_LTE), == ,QTI_RADIO_TECH_INVALID);
++}
++
++/* Only a completed handover moves IMS */
++static
++void
++test_handover(void)
++{
++    g_assert_cmpint(qti_regtech_handover(QTI_RADIO_TECH_LTE,
++        QTI_RADIO_HANDOVER_COMPLETE_SUCCESS, QTI_RADIO_TECH_IWLAN), == ,
++        QTI_RADIO_TECH_IWLAN);
++    g_assert_cmpint(qti_regtech_handover(QTI_RADIO_TECH_IWLAN,
++        QTI_RADIO_HANDOVER_COMPLETE_SUCCESS, QTI_RADIO_TECH_LTE), == ,
++        QTI_RADIO_TECH_LTE);
++    g_assert_cmpint(qti_regtech_handover(QTI_RADIO_TECH_LTE,
++        QTI_RADIO_HANDOVER_START, QTI_RADIO_TECH_IWLAN), == ,
++        QTI_RADIO_TECH_LTE);
++    g_assert_cmpint(qti_regtech_handover(QTI_RADIO_TECH_LTE,
++        QTI_RADIO_HANDOVER_COMPLETE_FAIL, QTI_RADIO_TECH_IWLAN), == ,
++        QTI_RADIO_TECH_LTE);
++    g_assert_cmpint(qti_regtech_handover(QTI_RADIO_TECH_LTE,
++        QTI_RADIO_HANDOVER_CANCEL, QTI_RADIO_TECH_IWLAN), == ,
++        QTI_RADIO_TECH_LTE);
++}
++
++static
++void
++test_name(void)
++{
++    g_assert_cmpstr(qti_regtech_name(QTI_REGTECH_CELLULAR), == ,"cellular");
++    g_assert_cmpstr(qti_regtech_name(QTI_REGTECH_WLAN), == ,"wlan");
++    g_assert_cmpstr(qti_regtech_name(QTI_REGTECH_UNKNOWN), == ,"unknown");
++}
++
++int
++main(
++    int argc,
++    char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/regtech/from_hidl", test_from_hidl);
++    g_test_add_func("/regtech/of", test_of);
++    g_test_add_func("/regtech/hidl_reports", test_hidl_reports);
++    g_test_add_func("/regtech/registration", test_registration);
++    g_test_add_func("/regtech/handover", test_handover);
++    g_test_add_func("/regtech/name", test_name);
++    return g_test_run();
++}
