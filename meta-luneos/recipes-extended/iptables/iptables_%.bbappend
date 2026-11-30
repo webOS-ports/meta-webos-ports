@@ -90,6 +90,7 @@ RDEPENDS:${PN} += " \
     ${PN}-module-xt-policy \
     ${PN}-module-xt-tcp \
     ${PN}-module-xt-udp \
+    ${PN}-module-xt-mark \
     ${PN}-module-ipt-icmp \
     ${@bb.utils.contains('PACKAGECONFIG', 'ipv6', '${PN}-module-ip6t-icmp6 ${PN}-module-ip6t-hl', '', d)} \
 "
@@ -97,4 +98,4 @@ RDEPENDS:${PN} += " \
 # Bumped when the rules or scripts shipped from here change, so installed
 # images pick them up on upgrade: the base recipe's revision does not move
 # for it.
-PR = "r7"
+PR = "r8"
