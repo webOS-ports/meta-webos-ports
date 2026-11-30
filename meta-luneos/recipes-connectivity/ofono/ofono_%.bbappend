@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # oe-core's ofono_2.19.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r6"
+PR = "r12"
 
 DEPENDS += "dbus-glib libmce-glib"
 # The modem stack differs per machine class. The default is the mainline
@@ -12,7 +12,10 @@ DEPENDS += "dbus-glib libmce-glib"
 # the mainline stack. Everything else is identical, so one oFono now serves
 # both; ofono-halium is retired.
 OFONO_MODEM_STACK_RDEPENDS = "libsmdpkt-wrapper libqmi libmbim libqrtr-glib"
-OFONO_MODEM_STACK_RDEPENDS:halium = "ofono-ext ofono-ext-plugin ofono-binder-plugin libgbinder-tools"
+# dummy-netd answers bionic's getaddrinfo() for the vendor side: without it no
+# vendor daemon resolves a name, and on MediaTek epdg_wod never finds its ePDG
+# (no VoWiFi). Its unit orders itself before ofono.
+OFONO_MODEM_STACK_RDEPENDS:halium = "ofono-ext ofono-ext-plugin ofono-binder-plugin libgbinder-tools dummy-netd"
 RDEPENDS:${PN} += "mobile-broadband-provider-info ofono-conf ${OFONO_MODEM_STACK_RDEPENDS}"
 
 SRC_URI:append = " \
@@ -92,6 +95,20 @@ SRC_URI:append = " \
   file://0149-gprs-add-an-XCAP-context-type.patch \
   file://0150-gprs-provision-the-XCAP-access-point-of-a-SIM-that-h.patch \
   file://0151-unit-test-provisioning-an-XCAP-access-point.patch \
+  file://0152-voicecall-say-whether-a-call-is-carried-over-IMS.patch \
+  file://0153-unit-test-the-IMS-property-of-a-call.patch \
+  file://0154-sim-auth-parse-an-AKA-answer-that-ends-in-its-status.patch \
+  file://0155-unit-test-AKA-answers-that-end-in-their-status-word.patch \
+  file://0156-ims-say-which-access-technology-IMS-is-registered-ov.patch \
+  file://0157-unit-test-the-IMS-registration-technology.patch \
+  file://0158-voicecall-say-which-bearer-a-call-uses.patch \
+  file://0159-unit-test-the-bearer-of-a-call.patch \
+  file://0160-voicecall-let-a-driver-allow-dialling-while-the-mode.patch \
+  file://0161-unit-test-dialling-while-the-modem-is-offline.patch \
+  file://0162-sms-send-over-IMS-while-the-modem-is-offline.patch \
+  file://0163-unit-test-sending-an-SMS-over-IMS-while-the-modem-is.patch \
+  file://0164-ims-say-which-Wi-Fi-calling-preference-the-modem-has.patch \
+  file://0165-unit-test-the-IMS-Wi-Fi-calling-preference.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
