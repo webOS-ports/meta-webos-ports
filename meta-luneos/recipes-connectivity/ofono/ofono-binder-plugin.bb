@@ -38,10 +38,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0024-ofono-binder-Tell-oFono-the-Wi-Fi-calling-preference.patch \
            file://0025-ofono-binder-Let-an-SMS-extension-fail-a-send-withou.patch \
            file://0026-ofono-binder-Don-t-resend-an-SMS-the-extension-says-.patch \
+           file://0027-ofono-binder-Keep-every-piece-of-a-chained-APDU-resp.patch \
 "
 
 PV = "1.1.42"
-PR = "r15"
+PR = "r16"
 SRCREV = "11a9f8a5d7112aaf973210049e782f95dbdfb63f"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
