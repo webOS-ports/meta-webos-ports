@@ -12,13 +12,14 @@ inherit pkgconfig
 # Built from lib/ of the same tree
 # The patches are ofono-binder-plugin's, applied from the top of the tree
 SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;protocol=https \
-           file://0020-ofono-binder-Let-an-IMS-extension-say-which-network-.patch;patchdir=.. \
-           file://0022-ofono-binder-Let-an-IMS-extension-say-its-Wi-Fi-call.patch;patchdir=.. \
+           file://0020-ofono-binder-Add-VoWiFi-transport-to-the-extension-A.patch;patchdir=.. \
+           file://0023-ofono-binder-Let-an-IMS-extension-say-its-Wi-Fi-call.patch;patchdir=.. \
+           file://0025-ofono-binder-Let-an-SMS-extension-fail-a-send-withou.patch;patchdir=.. \
 "
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}/lib"
 
 PV = "1.1.41"
-PR = "r2"
+PR = "r3"
 SRCREV = "204dea1593be95e60bad9f2c0282c35a9f8ba272"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
