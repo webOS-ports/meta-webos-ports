@@ -33,10 +33,12 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0019-ofono-binder-Hold-SMS-status-reports-that-arrive-bef.patch \
            file://0020-ofono-binder-Let-an-IMS-extension-say-which-network-.patch \
            file://0021-ofono-binder-Tell-oFono-which-network-IMS-is-registe.patch \
+           file://0022-ofono-binder-Let-an-IMS-extension-say-its-Wi-Fi-call.patch \
+           file://0023-ofono-binder-Tell-oFono-the-Wi-Fi-calling-preference.patch \
 "
 
 PV = "1.1.42"
-PR = "r13"
+PR = "r14"
 SRCREV = "11a9f8a5d7112aaf973210049e782f95dbdfb63f"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
