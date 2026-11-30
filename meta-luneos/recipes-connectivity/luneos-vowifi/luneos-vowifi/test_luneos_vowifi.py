@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+# Unit tests for luneos-vowifi's tunnel decisions, on the build host:
+#     python3 -m unittest test_luneos_vowifi -v
+# run from this directory. Not installed. gi is replaced by a stub, oFono,
+# connman and swanctl by fakes, and time.monotonic by a clock the tests move.
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_daemon():
+    gi = types.ModuleType("gi")
+    repo = types.ModuleType("gi.repository")
+    repo.Gio = mock.MagicMock()
+    repo.GLib = mock.MagicMock()
+    repo.GLib.Error = type("GLibError", (Exception,), {})
+    gi.repository = repo
+    with mock.patch.dict(sys.modules, {"gi": gi, "gi.repository": repo}):
+        loader = importlib.machinery.SourceFileLoader("luneos_vowifi", os.path.join(HERE, "luneos-vowifi"))
+        spec = importlib.util.spec_from_loader("luneos_vowifi", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+    return mod
+
+
+vw = load_daemon()
+
+SIM = ("/ril_0", "001010123456789", "001", "01")
+OTHER_SIM = ("/ril_0", "001010987654321", "001", "01")
+WIFI = ("/net/connman/service/wifi_x", "wlan0", "192.168.1.2", "192.168.1.1")
+
+
+class Proc:
+    def __init__(self, rc=0, out=""):
+        self.returncode, self.stdout, self.stderr = rc, out, ""
+
+
+class Harness(unittest.TestCase):
+    """A daemon whose tunnel is up for SIM over WIFI at t=1000."""
+
+    def setUp(self):
+        self.now = 1000.0
+        self.sim, self.wifi = SIM, WIFI
+        self.cmds = []
+        self.logs = []
+        self.wakes = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patches = [
+            mock.patch.object(vw, "HOLD", os.path.join(self.tmp.name, "hold")),
+            mock.patch.object(vw, "PENDING", os.path.join(self.tmp.name, "pending")),
+            mock.patch.object(vw, "RESTART", os.path.join(self.tmp.name, "restart")),
+            mock.patch.object(vw, "ENV", os.path.join(self.tmp.name, "ims.env")),
+            mock.patch.object(vw, "PROC_COMM", os.path.join(self.tmp.name, "proc-%d-comm")),
+            mock.patch.object(vw.time, "monotonic", lambda: self.now),
+            mock.patch.object(vw, "sim_state", lambda: self.sim),
+            mock.patch.object(vw, "wifi_state", lambda: self.wifi),
+            mock.patch.object(vw, "run", self.fake_run),
+            mock.patch.object(vw, "resolve", lambda name: ["192.0.2.1"]),
+            mock.patch.object(vw, "write_conf", lambda *a: None),
+            mock.patch.object(vw, "log", self.logs.append),
+            mock.patch.object(vw.VoWiFi, "forget_env", lambda s: self.cmds.append(("forget_env",))),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.v = vw.VoWiFi()
+        self.v.wake_in = self.wakes.append
+        self.v.tick()
+        self.assertIsNotNone(self.v.up_key, "tunnel did not come up: %s" % self.logs)
+        self.cmds.clear()
+        self.logs.clear()
+
+    def fake_run(self, *cmd, quiet=False):
+        self.cmds.append(cmd)
+        if cmd[:2] == ("swanctl", "--list-sas"):
+            return Proc(0, "ESTABLISHED INSTALLED")
+        return Proc(0)
+
+    def terminated(self):
+        return any(c[:2] == ("swanctl", "--terminate") for c in self.cmds)
+
+    def initiated(self):
+        return any(c[:2] == ("swanctl", "--initiate") for c in self.cmds)
+
+
+class SimGrace(Harness):
+    def test_short_loss_keeps_the_tunnel(self):
+        self.sim = None
+        self.v.tick()
+        self.now += 10
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertNotIn(("forget_env",), self.cmds)
+        self.assertEqual(self.wakes, [vw.SIM_GRACE])
+        self.sim = SIM
+        self.now += 5
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertFalse(self.initiated(), "a kept tunnel must not be set up again")
+        self.assertIn("SIM back, tunnel kept", self.logs)
+        self.assertIsNone(self.v.sim_lost_at)
+
+    def test_loss_past_the_grace_takes_it_down(self):
+        self.sim = None
+        self.v.tick()
+        self.now += vw.SIM_GRACE - 1
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.now += 1
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertIsNone(self.v.up_key)
+        self.assertIn("taking the ePDG tunnel down: no SIM", self.logs)
+
+    def test_a_new_grace_after_the_sim_came_back(self):
+        self.sim = None
+        self.v.tick()
+        self.now += vw.SIM_GRACE - 1
+        self.sim = SIM
+        self.v.tick()
+        self.sim = None
+        self.now += 1
+        self.v.tick()
+        self.now += vw.SIM_GRACE - 1
+        self.v.tick()
+        self.assertFalse(self.terminated(), "the second loss got the first loss's clock")
+
+    def test_a_different_sim_takes_it_down_at_once(self):
+        self.sim = None
+        self.v.tick()
+        self.sim = OTHER_SIM
+        self.now += 3
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertIn("taking the ePDG tunnel down: SIM or Wi-Fi changed", self.logs)
+        self.assertNotIn("SIM back, tunnel kept", self.logs)
+
+    def test_wifi_loss_takes_it_down_at_once_even_in_a_grace(self):
+        self.sim = None
+        self.v.tick()
+        self.wifi = None
+        self.now += 1
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertIn(("swanctl", "--terminate", "--ike", vw.CONN, "--force"), self.cmds)
+        self.assertIsNone(self.v.sim_lost_at)
+
+    def test_no_tunnel_no_grace(self):
+        self.v.down("test")
+        self.cmds.clear()
+        self.logs.clear()
+        self.sim = None
+        self.v.tick()
+        self.assertIsNone(self.v.sim_lost_at)
+        self.assertEqual(self.wakes, [])
+        self.assertFalse(self.initiated())
+
+
+class Hold(Harness):
+    """luneos-imsd holds the tunnel down while IMS is registered over LTE."""
+
+    def write(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def hold(self, pid=4242, comm="luneos-imsd\n"):
+        self.write(vw.HOLD, "%d\n" % pid)
+        if comm is not None:
+            self.write(vw.PROC_COMM % pid, comm)
+
+    def test_hold_takes_the_tunnel_down_and_keeps_it_down(self):
+        self.hold()
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertIn(("forget_env",), self.cmds)
+        self.assertIsNone(self.v.up_key)
+        self.assertIn("taking the ePDG tunnel down: IMS goes over LTE", self.logs)
+        self.cmds.clear()
+        self.now += 3600
+        self.v.tick()
+        self.assertFalse(self.initiated())
+
+    def test_up_again_once_released(self):
+        self.hold()
+        self.v.tick()
+        os.remove(vw.HOLD)
+        self.cmds.clear()
+        self.now += vw.MIN_INTERVAL
+        self.v.tick()
+        self.assertTrue(self.initiated())
+        self.assertIsNotNone(self.v.up_key)
+
+    def test_held_while_the_sim_is_missing(self):
+        self.sim = None
+        self.v.tick()
+        self.assertIsNotNone(self.v.sim_lost_at)
+        self.hold()
+        self.now += 1
+        self.v.tick()
+        self.assertTrue(self.terminated(), "a hold must not wait out the SIM grace")
+        self.assertIsNone(self.v.sim_lost_at)
+
+    def test_no_imsd_running_is_no_hold(self):
+        self.hold(comm=None)
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertIsNotNone(self.v.up_key)
+
+    def test_another_process_with_that_pid_is_no_hold(self):
+        self.hold(comm="sh\n")
+        self.v.tick()
+        self.assertFalse(self.terminated())
+
+    def pending(self):
+        return os.path.exists(vw.PENDING)
+
+    def test_pending_while_held_with_wifi_and_sim(self):
+        self.assertFalse(self.pending())
+        self.hold()
+        self.v.tick()
+        self.assertTrue(self.pending())
+        # released: gone at once, before the tunnel is tried again
+        os.remove(vw.HOLD)
+        self.v.tick()
+        self.assertFalse(self.pending())
+
+    def test_not_pending_without_wifi_or_sim(self):
+        self.hold()
+        self.v.tick()
+        self.wifi = None
+        self.v.tick()
+        self.assertFalse(self.pending())
+        self.wifi = WIFI
+        self.sim = None
+        self.v.tick()
+        self.assertFalse(self.pending())
+
+    def test_not_pending_in_a_back_off(self):
+        self.hold()
+        self.v.next_try = self.now + 100
+        self.v.tick()
+        self.assertFalse(self.pending())
+        self.now += 100
+        self.v.tick()
+        self.assertTrue(self.pending())
+
+    def test_stale_pending_removed(self):
+        self.write(vw.PENDING, "")
+        v = vw.VoWiFi()
+        v.wake_in = self.wakes.append
+        v.tick()
+        self.assertFalse(self.pending())
+
+    def test_garbage_is_no_hold(self):
+        for text in ("", "\n", "imsd\n", "-\n"):
+            self.write(vw.HOLD, text)
+            self.assertFalse(vw.held(), repr(text))
+
+    def test_no_file_is_no_hold(self):
+        self.assertFalse(vw.held())
+
+
+class Restart(Harness):
+    """luneos-imsd got no answer over the tunnel: set up again, at once."""
+
+    VIP = "10.11.252.8"
+
+    def write(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def ask(self, pid=4242, comm="luneos-imsd\n", vip=VIP, env_vip=VIP):
+        self.write(vw.RESTART, "%d\n%s\n" % (pid, vip))
+        if comm is not None:
+            self.write(vw.PROC_COMM % pid, comm)
+        self.write(vw.ENV, "VOWIFI_REQID=1\nVOWIFI_VIP6_1=2001:db8::1\nVOWIFI_VIP4_1=%s\n" % env_vip)
+
+    def test_restart_takes_it_down_then_up_after_the_wait(self):
+        self.ask()
+        self.now += 5          # well inside MIN_INTERVAL of the last initiate
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertFalse(self.initiated())
+        self.assertIsNone(self.v.up_key)
+        self.assertIn("taking the ePDG tunnel down: IMS gets no answer over it", self.logs)
+        self.assertFalse(os.path.exists(vw.RESTART))
+        self.assertEqual(self.wakes, [vw.RESTART_WAIT])
+        # not before the wait
+        self.cmds.clear()
+        self.now += vw.RESTART_WAIT - 1
+        self.v.tick()
+        self.assertFalse(self.initiated())
+        # then, though MIN_INTERVAL has not passed since the last initiate
+        self.assertLess(vw.RESTART_WAIT + 5, vw.MIN_INTERVAL)
+        self.now += 1
+        self.v.tick()
+        self.assertTrue(self.initiated())
+        self.assertIsNotNone(self.v.up_key)
+        # done once: the next tick leaves the new tunnel be
+        self.cmds.clear()
+        self.now += 5
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertFalse(self.initiated())
+
+    def restart_cycle(self):
+        """Ask, tick down, return the wait; then up again after it."""
+        self.wakes.clear()
+        self.ask()
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        wait = self.wakes[-1]
+        self.cmds.clear()
+        self.now += wait
+        self.v.tick()
+        self.assertTrue(self.initiated())
+        self.cmds.clear()
+        return wait
+
+    def test_restarts_in_a_row_back_off(self):
+        waits = [self.restart_cycle() for _ in range(5)]
+        self.assertEqual(waits, [30, 120, 480, 480, 480])
+        # a while without: from the start again
+        self.now += vw.RESTART_STREAK
+        self.assertEqual(self.restart_cycle(), vw.RESTART_WAIT)
+
+    def test_for_an_older_tunnel_is_dropped(self):
+        self.ask(vip="10.11.252.7")
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertFalse(os.path.exists(vw.RESTART))
+
+    def test_not_from_imsd_is_dropped(self):
+        for comm in (None, "sh\n"):
+            self.ask(comm=comm)       # None first: no such process yet
+            self.v.tick()
+            self.assertFalse(self.terminated(), comm)
+            self.assertFalse(os.path.exists(vw.RESTART))
+
+    def test_garbage_is_dropped(self):
+        for text in ("", "\n", "4242\n", "x 10.11.252.8\n"):
+            self.write(vw.RESTART, text)
+            self.assertFalse(vw.restart_asked(), repr(text))
+            self.assertFalse(os.path.exists(vw.RESTART))
+
+    def test_no_env_no_restart(self):
+        self.ask()
+        os.remove(vw.ENV)
+        self.assertFalse(vw.restart_asked())
+
+    def test_held_wins(self):
+        self.ask()
+        self.write(vw.HOLD, "4242\n")
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertFalse(self.initiated())
+
+
+class SimState(unittest.TestCase):
+    def calls(self, modems, sims):
+        def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
+            if method == "GetModems":
+                return (modems,)
+            return (sims[path],) if path in sims else None
+        return mock.patch.object(vw, "call", call)
+
+    SIMPROPS = {"Present": True, "SubscriberIdentity": SIM[1], "MobileCountryCode": "001",
+                "MobileNetworkCode": "01"}
+
+    def test_offline_powered_modem_counts(self):
+        with self.calls([("/ril_0", {"Powered": True, "Online": False})], {"/ril_0": self.SIMPROPS}):
+            self.assertEqual(vw.sim_state(), SIM)
+
+    def test_unpowered_modem_does_not(self):
+        with self.calls([("/ril_0", {"Powered": False, "Online": False})], {"/ril_0": self.SIMPROPS}):
+            self.assertIsNone(vw.sim_state())
+
+    def test_sim_without_imsi_does_not(self):
+        props = dict(self.SIMPROPS, SubscriberIdentity="")
+        with self.calls([("/ril_0", {"Powered": True, "Online": True})], {"/ril_0": props}):
+            self.assertIsNone(vw.sim_state())
+
+    def test_no_ofono(self):
+        with mock.patch.object(vw, "call", lambda *a, **k: None):
+            self.assertIsNone(vw.sim_state())
+
+
+if __name__ == "__main__":
+    unittest.main()
