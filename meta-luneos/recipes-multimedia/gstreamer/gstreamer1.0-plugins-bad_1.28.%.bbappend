@@ -16,6 +16,10 @@ PACKAGECONFIG:append = " zbar"
 # luneos-synergy-connectors). libsrtp is built with OpenSSL for the GCM ciphers both use.
 PACKAGECONFIG:append = " srtp"
 
+# voamrwbenc, the AMR-WB encoder, for VoLTE/VoWiFi calls handled on the host
+# (luneos-imsd); the decoder and AMR-NB come from plugins-good.
+PACKAGECONFIG:append = " voamrwbenc"
+
 FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 SRC_URI:append = " \
     file://0004-waylandsink-make-wl_subcompositor-optional.patch;striplevel=3 \

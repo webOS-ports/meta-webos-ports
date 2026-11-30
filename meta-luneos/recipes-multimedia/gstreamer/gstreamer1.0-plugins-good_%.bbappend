@@ -4,6 +4,11 @@ PACKAGECONFIG:append = " libv4l2"
 # vp8enc and vp8dec (libvpx), for the video of Signal calls: RingRTC offers only VP8 in 1:1 calls.
 PACKAGECONFIG:append = " vpx"
 
+# amrnbenc/amrnbdec and amrwbdec (opencore-amr), for VoLTE/VoWiFi calls handled on the host
+# (luneos-imsd): IMS voice is AMR-WB or AMR (TS 26.114). The AMR-WB encoder is voamrwbenc in
+# plugins-bad.
+PACKAGECONFIG:append = " amrnb amrwb"
+
 SRC_URI += "file://0001-gst_v4l2_fill_lists-abort-if-type-is-invalid.patch"
 
 # A sink opened after PulseAudio was restarted must not be handed the context
