@@ -15,8 +15,9 @@ inherit pkgconfig
 # Needs libhybris for the Android properties
 COMPATIBLE_MACHINE = "^halium$"
 
-SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=feature/forky/ubports-sync;protocol=https"
-SRCREV = "2e6ac9bd2d685121416a553f4cae456ddf85b54f"
+# The last branch of the stack proposed to FuriLabs (their #3 to #11)
+SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=pr/08-hidl-1x-2x-readme;protocol=https"
+SRCREV = "5ce07d21630cc2b792eded5efe8a33fff3eb9b0e"
 
 PV = "1.2.3+git"
 PR = "r1"
