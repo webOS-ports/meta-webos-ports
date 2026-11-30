@@ -10,10 +10,14 @@ DEPENDS = "glib-2.0 libglibutil libgbinder-radio"
 inherit pkgconfig
 
 # Built from lib/ of the same tree
-SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;protocol=https"
+# The patch is ofono-binder-plugin's 0020, applied from the top of the tree
+SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;protocol=https \
+           file://0020-ofono-binder-Let-an-IMS-extension-say-which-network-.patch;patchdir=.. \
+"
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}/lib"
 
 PV = "1.1.41"
+PR = "r1"
 SRCREV = "204dea1593be95e60bad9f2c0282c35a9f8ba272"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
