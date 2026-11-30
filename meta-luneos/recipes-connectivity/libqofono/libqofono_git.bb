@@ -7,9 +7,11 @@ DEPENDS += "qtbase qtdeclarative"
 
 SRCREV = "591a6c424fa1dcec44d697c80b07a65cd8faee2f"
 PV = "0.133"
+PR = "r1"
 
 SRC_URI = "git://github.com/sailfishos/libqofono.git;protocol=https;branch=master \
-           file://0001-libqofono-Say-whether-a-call-is-carried-over-IMS.patch \
+           file://0001-libqofono-Expose-VoWiFi-registration-and-call-bearer.patch \
+           file://0002-libqofono-Say-whether-a-call-is-carried-over-IMS.patch \
 "
 
 # Upstream dropped qmake in b43e54a and builds with CMake only, so this no longer
