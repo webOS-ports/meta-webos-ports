@@ -1,0 +1,255 @@
+#!/bin/bash
+# Wi-Fi calling (VoWiFi) on Qualcomm modems that reach the ePDG through the
+# AP: what Android's netd and firewall would otherwise do for netmgrd.
+#
+# Once cnd tells the modem that Wi-Fi is usable (ofono-binder-plugin-ext-qti
+# feeds cnd, luneos-vowifi-qti-cnd-wpa answers its questions to the Wi-Fi
+# driver), netmgrd brings up reverse rmnet interfaces: r_rmnet_data0 carries
+# the modem's own traffic on Wi-Fi - its DNS lookups of the ePDG and IKEv2 -
+# and r_rmnet_data1 the IMS traffic inside the tunnel. The modem runs the IKE
+# exchange, but netmgrd puts the tunnel's ESP keys into this kernel
+# (ip xfrm, ESP in UDP 4500), so the AP decrypts the tunnel itself and hands
+# the inner IMS packets to the modem. Three things are left to us; without
+# any one of them IMS does not register over Wi-Fi, or calls have one-way
+# audio (Pixel 3a, Odido, 30 Nov 2026):
+#
+# 1. Replies to the modem's DNS and IKE go back to the modem. They arrive on
+#    wlan0 for wlan0's address with no socket on the AP. netmgrd hands them
+#    over only on Android, where netd's firewall does it, so here the chain
+#    below copies them to r_rmnet_data0 (TEE) and drops the original: DNS
+#    answers (source port 53), IKE on 500, and on 4500 only what has the
+#    four zero bytes of the non-ESP marker - ESP on 4500 is the AP's to
+#    decrypt. Anything with a socket on the AP is left alone.
+#
+#    The ePDG lookup is also answered for epdg.epc.mnc000.mcc000, from a SIM
+#    with no MCC/MNC yet, before the real one. The modem tries the first
+#    answer it gets, which never answers, and only gives up on it after
+#    minutes; so DNS answers naming mnc000.mcc000 are dropped instead.
+#
+# 2. The decrypted IMS packets reach the modem through r_rmnet_data1.
+#    netmgrd's nm_mdmprxy_pkt_forwarder copies there what carries its
+#    iWLAN mark and is for the modem's IMS /64, but marks only SIP on 5060
+#    and its own
+#    sec-agree SPIs. The IMS address is also on rmnet_data0, so the AP keeps
+#    the rest: the RTP of a call (one-way audio), and the SYN-ACKs of the
+#    modem's SIP connections from ports below 50000 (IMS error 808). So every
+#    packet for that /64 is marked, in nm_mdmprxy_mngl_pre_ex, which netmgrd
+#    runs before it looks at the mark. The /64 changes with each tunnel; it is
+#    read from netmgrd's own TEE rule, so it is exactly what netmgrd forwards.
+#    The mark is the packet mark of the OEM network netd gave netmgrd for
+#    r_rmnet_data1 (dummy_netd: 0xf0000 | netId). That is 0xf0033 after a
+#    boot, as netmgrd's second network is netId 51, but a netmgrd restart
+#    gets new networks, so it is read from the network's fwmark rule.
+#
+# 3. IPv6 forwarding, for the IMS packets the modem sends from r_rmnet_data1
+#    into the tunnel (netmgrd's nm_mdmprxy_iface_pkt_fwder lets them through
+#    FORWARD), with accept_ra at 2 first so that router advertisements still
+#    count with forwarding on.
+#
+# Runs as luneos-vowifi-qti-iwlan.service, only where the adaptation sets
+# deviceinfo_vowifi_qti_iwlan="true". It sets up, then follows wlan0's IPv4
+# address and the tunnel: "ip monitor" and "ip xfrm monitor" wake it, and
+# after each event it looks again a few times, since netmgrd adds its
+# iptables rules after its xfrm ones. Nothing runs between events.
+#
+# Our rules carry the comment "luneos-vowifi-qti", so netmgrd's own rules in
+# the same chains are never touched. iptables.service only reloads the
+# filter table, so a firewall reload leaves the rules here alone (and
+# luneos-devmode-firewall keeps netmgrd's filter chains across it).
+#
+#   luneos-vowifi-qti-iwlan          set up and follow (the service)
+#   luneos-vowifi-qti-iwlan sync     set up once and exit
+#   luneos-vowifi-qti-iwlan stop     remove our rules
+
+set -u
+
+WLAN=wlan0
+RET=luneos_iwlan_ret
+TAG=luneos-vowifi-qti
+# netmgrd's iWLAN mark when it can't be read (a fresh boot's)
+MARK_DEFAULT=0xf0033
+NETMGRD=/android/vendor/bin/netmgrd
+# The ePDG lookups for a SIM with no MCC/MNC: "mnc000" "mcc000" as DNS labels
+DNS_000='|066d6e63303030066d6363303030|'
+# How often to look again after an event, one second apart
+SETTLE=5
+
+log() { echo "${0##*/}: $*"; }
+
+ipt() { iptables -w "$@"; }
+ip6t() { ip6tables -w "$@"; }
+
+wlan_ipv4() {
+    ip -4 -o addr show dev "$WLAN" 2>/dev/null |
+        awk '{ sub(/\/.*/, "", $4); print $4; exit }'
+}
+
+# The chain the replies go through: socket on the AP, leave it; ePDG lookup
+# for mnc000.mcc000, drop; anything else, to the modem.
+ret_chain() {
+    ipt -t mangle -N "$RET" 2>/dev/null
+    ipt -t mangle -F "$RET" || return 1
+    ipt -t mangle -A "$RET" -m socket -j RETURN &&
+    ipt -t mangle -A "$RET" -p udp --sport 53 -m string --hex-string "$DNS_000" \
+        --algo bm -j DROP &&
+    ipt -t mangle -A "$RET" -j TEE --gateway 255.0.1.0 --oif r_rmnet_data0 &&
+    ipt -t mangle -A "$RET" -j DROP
+}
+
+# Our PREROUTING jumps, as "iptables -S" prints them
+ret_jumps() {
+    ipt -t mangle -S PREROUTING 2>/dev/null | grep -F -- "-j $RET"
+}
+
+ret_jumps_del() {
+    ret_jumps | sed 's/^-A /-D /' | while read -r r; do
+        # The words of an "iptables -S" line are iptables' own arguments.
+        # shellcheck disable=SC2086
+        eval ipt -t mangle $r
+    done
+}
+
+# The jumps for wlan0's address $1, or none without one
+APPLIED_IP="-"
+ret_jumps_set() {
+    [ "$1" = "$APPLIED_IP" ] && ret_jumps | grep -q . && return 0
+    [ -z "$1" ] && [ "$APPLIED_IP" = "" ] && return 0
+    ret_jumps_del
+    if [ -n "$1" ]; then
+        ipt -t mangle -A PREROUTING -d "$1/32" -i "$WLAN" -p udp --sport 53 -j "$RET" &&
+        ipt -t mangle -A PREROUTING -d "$1/32" -i "$WLAN" -p udp --sport 500 -j "$RET" &&
+        ipt -t mangle -A PREROUTING -d "$1/32" -i "$WLAN" -p udp --sport 4500 \
+            -m u32 --u32 "0>>22&0x3C@8=0" -j "$RET" || return 1
+        log "returning DNS and IKE for $1 to the modem"
+    else
+        log "no IPv4 address on $WLAN; nothing to return to the modem"
+    fi
+    APPLIED_IP=$1
+}
+
+# The /64 netmgrd copies to the modem, from its TEE rule
+ims_prefix() {
+    ip6t -t mangle -S nm_mdmprxy_pkt_forwarder 2>/dev/null |
+        sed -n 's/^-A nm_mdmprxy_pkt_forwarder -d \([^ ]*\) .*-j TEE .*/\1/p' | head -n 1
+}
+
+# The reverse rmnet link netmgrd's TEE rule copies to (r_rmnet_data1 on the
+# Mi A1); netmgrd inserts its rules, so the first is the newest.
+ims_oif() {
+    ip6t -t mangle -S nm_mdmprxy_pkt_forwarder 2>/dev/null |
+        sed -n 's/^-A nm_mdmprxy_pkt_forwarder -d .* -j TEE .*--oif \([^ ]*\).*/\1/p' |
+        head -n 1
+}
+
+# netmgrd's iWLAN packet mark: the netId of the OEM network that has the
+# TEE rule's interface, from dummy_netd's fwmark rule for that interface's
+# table, with netd's permission bits (0xf0000 | netId); else what netmgrd's
+# marker jumps to its forwarder with, newest last; else a fresh boot's.
+iwlan_mark() {
+    oif=$(ims_oif)
+    t=""
+    [ -n "$oif" ] && t=$(ip -6 rule 2>/dev/null |
+        sed -n "s/.* iif lo oif $oif lookup \([0-9]*\).*/\1/p" | head -n 1)
+    if [ -n "$t" ]; then
+        id=$(ip -6 rule 2>/dev/null |
+            sed -n "s/.* fwmark 0x\([0-9a-f]*\)\/0x1ffff iif lo lookup $t\( .*\)\{0,1\}$/\1/p" |
+            head -n 1)
+        if [ -n "$id" ]; then
+            printf '0x%x\n' $(( (0x$id & 0xffff) | 0xf0000 ))
+            return
+        fi
+    fi
+    m=$(ip6t -t mangle -S nm_mdmprxy_pkt_marker 2>/dev/null |
+        sed -n 's/.* --mark \(0x[0-9a-f]*\) -j nm_mdmprxy_pkt_forwarder.*/\1/p' | tail -n 1)
+    echo "${m:-$MARK_DEFAULT}"
+}
+
+# Our mark rules, as "destination mark"
+ims_marked() {
+    ip6t -t mangle -S nm_mdmprxy_mngl_pre_ex 2>/dev/null |
+        sed -n "s/^-A nm_mdmprxy_mngl_pre_ex -d \([^ ]*\) .*--comment \"\{0,1\}$TAG\"\{0,1\} .*--set-xmark \(0x[0-9a-f]*\)\/0xffffffff.*/\1 \2/p"
+}
+
+ims_mark_del() {
+    ims_marked | while read -r d m; do
+        ip6t -t mangle -D nm_mdmprxy_mngl_pre_ex -d "$d" -m comment --comment "$TAG" \
+            -j MARK --set-xmark "$m/0xffffffff"
+    done
+}
+
+# Mark the IMS /64 netmgrd forwards, with netmgrd's mark; without a
+# tunnel, nothing.
+ims_mark_set() {
+    ip6t -t mangle -n -L nm_mdmprxy_mngl_pre_ex >/dev/null 2>&1 || return 0
+    prefix=$(ims_prefix)
+    want=""
+    [ -n "$prefix" ] && want="$prefix $(iwlan_mark)"
+    have=$(ims_marked | tr '\n' ' ' | sed 's/ $//')
+    [ "$want" = "$have" ] && return 0
+    ims_mark_del
+    if [ -n "$want" ]; then
+        ip6t -t mangle -A nm_mdmprxy_mngl_pre_ex -d "$prefix" -m comment --comment "$TAG" \
+            -j MARK --set-xmark "${want#* }/0xffffffff" || return 1
+    fi
+    log "IMS prefix and mark handed to the modem: ${have:-none} -> ${want:-none}"
+}
+
+sysctls() {
+    for f in /proc/sys/net/ipv6/conf/*/accept_ra; do
+        read -r v < "$f" 2>/dev/null || continue
+        [ "$v" = 1 ] && echo 2 > "$f"
+    done
+    echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+}
+
+sync_all() {
+    ret_jumps_set "$(wlan_ipv4)"
+    ims_mark_set
+}
+
+case "${1:-}" in
+    stop)
+        ret_jumps_del
+        ipt -t mangle -F "$RET" 2>/dev/null
+        ipt -t mangle -X "$RET" 2>/dev/null
+        ims_mark_del
+        exit 0
+        ;;
+    sync|"") ;;
+    *)
+        echo "usage: ${0##*/} [sync|stop]" >&2
+        exit 2
+        ;;
+esac
+
+[ -x "$NETMGRD" ] || { log "no netmgrd; nothing to do"; exit 0; }
+
+sysctls
+ret_chain || { log "could not set up $RET"; exit 1; }
+sync_all
+[ "${1:-}" = sync ] && exit 0
+
+# One line per event from either monitor; the loop ends, and systemd
+# restarts us, if both monitors exit.
+pending=0
+{
+    ip -o monitor address link &
+    ip xfrm monitor &
+    wait
+} | while :; do
+    if [ "$pending" -gt 0 ]; then
+        read -r -t 1 _
+    else
+        read -r _
+    fi
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        pending=$SETTLE
+    elif [ "$rc" -le 128 ]; then
+        break
+    else
+        pending=$((pending - 1))
+    fi
+    sync_all
+done
+exit 1
