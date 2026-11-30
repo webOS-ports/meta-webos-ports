@@ -1,0 +1,1896 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qti_cne: tell Qualcomm's cnd about Wi-Fi, for VoWiFi
+
+The modem only tries IMS over ePDG once its DSD has been told that
+WLAN is available, and on Qualcomm that comes from cnd, which in turn
+waits for Android's CNE service to send it the Wi-Fi state. Nothing did
+that on our side, so cnd never sent WLAN_AVAILABLE.
+
+Follow ConnMan for wlan0 over D-Bus and send cnd what Android would,
+on com.quicinc.cne.server@2.0::IServer/cnd (oneway):
+
+- sendWifiStatus (8) with a WlanInfo: RatType WLAN, NetworkState
+  CONNECTED (1) or DISCONNECTED (4), WifiState ENABLED (3) or
+  DISABLED (1), the RSSI, SSID, BSSID, IPv4/IPv6 addresses with wlan0
+  and up to four DNS servers. RSSI changes under 5 dB are not sent.
+- sendDefaultNwMsg (14), WLAN when the Wi-Fi service is ConnMan's best
+  connected one, else WWAN, only when that changes: cnd re-sends
+  WLAN_AVAILABLE from its cache on every one.
+
+Two things cnd needs that differ from what Android seems to send,
+found by tracing cnd's QMI on sargo:
+
+- A disconnect carries no SSID or BSSID. cnd ignores a DISCONNECTED
+  that still names the BSSID it has, so the modem kept WLAN connected.
+- isAndroidValidated is never set. A validated WlanInfo makes cnd tell
+  the modem Wi-Fi is off (NOTIFY_DATA_SETTINGS wifi 0, WLAN_AVAILABLE
+  status 2), even though Wi-Fi is up.
+
+With that, on sargo without a SIM: connected gives DSD WLAN_AVAILABLE
+(0x20) with our BSSID, address, DNS and SSID, connection status 1,
+disconnected status 0, and is_default_route following the default
+network; the modem answered every request with success.
+
+The layouts, codes and value ranges come from the sargo vendor image:
+the IServer proxy (oneway transactions 8 and 14, WlanInfo 184 bytes,
+DefaultNetwork 4) and libcne's CneServerTransposer::transpose,
+CneSrm::processCommand and CneCdeCas::sendDefaultNetworkChangeEvent.
+No callback has to be registered first: regServerCallback is a no-op
+in cnd.
+
+Nothing happens until a cnd registers; it reconnects and resends when
+cnd restarts. One instance per plugin, not per slot.
+
+The WlanInfo layout and buffer order and the ConnMan parsing have host
+unit tests in unit/test_cne.c.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile          |   5 +-
+ src/qti_cm.c      | 450 +++++++++++++++++++++++++++++++++++++++++++
+ src/qti_cm.h      |  78 ++++++++
+ src/qti_cne.c     | 364 +++++++++++++++++++++++++++++++++++
+ src/qti_cne.h     |  45 +++++
+ src/qti_cne_msg.c | 156 +++++++++++++++
+ src/qti_cne_msg.h | 124 ++++++++++++
+ src/qti_ext.c     |  15 ++
+ unit/Makefile     |   8 +-
+ unit/test_cne.c   | 473 ++++++++++++++++++++++++++++++++++++++++++++++
+ 10 files changed, 1715 insertions(+), 3 deletions(-)
+ create mode 100644 src/qti_cm.c
+ create mode 100644 src/qti_cm.h
+ create mode 100644 src/qti_cne.c
+ create mode 100644 src/qti_cne.h
+ create mode 100644 src/qti_cne_msg.c
+ create mode 100644 src/qti_cne_msg.h
+ create mode 100644 unit/test_cne.c
+
+diff --git a/Makefile b/Makefile
+index df94b4b..307fe45 100644
+--- a/Makefile
++++ b/Makefile
+@@ -12,7 +12,7 @@ OFONO_PKG ?= ofono
+ # on all platforms.
+ #
+ 
+-LDPKGS = libofonobinderpluginext libgbinder-radio libgbinder libglibutil gobject-2.0 glib-2.0
++LDPKGS = libofonobinderpluginext libgbinder-radio libgbinder libglibutil gio-2.0 gobject-2.0 glib-2.0
+ PKGS = $(OFONO_PKG) $(LDPKGS)
+ 
+ #
+@@ -36,6 +36,9 @@ STATIC_LIB = $(NAME).a
+ #
+ 
+ SRC = \
++  qti_cm.c \
++  qti_cne.c \
++  qti_cne_msg.c \
+   qti_ext.c \
+   qti_ims.c \
+   qti_oem_hook.c \
+diff --git a/src/qti_cm.c b/src/qti_cm.c
+new file mode 100644
+index 0000000..cef5020
+--- /dev/null
++++ b/src/qti_cm.c
+@@ -0,0 +1,450 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++#include "qti_cm.h"
++
++#include <gio/gio.h>
++
++#include <string.h>
++
++#ifndef QTI_CM_NO_OFONO
++#include <ofono/log.h>
++#else
++#define DBG(fmt, ...) g_debug(fmt, ##__VA_ARGS__)
++#endif
++
++#define CM_SERVICE "net.connman"
++#define CM_MANAGER_PATH "/"
++#define CM_MANAGER_INTERFACE "net.connman.Manager"
++#define CM_SERVICE_INTERFACE "net.connman.Service"
++
++/* GetServices in flight. Its watch is NULL once it's been superseded. */
++typedef struct qti_cm_query {
++    QtiCmWatch* watch;
++    GCancellable* cancel;
++} QtiCmQuery;
++
++struct qti_cm_watch {
++    GDBusConnection* bus;
++    QtiCmQuery* query;
++    char* ifname;
++    char* owner;            /* ConnMan's unique name while it runs */
++    guint name_watch;
++    guint services_changed;
++    guint property_changed;
++    QtiCmWatchFunc func;
++    void* user_data;
++    QtiCmWifi wifi;         /* what func was last told */
++};
++
++static const char* const qti_cm_empty_strv[] = { NULL };
++
++static
++char*
++qti_cm_dict_string(
++    GVariant* dict,
++    const char* key)
++{
++    char* value = NULL;
++
++    if (dict) {
++        g_variant_lookup(dict, key, "s", &value);
++    }
++    return value;
++}
++
++static
++gboolean
++qti_cm_connected_state(
++    const char* state)
++{
++    return !g_strcmp0(state, "ready") || !g_strcmp0(state, "online");
++}
++
++/* Frees the contents, leaving garbage */
++static
++void
++qti_cm_wifi_release(
++    QtiCmWifi* wifi)
++{
++    g_free(wifi->ssid);
++    g_free(wifi->bssid);
++    g_free(wifi->ipv4);
++    g_free(wifi->ipv6);
++    g_strfreev(wifi->dns);
++}
++
++/* Frees the contents of an initialized one, or initializes a zeroed one */
++void
++qti_cm_wifi_clear(
++    QtiCmWifi* wifi)
++{
++    qti_cm_wifi_release(wifi);
++    memset(wifi, 0, sizeof(*wifi));
++    wifi->dns = g_strdupv((char**) qti_cm_empty_strv);
++}
++
++gboolean
++qti_cm_wifi_equal(
++    const QtiCmWifi* a,
++    const QtiCmWifi* b)
++{
++    guint i;
++
++    if (a->enabled != b->enabled || a->connected != b->connected ||
++        a->online != b->online || a->is_default != b->is_default ||
++        a->strength != b->strength || g_strcmp0(a->ssid, b->ssid) ||
++        g_strcmp0(a->bssid, b->bssid) || g_strcmp0(a->ipv4, b->ipv4) ||
++        g_strcmp0(a->ipv6, b->ipv6)) {
++        return FALSE;
++    }
++    for (i = 0; a->dns[i] && b->dns[i]; i++) {
++        if (strcmp(a->dns[i], b->dns[i]) != 0) {
++            return FALSE;
++        }
++    }
++    return !a->dns[i] && !b->dns[i];
++}
++
++static
++void
++qti_cm_wifi_service(
++    QtiCmWifi* wifi,
++    GVariant* props,
++    const char* state)
++{
++    GVariant* ipv4 = g_variant_lookup_value(props, "IPv4",
++        G_VARIANT_TYPE_VARDICT);
++    GVariant* ipv6 = g_variant_lookup_value(props, "IPv6",
++        G_VARIANT_TYPE_VARDICT);
++    GVariant* ns = g_variant_lookup_value(props, "Nameservers",
++        G_VARIANT_TYPE_STRING_ARRAY);
++    guint8 strength = 0;
++
++    wifi->connected = TRUE;
++    wifi->online = !g_strcmp0(state, "online");
++    g_variant_lookup(props, "Strength", "y", &strength);
++    wifi->strength = strength;
++    wifi->ssid = qti_cm_dict_string(props, "Name");
++    wifi->bssid = qti_cm_dict_string(props, "BSSID");
++    wifi->ipv4 = qti_cm_dict_string(ipv4, "Address");
++    wifi->ipv6 = qti_cm_dict_string(ipv6, "Address");
++    if (ns) {
++        g_strfreev(wifi->dns);
++        wifi->dns = g_variant_dup_strv(ns, NULL);
++        g_variant_unref(ns);
++    }
++    if (ipv6) {
++        g_variant_unref(ipv6);
++    }
++    if (ipv4) {
++        g_variant_unref(ipv4);
++    }
++}
++
++void
++qti_cm_wifi_parse(
++    QtiCmWifi* wifi,
++    const char* ifname,
++    GVariant* services)
++{
++    GVariantIter iter;
++    const char* path;
++    GVariant* props;
++    gboolean first_connected = TRUE;
++
++    qti_cm_wifi_clear(wifi);
++    /* ConnMan lists the services best first */
++    g_variant_iter_init(&iter, services);
++    while (g_variant_iter_next(&iter, "(&o@a{sv})", &path, &props)) {
++        char* type = qti_cm_dict_string(props, "Type");
++        char* state = qti_cm_dict_string(props, "State");
++        const gboolean connected = qti_cm_connected_state(state);
++
++        if (!g_strcmp0(type, "wifi")) {
++            /* Wi-Fi services are only there while Wi-Fi is on */
++            wifi->enabled = TRUE;
++            if (connected && !wifi->connected) {
++                GVariant* eth = g_variant_lookup_value(props, "Ethernet",
++                    G_VARIANT_TYPE_VARDICT);
++                char* iface = qti_cm_dict_string(eth, "Interface");
++
++                if (!g_strcmp0(iface, ifname)) {
++                    qti_cm_wifi_service(wifi, props, state);
++                    wifi->is_default = first_connected;
++                }
++                g_free(iface);
++                if (eth) {
++                    g_variant_unref(eth);
++                }
++            }
++        }
++        if (connected) {
++            first_connected = FALSE;
++        }
++        g_free(type);
++        g_free(state);
++        g_variant_unref(props);
++    }
++}
++
++static
++void
++qti_cm_watch_update(
++    QtiCmWatch* self,
++    QtiCmWifi* wifi)
++{
++    /* Takes the contents of wifi */
++    if (!qti_cm_wifi_equal(wifi, &self->wifi)) {
++        qti_cm_wifi_release(&self->wifi);
++        self->wifi = *wifi;
++        DBG("%s: %s%s%s %s, strength %u, %s %s", self->ifname,
++            wifi->enabled ? "on" : "off",
++            wifi->connected ? ", connected" : "",
++            wifi->is_default ? ", default" : "",
++            wifi->bssid ? wifi->bssid : "", wifi->strength,
++            wifi->ipv4 ? wifi->ipv4 : "", wifi->ipv6 ? wifi->ipv6 : "");
++        self->func(&self->wifi, self->user_data);
++    } else {
++        qti_cm_wifi_release(wifi);
++    }
++}
++
++static
++void
++qti_cm_watch_report_none(
++    QtiCmWatch* self)
++{
++    QtiCmWifi none;
++
++    memset(&none, 0, sizeof(none));
++    qti_cm_wifi_clear(&none);
++    qti_cm_watch_update(self, &none);
++}
++
++static
++void
++qti_cm_watch_services_reply(
++    GObject* bus,
++    GAsyncResult* result,
++    gpointer user_data)
++{
++    QtiCmQuery* query = user_data;
++    QtiCmWatch* self = query->watch;
++    GError* error = NULL;
++    GVariant* reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus),
++        result, &error);
++
++    /* A cancelled query's reply can still come: only the current one counts */
++    if (self) {
++        self->query = NULL;
++        if (reply) {
++            GVariant* services = g_variant_get_child_value(reply, 0);
++            QtiCmWifi wifi;
++
++            memset(&wifi, 0, sizeof(wifi));
++            qti_cm_wifi_parse(&wifi, self->ifname, services);
++            qti_cm_watch_update(self, &wifi);
++            g_variant_unref(services);
++        } else {
++            DBG("GetServices: %s", error->message);
++        }
++    }
++    if (reply) {
++        g_variant_unref(reply);
++    } else {
++        g_error_free(error);
++    }
++    g_object_unref(query->cancel);
++    g_free(query);
++}
++
++static
++void
++qti_cm_watch_cancel_query(
++    QtiCmWatch* self)
++{
++    QtiCmQuery* query = self->query;
++
++    /* The reply still comes, and frees the query */
++    if (query) {
++        self->query = NULL;
++        query->watch = NULL;
++        g_cancellable_cancel(query->cancel);
++    }
++}
++
++static
++void
++qti_cm_watch_query(
++    QtiCmWatch* self)
++{
++    /* The newest answer wins, an older one is of no use */
++    QtiCmQuery* query = g_new(QtiCmQuery, 1);
++
++    qti_cm_watch_cancel_query(self);
++    query->watch = self;
++    query->cancel = g_cancellable_new();
++    self->query = query;
++    g_dbus_connection_call(self->bus, self->owner, CM_MANAGER_PATH,
++        CM_MANAGER_INTERFACE, "GetServices", NULL,
++        G_VARIANT_TYPE("(a(oa{sv}))"), G_DBUS_CALL_FLAGS_NONE, -1,
++        query->cancel, qti_cm_watch_services_reply, query);
++}
++
++static
++void
++qti_cm_watch_services_changed(
++    GDBusConnection* bus,
++    const char* sender,
++    const char* path,
++    const char* iface,
++    const char* signal,
++    GVariant* args,
++    gpointer user_data)
++{
++    QtiCmWatch* self = user_data;
++
++    if (self->owner && !g_strcmp0(sender, self->owner)) {
++        qti_cm_watch_query(self);
++    }
++}
++
++static
++void
++qti_cm_watch_property_changed(
++    GDBusConnection* bus,
++    const char* sender,
++    const char* path,
++    const char* iface,
++    const char* signal,
++    GVariant* args,
++    gpointer user_data)
++{
++    QtiCmWatch* self = user_data;
++    const char* name;
++    GVariant* value;
++
++    if (self->owner && !g_strcmp0(sender, self->owner) &&
++        g_variant_is_of_type(args, G_VARIANT_TYPE("(sv)"))) {
++        g_variant_get(args, "(&sv)", &name, &value);
++        if (!g_strcmp0(name, "State") || !g_strcmp0(name, "IPv4") ||
++            !g_strcmp0(name, "IPv6") || !g_strcmp0(name, "Nameservers") ||
++            !g_strcmp0(name, "Ethernet") || !g_strcmp0(name, "BSSID") ||
++            (!g_strcmp0(name, "Strength") && self->wifi.connected)) {
++            qti_cm_watch_query(self);
++        }
++        g_variant_unref(value);
++    }
++}
++
++static
++void
++qti_cm_watch_appeared(
++    GDBusConnection* bus,
++    const char* name,
++    const char* owner,
++    gpointer user_data)
++{
++    QtiCmWatch* self = user_data;
++
++    DBG("%s is %s", name, owner);
++    g_free(self->owner);
++    self->owner = g_strdup(owner);
++    qti_cm_watch_query(self);
++}
++
++static
++void
++qti_cm_watch_vanished(
++    GDBusConnection* bus,
++    const char* name,
++    gpointer user_data)
++{
++    QtiCmWatch* self = user_data;
++
++    DBG("%s is not running", name);
++    g_free(self->owner);
++    self->owner = NULL;
++    qti_cm_watch_cancel_query(self);
++    qti_cm_watch_report_none(self);
++}
++
++QtiCmWatch*
++qti_cm_watch_new(
++    const char* ifname,
++    QtiCmWatchFunc func,
++    void* user_data)
++{
++    GError* error = NULL;
++    GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
++    QtiCmWatch* self;
++
++    if (!bus) {
++        DBG("no system bus: %s", error->message);
++        g_error_free(error);
++        return NULL;
++    }
++
++    self = g_new0(QtiCmWatch, 1);
++    self->bus = bus;
++    self->ifname = g_strdup(ifname);
++    self->func = func;
++    self->user_data = user_data;
++    qti_cm_wifi_clear(&self->wifi);
++
++    /*
++     * Any sender, as GLib before 2.80 doesn't follow the owner of a
++     * well-known name; the handlers compare it with ConnMan's own.
++     */
++    self->services_changed = g_dbus_connection_signal_subscribe(bus, NULL,
++        CM_MANAGER_INTERFACE, "ServicesChanged", CM_MANAGER_PATH, NULL,
++        G_DBUS_SIGNAL_FLAGS_NONE, qti_cm_watch_services_changed, self, NULL);
++    self->property_changed = g_dbus_connection_signal_subscribe(bus, NULL,
++        CM_SERVICE_INTERFACE, "PropertyChanged", NULL, NULL,
++        G_DBUS_SIGNAL_FLAGS_NONE, qti_cm_watch_property_changed, self, NULL);
++    self->name_watch = g_bus_watch_name_on_connection(bus, CM_SERVICE,
++        G_BUS_NAME_WATCHER_FLAGS_NONE, qti_cm_watch_appeared,
++        qti_cm_watch_vanished, self, NULL);
++    return self;
++}
++
++void
++qti_cm_watch_free(
++    QtiCmWatch* self)
++{
++    if (self) {
++        /* None of these call back once they're gone */
++        g_bus_unwatch_name(self->name_watch);
++        g_dbus_connection_signal_unsubscribe(self->bus,
++            self->services_changed);
++        g_dbus_connection_signal_unsubscribe(self->bus,
++            self->property_changed);
++        qti_cm_watch_cancel_query(self);
++        g_object_unref(self->bus);
++        qti_cm_wifi_release(&self->wifi);
++        g_free(self->ifname);
++        g_free(self->owner);
++        g_free(self);
++    }
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/qti_cm.h b/src/qti_cm.h
+new file mode 100644
+index 0000000..3f944c1
+--- /dev/null
++++ b/src/qti_cm.h
+@@ -0,0 +1,78 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++#ifndef QTI_CM_H
++#define QTI_CM_H
++
++#include <glib.h>
++
++/* What ConnMan says about one interface's Wi-Fi connection */
++typedef struct qti_cm_wifi {
++    gboolean enabled;       /* ConnMan lists Wi-Fi services at all */
++    gboolean connected;     /* "ready" or "online" on our interface */
++    gboolean online;
++    gboolean is_default;    /* the best connected service, so the route */
++    guint strength;         /* ConnMan's 0-100, the RSSI plus 120 */
++    char* ssid;
++    char* bssid;
++    char* ipv4;
++    char* ipv6;
++    char** dns;             /* NULL terminated, never NULL */
++} QtiCmWifi;
++
++typedef struct qti_cm_watch QtiCmWatch;
++
++/* Called with each change, and with all FALSE when ConnMan goes away */
++typedef
++void
++(*QtiCmWatchFunc)(
++    const QtiCmWifi* wifi,
++    void* user_data);
++
++QtiCmWatch*
++qti_cm_watch_new(
++    const char* ifname,
++    QtiCmWatchFunc func,
++    void* user_data) G_GNUC_INTERNAL;
++
++void
++qti_cm_watch_free(
++    QtiCmWatch* watch) G_GNUC_INTERNAL;
++
++/* For the unit tests: GetServices' a(oa{sv}) into a QtiCmWifi */
++void
++qti_cm_wifi_parse(
++    QtiCmWifi* wifi,
++    const char* ifname,
++    GVariant* services) G_GNUC_INTERNAL;
++
++gboolean
++qti_cm_wifi_equal(
++    const QtiCmWifi* a,
++    const QtiCmWifi* b) G_GNUC_INTERNAL;
++
++void
++qti_cm_wifi_clear(
++    QtiCmWifi* wifi) G_GNUC_INTERNAL;
++
++#endif /* QTI_CM_H */
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/qti_cne.c b/src/qti_cne.c
+new file mode 100644
+index 0000000..2b4cdb9
+--- /dev/null
++++ b/src/qti_cne.c
+@@ -0,0 +1,364 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++#include "qti_cne.h"
++#include "qti_cne_msg.h"
++#include "qti_cm.h"
++
++#include <ofono/log.h>
++
++#include <gbinder.h>
++
++#include <stdlib.h>
++#include <string.h>
++
++#define QTI_CNE_DEVICE "/dev/hwbinder"
++#define QTI_CNE_WLAN_IFACE "wlan0"
++/* An RSSI change smaller than this isn't worth telling cnd about */
++#define QTI_CNE_RSSI_STEP 5
++
++struct qti_cne {
++    GBinderServiceManager* sm;
++    gulong registration_id[2];
++    GBinderRemoteObject* remote;
++    gulong death_id;
++    GBinderClient* client;
++    QtiCmWatch* cm;
++    /* What cnd was last told */
++    gboolean sent;
++    gboolean sent_connected;
++    gboolean sent_enabled;
++    gboolean sent_validated;
++    gboolean sent_default;
++    gboolean sent_default_valid;
++    int sent_rssi;
++    char* sent_bssid;
++    char* sent_ipv4;
++    char* sent_ipv6;
++    char* sent_dns;
++    /* What ConnMan said last, a copy */
++    QtiCmWifi wifi;
++};
++
++static const char* const qti_cne_fqnames[] = {
++    QTI_CNE_SERVER_IFACE "/" QTI_CNE_SERVER_SLOT,
++    QTI_CNE_SERVER_IFACE_2_1 "/" QTI_CNE_SERVER_SLOT
++};
++
++static
++int
++qti_cne_rssi(
++    guint strength)
++{
++    /* ConnMan's strength is the RSSI plus 120, clamped to 0-100 */
++    return (int) strength - 120;
++}
++
++static
++void
++qti_cne_send_default(
++    QtiCne* self,
++    gboolean wlan)
++{
++    GBinderLocalRequest* req = gbinder_client_new_request2(self->client,
++        QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG);
++    GBinderWriter writer;
++    QtiCneDefaultNetwork* nw;
++    int status;
++
++    gbinder_local_request_init_writer(req, &writer);
++    nw = gbinder_writer_new0(&writer, QtiCneDefaultNetwork);
++    nw->type = wlan ? QTI_CNE_RAT_WLAN : QTI_CNE_RAT_WWAN;
++    gbinder_writer_append_struct(&writer, nw, &qti_cne_default_network_type,
++        NULL);
++    status = gbinder_client_transact_sync_oneway(self->client,
++        QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG, req);
++    gbinder_local_request_unref(req);
++    DBG("sendDefaultNwMsg(%s) %d", wlan ? "WLAN" : "WWAN", status);
++}
++
++static
++void
++qti_cne_send_wifi(
++    QtiCne* self,
++    const QtiCneWlan* wlan)
++{
++    GBinderLocalRequest* req = gbinder_client_new_request2(self->client,
++        QTI_CNE_SERVER_SEND_WIFI_STATUS);
++    GBinderWriter writer;
++    QtiCneWlanInfo* info;
++    GBinderHidlString* dns;
++    int status;
++
++    gbinder_local_request_init_writer(req, &writer);
++    info = gbinder_writer_new0(&writer, QtiCneWlanInfo);
++    dns = gbinder_writer_malloc0(&writer, sizeof(*dns) * QTI_CNE_MAX_DNS);
++    /* Points into wlan, which outlives the transaction */
++    qti_cne_wlan_info_fill(info, dns, wlan);
++    gbinder_writer_append_struct(&writer, info, &qti_cne_wlan_info_type,
++        NULL);
++    status = gbinder_client_transact_sync_oneway(self->client,
++        QTI_CNE_SERVER_SEND_WIFI_STATUS, req);
++    gbinder_local_request_unref(req);
++    ofono_info("CNE: Wi-Fi %s, %s%s %s %s rssi %d -> %d",
++        wlan->enabled ? "on" : "off",
++        wlan->connected ? "connected" : "disconnected",
++        wlan->validated ? " online" : "", wlan->bssid ? wlan->bssid : "",
++        wlan->ipv4 ? wlan->ipv4 : "", wlan->rssi, status);
++}
++
++static
++void
++qti_cne_free_sent(
++    QtiCne* self)
++{
++    g_free(self->sent_bssid);
++    g_free(self->sent_ipv4);
++    g_free(self->sent_ipv6);
++    g_free(self->sent_dns);
++    self->sent_bssid = self->sent_ipv4 = self->sent_ipv6 =
++        self->sent_dns = NULL;
++}
++
++/* A new cnd knows nothing */
++static
++void
++qti_cne_forget_sent(
++    QtiCne* self)
++{
++    qti_cne_free_sent(self);
++    self->sent = FALSE;
++    self->sent_default_valid = FALSE;
++}
++
++/* Tells cnd what changed since the last time */
++static
++void
++qti_cne_update(
++    QtiCne* self)
++{
++    const QtiCmWifi* wifi = &self->wifi;
++    char* dns;
++    QtiCneWlan wlan;
++    gboolean changed;
++    const int rssi = qti_cne_rssi(wifi->strength);
++
++    if (!self->client) {
++        return;
++    }
++    dns = g_strjoinv(",", wifi->dns);
++    changed = !self->sent || wifi->connected != self->sent_connected ||
++        wifi->enabled != self->sent_enabled ||
++        wifi->online != self->sent_validated ||
++        g_strcmp0(wifi->bssid, self->sent_bssid) ||
++        g_strcmp0(wifi->ipv4, self->sent_ipv4) ||
++        g_strcmp0(wifi->ipv6, self->sent_ipv6) ||
++        g_strcmp0(dns, self->sent_dns) ||
++        (wifi->connected && abs(rssi - self->sent_rssi) >= QTI_CNE_RSSI_STEP);
++
++    if (changed) {
++        memset(&wlan, 0, sizeof(wlan));
++        wlan.enabled = wifi->enabled;
++        wlan.connected = wifi->connected;
++        wlan.validated = wifi->online;
++        wlan.rssi = wifi->connected ? rssi : -127;
++        wlan.iface = QTI_CNE_WLAN_IFACE;
++        wlan.ssid = wifi->ssid;
++        wlan.bssid = wifi->bssid;
++        wlan.ipv4 = wifi->ipv4;
++        wlan.ipv6 = wifi->ipv6;
++        wlan.dns = (const char* const*) wifi->dns;
++        qti_cne_send_wifi(self, &wlan);
++        qti_cne_free_sent(self);
++        self->sent = TRUE;
++        self->sent_connected = wifi->connected;
++        self->sent_enabled = wifi->enabled;
++        self->sent_validated = wifi->online;
++        self->sent_rssi = rssi;
++        self->sent_bssid = g_strdup(wifi->bssid);
++        self->sent_ipv4 = g_strdup(wifi->ipv4);
++        self->sent_ipv6 = g_strdup(wifi->ipv6);
++        self->sent_dns = dns;
++        dns = NULL;
++    }
++    g_free(dns);
++
++    /*
++     * The default network after the Wi-Fi state, and only when it
++     * changes: cnd re-sends WLAN_AVAILABLE from its own cache on each one.
++     */
++    if (!self->sent_default_valid ||
++        self->sent_default != (wifi->connected && wifi->is_default)) {
++        self->sent_default_valid = TRUE;
++        self->sent_default = (wifi->connected && wifi->is_default);
++        qti_cne_send_default(self, self->sent_default);
++    }
++}
++
++static
++void
++qti_cne_wifi_changed(
++    const QtiCmWifi* wifi,
++    void* user_data)
++{
++    QtiCne* self = user_data;
++    QtiCmWifi* copy = &self->wifi;
++
++    qti_cm_wifi_clear(copy);
++    copy->enabled = wifi->enabled;
++    copy->connected = wifi->connected;
++    copy->online = wifi->online;
++    copy->is_default = wifi->is_default;
++    copy->strength = wifi->strength;
++    copy->ssid = g_strdup(wifi->ssid);
++    copy->bssid = g_strdup(wifi->bssid);
++    copy->ipv4 = g_strdup(wifi->ipv4);
++    copy->ipv6 = g_strdup(wifi->ipv6);
++    g_strfreev(copy->dns);
++    copy->dns = g_strdupv(wifi->dns);
++    qti_cne_update(self);
++}
++
++static
++void
++qti_cne_drop_remote(
++    QtiCne* self)
++{
++    if (self->client) {
++        gbinder_client_unref(self->client);
++        self->client = NULL;
++    }
++    if (self->remote) {
++        gbinder_remote_object_remove_handler(self->remote, self->death_id);
++        gbinder_remote_object_unref(self->remote);
++        self->remote = NULL;
++        self->death_id = 0;
++    }
++    qti_cne_forget_sent(self);
++}
++
++static
++void
++qti_cne_died(
++    GBinderRemoteObject* obj,
++    void* user_data)
++{
++    QtiCne* self = user_data;
++
++    ofono_info("CNE: cnd died");
++    qti_cne_drop_remote(self);
++}
++
++static
++void
++qti_cne_connect(
++    QtiCne* self)
++{
++    GBinderClientIfaceInfo info;
++    GBinderRemoteObject* obj = NULL;
++    guint i;
++
++    if (self->remote && !gbinder_remote_object_is_dead(self->remote)) {
++        return;
++    }
++    qti_cne_drop_remote(self);
++    for (i = 0; i < G_N_ELEMENTS(qti_cne_fqnames) && !obj; i++) {
++        obj = gbinder_servicemanager_get_service_sync(self->sm,
++            qti_cne_fqnames[i], NULL);
++    }
++    if (!obj) {
++        DBG("no cnd");
++        return;
++    }
++
++    ofono_info("CNE: connected to cnd");
++    self->remote = gbinder_remote_object_ref(obj);
++    self->death_id = gbinder_remote_object_add_death_handler(self->remote,
++        qti_cne_died, self);
++    /* The 2.0 methods carry the 2.0 descriptor, also on a 2.1 server */
++    info.iface = QTI_CNE_SERVER_IFACE;
++    info.last_code = G_MAXUINT32;
++    self->client = gbinder_client_new2(self->remote, &info, 1);
++    if (!self->cm) {
++        /* Its first report comes from the main loop */
++        self->cm = qti_cm_watch_new(QTI_CNE_WLAN_IFACE, qti_cne_wifi_changed,
++            self);
++    } else {
++        /* A new cnd knows nothing */
++        qti_cne_update(self);
++    }
++}
++
++static
++void
++qti_cne_registered(
++    GBinderServiceManager* sm,
++    const char* name,
++    void* user_data)
++{
++    qti_cne_connect(user_data);
++}
++
++QtiCne*
++qti_cne_new(
++    void)
++{
++    GBinderServiceManager* sm = gbinder_servicemanager_new(QTI_CNE_DEVICE);
++    QtiCne* self;
++    guint i;
++
++    if (!sm) {
++        return NULL;
++    }
++    self = g_new0(QtiCne, 1);
++    self->sm = sm;
++    qti_cm_wifi_clear(&self->wifi);
++    /* Cheap where there's no cnd: it only ever waits */
++    for (i = 0; i < G_N_ELEMENTS(qti_cne_fqnames); i++) {
++        self->registration_id[i] =
++            gbinder_servicemanager_add_registration_handler(sm,
++                qti_cne_fqnames[i], qti_cne_registered, self);
++    }
++    qti_cne_connect(self);
++    return self;
++}
++
++void
++qti_cne_free(
++    QtiCne* self)
++{
++    if (self) {
++        guint i;
++
++        for (i = 0; i < G_N_ELEMENTS(self->registration_id); i++) {
++            gbinder_servicemanager_remove_handler(self->sm,
++                self->registration_id[i]);
++        }
++        qti_cm_watch_free(self->cm);
++        qti_cne_drop_remote(self);
++        gbinder_servicemanager_unref(self->sm);
++        qti_cm_wifi_clear(&self->wifi);
++        g_strfreev(self->wifi.dns);
++        g_free(self);
++    }
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/qti_cne.h b/src/qti_cne.h
+new file mode 100644
+index 0000000..54cabdc
+--- /dev/null
++++ b/src/qti_cne.h
+@@ -0,0 +1,45 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++#ifndef QTI_CNE_H
++#define QTI_CNE_H
++
++#include <glib.h>
++
++/*
++ * Tells Qualcomm's connectivity engine (cnd) about Wi-Fi, as Android's
++ * CNE service does, so that it reports WLAN_AVAILABLE to the modem's DSD
++ * and the modem can bring up IMS over ePDG (VoWiFi). Does nothing
++ * until a cnd registers com.quicinc.cne.server@2.0::IServer/cnd.
++ */
++typedef struct qti_cne QtiCne;
++
++QtiCne*
++qti_cne_new(
++    void) G_GNUC_INTERNAL;
++
++void
++qti_cne_free(
++    QtiCne* cne) G_GNUC_INTERNAL;
++
++#endif /* QTI_CNE_H */
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/qti_cne_msg.c b/src/qti_cne_msg.c
+new file mode 100644
+index 0000000..3500938
+--- /dev/null
++++ b/src/qti_cne_msg.c
+@@ -0,0 +1,156 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++#include "qti_cne_msg.h"
++
++#include <string.h>
++
++/* The HIDL layout, the same on 32 and 64 bits */
++G_STATIC_ASSERT(sizeof(GBinderHidlString) == 16);
++G_STATIC_ASSERT(sizeof(GBinderHidlVec) == 16);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, network_state) == 0x08);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, ip_addr) == 0x10);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, ip_addr_v6) == 0x20);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, iface) == 0x30);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, iface_v6) == 0x40);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, timestamp) == 0x50);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, is_android_validated) ==
++    0x60);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, net_hdl) == 0x68);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, slot) == 0x70);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, error_cause) == 0x74);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, freq_band) == 0x78);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, wifi_state) == 0x7c);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, rssi) == 0x80);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, ssid) == 0x88);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, bssid) == 0x98);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, dns_info) == 0xa8);
++G_STATIC_ASSERT(sizeof(QtiCneWlanInfo) == 0xb8);
++G_STATIC_ASSERT(sizeof(QtiCneDefaultNetwork) == 4);
++
++/* In declaration order, which is the order the buffers must come in */
++static const GBinderWriterField qti_cne_wlan_info_f[] = {
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo, ip_addr),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo, ip_addr_v6),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo, iface),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo, iface_v6),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo, timestamp),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo, ssid),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo, bssid),
++    GBINDER_WRITER_FIELD_HIDL_VEC_STRING(QtiCneWlanInfo, dns_info),
++    GBINDER_WRITER_FIELD_END()
++};
++
++const GBinderWriterType qti_cne_wlan_info_type = {
++    GBINDER_WRITER_STRUCT_NAME_AND_SIZE(QtiCneWlanInfo),
++    qti_cne_wlan_info_f
++};
++
++const GBinderWriterType qti_cne_default_network_type = {
++    GBINDER_WRITER_STRUCT_NAME_AND_SIZE(QtiCneDefaultNetwork), NULL
++};
++
++/* The lengths cnd truncates to, less the NUL */
++#define QTI_CNE_MAX_IP 45
++#define QTI_CNE_MAX_IFACE 15
++#define QTI_CNE_MAX_SSID 32
++#define QTI_CNE_MAX_BSSID 24
++
++static
++void
++qti_cne_hidl_string(
++    GBinderHidlString* s,
++    const char* value,
++    gsize max)
++{
++    /* Never NULL: HIDL strings always have a buffer */
++    const char* str = value ? value : "";
++    const gsize len = strlen(str);
++
++    memset(s, 0, sizeof(*s));
++    if (len > max) {
++        /* Rather nothing than a cut address or name */
++        str = "";
++    }
++    s->data.str = str;
++    s->len = (guint32) strlen(str);
++    s->owns_buffer = TRUE;
++}
++
++void
++qti_cne_wlan_info_fill(
++    QtiCneWlanInfo* info,
++    GBinderHidlString* dns,
++    const QtiCneWlan* wlan)
++{
++    const gboolean v6 = wlan->connected && wlan->ipv6 && wlan->ipv6[0];
++    const gboolean v4 = wlan->connected && wlan->ipv4 && wlan->ipv4[0];
++    guint n = 0;
++
++    memset(info, 0, sizeof(*info));
++    info->type = QTI_CNE_RAT_WLAN;
++    info->network_state = wlan->connected ?
++        QTI_CNE_NETWORK_STATE_CONNECTED :
++        QTI_CNE_NETWORK_STATE_DISCONNECTED;
++    qti_cne_hidl_string(&info->ip_addr, v4 ? wlan->ipv4 : NULL,
++        QTI_CNE_MAX_IP);
++    qti_cne_hidl_string(&info->ip_addr_v6, v6 ? wlan->ipv6 : NULL,
++        QTI_CNE_MAX_IP);
++    qti_cne_hidl_string(&info->iface, v4 ? wlan->iface : NULL,
++        QTI_CNE_MAX_IFACE);
++    qti_cne_hidl_string(&info->iface_v6, v6 ? wlan->iface : NULL,
++        QTI_CNE_MAX_IFACE);
++    qti_cne_hidl_string(&info->timestamp, NULL, 0);
++    /*
++     * Never "validated": on sargo cnd answers a validated WlanInfo by
++     * telling the modem Wi-Fi is off (DSD NOTIFY_DATA_SETTINGS wifi 0,
++     * WLAN_AVAILABLE status 2), which would stop VoWiFi.
++     */
++    info->is_android_validated = FALSE;
++    info->freq_band = wlan->band_5ghz ? QTI_CNE_FREQ_BAND_5GHZ :
++        QTI_CNE_FREQ_BAND_2_4GHZ;
++    info->wifi_state = wlan->enabled ? QTI_CNE_WIFI_STATE_ENABLED :
++        QTI_CNE_WIFI_STATE_DISABLED;
++    info->rssi = wlan->rssi;
++    /*
++     * No access point when disconnected: cnd ignores a DISCONNECTED that
++     * still names the BSSID it has (tested on sargo), and takes an empty
++     * or all-zero one as the end of the connection.
++     */
++    qti_cne_hidl_string(&info->ssid, wlan->connected ? wlan->ssid : NULL,
++        QTI_CNE_MAX_SSID);
++    qti_cne_hidl_string(&info->bssid, wlan->connected ? wlan->bssid : NULL,
++        QTI_CNE_MAX_BSSID);
++
++    if (wlan->connected && wlan->dns) {
++        for (guint i = 0; wlan->dns[i] && n < QTI_CNE_MAX_DNS; i++) {
++            if (wlan->dns[i][0] && strlen(wlan->dns[i]) <= QTI_CNE_MAX_IP) {
++                qti_cne_hidl_string(dns + n, wlan->dns[i], QTI_CNE_MAX_IP);
++                n++;
++            }
++        }
++    }
++    info->dns_info.data.ptr = dns;
++    info->dns_info.count = n;
++    info->dns_info.owns_buffer = TRUE;
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/qti_cne_msg.h b/src/qti_cne_msg.h
+new file mode 100644
+index 0000000..31126af
+--- /dev/null
++++ b/src/qti_cne_msg.h
+@@ -0,0 +1,124 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++#ifndef QTI_CNE_MSG_H
++#define QTI_CNE_MSG_H
++
++#include <gbinder_types.h>
++#include <gbinder_writer.h>
++
++/*
++ * com.quicinc.cne.server@2.0::IServer, served by Qualcomm's cnd as
++ * "cnd". Decoded from the sargo vendor image (SP2A.220505.008):
++ * the transaction codes from the proxy, the layouts from
++ * WlanInfo::writeEmbeddedToParcel and the value ranges from
++ * CneServerTransposer::transpose in libcne.so.
++ */
++#define QTI_CNE_SERVER_IFACE "com.quicinc.cne.server@2.0::IServer"
++#define QTI_CNE_SERVER_IFACE_2_1 "com.quicinc.cne.server@2.1::IServer"
++#define QTI_CNE_SERVER_SLOT "cnd"
++
++typedef enum qti_cne_server_code {
++    QTI_CNE_SERVER_PROVIDE_DUMP = 3,
++    QTI_CNE_SERVER_SEND_WIFI_STATUS = 8,        /* oneway */
++    QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG = 14     /* oneway */
++} QTI_CNE_SERVER_CODE;
++
++/* com.quicinc.cne.constants@2.0::RatType */
++#define QTI_CNE_RAT_WWAN 0
++#define QTI_CNE_RAT_WLAN 1
++
++/* NetworkState, android.net.NetworkInfo.State order (valid < 6) */
++#define QTI_CNE_NETWORK_STATE_CONNECTED 1
++#define QTI_CNE_NETWORK_STATE_DISCONNECTED 4
++
++/* WifiState, android.net.wifi.WifiManager order (valid < 5) */
++#define QTI_CNE_WIFI_STATE_DISABLED 1
++#define QTI_CNE_WIFI_STATE_ENABLED 3
++
++/* FreqBand (0 or 1) */
++#define QTI_CNE_FREQ_BAND_2_4GHZ 0
++#define QTI_CNE_FREQ_BAND_5GHZ 1
++
++/* cnd copies at most this many DNS servers */
++#define QTI_CNE_MAX_DNS 4
++
++/* WlanInfo, a RatInfo followed by the Wi-Fi fields: 184 bytes */
++typedef struct qti_cne_wlan_info {
++    gint32 type;                    /* 0x00 RatType */
++    gint32 sub_type;                /* 0x04 */
++    gint32 network_state;           /* 0x08 */
++    guint32 pad0;
++    GBinderHidlString ip_addr;      /* 0x10 */
++    GBinderHidlString ip_addr_v6;   /* 0x20 */
++    GBinderHidlString iface;        /* 0x30 */
++    GBinderHidlString iface_v6;     /* 0x40 */
++    GBinderHidlString timestamp;    /* 0x50 */
++    guint8 is_android_validated;    /* 0x60 */
++    guint8 pad1[7];
++    guint64 net_hdl;                /* 0x68 */
++    gint32 slot;                    /* 0x70 */
++    gint32 error_cause;             /* 0x74 */
++    gint32 freq_band;               /* 0x78 */
++    gint32 wifi_state;              /* 0x7c */
++    gint32 rssi;                    /* 0x80, dBm */
++    guint32 pad2;
++    GBinderHidlString ssid;         /* 0x88 */
++    GBinderHidlString bssid;        /* 0x98 */
++    GBinderHidlVec dns_info;        /* 0xa8 vec<string> */
++} QtiCneWlanInfo;
++
++/* DefaultNetwork */
++typedef struct qti_cne_default_network {
++    gint32 type;                    /* RatType */
++} QtiCneDefaultNetwork;
++
++/* What we know of the Wi-Fi connection */
++typedef struct qti_cne_wlan {
++    gboolean enabled;       /* Wi-Fi is on */
++    gboolean connected;
++    gboolean validated;     /* ConnMan's "online", not sent to cnd */
++    gboolean band_5ghz;
++    int rssi;               /* dBm */
++    const char* iface;
++    const char* ssid;       /* only sent when connected */
++    const char* bssid;      /* only sent when connected */
++    const char* ipv4;
++    const char* ipv6;
++    const char* const* dns; /* NULL terminated, may be NULL */
++} QtiCneWlan;
++
++extern const GBinderWriterType qti_cne_wlan_info_type G_GNUC_INTERNAL;
++extern const GBinderWriterType qti_cne_default_network_type G_GNUC_INTERNAL;
++
++/*
++ * Fills the WlanInfo. Its strings point into the wlan's, so it's only
++ * good while those are; dns must have room for QTI_CNE_MAX_DNS.
++ */
++void
++qti_cne_wlan_info_fill(
++    QtiCneWlanInfo* info,
++    GBinderHidlString* dns,
++    const QtiCneWlan* wlan) G_GNUC_INTERNAL;
++
++#endif /* QTI_CNE_MSG_H */
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/qti_ext.c b/src/qti_ext.c
+index 147d42f..308e287 100644
+--- a/src/qti_ext.c
++++ b/src/qti_ext.c
+@@ -38,11 +38,13 @@
+ 
+ #include "qti_ext.h"
+ #include "qti_slot.h"
++#include "qti_cne.h"
+ 
+ #include <binder_ext_plugin_impl.h>
+ 
+ typedef struct qti_ext {
+     BinderExtPlugin parent;
++    QtiCne* cne;    /* one per device, not per slot */
+ } QtiExt;
+ 
+ typedef BinderExtPluginClass QtiExtClass;
+@@ -88,6 +90,18 @@ void
+ qti_ext_init(
+     QtiExt* self)
+ {
++    self->cne = qti_cne_new();
++}
++
++static
++void
++qti_ext_finalize(
++    GObject* object)
++{
++    QtiExt* self = THIS(object);
++
++    qti_cne_free(self->cne);
++    G_OBJECT_CLASS(qti_ext_parent_class)->finalize(object);
+ }
+ 
+ static
+@@ -95,6 +109,7 @@ void
+ qti_ext_class_init(
+     QtiExtClass* klass)
+ {
++    G_OBJECT_CLASS(klass)->finalize = qti_ext_finalize;
+     klass->plugin_name = qti_plugin_name;
+     klass->new_slot = qti_ext_new_slot;
+ }
+diff --git a/unit/Makefile b/unit/Makefile
+index 74f3baa..3c6533c 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -21,7 +21,7 @@ FAKE = fake_radio_ext.c fake_radio_ext.h
+ 
+ TESTS = test_conf_info
+ ifneq ($(SYSROOT),)
+-TESTS += test_ims_call test_ims_sms test_ims
++TESTS += test_ims_call test_ims_sms test_ims test_cne
+ endif
+ 
+ all: $(TESTS)
+@@ -38,9 +38,13 @@ test_ims_sms: test_ims_sms.c ../src/qti_ims_sms.c $(FAKE)
+ test_ims: test_ims.c ../src/qti_ims.c $(FAKE)
+ 	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_ims.c fake_radio_ext.c $(LIBS)
+ 
++# The writer type tables against stand-ins for libgbinder's writer
++test_cne: test_cne.c ../src/qti_cne_msg.c ../src/qti_cne_msg.h ../src/qti_cm.c ../src/qti_cm.h
++	$(CC) $(CFLAGS) $(EXT_CFLAGS) -DQTI_CM_NO_OFONO $(shell pkg-config --cflags gio-2.0) -o $@ test_cne.c ../src/qti_cne_msg.c ../src/qti_cm.c $(LIBS) $(shell pkg-config --libs gio-2.0)
++
+ check: $(TESTS)
+ 	for t in $(TESTS); do ./$$t || exit 1; done
+ 
+ clean:
+-	rm -f test_conf_info test_ims_call test_ims_sms test_ims
++	rm -f test_conf_info test_ims_call test_ims_sms test_ims test_cne
+ .PHONY: all check clean
+diff --git a/unit/test_cne.c b/unit/test_cne.c
+new file mode 100644
+index 0000000..f65f94c
+--- /dev/null
++++ b/unit/test_cne.c
+@@ -0,0 +1,473 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++/*
++ * The WlanInfo that goes to cnd, checked against the layout decoded from
++ * the vendor image (com.quicinc.cne.server@2.0 WlanInfo::writeEmbedded and
++ * libcne's CneServerTransposer::transpose), and the ConnMan parser.
++ */
++
++#include "qti_cne_msg.h"
++#include "qti_cm.h"
++
++#include <string.h>
++
++/*==========================================================================*
++ * Stand-ins for the libgbinder writer: they record the buffers in the
++ * order gbinder_writer_append_struct would write them.
++ *==========================================================================*/
++
++typedef struct test_buf {
++    gsize offset;       /* of the field in the parent struct */
++    char* value;        /* the string, or the vector's strings joined by | */
++} TestBuf;
++
++static GPtrArray* test_bufs;
++
++const GBinderWriterType gbinder_writer_type_byte = { "byte", 1, NULL };
++const GBinderWriterType gbinder_writer_type_int32 = { "int32", 4, NULL };
++const GBinderWriterType gbinder_writer_type_hidl_string = {
++    "hidl_string", sizeof(GBinderHidlString), NULL
++};
++
++static
++void
++test_buf_add(
++    gsize offset,
++    char* value)
++{
++    TestBuf* buf = g_new0(TestBuf, 1);
++
++    buf->offset = offset;
++    buf->value = value;
++    g_ptr_array_add(test_bufs, buf);
++}
++
++void
++gbinder_writer_field_hidl_string_write_buf(
++    GBinderWriter* writer,
++    const void* ptr,
++    const GBinderWriterField* field,
++    const GBinderParent* parent)
++{
++    const GBinderHidlString* s = ptr;
++
++    /* HIDL needs a buffer, even for "" */
++    g_assert(s->data.str);
++    g_assert_cmpuint(strlen(s->data.str), == ,s->len);
++    g_assert(s->owns_buffer);
++    test_buf_add(field->offset, g_strdup(s->data.str));
++}
++
++void
++gbinder_writer_field_hidl_vec_write_buf(
++    GBinderWriter* writer,
++    const void* ptr,
++    const GBinderWriterField* field,
++    const GBinderParent* parent)
++{
++    const GBinderHidlVec* v = ptr;
++    const GBinderHidlString* s = v->data.ptr;
++    GString* str = g_string_new(NULL);
++
++    g_assert(field->type == &gbinder_writer_type_hidl_string);
++    g_assert(v->owns_buffer);
++    g_assert(v->count == 0 || s);
++    for (guint i = 0; i < v->count; i++) {
++        g_assert(s[i].data.str);
++        g_assert_cmpuint(strlen(s[i].data.str), == ,s[i].len);
++        if (i) g_string_append_c(str, '|');
++        g_string_append(str, s[i].data.str);
++    }
++    test_buf_add(field->offset, g_string_free(str, FALSE));
++}
++
++static
++void
++test_buf_free(
++    gpointer data)
++{
++    TestBuf* buf = data;
++
++    g_free(buf->value);
++    g_free(buf);
++}
++
++/* What gbinder_writer_append_struct does with the fields */
++static
++void
++test_write(
++    const void* ptr,
++    const GBinderWriterType* type)
++{
++    if (test_bufs) {
++        g_ptr_array_free(test_bufs, TRUE);
++    }
++    test_bufs = g_ptr_array_new_with_free_func(test_buf_free);
++    for (const GBinderWriterField* f = type->fields; f && f->name; f++) {
++        g_assert(f->write_buf);
++        f->write_buf(NULL, (const guint8*) ptr + f->offset, f, NULL);
++    }
++}
++
++static
++const char*
++test_buf_at(
++    guint i,
++    gsize offset)
++{
++    const TestBuf* buf;
++
++    g_assert_cmpuint(i, < ,test_bufs->len);
++    buf = test_bufs->pdata[i];
++    g_assert_cmphex(buf->offset, == ,offset);
++    return buf->value;
++}
++
++static
++gint32
++test_i32(
++    const void* info,
++    gsize offset)
++{
++    gint32 v;
++
++    memcpy(&v, (const guint8*) info + offset, sizeof(v));
++    return v;
++}
++
++/*==========================================================================*
++ * WlanInfo
++ *==========================================================================*/
++
++static const char* const test_dns[] = {
++    "192.168.1.1", "", "2001:db8::1", "8.8.8.8", "9.9.9.9", "1.1.1.1", NULL
++};
++
++static
++void
++test_wlan_connected(
++    void)
++{
++    QtiCneWlanInfo info;
++    GBinderHidlString dns[QTI_CNE_MAX_DNS];
++    QtiCneWlan wlan;
++
++    memset(&wlan, 0, sizeof(wlan));
++    wlan.enabled = TRUE;
++    wlan.connected = TRUE;
++    wlan.validated = TRUE;
++    wlan.band_5ghz = TRUE;
++    wlan.rssi = -55;
++    wlan.iface = "wlan0";
++    wlan.ssid = "Home";
++    wlan.bssid = "aa:bb:cc:dd:ee:ff";
++    wlan.ipv4 = "192.168.1.60";
++    wlan.ipv6 = "2001:db8::60";
++    wlan.dns = test_dns;
++    qti_cne_wlan_info_fill(&info, dns, &wlan);
++
++    g_assert_cmpuint(qti_cne_wlan_info_type.size, == ,0xb8);
++    /* The scalars where transpose() reads them */
++    g_assert_cmpint(test_i32(&info, 0x00), == ,1);     /* RatType WLAN */
++    g_assert_cmpint(test_i32(&info, 0x04), == ,0);
++    g_assert_cmpint(test_i32(&info, 0x08), == ,1);     /* CONNECTED */
++    /* Never validated: cnd turns Wi-Fi off for the modem on that */
++    g_assert_cmpint(((const guint8*) &info)[0x60], == ,0);
++    g_assert_cmpint(test_i32(&info, 0x70), == ,0);
++    g_assert_cmpint(test_i32(&info, 0x78), == ,1);     /* 5 GHz */
++    g_assert_cmpint(test_i32(&info, 0x7c), == ,3);     /* ENABLED */
++    g_assert_cmpint(test_i32(&info, 0x80), == ,-55);
++
++    /* The buffers in writeEmbedded order */
++    test_write(&info, &qti_cne_wlan_info_type);
++    g_assert_cmpuint(test_bufs->len, == ,8);
++    g_assert_cmpstr(test_buf_at(0, 0x10), == ,"192.168.1.60");
++    g_assert_cmpstr(test_buf_at(1, 0x20), == ,"2001:db8::60");
++    g_assert_cmpstr(test_buf_at(2, 0x30), == ,"wlan0");
++    g_assert_cmpstr(test_buf_at(3, 0x40), == ,"wlan0");
++    g_assert_cmpstr(test_buf_at(4, 0x50), == ,"");
++    g_assert_cmpstr(test_buf_at(5, 0x88), == ,"Home");
++    g_assert_cmpstr(test_buf_at(6, 0x98), == ,"aa:bb:cc:dd:ee:ff");
++    /* Empty ones skipped, at most four */
++    g_assert_cmpstr(test_buf_at(7, 0xa8), == ,
++        "192.168.1.1|2001:db8::1|8.8.8.8|9.9.9.9");
++}
++
++static
++void
++test_wlan_v4_only(
++    void)
++{
++    QtiCneWlanInfo info;
++    GBinderHidlString dns[QTI_CNE_MAX_DNS];
++    QtiCneWlan wlan;
++
++    memset(&wlan, 0, sizeof(wlan));
++    wlan.enabled = TRUE;
++    wlan.connected = TRUE;
++    wlan.rssi = -70;
++    wlan.iface = "wlan0";
++    wlan.ssid = "";
++    wlan.bssid = "aa:bb:cc:dd:ee:ff";
++    wlan.ipv4 = "10.0.0.2";
++    wlan.ipv6 = "";
++    qti_cne_wlan_info_fill(&info, dns, &wlan);
++    g_assert_cmpint(((const guint8*) &info)[0x60], == ,0);
++    g_assert_cmpint(test_i32(&info, 0x78), == ,0);     /* 2.4 GHz */
++    test_write(&info, &qti_cne_wlan_info_type);
++    g_assert_cmpstr(test_buf_at(0, 0x10), == ,"10.0.0.2");
++    g_assert_cmpstr(test_buf_at(1, 0x20), == ,"");
++    g_assert_cmpstr(test_buf_at(2, 0x30), == ,"wlan0");
++    g_assert_cmpstr(test_buf_at(3, 0x40), == ,"");
++    g_assert_cmpstr(test_buf_at(7, 0xa8), == ,"");
++}
++
++static
++void
++test_wlan_disconnected(
++    void)
++{
++    QtiCneWlanInfo info;
++    GBinderHidlString dns[QTI_CNE_MAX_DNS];
++    QtiCneWlan wlan;
++
++    /* The connection went: no access point, nor stale addresses */
++    memset(&wlan, 0, sizeof(wlan));
++    wlan.enabled = FALSE;
++    wlan.connected = FALSE;
++    wlan.validated = TRUE;
++    wlan.rssi = -127;
++    wlan.iface = "wlan0";
++    wlan.ssid = "Home";
++    wlan.bssid = "aa:bb:cc:dd:ee:ff";
++    wlan.ipv4 = "192.168.1.60";     /* stale, must not go out */
++    wlan.dns = test_dns;
++    qti_cne_wlan_info_fill(&info, dns, &wlan);
++    g_assert_cmpint(test_i32(&info, 0x08), == ,4);     /* DISCONNECTED */
++    g_assert_cmpint(test_i32(&info, 0x7c), == ,1);     /* DISABLED */
++    g_assert_cmpint(((const guint8*) &info)[0x60], == ,0);
++    test_write(&info, &qti_cne_wlan_info_type);
++    g_assert_cmpstr(test_buf_at(0, 0x10), == ,"");
++    g_assert_cmpstr(test_buf_at(2, 0x30), == ,"");
++    g_assert_cmpstr(test_buf_at(5, 0x88), == ,"");
++    g_assert_cmpstr(test_buf_at(6, 0x98), == ,"");
++    g_assert_cmpstr(test_buf_at(7, 0xa8), == ,"");
++}
++
++static
++void
++test_wlan_limits(
++    void)
++{
++    QtiCneWlanInfo info;
++    GBinderHidlString dns[QTI_CNE_MAX_DNS];
++    QtiCneWlan wlan;
++    char ssid33[34], ssid32[33];
++    const char* const long_dns[] = {
++        "1234:5678:9abc:def0:1234:5678:255.255.255.255x", "1.2.3.4", NULL
++    };
++
++    memset(ssid33, 'x', 33); ssid33[33] = 0;
++    memset(ssid32, 'y', 32); ssid32[32] = 0;
++    memset(&wlan, 0, sizeof(wlan));
++    wlan.enabled = TRUE;
++    wlan.connected = TRUE;
++    wlan.iface = "a_very_long_ifname";      /* 18 > 15 */
++    wlan.ssid = ssid32;
++    wlan.bssid = "aa:bb:cc:dd:ee:ff:00:11:22";  /* 26 > 24 */
++    wlan.ipv4 = "10.0.0.2";
++    wlan.dns = long_dns;
++    qti_cne_wlan_info_fill(&info, dns, &wlan);
++    test_write(&info, &qti_cne_wlan_info_type);
++    g_assert_cmpstr(test_buf_at(2, 0x30), == ,"");
++    g_assert_cmpstr(test_buf_at(5, 0x88), == ,ssid32);
++    g_assert_cmpstr(test_buf_at(6, 0x98), == ,"");
++    g_assert_cmpstr(test_buf_at(7, 0xa8), == ,"1.2.3.4");
++    wlan.ssid = ssid33;
++    wlan.bssid = NULL;
++    wlan.ipv4 = NULL;
++    wlan.dns = NULL;
++    qti_cne_wlan_info_fill(&info, dns, &wlan);
++    test_write(&info, &qti_cne_wlan_info_type);
++    g_assert_cmpstr(test_buf_at(0, 0x10), == ,"");
++    g_assert_cmpstr(test_buf_at(5, 0x88), == ,"");
++    g_assert_cmpstr(test_buf_at(6, 0x98), == ,"");
++    g_assert_cmpstr(test_buf_at(7, 0xa8), == ,"");
++}
++
++static
++void
++test_default_network(
++    void)
++{
++    g_assert_cmpuint(qti_cne_default_network_type.size, == ,4);
++    g_assert_null(qti_cne_default_network_type.fields);
++}
++
++/*==========================================================================*
++ * ConnMan
++ *==========================================================================*/
++
++#define SVC_CELL "('/net/connman/service/cellular_1', {'Type': <'cellular'>, " \
++    "'State': <'ready'>, 'Ethernet': <{'Interface': <'rmnet_data1'>}>})"
++#define SVC_WIFI(state) "('/net/connman/service/wifi_1', {'Type': <'wifi'>, " \
++    "'State': <'" state "'>, 'Name': <'Home'>, 'BSSID': <'aa:bb:cc:dd:ee:ff'>, " \
++    "'Strength': <byte 65>, 'Ethernet': <{'Interface': <'wlan0'>}>, " \
++    "'IPv4': <{'Address': <'192.168.1.60'>}>, " \
++    "'IPv6': <{'Address': <'2001:db8::60'>}>, " \
++    "'Nameservers': <['192.168.1.1', '2001:db8::1']>})"
++#define SVC_OTHER "('/net/connman/service/wifi_2', {'Type': <'wifi'>, " \
++    "'State': <'idle'>, 'Name': <'Neighbour'>})"
++
++static
++void
++test_parse(
++    const char* text,
++    QtiCmWifi* wifi)
++{
++    GError* error = NULL;
++    GVariant* v = g_variant_parse(G_VARIANT_TYPE("a(oa{sv})"), text, NULL,
++        NULL, &error);
++
++    g_assert_no_error(error);
++    memset(wifi, 0, sizeof(*wifi));
++    qti_cm_wifi_parse(wifi, "wlan0", v);
++    g_variant_unref(v);
++}
++
++static
++void
++test_cm_default(
++    void)
++{
++    QtiCmWifi wifi;
++
++    test_parse("[" SVC_WIFI("online") ", " SVC_CELL ", " SVC_OTHER "]",
++        &wifi);
++    g_assert(wifi.enabled);
++    g_assert(wifi.connected);
++    g_assert(wifi.online);
++    g_assert(wifi.is_default);
++    g_assert_cmpuint(wifi.strength, == ,65);
++    g_assert_cmpstr(wifi.ssid, == ,"Home");
++    g_assert_cmpstr(wifi.bssid, == ,"aa:bb:cc:dd:ee:ff");
++    g_assert_cmpstr(wifi.ipv4, == ,"192.168.1.60");
++    g_assert_cmpstr(wifi.ipv6, == ,"2001:db8::60");
++    g_assert_cmpuint(g_strv_length(wifi.dns), == ,2);
++    g_assert_cmpstr(wifi.dns[1], == ,"2001:db8::1");
++    qti_cm_wifi_clear(&wifi);
++    g_strfreev(wifi.dns);
++}
++
++static
++void
++test_cm_not_default(
++    void)
++{
++    QtiCmWifi wifi;
++
++    test_parse("[" SVC_CELL ", " SVC_WIFI("ready") "]", &wifi);
++    g_assert(wifi.connected);
++    g_assert(!wifi.online);
++    g_assert(!wifi.is_default);
++    qti_cm_wifi_clear(&wifi);
++    g_strfreev(wifi.dns);
++}
++
++static
++void
++test_cm_not_connected(
++    void)
++{
++    QtiCmWifi wifi;
++
++    test_parse("[" SVC_CELL ", " SVC_OTHER ", " SVC_WIFI("association") "]",
++        &wifi);
++    g_assert(wifi.enabled);
++    g_assert(!wifi.connected);
++    g_assert(!wifi.is_default);
++    g_assert_null(wifi.bssid);
++    g_assert_nonnull(wifi.dns);
++    g_assert_null(wifi.dns[0]);
++    qti_cm_wifi_clear(&wifi);
++    g_strfreev(wifi.dns);
++
++    /* Wi-Fi off: no wifi services at all */
++    test_parse("[" SVC_CELL "]", &wifi);
++    g_assert(!wifi.enabled);
++    g_assert(!wifi.connected);
++    qti_cm_wifi_clear(&wifi);
++    g_strfreev(wifi.dns);
++
++    /* Connected, but on another interface */
++    test_parse("[('/net/connman/service/wifi_3', {'Type': <'wifi'>, "
++        "'State': <'online'>, 'Ethernet': <{'Interface': <'wlan1'>}>})]",
++        &wifi);
++    g_assert(wifi.enabled);
++    g_assert(!wifi.connected);
++    qti_cm_wifi_clear(&wifi);
++    g_strfreev(wifi.dns);
++}
++
++static
++void
++test_cm_equal(
++    void)
++{
++    QtiCmWifi a, b;
++
++    test_parse("[" SVC_WIFI("online") "]", &a);
++    test_parse("[" SVC_WIFI("online") "]", &b);
++    g_assert(qti_cm_wifi_equal(&a, &b));
++    g_free(b.dns[1]);
++    b.dns[1] = NULL;
++    g_assert(!qti_cm_wifi_equal(&a, &b));
++    g_assert(!qti_cm_wifi_equal(&b, &a));
++    qti_cm_wifi_clear(&b);
++    g_strfreev(b.dns);
++    test_parse("[" SVC_WIFI("online") "]", &b);
++    b.strength++;
++    g_assert(!qti_cm_wifi_equal(&a, &b));
++    b.strength--;
++    b.is_default = FALSE;
++    g_assert(!qti_cm_wifi_equal(&a, &b));
++    qti_cm_wifi_clear(&a);
++    qti_cm_wifi_clear(&b);
++    g_assert(qti_cm_wifi_equal(&a, &b));
++    g_strfreev(a.dns);
++    g_strfreev(b.dns);
++}
++
++int main(int argc, char* argv[])
++{
++    int ret;
++
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/cne/wlan_connected", test_wlan_connected);
++    g_test_add_func("/cne/wlan_v4_only", test_wlan_v4_only);
++    g_test_add_func("/cne/wlan_disconnected", test_wlan_disconnected);
++    g_test_add_func("/cne/wlan_limits", test_wlan_limits);
++    g_test_add_func("/cne/default_network", test_default_network);
++    g_test_add_func("/cm/default", test_cm_default);
++    g_test_add_func("/cm/not_default", test_cm_not_default);
++    g_test_add_func("/cm/not_connected", test_cm_not_connected);
++    g_test_add_func("/cm/equal", test_cm_equal);
++    ret = g_test_run();
++    if (test_bufs) {
++        g_ptr_array_free(test_bufs, TRUE);
++    }
++    return ret;
++}
