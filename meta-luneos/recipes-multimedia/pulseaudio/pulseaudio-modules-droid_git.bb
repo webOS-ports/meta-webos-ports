@@ -24,6 +24,8 @@ SRC_URI = "git://github.com/droidian/pulseaudio-modules-droid.git;branch=bookwor
     file://0002-module-droid-card-guard-park_profile-against-a-null.patch \
     file://0003-module-droid-fm-play-the-FM-tuner-through-the-audio-.patch \
     file://0004-module-droid-fm-read-the-output-device-from-the-prim.patch \
+    file://0005-droid-sink-suspend-around-a-port-change-while-playin.patch \
+    file://0006-module-droid-card-start-on-a-real-profile-when-a-vir.patch \
 "
 
 EXTRA_OECONF = "--with-module-dir=${libdir}/pulseaudio/modules"
