@@ -1,0 +1,606 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Mon, 30 Nov 2026 18:01:57 +0100
+Subject: [PATCH] qti_ims_call: let SRVCC move the IMS calls to CS, read HIDL
+ onHandover
+
+The HIDL transport ignored IImsRadioIndication onHandover, so the
+handover handler only ever ran on AIDL. It now reads HandoverInfo and
+passes it on in the internal (AIDL) values: the HIDL HandoverType and
+RadioTechType put INVALID last where the AIDL ones put it first, so a
+HIDL value is the internal one minus one. On the Pixel 3a a Wi-Fi off
+and on reads type 1 (COMPLETE_SUCCESS) with 19 (WIFI) and 15 (LTE) the
+two ways, the techs RegistrationInfo reports there.
+
+A completed handover to a circuit switched technology is SRVCC: the
+network moved the IMS calls to CS, where IRadio lists them under the
+same ids. On a Mi A1 VoLTE call at 17:14:31 the modem sent IRadio
+srvccStateNotify and onHandover twice each, and getCurrentCalls then
+listed call 1, with no IMS call state change. The IMS calls are now
+forgotten then, without a hangup and without reporting them as ended,
+and the plugin takes over the CS calls.
+
+The unit tests replay that call, check the other handover types and
+targets leave the calls alone, and check the HIDL values and layout.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/qti_ims_call.c                |  52 +++++-
+ src/qti_radio_ext_hidl.c          |  27 +++
+ src/qti_radio_ext_hidl_handover.h | 106 ++++++++++++
+ unit/fake_radio_ext.c             |  11 ++
+ unit/fake_radio_ext.h             |   3 +
+ unit/test_ims_call.c              | 278 ++++++++++++++++++++++++++++++
+ 6 files changed, 476 insertions(+), 1 deletion(-)
+ create mode 100644 src/qti_radio_ext_hidl_handover.h
+
+diff --git a/src/qti_ims_call.c b/src/qti_ims_call.c
+index a56e059..7191b65 100644
+--- a/src/qti_ims_call.c
++++ b/src/qti_ims_call.c
+@@ -1186,6 +1186,53 @@ qti_ims_call_cancel(
+     qti_radio_ext_cancel(self->radio_ext, mapped ? mapped : id);
+ }
+ 
++/* Technologies that carry voice only circuit switched */
++static
++gboolean
++qti_ims_call_tech_is_cs(
++    QTI_RADIO_TECH_TYPE tech)
++{
++    switch (tech) {
++    case QTI_RADIO_TECH_GPRS:
++    case QTI_RADIO_TECH_EDGE:
++    case QTI_RADIO_TECH_UMTS:
++    case QTI_RADIO_TECH_IS95A:
++    case QTI_RADIO_TECH_IS95B:
++    case QTI_RADIO_TECH_RTT_1X:
++    case QTI_RADIO_TECH_HSDPA:
++    case QTI_RADIO_TECH_HSUPA:
++    case QTI_RADIO_TECH_HSPA:
++    case QTI_RADIO_TECH_HSPAP:
++    case QTI_RADIO_TECH_GSM:
++    case QTI_RADIO_TECH_TD_SCDMA:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++/*
++ * SRVCC: the network has moved the IMS calls to the circuit switched
++ * domain, where IRadio lists them under the same ids. They are not
++ * IMS calls any more, and must not be hung up or reported as ended,
++ * so they are only forgotten. The plugin then takes them from
++ * getCurrentCalls.
++ */
++static
++void
++qti_ims_call_handle_srvcc(
++    QtiImsCall* self)
++{
++    if (self->calls->len) {
++        DBG("SRVCC: %u call(s) moved to CS", self->calls->len);
++        g_ptr_array_set_size(self->calls, 0);
++        self->conf_host = 0;
++        self->joined = 0;
++        self->merge_until = 0;
++        g_signal_emit(self, qti_ims_call_signals[SIGNAL_CALL_STATE_CHANGED], 0);
++    }
++}
++
+ static
+ void
+ qti_ims_call_handle_handover(
+@@ -1199,7 +1246,10 @@ qti_ims_call_handle_handover(
+ 
+     DBG("Handle handover event: type=%d srcTech=%d targetTech=%d", type, srcTech, targetTech);
+ 
+-    if (type == QTI_RADIO_HANDOVER_COMPLETE_SUCCESS) {
++    if (type == QTI_RADIO_HANDOVER_COMPLETE_SUCCESS &&
++        qti_ims_call_tech_is_cs(targetTech)) {
++        qti_ims_call_handle_srvcc(self);
++    } else if (type == QTI_RADIO_HANDOVER_COMPLETE_SUCCESS) {
+         // Based on testing and is a concern for calls on hold
+         //
+         // If there is no interaction with the calls, such handover will close
+diff --git a/src/qti_radio_ext_hidl.c b/src/qti_radio_ext_hidl.c
+index 292a832..bf47518 100644
+--- a/src/qti_radio_ext_hidl.c
++++ b/src/qti_radio_ext_hidl.c
+@@ -19,6 +19,7 @@
+ #include "qti_radio_ext_iface.h"
+ #include "qti_radio_ext_types.h"
+ #include "qti_radio_ext_hidl_types.h"
++#include "qti_radio_ext_hidl_handover.h"
+ #include "qti_conf_info.h"
+ 
+ #include <radio_types.h>
+@@ -386,6 +387,29 @@ qti_radio_ext_hidl_handle_ringback_tone_indication(
+     }
+ }
+ 
++static
++void
++qti_radio_ext_hidl_handle_handover_indication(
++    QtiRadioExt* self,
++    const GBinderReader* args)
++{
++    const QtiRadioHidlHandoverInfo* info;
++    GBinderReader reader;
++
++    gbinder_reader_copy(&reader, args);
++    info = gbinder_reader_read_hidl_struct(&reader, QtiRadioHidlHandoverInfo);
++    if (info) {
++        DBG("%s: Handover: type=%d src=%d target=%d (HIDL)", self->slot,
++            info->type, info->src_tech, info->target_tech);
++        qti_radio_ext_emit_handover(self,
++            qti_radio_ext_hidl_handover_type_to_internal(info->type),
++            qti_radio_ext_hidl_tech_to_internal(info->src_tech),
++            qti_radio_ext_hidl_tech_to_internal(info->target_tech));
++    } else {
++        DBG("%s: failed to parse HandoverInfo", self->slot);
++    }
++}
++
+ /*
+ typedef struct qti_radio_incoming_ims_sms {
+     GBinderHidlString format RADIO_ALIGNED(8);
+@@ -533,6 +557,9 @@ qti_radio_ext_hidl_handle_indication(
+         case QTI_RADIO_IND_RINGBACK_TONE_INDICATION:
+             qti_radio_ext_hidl_handle_ringback_tone_indication(self, args);
+             return TRUE;
++        case QTI_RADIO_IND_HANDOVER_INDICATION:
++            qti_radio_ext_hidl_handle_handover_indication(self, args);
++            return TRUE;
+         case QTI_RADIO_IND_REFRESH_CONF_INFO_INDICATION:
+             qti_radio_ext_hidl_handle_conf_info_indication(self, args);
+             return TRUE;
+diff --git a/src/qti_radio_ext_hidl_handover.h b/src/qti_radio_ext_hidl_handover.h
+new file mode 100644
+index 0000000..c00048a
+--- /dev/null
++++ b/src/qti_radio_ext_hidl_handover.h
+@@ -0,0 +1,106 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ */
++
++#ifndef QTI_RADIO_EXT_HIDL_HANDOVER_H
++#define QTI_RADIO_EXT_HIDL_HANDOVER_H
++
++#include "qti_radio_ext_types.h"
++
++#include <radio_types.h>
++
++/*
++ * IImsRadioIndication@1.0::onHandover(HandoverInfo) on the HIDL wire.
++ *
++ * struct ExtraInfo {
++ *     ExtraType type;
++ *     vec<uint8_t> extraInfo;
++ * };
++ *
++ * struct HandoverInfo {
++ *     HandoverType type;
++ *     RadioTechType srcTech;
++ *     RadioTechType targetTech;
++ *     ExtraInfo hoExtra;
++ *     string errorCode;
++ *     string errorMessage;
++ * };
++ *
++ * A Mi A1 sends a 72 byte HandoverInfo whose child buffers sit at
++ * offsets 0x18 (the vec), 0x28 and 0x38 (the strings), which is the
++ * layout below.
++ *
++ * Like the other HIDL enums of this interface, HandoverType and
++ * RadioTechType put INVALID last, where the AIDL ones (the internal
++ * QTI_RADIO_* values) put it first, so a HIDL value is the internal
++ * one minus one:
++ *
++ * enum HandoverType : int32_t {
++ *     START, COMPLETE_SUCCESS, COMPLETE_FAIL, CANCEL, NOT_TRIGGERED,
++ *     NOT_TRIGGERED_MOBILE_DATA_OFF, INVALID
++ * };
++ *
++ * enum RadioTechType : int32_t {
++ *     ANY, UNKNOWN, GPRS, EDGE, UMTS, IS95A, IS95B, RTT_1X, EVDO_0,
++ *     EVDO_A, HSDPA, HSUPA, HSPA, EVDO_B, EHRPD, LTE, HSPAP, GSM,
++ *     TD_SCDMA, WIFI, IWLAN, INVALID
++ * };
++ *
++ * The Pixel 3a's RegistrationInfo says 15 on LTE and 19 on Wi-Fi.
++ */
++
++typedef struct qti_radio_hidl_handover_info {
++    gint32 type RADIO_ALIGNED(4);        /* HandoverType */
++    gint32 src_tech RADIO_ALIGNED(4);    /* RadioTechType */
++    gint32 target_tech RADIO_ALIGNED(4); /* RadioTechType */
++    gint32 extra_type RADIO_ALIGNED(8);  /* ExtraInfo.type */
++    GBinderHidlVec extra_info RADIO_ALIGNED(8);
++    GBinderHidlString error_code RADIO_ALIGNED(8);
++    GBinderHidlString error_message RADIO_ALIGNED(8);
++} RADIO_ALIGNED(8) QtiRadioHidlHandoverInfo;
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiRadioHidlHandoverInfo, extra_type) == 0x10);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiRadioHidlHandoverInfo, extra_info) == 0x18);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiRadioHidlHandoverInfo, error_code) == 0x28);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiRadioHidlHandoverInfo, error_message) ==
++    0x38);
++G_STATIC_ASSERT(sizeof(QtiRadioHidlHandoverInfo) == 0x48);
++
++#define QTI_RADIO_HIDL_HANDOVER_INVALID 6
++#define QTI_RADIO_HIDL_TECH_INVALID     21
++
++static inline
++QTI_RADIO_HANDOVER_TYPE
++qti_radio_ext_hidl_handover_type_to_internal(
++    gint32 type)
++{
++    return (type >= 0 && type < QTI_RADIO_HIDL_HANDOVER_INVALID) ?
++        (QTI_RADIO_HANDOVER_TYPE)(type + 1) : QTI_RADIO_HANDOVER_INVALID;
++}
++
++static inline
++QTI_RADIO_TECH_TYPE
++qti_radio_ext_hidl_tech_to_internal(
++    gint32 tech)
++{
++    return (tech >= 0 && tech < QTI_RADIO_HIDL_TECH_INVALID) ?
++        (QTI_RADIO_TECH_TYPE)(tech + 1) : QTI_RADIO_TECH_INVALID;
++}
++
++#endif /* QTI_RADIO_EXT_HIDL_HANDOVER_H */
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/unit/fake_radio_ext.c b/unit/fake_radio_ext.c
+index 839585c..352e633 100644
+--- a/unit/fake_radio_ext.c
++++ b/unit/fake_radio_ext.c
+@@ -690,3 +690,14 @@ fake_radio_ext_emit_ringback(
+ {
+     g_signal_emit(self, fake_signals[SIG_RINGBACK], 0, on);
+ }
++
++void
++fake_radio_ext_emit_handover(
++    QtiRadioExt* self,
++    QTI_RADIO_HANDOVER_TYPE type,
++    QTI_RADIO_TECH_TYPE src,
++    QTI_RADIO_TECH_TYPE target)
++{
++    g_signal_emit(self, fake_signals[SIG_HANDOVER], 0, (gint)type, (gint)src,
++        (gint)target);
++}
+diff --git a/unit/fake_radio_ext.h b/unit/fake_radio_ext.h
+index 820e6ba..9e736d6 100644
+--- a/unit/fake_radio_ext.h
++++ b/unit/fake_radio_ext.h
+@@ -62,5 +62,8 @@ void fake_radio_ext_emit_incoming_sms(QtiRadioExt* radio, const void* pdu,
+ void fake_radio_ext_emit_ringback(QtiRadioExt* radio, gboolean on);
+ /* Sets what IMS is registered over and tells the handlers */
+ void fake_radio_ext_set_regtech(QtiRadioExt* radio, QTI_REGTECH regtech);
++void fake_radio_ext_emit_handover(QtiRadioExt* radio,
++    QTI_RADIO_HANDOVER_TYPE type, QTI_RADIO_TECH_TYPE src,
++    QTI_RADIO_TECH_TYPE target);
+ 
+ #endif
+diff --git a/unit/test_ims_call.c b/unit/test_ims_call.c
+index 01e3825..7c6af25 100644
+--- a/unit/test_ims_call.c
++++ b/unit/test_ims_call.c
+@@ -3,6 +3,7 @@
+  * The source is included so that the tests can look at its state.
+  */
+ #include "../src/qti_ims_call.c"
++#include "../src/qti_radio_ext_hidl_handover.h"
+ #include "fake_radio_ext.h"
+ 
+ typedef struct test_result {
+@@ -397,6 +398,275 @@ test_dtmf_cancel(void)
+     g_object_unref(radio);
+ }
+ 
++
++typedef struct test_signals {
++    int changed;
++    int ended;
++} TestSignals;
++
++static
++void
++test_signals_changed(
++    BinderExtCall* ext,
++    void* user_data)
++{
++    ((TestSignals*)user_data)->changed++;
++}
++
++static
++void
++test_call_ended(
++    BinderExtCall* ext,
++    guint call_id,
++    BINDER_EXT_CALL_DISCONNECT_REASON reason,
++    void* user_data)
++{
++    ((TestSignals*)user_data)->ended++;
++}
++
++static
++void
++test_watch(
++    BinderExtCall* ext,
++    TestSignals* sig)
++{
++    const BinderExtCallInterface* iface = BINDER_EXT_CALL_GET_IFACE(ext);
++
++    memset(sig, 0, sizeof(*sig));
++    g_assert_cmpuint(iface->add_calls_changed_handler(ext,
++        test_signals_changed, sig), != ,0);
++    g_assert_cmpuint(iface->add_disconnect_handler(ext,
++        test_call_ended, sig), != ,0);
++}
++
++/* onHandover's HIDL values, against the internal (AIDL) ones */
++static
++void
++test_hidl_handover_values(void)
++{
++    g_assert_cmpint(qti_radio_ext_hidl_handover_type_to_internal(0), == ,
++        QTI_RADIO_HANDOVER_START);
++    g_assert_cmpint(qti_radio_ext_hidl_handover_type_to_internal(1), == ,
++        QTI_RADIO_HANDOVER_COMPLETE_SUCCESS);
++    g_assert_cmpint(qti_radio_ext_hidl_handover_type_to_internal(2), == ,
++        QTI_RADIO_HANDOVER_COMPLETE_FAIL);
++    g_assert_cmpint(qti_radio_ext_hidl_handover_type_to_internal(3), == ,
++        QTI_RADIO_HANDOVER_CANCEL);
++    g_assert_cmpint(qti_radio_ext_hidl_handover_type_to_internal(5), == ,
++        QTI_RADIO_HANDOVER_NOT_TRIGGERED_MOBILE_DATA_OFF);
++    g_assert_cmpint(qti_radio_ext_hidl_handover_type_to_internal(6), == ,
++        QTI_RADIO_HANDOVER_INVALID);
++    g_assert_cmpint(qti_radio_ext_hidl_handover_type_to_internal(-1), == ,
++        QTI_RADIO_HANDOVER_INVALID);
++    g_assert_cmpint(qti_radio_ext_hidl_handover_type_to_internal(G_MAXINT32),
++        == ,QTI_RADIO_HANDOVER_INVALID);
++
++    g_assert_cmpint(qti_radio_ext_hidl_tech_to_internal(0), == ,
++        QTI_RADIO_TECH_ANY);
++    g_assert_cmpint(qti_radio_ext_hidl_tech_to_internal(4), == ,
++        QTI_RADIO_TECH_UMTS);
++    /* The Pixel 3a's RegistrationInfo on LTE and on Wi-Fi */
++    g_assert_cmpint(qti_radio_ext_hidl_tech_to_internal(15), == ,
++        QTI_RADIO_TECH_LTE);
++    g_assert_cmpint(qti_radio_ext_hidl_tech_to_internal(19), == ,
++        QTI_RADIO_TECH_WIFI);
++    g_assert_cmpint(qti_radio_ext_hidl_tech_to_internal(17), == ,
++        QTI_RADIO_TECH_GSM);
++    g_assert_cmpint(qti_radio_ext_hidl_tech_to_internal(20), == ,
++        QTI_RADIO_TECH_IWLAN);
++    g_assert_cmpint(qti_radio_ext_hidl_tech_to_internal(21), == ,
++        QTI_RADIO_TECH_INVALID);
++    g_assert_cmpint(qti_radio_ext_hidl_tech_to_internal(-1), == ,
++        QTI_RADIO_TECH_INVALID);
++}
++
++/* The HandoverInfo the Mi A1 sent at 17:14:31 had its strings at 0x28
++ * and 0x38 and the extra vec at 0x18, in a 0x48 byte struct */
++static
++void
++test_hidl_handover_layout(void)
++{
++    guint8 wire[0x48];
++    QtiRadioHidlHandoverInfo info;
++    const gint32 words[3] = { 1, 15, 17 };
++
++    memset(wire, 0, sizeof(wire));
++    memcpy(wire, words, sizeof(words));
++    g_assert_cmpuint(sizeof(info), == ,sizeof(wire));
++    memcpy(&info, wire, sizeof(info));
++    g_assert_cmpint(info.type, == ,1);
++    g_assert_cmpint(info.src_tech, == ,15);
++    g_assert_cmpint(info.target_tech, == ,17);
++    g_assert_cmpuint(G_STRUCT_OFFSET(QtiRadioHidlHandoverInfo, extra_info),
++        == ,0x18);
++    g_assert_cmpuint(G_STRUCT_OFFSET(QtiRadioHidlHandoverInfo, error_code),
++        == ,0x28);
++    g_assert_cmpuint(G_STRUCT_OFFSET(QtiRadioHidlHandoverInfo, error_message),
++        == ,0x38);
++}
++
++/*
++ * The Mi A1's VoLTE call at 17:14: dialled over IMS, alerting, then at
++ * 17:14:31 SRVCC (IRadio srvccStateNotify STARTED, onHandover, then
++ * srvccStateNotify COMPLETED, onHandover) with LTE gone, and IRadio
++ * listing the call as id 1. No IMS call state change followed. The
++ * IMS call must go without a hangup and without being reported as
++ * ended, so that the plugin takes IRadio's call 1.
++ */
++static
++void
++test_srvcc(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++    TestSignals sig;
++
++    test_watch(ext, &sig);
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_DIALING, FALSE), NULL);
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_ALERTING, FALSE), NULL);
++    g_assert_cmpint(sig.changed, == ,2);
++
++    /* Started: the call is still IMS */
++    fake_radio_ext_emit_handover(radio,
++        qti_radio_ext_hidl_handover_type_to_internal(0),
++        qti_radio_ext_hidl_tech_to_internal(15),
++        qti_radio_ext_hidl_tech_to_internal(17));
++    g_assert_nonnull(test_find(ext, 1));
++    g_assert_cmpint(sig.changed, == ,2);
++
++    /* Completed: the call is CS now */
++    fake_radio_ext_emit_handover(radio,
++        qti_radio_ext_hidl_handover_type_to_internal(1),
++        qti_radio_ext_hidl_tech_to_internal(15),
++        qti_radio_ext_hidl_tech_to_internal(17));
++    g_assert_null(test_find(ext, 1));
++    g_assert_cmpint(sig.changed, == ,3);
++    g_assert_cmpint(sig.ended, == ,0);
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_HANGUP));
++
++    /* A late IMS end of the moved call says nothing either */
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_END, FALSE), NULL);
++    g_assert_cmpint(sig.ended, == ,0);
++    g_assert_null(test_find(ext, 1));
++
++    /* Nothing left to move: no change */
++    fake_radio_ext_emit_handover(radio, QTI_RADIO_HANDOVER_COMPLETE_SUCCESS,
++        QTI_RADIO_TECH_LTE, QTI_RADIO_TECH_UMTS);
++    g_assert_cmpint(sig.changed, == ,4);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* Held calls and a conference go to CS as well */
++static
++void
++test_srvcc_conference(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_two_calls(radio);
++    QtiImsCall* self = THIS(ext);
++    TestSignals sig;
++
++    test_watch(ext, &sig);
++    self->conf_host = 2;
++    self->joined = CALL_BIT(1);
++    fake_radio_ext_emit_handover(radio, QTI_RADIO_HANDOVER_COMPLETE_SUCCESS,
++        QTI_RADIO_TECH_LTE, QTI_RADIO_TECH_UMTS);
++    g_assert_cmpuint(self->calls->len, == ,0);
++    g_assert_cmpuint(self->conf_host, == ,0);
++    g_assert_cmpuint(self->joined, == ,0);
++    g_assert_cmpint(sig.ended, == ,0);
++    g_assert_cmpint(sig.changed, == ,1);
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_HANGUP));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* Not an SRVCC: the calls stay IMS calls */
++static
++void
++test_handover_not_srvcc(void)
++{
++    static const QTI_RADIO_HANDOVER_TYPE types[] = {
++        QTI_RADIO_HANDOVER_START,
++        QTI_RADIO_HANDOVER_COMPLETE_FAIL,
++        QTI_RADIO_HANDOVER_CANCEL,
++        QTI_RADIO_HANDOVER_NOT_TRIGGERED,
++        QTI_RADIO_HANDOVER_INVALID
++    };
++    static const QTI_RADIO_TECH_TYPE targets[] = {
++        QTI_RADIO_TECH_LTE,
++        QTI_RADIO_TECH_WIFI,
++        QTI_RADIO_TECH_IWLAN,
++        QTI_RADIO_TECH_NR5G,
++        QTI_RADIO_TECH_C_IWLAN,
++        QTI_RADIO_TECH_EHRPD,
++        QTI_RADIO_TECH_EVDO_A,
++        QTI_RADIO_TECH_ANY,
++        QTI_RADIO_TECH_UNKNOWN,
++        QTI_RADIO_TECH_INVALID
++    };
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++    TestSignals sig;
++    guint i;
++
++    test_watch(ext, &sig);
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_ACTIVE, FALSE), NULL);
++    /* Failed, cancelled or unfinished moves to CS */
++    for (i = 0; i < G_N_ELEMENTS(types); i++) {
++        fake_radio_ext_emit_handover(radio, types[i], QTI_RADIO_TECH_LTE,
++            QTI_RADIO_TECH_GSM);
++    }
++    /* Completed moves between packet technologies */
++    for (i = 0; i < G_N_ELEMENTS(targets); i++) {
++        fake_radio_ext_emit_handover(radio,
++            QTI_RADIO_HANDOVER_COMPLETE_SUCCESS, QTI_RADIO_TECH_LTE,
++            targets[i]);
++    }
++    g_assert_nonnull(test_find(ext, 1));
++    g_assert_cmpint(sig.changed, == ,1);
++    g_assert_cmpint(sig.ended, == ,0);
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_HANGUP));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* Every CS technology is an SRVCC target */
++static
++void
++test_srvcc_targets(void)
++{
++    static const QTI_RADIO_TECH_TYPE targets[] = {
++        QTI_RADIO_TECH_GPRS, QTI_RADIO_TECH_EDGE, QTI_RADIO_TECH_UMTS,
++        QTI_RADIO_TECH_IS95A, QTI_RADIO_TECH_IS95B, QTI_RADIO_TECH_RTT_1X,
++        QTI_RADIO_TECH_HSDPA, QTI_RADIO_TECH_HSUPA, QTI_RADIO_TECH_HSPA,
++        QTI_RADIO_TECH_HSPAP, QTI_RADIO_TECH_GSM, QTI_RADIO_TECH_TD_SCDMA
++    };
++    guint i;
++
++    for (i = 0; i < G_N_ELEMENTS(targets); i++) {
++        QtiRadioExt* radio = fake_radio_ext_new();
++        BinderExtCall* ext = qti_ims_call_new(radio);
++
++        test_set_calls(radio,
++            test_call(1, QTI_RADIO_CALL_STATE_ACTIVE, FALSE), NULL);
++        fake_radio_ext_emit_handover(radio,
++            QTI_RADIO_HANDOVER_COMPLETE_SUCCESS, QTI_RADIO_TECH_LTE,
++            targets[i]);
++        g_assert_null(test_find(ext, 1));
++        binder_ext_call_unref(ext);
++        g_object_unref(radio);
++    }
++}
++
+ int
+ main(
+     int argc,
+@@ -415,5 +685,13 @@ main(
+     g_test_add_func("/ims_call/finalize_disconnects",
+         test_finalize_disconnects);
+     g_test_add_func("/ims_call/dtmf_cancel", test_dtmf_cancel);
++    g_test_add_func("/ims_call/hidl_handover/values",
++        test_hidl_handover_values);
++    g_test_add_func("/ims_call/hidl_handover/layout",
++        test_hidl_handover_layout);
++    g_test_add_func("/ims_call/srvcc/mi_a1", test_srvcc);
++    g_test_add_func("/ims_call/srvcc/conference", test_srvcc_conference);
++    g_test_add_func("/ims_call/srvcc/targets", test_srvcc_targets);
++    g_test_add_func("/ims_call/handover/not_srvcc", test_handover_not_srvcc);
+     return g_test_run();
+ }
