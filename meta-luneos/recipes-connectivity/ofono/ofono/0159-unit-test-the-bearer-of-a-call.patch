@@ -1,0 +1,264 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] unit: test the bearer of a call
+
+A new call has the bearer its driver gives without a signal, "unknown"
+through ofono_voicecall_notify() or for a value out of range; a change
+is signalled once, through either call. ofono_voicecall_bearer_notify()
+ignores values out of range, a NULL atom and an unknown call.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ unit/test-emulator-multimodem.c | 181 +++++++++++++++++++++++++++++++-
+ 1 file changed, 177 insertions(+), 4 deletions(-)
+
+diff --git a/unit/test-emulator-multimodem.c b/unit/test-emulator-multimodem.c
+index 69f5d6c..87d7d35 100644
+--- a/unit/test-emulator-multimodem.c
++++ b/unit/test-emulator-multimodem.c
+@@ -850,6 +850,25 @@ static void call_notify_ims(struct phone *p, int modem, int id, int status,
+ 	ofono_voicecall_notify(p->fvc[modem].vc, &call);
+ }
+ 
++static void call_notify_bearer(struct phone *p, int modem, int id, int status,
++				const char *number, ofono_bool_t ims,
++				enum ofono_voicecall_bearer bearer)
++{
++	struct ofono_call call;
++
++	ofono_call_init(&call);
++	call.id = id;
++	call.status = status;
++	call.direction = CALL_DIRECTION_MOBILE_ORIGINATED;
++	g_strlcpy(call.phone_number.number, number,
++			sizeof(call.phone_number.number));
++	call.phone_number.type = 129;
++	call.clip_validity = CLIP_VALIDITY_VALID;
++	call.ims = ims;
++
++	ofono_voicecall_notify_with_bearer(p->fvc[modem].vc, &call, bearer);
++}
++
+ static void call_gone(struct phone *p, int modem, int id)
+ {
+ 	ofono_voicecall_disconnected(p->fvc[modem].vc, id,
+@@ -861,6 +880,7 @@ static void call_gone(struct phone *p, int modem, int id)
+ struct client {
+ 	DBusConnection *conn;
+ 	GSList *ims_changes;	/* "<path> <0|1>", in order */
++	GSList *bearer_changes;	/* "<path> <bearer>", in order */
+ };
+ 
+ static DBusHandlerResult client_filter(DBusConnection *c, DBusMessage *msg,
+@@ -881,6 +901,20 @@ static DBusHandlerResult client_filter(DBusConnection *c, DBusMessage *msg,
+ 		return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+ 
+ 	dbus_message_iter_get_basic(&iter, &name);
++	if (!strcmp(name, "Bearer")) {
++		const char *bearer;
++
++		dbus_message_iter_next(&iter);
++		dbus_message_iter_recurse(&iter, &var);
++		assert(dbus_message_iter_get_arg_type(&var) ==
++							DBUS_TYPE_STRING);
++		dbus_message_iter_get_basic(&var, &bearer);
++		cl->bearer_changes = g_slist_append(cl->bearer_changes,
++				g_strdup_printf("%s %s",
++					dbus_message_get_path(msg), bearer));
++		return DBUS_HANDLER_RESULT_HANDLED;
++	}
++
+ 	if (strcmp(name, "IMS"))
+ 		return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+ 
+@@ -926,13 +960,11 @@ static void client_spin(struct client *cl, unsigned int ms)
+ 	}
+ }
+ 
+-/* The IMS property of a call, from GetProperties: -1 if it is missing */
+-static int client_get_ims(struct client *cl, const char *path)
++/* The properties of a call, from GetProperties */
++static DBusMessage *client_get_properties(struct client *cl, const char *path)
+ {
+ 	DBusMessage *msg, *reply;
+ 	DBusPendingCall *pending;
+-	DBusMessageIter iter, dict;
+-	int ims = -1;
+ 
+ 	msg = dbus_message_new_method_call(dbus_bus_get_unique_name(conn),
+ 						path, OFONO_VOICECALL_INTERFACE,
+@@ -951,6 +983,16 @@ static int client_get_ims(struct client *cl, const char *path)
+ 	assert(dbus_message_get_type(reply) ==
+ 					DBUS_MESSAGE_TYPE_METHOD_RETURN);
+ 
++	return reply;
++}
++
++/* The IMS property of a call, from GetProperties: -1 if it is missing */
++static int client_get_ims(struct client *cl, const char *path)
++{
++	DBusMessage *reply = client_get_properties(cl, path);
++	DBusMessageIter iter, dict;
++	int ims = -1;
++
+ 	dbus_message_iter_init(reply, &iter);
+ 	dbus_message_iter_recurse(&iter, &dict);
+ 
+@@ -978,12 +1020,57 @@ static int client_get_ims(struct client *cl, const char *path)
+ 	return ims;
+ }
+ 
++/* The Bearer property of a call, NULL if it is missing; g_free() it */
++static char *client_get_bearer(struct client *cl, const char *path)
++{
++	DBusMessage *reply = client_get_properties(cl, path);
++	DBusMessageIter iter, dict;
++	char *bearer = NULL;
++
++	dbus_message_iter_init(reply, &iter);
++	dbus_message_iter_recurse(&iter, &dict);
++
++	while (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
++		DBusMessageIter entry, var;
++		const char *key;
++		const char *value;
++
++		dbus_message_iter_recurse(&dict, &entry);
++		dbus_message_iter_get_basic(&entry, &key);
++		dbus_message_iter_next(&entry);
++		dbus_message_iter_recurse(&entry, &var);
++
++		if (!strcmp(key, "Bearer")) {
++			assert(dbus_message_iter_get_arg_type(&var) ==
++							DBUS_TYPE_STRING);
++			dbus_message_iter_get_basic(&var, &value);
++			assert(bearer == NULL);
++			bearer = g_strdup(value);
++		}
++
++		dbus_message_iter_next(&dict);
++	}
++
++	dbus_message_unref(reply);
++	return bearer;
++}
++
++static void assert_bearer(struct client *cl, const char *path,
++				const char *expected)
++{
++	char *bearer = client_get_bearer(cl, path);
++
++	assert(bearer && !strcmp(bearer, expected));
++	g_free(bearer);
++}
++
+ static void client_free(struct client *cl)
+ {
+ 	dbus_connection_remove_filter(cl->conn, client_filter, cl);
+ 	dbus_connection_close(cl->conn);
+ 	dbus_connection_unref(cl->conn);
+ 	g_slist_free_full(cl->ims_changes, g_free);
++	g_slist_free_full(cl->bearer_changes, g_free);
+ 	g_free(cl);
+ }
+ 
+@@ -1353,6 +1440,88 @@ static void test_ims_property_changes(void)
+ 	phone_free(p);
+ }
+ 
++/*
++ * A new call has the bearer the driver gives, "unknown" through
++ * ofono_voicecall_notify(), with no change signalled
++ */
++static void test_bearer_property(void)
++{
++	struct phone *p = phone_new(2);
++	struct client *cl = client_new();
++
++	call_notify_bearer(p, 0, 1, CALL_STATUS_DIALING, "0612345678", TRUE,
++					OFONO_VOICECALL_BEARER_IWLAN);
++	call_notify_ims(p, 1, 1, CALL_STATUS_DIALING, "0687654321", TRUE);
++	client_spin(cl, 50);
++
++	assert_bearer(cl, "/ril_0/voicecall01", "iwlan");
++	assert_bearer(cl, "/ril_1/voicecall01", "unknown");
++	assert(client_get_ims(cl, "/ril_0/voicecall01") == 1);
++	assert(cl->bearer_changes == NULL);
++
++	call_gone(p, 0, 1);
++	call_gone(p, 1, 1);
++	client_spin(cl, 50);
++	client_free(cl);
++	phone_free(p);
++}
++
++/* A change of bearer is signalled once, from either call, invalid ignored */
++static void test_bearer_changes(void)
++{
++	struct phone *p = phone_new(1);
++	struct client *cl = client_new();
++	struct ofono_voicecall *vc = p->fvc[0].vc;
++
++	call_notify_bearer(p, 0, 1, CALL_STATUS_ACTIVE, "0612345678", TRUE,
++					OFONO_VOICECALL_BEARER_CELLULAR);
++	client_spin(cl, 50);
++	assert_bearer(cl, "/ril_0/voicecall01", "cellular");
++
++	/* Wi-Fi to LTE and back: the same bearer again is no change */
++	call_notify_bearer(p, 0, 1, CALL_STATUS_ACTIVE, "0612345678", TRUE,
++					OFONO_VOICECALL_BEARER_CELLULAR);
++	call_notify_bearer(p, 0, 1, CALL_STATUS_ACTIVE, "0612345678", TRUE,
++					OFONO_VOICECALL_BEARER_IWLAN);
++	ofono_voicecall_bearer_notify(vc, 1, OFONO_VOICECALL_BEARER_IWLAN);
++	ofono_voicecall_bearer_notify(vc, 1, OFONO_VOICECALL_BEARER_CELLULAR);
++	client_spin(cl, 100);
++
++	assert(g_slist_length(cl->bearer_changes) == 2);
++	assert(!strcmp(cl->bearer_changes->data, "/ril_0/voicecall01 iwlan"));
++	assert(!strcmp(cl->bearer_changes->next->data,
++					"/ril_0/voicecall01 cellular"));
++	assert_bearer(cl, "/ril_0/voicecall01", "cellular");
++
++	/* Out of range, NULL or no such call: nothing */
++	ofono_voicecall_bearer_notify(vc, 1,
++				(enum ofono_voicecall_bearer) 42);
++	ofono_voicecall_bearer_notify(NULL, 1, OFONO_VOICECALL_BEARER_IWLAN);
++	ofono_voicecall_bearer_notify(vc, 7, OFONO_VOICECALL_BEARER_IWLAN);
++	client_spin(cl, 50);
++	assert(g_slist_length(cl->bearer_changes) == 2);
++	assert_bearer(cl, "/ril_0/voicecall01", "cellular");
++
++	/* A call notified with an out of range bearer has "unknown" */
++	call_notify_bearer(p, 0, 1, CALL_STATUS_ACTIVE, "0612345678", TRUE,
++				(enum ofono_voicecall_bearer) 42);
++	client_spin(cl, 50);
++	assert(g_slist_length(cl->bearer_changes) == 3);
++	assert_bearer(cl, "/ril_0/voicecall01", "unknown");
++
++	/* ofono_voicecall_notify() says "unknown" */
++	ofono_voicecall_bearer_notify(vc, 1, OFONO_VOICECALL_BEARER_IWLAN);
++	call_notify_ims(p, 0, 1, CALL_STATUS_ACTIVE, "0612345678", TRUE);
++	client_spin(cl, 50);
++	assert(g_slist_length(cl->bearer_changes) == 5);
++	assert_bearer(cl, "/ril_0/voicecall01", "unknown");
++
++	call_gone(p, 0, 1);
++	client_spin(cl, 50);
++	client_free(cl);
++	phone_free(p);
++}
++
+ int main(int argc, char **argv)
+ {
+ 	DBusError err;
+@@ -1395,6 +1564,10 @@ int main(int argc, char **argv)
+ 				test_ims_property);
+ 	g_test_add_func("/emulator-multimodem/ims-property-changes",
+ 				test_ims_property_changes);
++	g_test_add_func("/emulator-multimodem/bearer-property",
++				test_bearer_property);
++	g_test_add_func("/emulator-multimodem/bearer-changes",
++				test_bearer_changes);
+ 
+ 	r = g_test_run();
+ 
