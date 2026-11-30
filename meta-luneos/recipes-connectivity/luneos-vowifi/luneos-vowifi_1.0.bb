@@ -1,0 +1,45 @@
+SUMMARY = "VoWiFi ePDG tunnel for phones whose modem does no IMS"
+DESCRIPTION = "Brings up the IKEv2 tunnel to the mobile operator's ePDG (3GPP TS 24.302) \
+whenever Wi-Fi is connected and a SIM is ready, authenticating with EAP-AKA on the USIM \
+through oFono (strongSwan eap-simaka-ofono). Only traffic from the tunnel's inner address \
+uses it; the inner address, the P-CSCFs and the tunnel reqid are published in \
+/run/luneos-vowifi/ims.env for the IMS client. Runs only where the device's deviceinfo \
+sets deviceinfo_vowifi_userspace=\"true\"."
+LICENSE = "Apache-2.0"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
+
+SRC_URI = " \
+    file://luneos-vowifi \
+    file://luneos-vowifi-updown \
+    file://luneos-vowifi.service \
+    file://charon-luneos-vowifi.conf \
+    file://strongswan-luneos-vowifi.conf \
+"
+
+# file:// sources land directly in UNPACKDIR; there is no ${BP} subdirectory.
+S = "${UNPACKDIR}"
+
+inherit systemd allarch
+
+PR = "r2"
+
+RDEPENDS:${PN} = " \
+    python3-core python3-io python3-pygobject iproute2 \
+    strongswan strongswan-plugin-vici strongswan-plugin-updown \
+    strongswan-plugin-eap-aka strongswan-plugin-eap-identity \
+    strongswan-plugin-eap-simaka-ofono strongswan-plugin-p-cscf \
+"
+
+do_install() {
+    install -d ${D}${sbindir} ${D}${libexecdir}/luneos-vowifi ${D}${systemd_system_unitdir} \
+        ${D}${sysconfdir}/strongswan.d/charon
+    install -m 0755 ${UNPACKDIR}/luneos-vowifi ${D}${sbindir}/luneos-vowifi
+    install -m 0755 ${UNPACKDIR}/luneos-vowifi-updown ${D}${libexecdir}/luneos-vowifi/updown
+    install -m 0644 ${UNPACKDIR}/luneos-vowifi.service ${D}${systemd_system_unitdir}/
+    install -m 0644 ${UNPACKDIR}/charon-luneos-vowifi.conf ${D}${sysconfdir}/strongswan.d/charon/luneos-vowifi.conf
+    install -m 0644 ${UNPACKDIR}/strongswan-luneos-vowifi.conf ${D}${sysconfdir}/strongswan.d/luneos-vowifi.conf
+}
+
+SYSTEMD_SERVICE:${PN} = "luneos-vowifi.service"
+SYSTEMD_AUTO_ENABLE = "enable"
+FILES:${PN} += "${systemd_system_unitdir}/luneos-vowifi.service"

@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+# Bring up the IKEv2 tunnel to the mobile operator's ePDG (VoWiFi,
+# 3GPP TS 24.302) whenever Wi-Fi is up and a SIM is ready, for devices whose
+# modem does no IMS itself (deviceinfo_vowifi_userspace="true").
+#
+# - The SIM and operator come from oFono, Wi-Fi from connman.
+# - The ePDG is epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org (TS 23.003
+#   19.4.2.9), always reached over Wi-Fi through a host route, so cellular
+#   data may stay up.
+# - charon authenticates with EAP-AKA on the USIM (eap-simaka-ofono plugin),
+#   sends the APN "ims" as IDr (id_send_only) and accepts the ePDG's EAP-only
+#   authentication (RFC 5998).
+# - Only traffic from the inner address goes into the tunnel: local_ts is
+#   dynamic and charon installs no routes. The IMS client binds to that
+#   address; the updown hook publishes it, the P-CSCFs and the reqid in
+#   /run/luneos-vowifi/ims.env.
+# - A failed attempt backs off (1 min doubling to 1 h). An ePDG that rejects
+#   with a back-off timer (TS 24.302 BACKOFF_TIMER) is honoured.
+#
+# The connection file holds the subscriber's NAI, so it lives in a 0700
+# directory under /run and the IMSI is never logged.
+
+import os
+import socket
+import subprocess
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+RUN = "/run/luneos-vowifi"
+CONF = RUN + "/swanctl.conf"
+UPDOWN = "/usr/libexec/luneos-vowifi/updown"
+CONN = "vowifi"
+CHILD = "ims"
+APN = "ims"
+
+BACKOFF_MIN = 60
+BACKOFF_MAX = 3600
+# never initiate more often than this, whatever happened last time
+MIN_INTERVAL = 60
+
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+
+def log(msg):
+    print("luneos-vowifi: " + msg, flush=True)
+
+
+def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
+    try:
+        r = bus.call_sync(dest, path, iface, method, args,
+                          GLib.VariantType(sig) if sig else None,
+                          Gio.DBusCallFlags.NONE, timeout, None)
+        return r.unpack()
+    except GLib.Error:
+        return None
+
+
+def sim_state():
+    """(modem path, imsi, mcc, mnc) of the first modem with a ready SIM."""
+    r = call("org.ofono", "/", "org.ofono.Manager", "GetModems", "(a(oa{sv}))")
+    if not r:
+        return None
+    for path, props in r[0]:
+        if not props.get("Online"):
+            continue
+        sim = call("org.ofono", path, "org.ofono.SimManager", "GetProperties", "(a{sv})")
+        if not sim:
+            continue
+        sim = sim[0]
+        imsi, mcc, mnc = sim.get("SubscriberIdentity"), sim.get("MobileCountryCode"), sim.get("MobileNetworkCode")
+        if sim.get("Present") and imsi and mcc and mnc:
+            return path, imsi, mcc, mnc
+    return None
+
+
+def wifi_state():
+    """(service path, interface, address, gateway) of the connected Wi-Fi."""
+    r = call("net.connman", "/", "net.connman.Manager", "GetServices", "(a(oa{sv}))")
+    if not r:
+        return None
+    for path, props in r[0]:
+        if props.get("Type") != "wifi" or props.get("State") not in ("ready", "online"):
+            continue
+        ip4 = props.get("IPv4", {})
+        eth = props.get("Ethernet", {})
+        if ip4.get("Address") and ip4.get("Gateway") and eth.get("Interface"):
+            return path, eth["Interface"], ip4["Address"], ip4["Gateway"]
+    return None
+
+
+def resolve(name):
+    try:
+        infos = socket.getaddrinfo(name, 500, socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return []
+    out = []
+    for i in infos:
+        if i[4][0] not in out:
+            out.append(i[4][0])
+    return out
+
+
+def run(*cmd, quiet=False):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode and not quiet:
+        log("%s failed: %s" % (cmd[0] + " " + cmd[1], (p.stderr or p.stdout).strip()[-300:]))
+    return p
+
+
+def write_conf(imsi, mcc, mnc, epdg_addrs):
+    mnc3 = mnc.zfill(3)
+    nai = "0%s@nai.epc.mnc%s.mcc%s.3gppnetwork.org" % (imsi, mnc3, mcc)
+    conf = """connections {
+    %(conn)s {
+        version = 2
+        remote_addrs = %(addrs)s
+        vips = 0.0.0.0
+        encap = yes
+        mobike = no
+        fragmentation = yes
+        dpd_delay = 120s
+        proposals = aes128-sha1-modp1024,aes128-sha256-modp2048,aes256-sha256-modp2048,aes256-sha1-modp1024,aes128-sha1-modp2048
+        local {
+            auth = eap-aka
+            id = %(nai)s
+            eap_id = %(nai)s
+        }
+        remote {
+            # The ePDG proves itself with the EAP-AKA MSK (EAP-only, RFC 5998).
+            auth = eap
+            # IDr carries the APN (TS 24.302 7.2.2); the ePDG answers with its
+            # own FQDN.
+            id = %(apn)s
+            id_send_only = yes
+        }
+        children {
+            %(child)s {
+                local_ts = dynamic
+                # IPv4 only: without an IPv6 inner address a ::/0 policy would
+                # take all of the phone's IPv6 traffic into the IMS APN.
+                remote_ts = 0.0.0.0/0
+                esp_proposals = aes128-sha1,aes128-sha256,aes256-sha256,aes256-sha1,aes128gcm16
+                updown = %(updown)s
+                start_action = none
+                dpd_action = clear
+            }
+        }
+    }
+}
+""" % {"conn": CONN, "addrs": ",".join(epdg_addrs), "nai": nai, "apn": APN,
+       "child": CHILD, "updown": UPDOWN}
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    os.chmod(RUN, 0o700)
+    tmp = CONF + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(conf)
+    os.replace(tmp, CONF)
+
+
+def backoff_from_log(text):
+    """Seconds to wait when the ePDG sent a BACKOFF_TIMER notify (41041).
+
+    swanctl only shows that the notify arrived, not the timer value, so wait
+    the longest back-off this daemon uses rather than retry inside the
+    network's timer and have it extended.
+    """
+    return BACKOFF_MAX if "(41041)" in text else 0
+
+
+class VoWiFi:
+    def __init__(self):
+        self.up_key = None          # (imsi, mcc, mnc, service, iface, gw) the tunnel is up for
+        self.last_try = -MIN_INTERVAL
+        self.next_try = 0
+        self.backoff = BACKOFF_MIN
+        self.routes = []
+
+    def tunnel_established(self):
+        p = run("swanctl", "--list-sas", "--ike", CONN, quiet=True)
+        return "ESTABLISHED" in p.stdout and "INSTALLED" in p.stdout
+
+    def drop_routes(self):
+        for r in self.routes:
+            run("ip", "route", "del", *r, quiet=True)
+        self.routes = []
+
+    def down(self, why):
+        if self.up_key is None:
+            return
+        log("taking the ePDG tunnel down: " + why)
+        run("swanctl", "--terminate", "--ike", CONN, "--timeout", "10", quiet=True)
+        self.drop_routes()
+        self.up_key = None
+
+    def tick(self):
+        sim, wifi = sim_state(), wifi_state()
+        if not sim or not wifi:
+            self.down("no SIM" if not sim else "no Wi-Fi")
+            return
+        _modem, imsi, mcc, mnc = sim
+        service, iface, _addr, gw = wifi
+        # Not the address: it can change under DHCP without the ePDG minding,
+        # and the tunnel must never chase its own inner address.
+        key = (imsi, mcc, mnc, service, iface, gw)
+        if self.up_key is not None:
+            if key != self.up_key:
+                self.down("SIM or Wi-Fi changed")
+            elif self.tunnel_established():
+                return
+            else:
+                log("ePDG tunnel lost")
+                self.drop_routes()
+                self.up_key = None
+        now = time.monotonic()
+        if now < self.next_try or now - self.last_try < MIN_INTERVAL:
+            return
+        self.last_try = now
+
+        fqdn = "epdg.epc.mnc%s.mcc%s.pub.3gppnetwork.org" % (mnc.zfill(3), mcc)
+        addrs = resolve(fqdn)
+        if not addrs:
+            log("cannot resolve %s" % fqdn)
+            self.fail(0)
+            return
+        # reach the ePDG over Wi-Fi even when cellular data has the default route
+        self.drop_routes()
+        for a in addrs:
+            r = ("%s/32" % a, "via", gw, "dev", iface)
+            if run("ip", "route", "replace", *r).returncode == 0:
+                self.routes.append(r)
+        write_conf(imsi, mcc, mnc, addrs)
+        if run("swanctl", "--load-conns", "--file", CONF).returncode:
+            self.fail(0)
+            return
+        log("initiating the ePDG tunnel to %s over %s" % (fqdn, iface))
+        p = run("swanctl", "--initiate", "--child", CHILD, "--ike", CONN, "--timeout", "60", quiet=True)
+        if p.returncode == 0 and self.tunnel_established():
+            log("ePDG tunnel up")
+            self.up_key = key
+            self.backoff = BACKOFF_MIN
+            return
+        out = p.stdout + p.stderr
+        reason = [l for l in out.splitlines() if "AUTH" in l or "failed" in l or "notify" in l]
+        log("ePDG tunnel failed: %s" % ("; ".join(reason[-3:]) or "see charon's log"))
+        run("swanctl", "--terminate", "--ike", CONN, "--timeout", "5", quiet=True)
+        self.drop_routes()
+        self.fail(backoff_from_log(out))
+
+    def fail(self, network_backoff):
+        wait = max(self.backoff, network_backoff)
+        self.next_try = time.monotonic() + wait
+        log("next attempt in %d s" % wait)
+        self.backoff = min(self.backoff * 2, BACKOFF_MAX)
+
+
+def main():
+    v = VoWiFi()
+    loop = GLib.MainLoop()
+    pending = [False]
+
+    def kick(*_args):
+        if not pending[0]:
+            pending[0] = True
+            GLib.timeout_add_seconds(2, run_tick)
+
+    def run_tick():
+        pending[0] = False
+        try:
+            v.tick()
+        except Exception as e:  # keep the daemon alive; the next tick retries
+            log("error: %s" % e)
+        return False
+
+    for sender, iface in (("org.ofono", "org.ofono.SimManager"),
+                          ("org.ofono", "org.ofono.Modem"),
+                          ("net.connman", "net.connman.Service"),
+                          ("net.connman", "net.connman.Manager")):
+        bus.signal_subscribe(sender, iface, "PropertyChanged", None, None,
+                             Gio.DBusSignalFlags.NONE, kick)
+
+    def periodic():
+        kick()
+        return True
+
+    GLib.timeout_add_seconds(30, periodic)
+    kick()
+
+    def stop(*_args):
+        v.down("stopping")
+        loop.quit()
+        return False
+
+    try:  # PyGObject 3.52+ moved it to GLibUnix
+        from gi.repository import GLibUnix
+        signal_add = GLibUnix.signal_add
+    except ImportError:
+        signal_add = GLib.unix_signal_add
+    signal_add(GLib.PRIORITY_DEFAULT, 15, stop)
+    signal_add(GLib.PRIORITY_DEFAULT, 2, stop)
+    loop.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
