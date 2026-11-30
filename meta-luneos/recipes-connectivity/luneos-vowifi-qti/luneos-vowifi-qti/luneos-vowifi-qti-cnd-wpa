@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# Answers Qualcomm cnd on the wpa_supplicant control socket it expects,
+# for Wi-Fi calling (VoWiFi) on LuneOS.
+#
+# cnd only reports Wi-Fi to the modem as good enough for IMS once its Wi-Fi
+# quality estimation has run, and for that it asks wpa_supplicant, through
+# the control socket /data/vendor/wifi/wpa/sockets/wlan0, to have the driver
+# collect link statistics ("VENDOR 0x001374 13", Qualcomm's STATS_EXT
+# nl80211 vendor command). On LuneOS ConnMan's wpa_supplicant runs wlan0
+# and has no socket there, so nobody answers, the modem never lists Wi-Fi as
+# usable and IMS stays on LTE (Pixel 3a, 30 Nov 2026).
+#
+# This binds that socket and answers like wpa_supplicant would:
+#   VENDOR 0x001374 13   the driver is asked for STATS_EXT over nl80211;
+#                        cnd reads the answer, a vendor event, from nl80211
+#                        itself. cnd asks every 2 s while Wi-Fi is up, so
+#                        this is sent from here, not through iw.
+#   SIGNAL_POLL          RSSI, link speed and frequency, from "iw link"
+#   STATUS-NO_EVENTS     the connection (BSSID, frequency, SSID, state,
+#                        addresses), from "iw link"; cnd asks for these two
+#                        when Wi-Fi connects
+#   ATTACH, DETACH       OK
+#   PING                 PONG
+#   anything else        FAIL, logged (the first three of each)
+#
+# Run by luneos-vowifi-qti-cnd-wpa.service, only where the adaptation sets
+# deviceinfo_vowifi_qti_iwlan="true". The socket directory is the vendor
+# Android's, created by its init; this waits for it.
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+SOCKDIR = '/data/vendor/wifi/wpa/sockets'
+IFACE = 'wlan0'
+PATH = SOCKDIR + '/' + IFACE
+# Qualcomm's OUI and its STATS_EXT subcommand
+QCA_OUI = 0x001374
+QCA_STATS_EXT = 13
+LOGGED_PER_COMMAND = 3
+
+# Generic netlink and nl80211 (linux/genetlink.h, linux/netlink.h,
+# linux/nl80211.h)
+NETLINK_GENERIC = 16
+NLMSG_ERROR = 2
+NLM_F_REQUEST = 1
+NLM_F_ACK = 4
+GENL_ID_CTRL = 16
+CTRL_CMD_GETFAMILY = 3
+CTRL_ATTR_FAMILY_ID = 1
+CTRL_ATTR_FAMILY_NAME = 2
+NL80211_CMD_VENDOR = 103
+NL80211_ATTR_IFINDEX = 3
+NL80211_ATTR_VENDOR_ID = 195
+NL80211_ATTR_VENDOR_SUBCMD = 196
+
+
+def log(*args):
+    print(*args, flush=True)
+
+
+def nla(atype, payload):
+    """One netlink attribute, padded to 4 bytes."""
+    length = 4 + len(payload)
+    return struct.pack('=HH', length, atype) + payload + b'\0' * (-length % 4)
+
+
+def nla_parse(data):
+    attrs = {}
+    while len(data) >= 4:
+        length, atype = struct.unpack_from('=HH', data)
+        if length < 4:
+            break
+        attrs[atype & 0x3fff] = data[4:length]
+        data = data[(length + 3) & ~3:]
+    return attrs
+
+
+class Nl80211:
+    """Just enough generic netlink to send nl80211 commands."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC)
+        self.sock.bind((0, 0))
+        self.sock.settimeout(5)
+        self.seq = 0
+        reply = self.request(GENL_ID_CTRL, CTRL_CMD_GETFAMILY,
+                             nla(CTRL_ATTR_FAMILY_NAME, b'nl80211\0'))
+        family = nla_parse(reply).get(CTRL_ATTR_FAMILY_ID)
+        if family is None or len(family) < 2:
+            raise OSError('no nl80211 family id')
+        self.family = struct.unpack_from('=H', family)[0]
+
+    def request(self, mtype, cmd, attrs):
+        """Send one request with an ACK asked for. Returns the attributes
+        of the reply, if any; raises OSError on a netlink error."""
+        self.seq += 1
+        body = struct.pack('=BBH', cmd, 0, 0) + attrs
+        self.sock.send(struct.pack('=IHHII', 16 + len(body), mtype,
+                                   NLM_F_REQUEST | NLM_F_ACK, self.seq, 0) + body)
+        result = b''
+        while True:
+            data = self.sock.recv(65536)
+            while len(data) >= 16:
+                length, rtype, _flags, seq, _pid = struct.unpack_from('=IHHII', data)
+                if length < 16 or length > len(data):
+                    break
+                msg = data[16:length]
+                data = data[(length + 3) & ~3:]
+                if seq != self.seq:
+                    continue
+                if rtype == NLMSG_ERROR:
+                    err = struct.unpack_from('=i', msg)[0]
+                    if err:
+                        raise OSError(-err, os.strerror(-err))
+                    return result
+                result = msg[4:]
+
+    def vendor(self, ifindex, oui, subcmd):
+        self.request(self.family, NL80211_CMD_VENDOR,
+                     nla(NL80211_ATTR_IFINDEX, struct.pack('=I', ifindex)) +
+                     nla(NL80211_ATTR_VENDOR_ID, struct.pack('=I', oui)) +
+                     nla(NL80211_ATTR_VENDOR_SUBCMD, struct.pack('=I', subcmd)))
+
+
+NL = None
+
+
+def stats_ext():
+    global NL  # pylint: disable=global-statement
+    try:
+        if NL is None:
+            NL = Nl80211()
+        NL.vendor(socket.if_nametoindex(IFACE), QCA_OUI, QCA_STATS_EXT)
+        return True
+    except OSError as e:
+        log('STATS_EXT failed:', e)
+        NL = None
+        return False
+
+
+def iw_link():
+    """"iw dev wlan0 link" as a dict: bssid, ssid, freq, signal,
+    tx bitrate; empty when not connected."""
+    try:
+        out = subprocess.run(['iw', 'dev', IFACE, 'link'], stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=5, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log('iw failed:', e)
+        return {}
+    link = {}
+    for line in out.decode(errors='replace').splitlines():
+        line = line.strip()
+        if line.startswith('Connected to '):
+            link['bssid'] = line.split()[2]
+        elif ':' in line:
+            key, value = line.split(':', 1)
+            link[key.strip().lower()] = value.strip()
+    return link if 'bssid' in link else {}
+
+
+def number(text):
+    """The leading number of "-55 dBm", "5180.0" or "650.0 MBit/s"."""
+    try:
+        return int(float(text.split()[0]))
+    except (ValueError, IndexError, AttributeError):
+        return None
+
+
+def signal_poll():
+    link = iw_link()
+    rssi = number(link.get('signal'))
+    freq = number(link.get('freq'))
+    if rssi is None or freq is None:
+        return b'FAIL\n'
+    lines = ['RSSI=%d' % rssi]
+    speed = number(link.get('tx bitrate'))
+    if speed is not None:
+        lines.append('LINKSPEED=%d' % speed)
+    lines += ['NOISE=9999', 'FREQUENCY=%d' % freq]
+    return ('\n'.join(lines) + '\n').encode()
+
+
+def addresses():
+    lines = []
+    try:
+        with open('/sys/class/net/%s/address' % IFACE, encoding='ascii') as f:
+            lines.append('address=' + f.read().strip())
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(['ip', '-4', '-o', 'addr', 'show', 'dev', IFACE],
+                             stdin=subprocess.DEVNULL, capture_output=True,
+                             timeout=5, check=False).stdout.decode(errors='replace').split()
+        if 'inet' in out:
+            lines.insert(0, 'ip_address=' + out[out.index('inet') + 1].split('/')[0])
+    except (OSError, subprocess.TimeoutExpired, IndexError):
+        pass
+    return lines
+
+
+def status():
+    link = iw_link()
+    lines = []
+    if link:
+        lines.append('bssid=' + link['bssid'])
+        freq = number(link.get('freq'))
+        if freq is not None:
+            lines.append('freq=%d' % freq)
+        if 'ssid' in link:
+            lines.append('ssid=' + link['ssid'])
+        lines += ['mode=station', 'wpa_state=COMPLETED']
+    else:
+        lines.append('wpa_state=DISCONNECTED')
+    lines += addresses()
+    return ('\n'.join(lines) + '\n').encode()
+
+
+def answer(cmd):
+    if cmd.startswith('VENDOR 0x001374 13'):
+        return b'OK\n' if stats_ext() else b'FAIL\n'
+    if cmd == 'SIGNAL_POLL':
+        return signal_poll()
+    if cmd in ('STATUS', 'STATUS-NO_EVENTS'):
+        return status()
+    if cmd in ('ATTACH', 'DETACH'):
+        return b'OK\n'
+    if cmd == 'PING':
+        return b'PONG\n'
+    return b'FAIL\n'
+
+
+def bind():
+    while not os.path.isdir(SOCKDIR):
+        time.sleep(2)
+    try:
+        os.unlink(PATH)
+    except FileNotFoundError:
+        pass
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.bind(PATH)
+    # cnd runs as radio in group wifi, as wpa_supplicant's sockets expect
+    st = os.stat(SOCKDIR)
+    os.chown(PATH, st.st_uid, st.st_gid)
+    os.chmod(PATH, 0o660)
+    return s
+
+
+def stop(_signum, _frame):
+    sys.exit(0)
+
+
+def main():
+    signal.signal(signal.SIGTERM, stop)
+    s = bind()
+    log('answering cnd on', PATH)
+    seen = {}
+    try:
+        while True:
+            data, peer = s.recvfrom(4096)
+            cmd = data.decode(errors='replace').strip()
+            reply = answer(cmd)
+            word = cmd.split(' ', 1)[0]
+            seen[word] = seen.get(word, 0) + 1
+            if seen[word] <= LOGGED_PER_COMMAND:
+                log(f'{cmd[:80]!r} -> {reply.decode(errors="replace").strip()!r}')
+            if peer:
+                try:
+                    s.sendto(reply, peer)
+                except OSError as e:
+                    log('reply to', peer, 'failed:', e)
+    finally:
+        log('commands answered:', seen)
+        try:
+            os.unlink(PATH)
+        except OSError:
+            pass
+
+
+if __name__ == '__main__':
+    main()
