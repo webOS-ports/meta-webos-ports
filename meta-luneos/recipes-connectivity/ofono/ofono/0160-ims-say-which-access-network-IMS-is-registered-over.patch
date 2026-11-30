@@ -1,0 +1,191 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] ims: say which access network IMS is registered over
+
+A user cannot tell VoLTE from Wi-Fi calling: IpMultimediaSystem says
+whether IMS is registered and for what, not over what. Modems know it,
+and the MediaTek binder extension had to put it on a D-Bus interface of
+its own.
+
+Add ofono_ims_bearer_notify() for drivers, and a Bearer property,
+"cellular", "wifi" or "unknown". It appears with the driver's first
+report, so drivers that never report one show no change, and it is
+"unknown" while IMS is not registered, whatever the driver said last;
+the driver's bearer comes back with the registration.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ doc/ims-api.txt | 11 +++++++
+ include/ims.h   |  9 ++++++
+ src/ims.c       | 82 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 102 insertions(+)
+
+diff --git a/doc/ims-api.txt b/doc/ims-api.txt
+index c4f5ffa..894300c 100644
+--- a/doc/ims-api.txt
++++ b/doc/ims-api.txt
+@@ -57,3 +57,14 @@ Properties	boolean Registered [readonly]
+ 		boolean SmsCapable [readonly, optional]
+ 
+ 			Boolean representing whether SMS-over-IMS is available.
++
++		string Bearer [readonly, optional]
++
++			The access network IMS is registered over, as far
++			as the modem tells. Present only with drivers that
++			report it. Possible values are:
++
++			"cellular"	LTE or NR (VoLTE, VoNR)
++			"wifi"		Wi-Fi, through an ePDG (Wi-Fi calling)
++			"unknown"	The modem has not said, or IMS is
++					not registered
+diff --git a/include/ims.h b/include/ims.h
+index 192e82e..9d02f54 100644
+--- a/include/ims.h
++++ b/include/ims.h
+@@ -24,6 +24,13 @@ struct ofono_modem;
+ 
+ struct ofono_ims;
+ 
++/* Where IMS is registered, reported by ofono_ims_bearer_notify() */
++enum ofono_ims_bearer {
++	OFONO_IMS_BEARER_UNKNOWN = 0,
++	OFONO_IMS_BEARER_CELLULAR,
++	OFONO_IMS_BEARER_WIFI,
++};
++
+ typedef void (*ofono_ims_register_cb_t)(const struct ofono_error *error,
+ 						void *data);
+ typedef void (*ofono_ims_status_cb_t)(const struct ofono_error *error,
+@@ -50,6 +57,8 @@ void ofono_ims_driver_unregister(const struct ofono_ims_driver *d);
+ 
+ void ofono_ims_status_notify(struct ofono_ims *ims, int reg_info,
+ 							int ext_info);
++void ofono_ims_bearer_notify(struct ofono_ims *ims,
++					enum ofono_ims_bearer bearer);
+ 
+ struct ofono_ims *ofono_ims_create(struct ofono_modem *modem,
+ 					unsigned int vendor,
+diff --git a/src/ims.c b/src/ims.c
+index e2af478..1678229 100644
+--- a/src/ims.c
++++ b/src/ims.c
+@@ -32,8 +32,27 @@ struct ofono_ims {
+ 	void *driver_data;
+ 	struct ofono_atom *atom;
+ 	DBusMessage *pending;
++	/* Bearer is on D-Bus once the driver has reported one */
++	ofono_bool_t bearer_known;
++	enum ofono_ims_bearer bearer;		/* as the driver reported it */
++	enum ofono_ims_bearer bearer_shown;	/* on D-Bus: unknown while
++						 * not registered */
+ };
+ 
++static const char *ims_bearer_to_string(enum ofono_ims_bearer bearer)
++{
++	switch (bearer) {
++	case OFONO_IMS_BEARER_CELLULAR:
++		return "cellular";
++	case OFONO_IMS_BEARER_WIFI:
++		return "wifi";
++	case OFONO_IMS_BEARER_UNKNOWN:
++		break;
++	}
++
++	return "unknown";
++}
++
+ static DBusMessage *ims_get_properties(DBusConnection *conn,
+ 					DBusMessage *msg, void *data)
+ {
+@@ -66,6 +85,13 @@ static DBusMessage *ims_get_properties(DBusConnection *conn,
+ 					DBUS_TYPE_BOOLEAN, &value);
+ 	}
+ 
++	if (ims->bearer_known) {
++		const char *bearer = ims_bearer_to_string(ims->bearer_shown);
++
++		ofono_dbus_dict_append(&dict, "Bearer", DBUS_TYPE_STRING,
++					&bearer);
++	}
++
+ 	dbus_message_iter_close_container(&iter, &dict);
+ 
+ 	return reply;
+@@ -124,6 +150,27 @@ static void ims_set_registered(struct ofono_ims *ims, ofono_bool_t status)
+ 						&new_value);
+ }
+ 
++static void ims_update_bearer(struct ofono_ims *ims, ofono_bool_t announce)
++{
++	const char *path = __ofono_atom_get_path(ims->atom);
++	enum ofono_ims_bearer shown;
++	const char *value;
++
++	if (!ims->bearer_known)
++		return;
++
++	shown = ims->reg_info ? ims->bearer : OFONO_IMS_BEARER_UNKNOWN;
++	if (ims->bearer_shown == shown && !announce)
++		return;
++
++	ims->bearer_shown = shown;
++	value = ims_bearer_to_string(shown);
++	ofono_dbus_signal_property_changed(ofono_dbus_get_connection(), path,
++						OFONO_IMS_INTERFACE,
++						"Bearer", DBUS_TYPE_STRING,
++						&value);
++}
++
+ void ofono_ims_status_notify(struct ofono_ims *ims, int reg_info, int ext_info)
+ {
+ 	dbus_bool_t new_reg_info;
+@@ -154,6 +201,7 @@ void ofono_ims_status_notify(struct ofono_ims *ims, int reg_info, int ext_info)
+ skip:
+ 	ims->reg_info = reg_info;
+ 	ims->ext_info = ext_info;
++	ims_update_bearer(ims, FALSE);
+ 
+ 	/* An SMS queued while offline can go over IMS now */
+ 	atom = __ofono_modem_find_atom(__ofono_atom_get_modem(ims->atom),
+@@ -162,6 +210,40 @@ skip:
+ 		__ofono_sms_resume(__ofono_atom_get_data(atom));
+ }
+ 
++void ofono_ims_bearer_notify(struct ofono_ims *ims,
++					enum ofono_ims_bearer bearer)
++{
++	if (ims == NULL)
++		return;
++
++	switch (bearer) {
++	case OFONO_IMS_BEARER_UNKNOWN:
++	case OFONO_IMS_BEARER_CELLULAR:
++	case OFONO_IMS_BEARER_WIFI:
++		break;
++	default:
++		bearer = OFONO_IMS_BEARER_UNKNOWN;
++		break;
++	}
++
++	DBG("%s bearer:%s", __ofono_atom_get_path(ims->atom),
++					ims_bearer_to_string(bearer));
++
++	ims->bearer = bearer;
++
++	/*
++	 * The first report puts Bearer on D-Bus. Announce it then even
++	 * when it is "unknown", so that a watcher knows it can follow it.
++	 */
++	if (!ims->bearer_known) {
++		ims->bearer_known = TRUE;
++		ims_update_bearer(ims, TRUE);
++		return;
++	}
++
++	ims_update_bearer(ims, FALSE);
++}
++
+ static void registration_status_cb(const struct ofono_error *error,
+ 						int reg_info, int ext_info,
+ 						void *data)

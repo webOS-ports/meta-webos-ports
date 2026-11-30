@@ -1,0 +1,596 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] unit: test the IMS bearer
+
+Bearer is absent until the driver reports one, then follows it once per
+change, is "unknown" while IMS is not registered and for values the core
+does not know, and comes back with the registration.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am     |   8 +
+ unit/test-ims.c | 556 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 564 insertions(+)
+ create mode 100644 unit/test-ims.c
+
+diff --git a/Makefile.am b/Makefile.am
+index d0add69..34ef3ed 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -1022,6 +1022,14 @@ unit_test_smshistory_LDADD = gdbus/libgdbus-internal.la @GLIB_LIBS@ \
+ 				@DBUS_LIBS@ $(ell_ldadd)
+ unit_objects += $(unit_test_smshistory_OBJECTS)
+ 
++unit_tests += unit/test-ims
++
++unit_test_ims_SOURCES = unit/test-ims.c unit/test-dbus.c unit/test-dbus.h \
++				src/ims.c src/dbus.c
++unit_test_ims_LDADD = gdbus/libgdbus-internal.la @GLIB_LIBS@ \
++				@DBUS_LIBS@ $(ell_ldadd)
++unit_objects += $(unit_test_ims_OBJECTS)
++
+ unit_tests += unit/test-dbus-queue-atoms
+ 
+ unit_test_dbus_queue_atoms_SOURCES = unit/test-dbus-queue-atoms.c \
+diff --git a/unit/test-ims.c b/unit/test-ims.c
+new file mode 100644
+index 0000000..92dd7c5
+--- /dev/null
++++ b/unit/test-ims.c
+@@ -0,0 +1,556 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  Copyright (C) 2026  Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program; if not, write to the Free Software
++ *  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
++ *
++ */
++
++/*
++ * The Bearer property of org.ofono.IpMultimediaSystem, as src/ims.c puts it
++ * on D-Bus for a driver that calls ofono_ims_bearer_notify(): absent until
++ * the first report, then "unknown" while IMS is not registered.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdarg.h>
++
++#include <glib.h>
++#include <gdbus.h>
++
++#include "ofono.h"
++#include "test-dbus.h"
++
++#define MODEM_PATH "/test_0"
++#define IFACE OFONO_IMS_INTERFACE
++
++/* Ends the list of check_signals(), typed for the variadic call */
++#define END ((const char *) NULL)
++
++/* ---- logging ------------------------------------------------------------ */
++
++static void vlog(const char *format, va_list ap)
++{
++	if (g_test_verbose()) {
++		vfprintf(stderr, format, ap);
++		fputc('\n', stderr);
++	}
++}
++
++void ofono_debug(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_info(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_warn(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_error(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++/* ---- the modem and atom layer that src/ims.c uses ----------------------- */
++
++struct ofono_modem {
++	struct ofono_atom *atom;
++};
++
++struct ofono_atom {
++	void (*destruct)(struct ofono_atom *atom);
++	void (*unregister)(struct ofono_atom *atom);
++	void *data;
++	struct ofono_modem *modem;
++};
++
++struct ofono_atom *__ofono_modem_add_atom(struct ofono_modem *modem,
++					enum ofono_atom_type type,
++					void (*destruct)(struct ofono_atom *),
++					void *data)
++{
++	struct ofono_atom *atom = g_new0(struct ofono_atom, 1);
++
++	g_assert_null(modem->atom);
++	atom->destruct = destruct;
++	atom->data = data;
++	atom->modem = modem;
++	modem->atom = atom;
++
++	return atom;
++}
++
++void *__ofono_atom_get_data(struct ofono_atom *atom)
++{
++	return atom->data;
++}
++
++const char *__ofono_atom_get_path(struct ofono_atom *atom)
++{
++	return MODEM_PATH;
++}
++
++struct ofono_modem *__ofono_atom_get_modem(struct ofono_atom *atom)
++{
++	return atom->modem;
++}
++
++void __ofono_atom_register(struct ofono_atom *atom,
++				void (*unregister)(struct ofono_atom *))
++{
++	atom->unregister = unregister;
++}
++
++void __ofono_atom_free(struct ofono_atom *atom)
++{
++	atom->modem->atom = NULL;
++
++	if (atom->unregister)
++		atom->unregister(atom);
++
++	if (atom->destruct)
++		atom->destruct(atom);
++
++	g_free(atom);
++}
++
++/* There is no SMS atom to resume */
++struct ofono_atom *__ofono_modem_find_atom(struct ofono_modem *modem,
++						enum ofono_atom_type type)
++{
++	return NULL;
++}
++
++void __ofono_sms_resume(struct ofono_sms *sms)
++{
++	g_assert_not_reached();
++}
++
++ofono_bool_t ofono_modem_get_online(struct ofono_modem *modem)
++{
++	return TRUE;
++}
++
++void ofono_modem_add_interface(struct ofono_modem *modem,
++				const char *interface)
++{
++}
++
++void ofono_modem_remove_interface(struct ofono_modem *modem,
++				const char *interface)
++{
++}
++
++const void *__ofono_driver_find(const char *type, const char *name,
++				const struct ofono_driver_desc *start,
++				const struct ofono_driver_desc *stop)
++{
++	const struct ofono_driver_desc *d;
++
++	for (d = start; d < stop; d++)
++		if (!strcmp(d->name, name))
++			return d->driver;
++
++	return NULL;
++}
++
++int __ofono_driver_register(const char *type, const char *name,
++				const void *driver)
++{
++	return 0;
++}
++
++void __ofono_driver_unregister(const char *type, const void *driver)
++{
++}
++
++/* ---- a driver with no registration_status ------------------------------- */
++
++static int test_ims_probe(struct ofono_ims *ims, unsigned int vendor,
++				void *data)
++{
++	return 0;
++}
++
++static const struct ofono_ims_driver test_ims_driver = {
++	.probe = test_ims_probe,
++};
++
++OFONO_ATOM_DRIVER_BUILTIN(ims, test, &test_ims_driver)
++
++/* ---- the client end ----------------------------------------------------- */
++
++static struct test_dbus_context dbus;
++static struct ofono_modem modem;
++static struct ofono_ims *ims;
++static GSList *bearer_signals;		/* the Bearer values, as strings */
++static guint other_signals;
++static guint timeout_id;
++
++static gboolean test_timeout(gpointer data)
++{
++	g_assert_not_reached();
++	return G_SOURCE_REMOVE;
++}
++
++static DBusHandlerResult client_filter(DBusConnection *conn, DBusMessage *msg,
++								void *data)
++{
++	DBusMessageIter iter, var;
++	const char *name;
++	const char *value;
++	dbus_bool_t ok;
++
++	if (!dbus_message_is_signal(msg, IFACE, "PropertyChanged"))
++		return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++
++	ok = dbus_message_iter_init(msg, &iter);
++	g_assert(ok);
++	g_assert_cmpint(dbus_message_iter_get_arg_type(&iter), ==,
++							DBUS_TYPE_STRING);
++	dbus_message_iter_get_basic(&iter, &name);
++
++	if (strcmp(name, "Bearer") != 0) {
++		other_signals++;
++		return DBUS_HANDLER_RESULT_HANDLED;
++	}
++
++	ok = dbus_message_iter_next(&iter);
++	g_assert(ok);
++	dbus_message_iter_recurse(&iter, &var);
++	g_assert_cmpint(dbus_message_iter_get_arg_type(&var), ==,
++							DBUS_TYPE_STRING);
++	dbus_message_iter_get_basic(&var, &value);
++	bearer_signals = g_slist_append(bearer_signals, g_strdup(value));
++
++	return DBUS_HANDLER_RESULT_HANDLED;
++}
++
++struct reply {
++	gboolean done;
++	DBusMessage *msg;
++};
++
++static void on_reply(DBusPendingCall *pending, void *data)
++{
++	struct reply *reply = data;
++
++	reply->msg = dbus_pending_call_steal_reply(pending);
++	reply->done = TRUE;
++	dbus_pending_call_unref(pending);
++}
++
++static DBusMessage *call(const char *path, const char *iface,
++				const char *method)
++{
++	struct reply reply = { FALSE, NULL };
++
++	test_dbus_send(&dbus, test_dbus_new_call(&dbus, path, iface, method),
++							on_reply, &reply);
++
++	while (!reply.done)
++		g_main_context_iteration(NULL, TRUE);
++
++	g_assert_cmpint(dbus_message_get_type(reply.msg), ==,
++					DBUS_MESSAGE_TYPE_METHOD_RETURN);
++	return reply.msg;
++}
++
++/*
++ * The bus keeps the order of what the server sends: once the answer to a
++ * ping is in, so are the signals sent before it. libdbus completes the
++ * ping when it reads the answer, maybe before it dispatched those signals,
++ * so dispatch what is left.
++ */
++static void flush(void)
++{
++	dbus_message_unref(call("/", "org.freedesktop.DBus.Peer", "Ping"));
++
++	while (dbus_connection_dispatch(dbus.client_connection) ==
++						DBUS_DISPATCH_DATA_REMAINS)
++		;
++}
++
++/* The Bearer property, or NULL when GetProperties has none */
++static char *get_bearer(void)
++{
++	DBusMessage *reply = call(MODEM_PATH, IFACE, "GetProperties");
++	DBusMessageIter iter, dict;
++	char *bearer = NULL;
++	dbus_bool_t ok;
++
++	ok = dbus_message_iter_init(reply, &iter);
++	g_assert(ok);
++	dbus_message_iter_recurse(&iter, &dict);
++
++	while (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
++		DBusMessageIter entry, var;
++		const char *name;
++		const char *value;
++
++		dbus_message_iter_recurse(&dict, &entry);
++		dbus_message_iter_get_basic(&entry, &name);
++		dbus_message_iter_next(&entry);
++
++		if (strcmp(name, "Bearer") == 0) {
++			dbus_message_iter_recurse(&entry, &var);
++			g_assert_cmpint(dbus_message_iter_get_arg_type(&var),
++						==, DBUS_TYPE_STRING);
++			dbus_message_iter_get_basic(&var, &value);
++			g_assert_null(bearer);
++			bearer = g_strdup(value);
++		}
++
++		dbus_message_iter_next(&dict);
++	}
++
++	dbus_message_unref(reply);
++	return bearer;
++}
++
++static void check_bearer(const char *expected)
++{
++	char *bearer = get_bearer();
++
++	g_assert_cmpstr(bearer, ==, expected);
++	g_free(bearer);
++}
++
++/* Checks the Bearer signals since the last check, oldest first, up to END */
++static void check_signals(const char *first, ...)
++{
++	const char *expected = first;
++	GSList *l;
++	va_list ap;
++
++	flush();
++	l = bearer_signals;
++
++	va_start(ap, first);
++	while (expected) {
++		g_assert_nonnull(l);
++		g_assert_cmpstr(l->data, ==, expected);
++		l = l->next;
++		expected = va_arg(ap, const char *);
++	}
++	va_end(ap);
++
++	g_assert_null(l);
++	g_slist_free_full(bearer_signals, g_free);
++	bearer_signals = NULL;
++}
++
++static void test_start(void)
++{
++	dbus_bool_t ok;
++
++	memset(&modem, 0, sizeof(modem));
++	other_signals = 0;
++
++	timeout_id = g_timeout_add_seconds(10, test_timeout, NULL);
++
++	test_dbus_setup(&dbus);
++	ok = dbus_connection_add_filter(dbus.client_connection,
++						client_filter, NULL, NULL);
++	g_assert(ok);
++	dbus_bus_add_match(dbus.client_connection,
++			"type='signal',interface='" IFACE "'", NULL);
++	dbus_connection_flush(dbus.client_connection);
++
++	ims = ofono_ims_create(&modem, 0, "test", (void *) NULL);
++	g_assert_nonnull(ims);
++	ofono_ims_register(ims);
++	flush();
++}
++
++static void test_end(void)
++{
++	ofono_ims_remove(ims);
++	ims = NULL;
++	g_assert_null(modem.atom);
++	flush();
++	g_assert_null(bearer_signals);
++
++	dbus_connection_remove_filter(dbus.client_connection, client_filter,
++					NULL);
++	test_dbus_shutdown(&dbus);
++	g_source_remove(timeout_id);
++}
++
++/* ---- tests -------------------------------------------------------------- */
++
++/* A driver that never reports a bearer gets no Bearer property */
++static void test_no_bearer(void)
++{
++	test_start();
++
++	check_bearer(NULL);
++	ofono_ims_status_notify(ims, 1, OFONO_IMS_VOICE_CAPABLE);
++	check_signals(END);
++	check_bearer(NULL);
++	g_assert_cmpuint(other_signals, ==, 2); /* Registered, VoiceCapable */
++
++	test_end();
++}
++
++/* The first report puts Bearer on D-Bus, "unknown" included */
++static void test_first_report(void)
++{
++	test_start();
++
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_UNKNOWN);
++	check_signals("unknown", END);
++	check_bearer("unknown");
++
++	/* The same again says nothing */
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_UNKNOWN);
++	check_signals(END);
++
++	test_end();
++}
++
++/* Registered: Bearer follows the driver, once per change */
++static void test_registered(void)
++{
++	test_start();
++
++	ofono_ims_status_notify(ims, 1, OFONO_IMS_VOICE_CAPABLE |
++						OFONO_IMS_SMS_CAPABLE);
++	check_bearer(NULL);
++
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_CELLULAR);
++	check_signals("cellular", END);
++	check_bearer("cellular");
++
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_CELLULAR);
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_WIFI);
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_WIFI);
++	check_signals("wifi", END);
++	check_bearer("wifi");
++
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_UNKNOWN);
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_CELLULAR);
++	check_signals("unknown", "cellular", END);
++	check_bearer("cellular");
++
++	test_end();
++}
++
++/*
++ * Not registered, Bearer is "unknown" whatever the driver said, and the
++ * driver's bearer comes back with the registration.
++ */
++static void test_registration(void)
++{
++	test_start();
++
++	/* Reported before the registration */
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_WIFI);
++	check_signals("unknown", END);
++	check_bearer("unknown");
++
++	ofono_ims_status_notify(ims, 1, OFONO_IMS_VOICE_CAPABLE);
++	check_signals("wifi", END);
++	check_bearer("wifi");
++
++	/* A capability change alone leaves it */
++	ofono_ims_status_notify(ims, 1, OFONO_IMS_VOICE_CAPABLE |
++						OFONO_IMS_SMS_CAPABLE);
++	check_signals(END);
++
++	ofono_ims_status_notify(ims, 0, 0);
++	check_signals("unknown", END);
++	check_bearer("unknown");
++
++	/* While not registered, a change of bearer stays hidden */
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_CELLULAR);
++	check_signals(END);
++	check_bearer("unknown");
++
++	ofono_ims_status_notify(ims, 1, -1);
++	check_signals("cellular", END);
++	check_bearer("cellular");
++
++	test_end();
++}
++
++/* A value the core does not know is "unknown" */
++static void test_invalid(void)
++{
++	test_start();
++
++	ofono_ims_status_notify(ims, 1, OFONO_IMS_VOICE_CAPABLE);
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_WIFI);
++	check_signals("wifi", END);
++
++	ofono_ims_bearer_notify(ims, (enum ofono_ims_bearer) 42);
++	check_signals("unknown", END);
++	check_bearer("unknown");
++
++	/* It is kept as "unknown": the real one is no change */
++	ofono_ims_bearer_notify(ims, OFONO_IMS_BEARER_UNKNOWN);
++	check_signals(END);
++
++	/* NULL is ignored */
++	ofono_ims_bearer_notify(NULL, OFONO_IMS_BEARER_WIFI);
++	check_signals(END);
++
++	test_end();
++}
++
++int main(int argc, char **argv)
++{
++	test_dbus_require_bus();
++
++	g_test_init(&argc, &argv, NULL);
++
++#define T(name) g_test_add_func("/ims/" #name, test_ ## name)
++	T(no_bearer);
++	T(first_report);
++	T(registered);
++	T(registration);
++	T(invalid);
++#undef T
++
++	return g_test_run();
++}
