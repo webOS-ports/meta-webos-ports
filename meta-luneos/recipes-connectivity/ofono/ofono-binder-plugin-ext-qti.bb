@@ -49,11 +49,12 @@ SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder
     file://0031-qti_ims_call-keep-held-calls-over-a-HIDL-handover.patch \
     file://0032-qti_ims-send-the-IMS-settings-again-when-the-modem-l.patch \
     file://0033-qti_ims_call-report-a-remote-hold-to-oFono-HIDL-onSu.patch \
+    file://0034-qti_cne-get-cnd-s-IServer-from-its-data-HAL-factory-.patch \
 "
 SRCREV = "71b9d419c3628b10208b04d0e5117f33815a1ac6"
 
 PV = "0.0.1+git"
-PR = "r7"
+PR = "r8"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
