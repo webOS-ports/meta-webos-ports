@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+# Answers the modem's Wi-Fi quality (WQE) profile requests, for Wi-Fi
+# calling (VoWiFi) on Qualcomm modems that reach the ePDG through the AP.
+#
+# Before the modem's IMS moves to Wi-Fi, its data service (DSD) asks the
+# AP's cnd whether Wi-Fi meets a set of quality profiles. When Wi-Fi comes
+# up DSD sends, per profile, a WQE profile init indication (DSD 0x45:
+# TLV 0x01 profile id, TLVs 0x10/0x11 the RSSI thresholds in dBm, s16,
+# absent for a profile with no RSSI condition), then a WQE profile
+# indication (DSD 0x3f) whose TLV 0x01 is nonzero while it wants answers and
+# zero when it wants none. cnd is to answer each profile with
+# SET_WQE_PROFILE_QUALITY_STATUS (DSD 0x43: TLV 0x01 profile id, TLV 0x10
+# status, 0 met / 1 not met, TLV 0x11 cause, 1 = RSSI). On LuneOS cnd has no
+# WQE profiles configured and never answers, so the modem never sees Wi-Fi
+# as good enough and IMS stays on LTE. Mi A1, 1 Dec 2026: profiles 18
+# (-85 dBm), 19 (-65), 20 (-90) and 35 (none).
+#
+# This answers instead, from wlan0's signal: a profile is met at or above
+# the higher of its thresholds and not met below the lower one, less
+# WQE_HYSTERESIS dB (on the Mi A1 both are the same, and the signal moves a
+# dB or two either way every few seconds); a profile without thresholds is
+# met while Wi-Fi is connected.
+# Nothing is sent while Wi-Fi is not connected or the modem asks for no
+# profiles. Answers go out when a result changes and again every RESEND
+# seconds. Until DSD has described its profiles (it does so when Wi-Fi
+# comes up, which may be before we run) the WQE_PROFILES ids are answered,
+# met at WQE_RSSI_MET dBm and not met below WQE_RSSI_LOST.
+#
+# Run by luneos-vowifi-qti-wqe.service, only where the adaptation sets
+# deviceinfo_vowifi_qti_iwlan="true".
+import ctypes
+import fcntl
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+IFACE = 'wlan0'
+QMI_DSD = 0x2a
+DSD_INDICATION_REGISTER = 0x38
+DSD_WQE_PROFILE_IND = 0x3f
+DSD_SET_WQE_PROFILE_QUALITY_STATUS = 0x43
+DSD_WQE_PROFILE_INIT_IND = 0x45
+QUALITY_MET = 0
+QUALITY_NOT_MET = 1
+CAUSE_RSSI = 1
+# The indication registrations cnd sends (TLVs 0x11, 0x12, 0x14, 0x19 and
+# 0x1b of DSD 0x38, all booleans); the WQE indications are among them.
+REGISTER_TLVS = (0x11, 0x12, 0x14, 0x19, 0x1b)
+RESEND = 10
+RETRY = 5
+# Rounds with every answer refused or lost before the client starts over
+# (after a modem restart DSD has a new port)
+MAX_FAILED_ROUNDS = 3
+
+
+def env_int(name, default):
+    try:
+        return int(os.environ.get(name, ''), 0)
+    except ValueError:
+        return default
+
+
+WQE_RSSI_MET = env_int('WQE_RSSI_MET', -80)
+WQE_RSSI_LOST = env_int('WQE_RSSI_LOST', -85)
+WQE_HYSTERESIS = env_int('WQE_HYSTERESIS', 3)
+DEFAULT_PROFILES = tuple(int(p, 0) for p in
+                         os.environ.get('WQE_PROFILES', '18 19 20 35').split())
+
+
+def log(*args):
+    print(*args, flush=True)
+
+
+# The MSM IPC router (AF_MSM_IPC), as the vendor's QMI clients use it on
+# kernels without QRTR
+AF_MSM_IPC = 27
+IPC_ROUTER_IOCTL_LOOKUP_SERVER = 0xC014C302
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def ipc_addr(node, port):
+    return struct.pack('<HHBxxxIIxxxx', AF_MSM_IPC, 0, 2, node, port)
+
+
+def lookup(service):
+    """(node, port) of the first server of a QMI service, or None"""
+    n = 4
+    buf = bytearray(struct.pack('<IIiiI', service, 0, n, 0, 0) + bytes(16 * n))
+    with socket.socket(AF_MSM_IPC, socket.SOCK_DGRAM) as s:
+        fcntl.ioctl(s.fileno(), IPC_ROUTER_IOCTL_LOOKUP_SERVER, buf, True)
+    if struct.unpack_from('<i', buf, 12)[0] < 1:
+        return None
+    node, port = struct.unpack_from('<II', buf, 20)
+    return node, port
+
+
+def tlv(t, value):
+    return struct.pack('<BH', t, len(value)) + value
+
+
+def parse_tlvs(buf):
+    out, i = {}, 0
+    while i + 3 <= len(buf):
+        t, n = struct.unpack_from('<BH', buf, i)
+        out[t] = bytes(buf[i + 3:i + 3 + n])
+        i += 3 + n
+    return out
+
+
+class Dsd:
+    """A QMI DSD client that keeps the indications it sees while waiting"""
+
+    def __init__(self, node, port):
+        self.sock = socket.socket(AF_MSM_IPC, socket.SOCK_DGRAM)
+        self.addr = ipc_addr(node, port)
+        self.txn = 0
+        self.inds = []
+
+    def close(self):
+        self.sock.close()
+
+    def send(self, msg, body):
+        self.txn = self.txn % 0xffff + 1
+        pkt = struct.pack('<BHHH', 0, self.txn, msg, len(body)) + body
+        b = ctypes.create_string_buffer(pkt, len(pkt))
+        a = ctypes.create_string_buffer(self.addr, len(self.addr))
+        if libc.sendto(self.sock.fileno(), b, len(pkt), 0, a, len(self.addr)) < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+
+    def recv(self, timeout):
+        """One (type, txn, msg, tlvs), or None on timeout"""
+        if not select.select([self.sock], [], [], timeout)[0]:
+            return None
+        d = self.sock.recv(65536)
+        if len(d) < 7:
+            return None
+        typ, txn, msg, n = struct.unpack_from('<BHHH', d)
+        return typ, txn, msg, parse_tlvs(d[7:7 + n])
+
+    def call(self, msg, body, timeout=2.0):
+        """The QMI result code of a request, -1 without an answer"""
+        self.send(msg, body)
+        txn = self.txn
+        end = time.monotonic() + timeout
+        while (left := end - time.monotonic()) > 0:
+            m = self.recv(left)
+            if m is None:
+                break
+            typ, rtxn, rmsg, tlvs = m
+            if typ == 4:
+                self.inds.append((rmsg, tlvs))
+            elif typ == 2 and rtxn == txn and rmsg == msg:
+                res = tlvs.get(0x02, b'')
+                return struct.unpack('<HH', res)[1] if len(res) == 4 else -1
+        return -1
+
+    def next_ind(self, timeout):
+        if self.inds:
+            return self.inds.pop(0)
+        m = self.recv(timeout)
+        if m and m[0] == 4:
+            return m[2], m[3]
+        return None
+
+
+def wifi_rssi():
+    """wlan0's signal in dBm, or None when not connected"""
+    try:
+        out = subprocess.run(['iw', 'dev', IFACE, 'link'], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r'^\s*signal:\s*(-?\d+)\s*dBm', out, re.M)
+    return int(m.group(1)) if m else None
+
+
+def s16(v):
+    return struct.unpack('<h', v)[0] if len(v) == 2 else None
+
+
+class Profiles:
+    """The profiles DSD asked about, and what we last told it"""
+
+    def __init__(self):
+        # id -> (met at or above, not met below), or None without thresholds
+        self.thresholds = {p: (WQE_RSSI_MET, WQE_RSSI_LOST) for p in DEFAULT_PROFILES}
+        self.described = False
+        self.wanted = True
+        self.results = {}
+
+    def describe(self, tlvs):
+        """A WQE profile init indication (0x45)"""
+        v = tlvs.get(0x01, b'')
+        if len(v) != 4:
+            return
+        pid = struct.unpack('<I', v)[0]
+        met, lost = s16(tlvs.get(0x10, b'')), s16(tlvs.get(0x11, b''))
+        if not self.described:
+            self.thresholds, self.described = {}, True
+        if met is None and lost is None:
+            th = None
+        else:
+            met = lost if met is None else met
+            lost = met if lost is None else lost
+            th = (max(met, lost), min(met, lost) - WQE_HYSTERESIS)
+        if self.thresholds.get(pid, ()) != th:
+            log('WQE profile %d: %s' % (pid, 'met at %d dBm, not met below %d' % th
+                                        if th else 'no RSSI condition'))
+        self.thresholds[pid] = th
+        self.results.pop(pid, None)
+
+    def request(self, tlvs):
+        """A WQE profile indication (0x3f): answers wanted or not"""
+        v = tlvs.get(0x01, b'')
+        if not v:
+            return
+        wanted = any(v)
+        if wanted != self.wanted:
+            log('modem %s WQE answers' % ('wants' if wanted else 'wants no'))
+        self.wanted = wanted
+        self.results = {}
+
+    def evaluate(self, rssi):
+        """{id: status} for the signal; empty when nothing is to be sent"""
+        if rssi is None or not self.wanted:
+            self.results = {}
+            return {}
+        out = {}
+        for pid, th in sorted(self.thresholds.items()):
+            prev = self.results.get(pid)
+            if th is None or rssi >= th[0]:
+                st = QUALITY_MET
+            elif rssi < th[1] or prev is None:
+                st = QUALITY_NOT_MET
+            else:
+                st = prev
+            out[pid] = st
+        return out
+
+
+def status_request(profile, status):
+    body = tlv(0x01, struct.pack('<I', profile)) + tlv(0x10, struct.pack('<I', status))
+    if status == QUALITY_NOT_MET:
+        body += tlv(0x11, struct.pack('<I', CAUSE_RSSI))
+    return body
+
+
+def run(dsd, profiles):
+    reg = b''.join(tlv(t, b'\x01') for t in REGISTER_TLVS)
+    rc = dsd.call(DSD_INDICATION_REGISTER, reg)
+    log('registered for DSD indications' if rc == 0 else
+        'DSD indication registration failed (%d); answering anyway' % rc)
+    last, failed_rounds = 0.0, 0
+    while True:
+        ind = dsd.next_ind(2 if profiles.results else RESEND)
+        if ind:
+            msg, tlvs = ind
+            if msg == DSD_WQE_PROFILE_INIT_IND:
+                profiles.describe(tlvs)
+            elif msg == DSD_WQE_PROFILE_IND:
+                profiles.request(tlvs)
+        rssi = wifi_rssi()
+        new = profiles.evaluate(rssi)
+        now = time.monotonic()
+        if not new:
+            continue
+        changed = {p: st for p, st in new.items() if profiles.results.get(p) != st}
+        due = new if now - last >= RESEND else changed
+        if not due:
+            continue
+        failed = [p for p, st in due.items()
+                  if dsd.call(DSD_SET_WQE_PROFILE_QUALITY_STATUS,
+                              status_request(p, st)) != 0]
+        failed_rounds = failed_rounds + 1 if len(failed) == len(due) else 0
+        if failed_rounds >= MAX_FAILED_ROUNDS:
+            raise OSError('DSD refused %d rounds of WQE answers' % failed_rounds)
+        if changed:
+            log('WQE at %d dBm: %s%s' % (rssi, ', '.join(
+                '%d %s' % (p, 'met' if st == QUALITY_MET else 'not met')
+                for p, st in sorted(changed.items())),
+                '; refused for %s' % failed if failed else ''))
+        profiles.results = {p: st for p, st in new.items() if p not in failed}
+        if due is new:
+            last = now
+
+
+def main():
+    profiles = Profiles()
+    while True:
+        srv = lookup(QMI_DSD)
+        if srv is None:
+            time.sleep(RETRY)
+            continue
+        dsd = Dsd(*srv)
+        try:
+            run(dsd, profiles)
+        except OSError as e:
+            log('DSD client: %s; reconnecting' % e)
+        finally:
+            dsd.close()
+        time.sleep(RETRY)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)
