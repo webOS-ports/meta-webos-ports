@@ -1,0 +1,315 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] mtk_ims_call: tell oFono when the other party holds a call
+
++ECPI 135 and 136 (the other party held or resumed the call) only
+kept the call active, so oFono's RemoteHeld never changed. Send them
+to the plugin as supplementary service notifications, MT code 2 (held)
+and 3 (retrieved), with the call's number, which ofono-binder-plugin
+passes to ofono_voicecall_ssn_mt_notify(). Only a change goes out, and
+only for a call that is already listed.
+
+With call interface version 2 the notification names the call
+(call_id, the +ECPI call id, which is also the call's id in the list),
+so oFono finds it among several calls. Against an older library it
+builds without that, and oFono applies it only while there is a
+single call.
+
+[unit] Hold and resume on two calls, repeats, an unlisted call, a new
+call with the id of a held one, and a call id without a mask bit.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ README                             |   5 ++
+ src/mtk_ims_call.c                 |  61 +++++++++++++
+ unit/unit_ims_call/unit_ims_call.c | 132 +++++++++++++++++++++++++++++
+ 3 files changed, 198 insertions(+)
+
+diff --git a/README b/README
+index 80623a9..5ecdb87 100644
+--- a/README
++++ b/README
+@@ -13,6 +13,11 @@ Features
+   change after that.
+ - Voice over LTE: dial, answer, hang up, DTMF, hold and resume, a second
+   call and swapping between the two.
++- Remote hold: when the other party holds or resumes a call (+ECPI 135
++  and 136), oFono's RemoteHeld follows, through a supplementary service
++  notification (MT code 2 or 3) naming the call. Naming it needs
++  BinderExtCallSuppSvcNotify call_id (call interface version 2); against
++  an older library oFono applies it only while there is a single call.
+ - Conference calls: merging (the network's conference server hosts the
+   conference; oFono keeps the merged calls as its parties) and taking one
+   party out of it again (controlImsConferenceCallMember).
+diff --git a/src/mtk_ims_call.c b/src/mtk_ims_call.c
+index d5087a9..1623080 100644
+--- a/src/mtk_ims_call.c
++++ b/src/mtk_ims_call.c
+@@ -41,6 +41,13 @@
+ /* BINDER_EXT_CALL_FLAG_IWLAN came with IMS interface version 2 */
+ #define MTK_IMS_CALL_HAVE_IWLAN (BINDER_EXT_IMS_INTERFACE_VERSION >= 2)
+ 
++/* BinderExtCallSuppSvcNotify.call_id came with call interface version 2 */
++#define MTK_IMS_CALL_HAVE_SSN_CALL_ID (BINDER_EXT_CALL_INTERFACE_VERSION >= 2)
++
++/* TS 27.007 +CSSU codes of a call the other party holds and resumes */
++#define SSN_MT_CALL_ON_HOLD 2
++#define SSN_MT_CALL_RETRIEVED 3
++
+ typedef GObjectClass MtkImsCallClass;
+ typedef struct mtk_ims_call {
+     GObject parent;
+@@ -60,6 +67,7 @@ typedef struct mtk_ims_call {
+     guint32 joined; /* ids kept as the conference's parties */
+     guint32 dialing; /* ids of dials not listed yet, +ECPI 130 */
+     guint32 leaving; /* ids the RIL dropped mid-merge, +ECONF may follow */
++    guint32 remote_held; /* ids the other party holds, +ECPI 135 */
+     guint leave_timer;
+     gint64 merge_until; /* a merge was asked for, it settles by then */
+     struct mtk_ims_call_result_request* held_dial; /* waits for the hold */
+@@ -554,6 +562,48 @@ mtk_ims_call_handle_conf_info(
+     }
+ }
+ 
++/*
++ * The other party held (+ECPI 135) or resumed (+ECPI 136) a call: tell
++ * the plugin, which hands it to oFono as the call's RemoteHeld. Only a
++ * change goes out, the RIL may repeat itself.
++ */
++static
++void
++mtk_ims_call_remote_hold(
++    MtkImsCall* self,
++    const BinderExtCallInfo* call,
++    gboolean held)
++{
++    const guint32 bit = CALL_BIT(call->call_id);
++    BinderExtCallSuppSvcNotify ssn;
++
++    if (bit) {
++        if (!(self->remote_held & bit) == !held) {
++            return;
++        }
++        if (held) {
++            self->remote_held |= bit;
++        } else {
++            self->remote_held &= ~bit;
++        }
++    }
++
++    memset(&ssn, 0, sizeof(ssn));
++    ssn.mt = TRUE;
++    ssn.code = held ? SSN_MT_CALL_ON_HOLD : SSN_MT_CALL_RETRIEVED;
++    ssn.index = 0; /* No closed user group */
++    /* The list carries no TOA, the number says it */
++    ssn.type = (call->number && call->number[0] == '+') ?
++        BINDER_EXT_TOA_INTERNATIONAL : BINDER_EXT_TOA_LOCAL;
++    ssn.number = call->number;
++#if MTK_IMS_CALL_HAVE_SSN_CALL_ID
++    /* The +ECPI call id is the call's id in the list */
++    ssn.call_id = call->call_id;
++#endif
++    g_signal_emit(self, mtk_ims_call_signals[SIGNAL_CALL_SUPP_SVC_NOTIFY], 0,
++        &ssn);
++}
++
+ static
+ void
+ mtk_ims_call_handle_call_info(
+@@ -568,6 +618,7 @@ mtk_ims_call_handle_call_info(
+     const guint32 bit = CALL_BIT(call_id);
+     BinderExtCallInfo* call;
+     BINDER_EXT_CALL_STATE state = mtk_ims_call_msg_type_to_state(msg_type);
++    gboolean listed;
+ 
+     if (msg_type == CALL_INFO_MSG_TYPE_MO_CALL_ID_ASSIGN) {
+         /*
+@@ -591,6 +642,7 @@ mtk_ims_call_handle_call_info(
+         mtk_ims_call_drop(self, call);
+         call = NULL;
+     }
++    listed = (call != NULL);
+     if (!call) {
+         if (state == BINDER_EXT_CALL_STATE_DISCONNECTED) {
+             if (self->dialing & bit) {
+@@ -614,6 +666,8 @@ mtk_ims_call_handle_call_info(
+             return;
+         }
+         self->dialing &= ~bit;
++        /* A new call with an old id: nobody holds it yet */
++        self->remote_held &= ~bit;
+         /* Only an incoming call starts with the setup message */
+         call = mtk_ims_call_info_new(call_id, call_mode,
+             msg_type == CALL_INFO_MSG_TYPE_SETUP, number);
+@@ -673,6 +727,13 @@ mtk_ims_call_handle_call_info(
+ 
+     g_signal_emit(THIS(user_data),
+                   mtk_ims_call_signals[SIGNAL_CALL_STATE_CHANGED], 0);
++
++    /* Only for a call the plugin knows, it's listed by now */
++    if (listed && (msg_type == CALL_INFO_MSG_TYPE_REMOTE_HOLD ||
++        msg_type == CALL_INFO_MSG_TYPE_REMOTE_RESUME)) {
++        mtk_ims_call_remote_hold(self, call,
++            msg_type == CALL_INFO_MSG_TYPE_REMOTE_HOLD);
++    }
+ }
+ 
+ /*==========================================================================*
+diff --git a/unit/unit_ims_call/unit_ims_call.c b/unit/unit_ims_call/unit_ims_call.c
+index 599f8f5..38ff165 100644
+--- a/unit/unit_ims_call/unit_ims_call.c
++++ b/unit/unit_ims_call/unit_ims_call.c
+@@ -15,6 +15,7 @@
+ #include "mtk_ims_call.h"
+ 
+ #include <binder_ext_call.h>
++#include <binder_ext_call_impl.h>
+ #include <binder_ext_ims_impl.h>
+ 
+ #include <radio_request.h>
+@@ -139,6 +140,135 @@ dial(
+         on_complete, on_destroy, NULL);
+ }
+ 
++/*==========================================================================*
++ * remote_hold: +ECPI 135/136 go to the plugin as supplementary service
++ * notifications, MT code 2 (held) and 3 (retrieved), for the call
++ *==========================================================================*/
++
++typedef struct test_ssn {
++    int count;
++    BinderExtCallSuppSvcNotify last;
++    char number[32];
++} TestSsn;
++
++static
++void
++on_ssn(
++    BinderExtCall* ext,
++    const BinderExtCallSuppSvcNotify* ssn,
++    void* user_data)
++{
++    TestSsn* t = user_data;
++
++    t->count++;
++    t->last = *ssn;
++    g_strlcpy(t->number, ssn->number ? ssn->number : "", sizeof(t->number));
++    t->last.number = NULL;
++    /* The call is listed by the time the plugin hears of it */
++    g_assert_cmpuint(count_calls(ext), > ,0);
++}
++
++static
++void
++test_check_ssn(
++    const TestSsn* t,
++    int count,
++    int code,
++    guint call_id,
++    const char* number)
++{
++    g_assert_cmpint(t->count, == ,count);
++    g_assert(t->last.mt);
++    g_assert_cmpint(t->last.code, == ,code);
++    g_assert_cmpint(t->last.index, == ,0);
++    g_assert_cmpstr(t->number, == ,number);
++    g_assert_cmpint(t->last.type, == ,(number[0] == '+') ?
++        BINDER_EXT_TOA_INTERNATIONAL : BINDER_EXT_TOA_LOCAL);
++#if BINDER_EXT_CALL_INTERFACE_VERSION >= 2
++    g_assert_cmpuint(t->last.call_id, == ,call_id);
++#endif
++}
++
++static
++void
++test_remote_hold(void)
++{
++    BinderExtCall* ext = setup();
++    TestSsn t;
++    gulong id;
++
++    memset(&t, 0, sizeof(t));
++    id = binder_ext_call_add_ssn_handler(ext, on_ssn, &t);
++    g_assert(id);
++
++    /* Two calls: ours on hold, the other party's resumes and holds */
++    test_radio_call_info(1, CALL_INFO_MSG_TYPE_HELD, "111");
++    test_radio_call_info(2, CALL_INFO_MSG_TYPE_ACTIVE, "+31612345678");
++    test_radio_call_info(2, CALL_INFO_MSG_TYPE_REMOTE_HOLD, "+31612345678");
++    test_check_ssn(&t, 1, 2, 2, "+31612345678");
++
++    /* Said again: no change, nothing new */
++    test_radio_call_info(2, CALL_INFO_MSG_TYPE_REMOTE_HOLD, "+31612345678");
++    g_assert_cmpint(t.count, == ,1);
++
++    /* The other call isn't held by its party, a resume is no change */
++    test_radio_call_info(1, CALL_INFO_MSG_TYPE_REMOTE_RESUME, "111");
++    g_assert_cmpint(t.count, == ,1);
++    test_radio_call_info(1, CALL_INFO_MSG_TYPE_REMOTE_HOLD, "111");
++    test_check_ssn(&t, 2, 2, 1, "111");
++
++    test_radio_call_info(2, CALL_INFO_MSG_TYPE_REMOTE_RESUME, "+31612345678");
++    test_check_ssn(&t, 3, 3, 2, "+31612345678");
++    test_radio_call_info(2, CALL_INFO_MSG_TYPE_REMOTE_RESUME, "+31612345678");
++    g_assert_cmpint(t.count, == ,3);
++
++    /* Call 1 ends while held; a new call 1 starts unheld */
++    test_radio_call_info(1, CALL_INFO_MSG_TYPE_DISCONNECTED, "111");
++    test_radio_call_info(1, CALL_INFO_MSG_TYPE_SETUP, "333");
++    test_radio_call_info(1, CALL_INFO_MSG_TYPE_REMOTE_RESUME, "333");
++    g_assert_cmpint(t.count, == ,3);
++    test_radio_call_info(1, CALL_INFO_MSG_TYPE_REMOTE_HOLD, "333");
++    test_check_ssn(&t, 4, 2, 1, "333");
++
++    /* A call that isn't listed: nothing for the plugin to put it on */
++    test_radio_call_info(3, CALL_INFO_MSG_TYPE_REMOTE_HOLD, "444");
++    g_assert_cmpint(t.count, == ,4);
++    g_assert_cmpuint(count_calls(ext), == ,3);
++
++    /* But once it is */
++    test_radio_call_info(3, CALL_INFO_MSG_TYPE_REMOTE_HOLD, "444");
++    test_check_ssn(&t, 5, 2, 3, "444");
++
++    /* Each call has its own: call 2 was resumed, so this is news */
++    test_radio_call_info(2, CALL_INFO_MSG_TYPE_REMOTE_HOLD, "+31612345678");
++    test_check_ssn(&t, 6, 2, 2, "+31612345678");
++
++    binder_ext_call_remove_handler(ext, id);
++    test_radio_call_info(2, CALL_INFO_MSG_TYPE_REMOTE_RESUME, "+31612345678");
++    g_assert_cmpint(t.count, == ,6);
++    teardown(ext);
++}
++
++static
++void
++test_remote_hold_big_id(void)
++{
++    BinderExtCall* ext = setup();
++    TestSsn t;
++    gulong id;
++
++    /* No bit for it in the masks: every notification goes out */
++    memset(&t, 0, sizeof(t));
++    id = binder_ext_call_add_ssn_handler(ext, on_ssn, &t);
++    test_radio_call_info(40, CALL_INFO_MSG_TYPE_ACTIVE, "555");
++    test_radio_call_info(40, CALL_INFO_MSG_TYPE_REMOTE_HOLD, "555");
++    test_check_ssn(&t, 1, 2, 40, "555");
++    test_radio_call_info(40, CALL_INFO_MSG_TYPE_REMOTE_RESUME, "555");
++    test_check_ssn(&t, 2, 3, 40, "555");
++    binder_ext_call_remove_handler(ext, id);
++    teardown(ext);
++}
++
+ static
+ void
+ test_list_terminated(void)
+@@ -1543,6 +1673,8 @@ main(
+ {
+     g_test_init(&argc, &argv, NULL);
+     g_test_add_func("/ims_call/list_terminated", test_list_terminated);
++    g_test_add_func("/ims_call/remote_hold", test_remote_hold);
++    g_test_add_func("/ims_call/remote_hold_big_id", test_remote_hold_big_id);
+     g_test_add_func("/ims_call/direction", test_direction);
+     g_test_add_func("/ims_call/iwlan", test_iwlan);
+     g_test_add_func("/ims_call/states", test_states);
