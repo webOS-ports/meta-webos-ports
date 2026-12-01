@@ -16,11 +16,13 @@ inherit pkgconfig
 COMPATIBLE_MACHINE = "^halium$"
 
 # The last branch of the stack proposed to FuriLabs (their #3 to #11)
-SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=pr/08-hidl-1x-2x-readme;protocol=https"
+SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=pr/08-hidl-1x-2x-readme;protocol=https \
+           file://0001-mtk_ims_call-tell-oFono-when-the-other-party-holds-a.patch \
+"
 SRCREV = "6520e658d1e2d893bdcde3607dd3506c14752418"
 
 PV = "1.2.3+git"
-PR = "r2"
+PR = "r3"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
