@@ -14,6 +14,14 @@
 #   dynamic and charon installs no routes. The IMS client binds to that
 #   address; the updown hook publishes it, the P-CSCFs and the reqid in
 #   /run/luneos-vowifi/ims.env.
+# - While luneos-imsd is registered to IMS over the LTE IMS PDN with LTE
+#   first, it writes its PID to /run/luneos-vowifi/hold and the tunnel stays
+#   down: the PGW takes a second PDN to the IMS APN for a handover and stops
+#   the other one's traffic. A file whose PID is no running luneos-imsd is
+#   ignored, so an imsd that died cannot keep VoWiFi down.
+# - While held down with Wi-Fi and a SIM there (and no back-off running),
+#   /run/luneos-vowifi/pending exists: luneos-imsd, with the ePDG first,
+#   then de-registers over LTE, deactivates the LTE IMS PDN and lets go.
 # - A failed attempt backs off (1 min doubling to 1 h). An ePDG that rejects
 #   with a back-off timer (TS 24.302 BACKOFF_TIMER) is honoured.
 #
@@ -32,6 +40,9 @@ RUN = "/run/luneos-vowifi"
 CONF = RUN + "/swanctl.conf"
 UPDOWN = "/usr/libexec/luneos-vowifi/updown"
 ENV = RUN + "/ims.env"
+HOLD = RUN + "/hold"
+PENDING = RUN + "/pending"
+PROC_COMM = "/proc/%d/comm"
 CONN = "vowifi"
 CHILD = "ims"
 APN = "ims"
@@ -99,6 +110,20 @@ def wifi_state():
         if ip4.get("Address") and ip4.get("Gateway") and eth.get("Interface"):
             return path, eth["Interface"], ip4["Address"], ip4["Gateway"]
     return None
+
+
+def held():
+    """luneos-imsd holds the tunnel down: IMS is registered over LTE."""
+    try:
+        with open(HOLD) as f:
+            pid = int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    try:
+        with open(PROC_COMM % pid) as f:
+            return f.read().strip() == "luneos-imsd"
+    except OSError:
+        return False
 
 
 def resolve(name):
@@ -190,6 +215,25 @@ class VoWiFi:
         self.routes = []
         self.sim_lost_at = None     # when the SIM went missing under a tunnel that is up
         self.wake_in = None         # wake_in(seconds): have tick() run again then
+        self.pending = None         # PENDING as last written; None: not yet
+
+    def set_pending(self, on):
+        """Tell luneos-imsd that the tunnel would come up but for its hold."""
+        if on == self.pending:
+            return
+        try:
+            if on:
+                os.makedirs(os.path.dirname(PENDING), mode=0o700, exist_ok=True)
+                with open(PENDING, "w"):
+                    pass
+            else:
+                os.remove(PENDING)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log("pending: %s" % e)
+            return
+        self.pending = on
 
     def tunnel_established(self):
         p = run("swanctl", "--list-sas", "--ike", CONN, quiet=True)
@@ -246,8 +290,15 @@ class VoWiFi:
         if not wifi:
             # nothing to keep: the tunnel cannot outlive the Wi-Fi it runs over
             self.sim_lost_at = None
+            self.set_pending(False)
             self.down("no Wi-Fi")
             return
+        if held():
+            self.sim_lost_at = None
+            self.down("IMS is registered over LTE")
+            self.set_pending(sim is not None and time.monotonic() >= self.next_try)
+            return
+        self.set_pending(False)
         if not sim:
             self.sim_missing()
             return
@@ -350,9 +401,14 @@ def main():
         return True
 
     GLib.timeout_add_seconds(30, periodic)
+    # luneos-imsd's hold, as it comes and goes
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    hold_monitor = Gio.File.new_for_path(HOLD).monitor_file(Gio.FileMonitorFlags.NONE, None)
+    hold_monitor.connect("changed", kick)
     kick()
 
     def stop(*_args):
+        v.set_pending(False)
         v.down("stopping")
         loop.quit()
         return False

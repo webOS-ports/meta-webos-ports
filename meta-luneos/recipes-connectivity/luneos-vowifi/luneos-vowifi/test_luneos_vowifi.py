@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -50,7 +51,12 @@ class Harness(unittest.TestCase):
         self.cmds = []
         self.logs = []
         self.wakes = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         patches = [
+            mock.patch.object(vw, "HOLD", os.path.join(self.tmp.name, "hold")),
+            mock.patch.object(vw, "PENDING", os.path.join(self.tmp.name, "pending")),
+            mock.patch.object(vw, "PROC_COMM", os.path.join(self.tmp.name, "proc-%d-comm")),
             mock.patch.object(vw.time, "monotonic", lambda: self.now),
             mock.patch.object(vw, "sim_state", lambda: self.sim),
             mock.patch.object(vw, "wifi_state", lambda: self.wifi),
@@ -154,6 +160,110 @@ class SimGrace(Harness):
         self.assertIsNone(self.v.sim_lost_at)
         self.assertEqual(self.wakes, [])
         self.assertFalse(self.initiated())
+
+
+class Hold(Harness):
+    """luneos-imsd holds the tunnel down while IMS is registered over LTE."""
+
+    def write(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def hold(self, pid=4242, comm="luneos-imsd\n"):
+        self.write(vw.HOLD, "%d\n" % pid)
+        if comm is not None:
+            self.write(vw.PROC_COMM % pid, comm)
+
+    def test_hold_takes_the_tunnel_down_and_keeps_it_down(self):
+        self.hold()
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertIn(("forget_env",), self.cmds)
+        self.assertIsNone(self.v.up_key)
+        self.assertIn("taking the ePDG tunnel down: IMS is registered over LTE", self.logs)
+        self.cmds.clear()
+        self.now += 3600
+        self.v.tick()
+        self.assertFalse(self.initiated())
+
+    def test_up_again_once_released(self):
+        self.hold()
+        self.v.tick()
+        os.remove(vw.HOLD)
+        self.cmds.clear()
+        self.now += vw.MIN_INTERVAL
+        self.v.tick()
+        self.assertTrue(self.initiated())
+        self.assertIsNotNone(self.v.up_key)
+
+    def test_held_while_the_sim_is_missing(self):
+        self.sim = None
+        self.v.tick()
+        self.assertIsNotNone(self.v.sim_lost_at)
+        self.hold()
+        self.now += 1
+        self.v.tick()
+        self.assertTrue(self.terminated(), "a hold must not wait out the SIM grace")
+        self.assertIsNone(self.v.sim_lost_at)
+
+    def test_no_imsd_running_is_no_hold(self):
+        self.hold(comm=None)
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertIsNotNone(self.v.up_key)
+
+    def test_another_process_with_that_pid_is_no_hold(self):
+        self.hold(comm="sh\n")
+        self.v.tick()
+        self.assertFalse(self.terminated())
+
+    def pending(self):
+        return os.path.exists(vw.PENDING)
+
+    def test_pending_while_held_with_wifi_and_sim(self):
+        self.assertFalse(self.pending())
+        self.hold()
+        self.v.tick()
+        self.assertTrue(self.pending())
+        # released: gone at once, before the tunnel is tried again
+        os.remove(vw.HOLD)
+        self.v.tick()
+        self.assertFalse(self.pending())
+
+    def test_not_pending_without_wifi_or_sim(self):
+        self.hold()
+        self.v.tick()
+        self.wifi = None
+        self.v.tick()
+        self.assertFalse(self.pending())
+        self.wifi = WIFI
+        self.sim = None
+        self.v.tick()
+        self.assertFalse(self.pending())
+
+    def test_not_pending_in_a_back_off(self):
+        self.hold()
+        self.v.next_try = self.now + 100
+        self.v.tick()
+        self.assertFalse(self.pending())
+        self.now += 100
+        self.v.tick()
+        self.assertTrue(self.pending())
+
+    def test_stale_pending_removed(self):
+        self.write(vw.PENDING, "")
+        v = vw.VoWiFi()
+        v.wake_in = self.wakes.append
+        v.tick()
+        self.assertFalse(self.pending())
+
+    def test_garbage_is_no_hold(self):
+        for text in ("", "\n", "imsd\n", "-\n"):
+            self.write(vw.HOLD, text)
+            self.assertFalse(vw.held(), repr(text))
+
+    def test_no_file_is_no_hold(self):
+        self.assertFalse(vw.held())
 
 
 class SimState(unittest.TestCase):
