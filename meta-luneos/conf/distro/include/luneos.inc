@@ -156,7 +156,11 @@ OVERRIDES[vardepsexclude] += "WEBOS_EXTRA_MACHINEOVERRIDES"
 
 INHERIT_DISTRO ?= "debian devshell sstate license remove-libtool create-spdx uninative buildstats buildstats-summary image-buildinfo"
 
-SOURCE_MIRROR_URL = "http://sources.webos-ports.org/"
+# Source tarballs that luneos-ci publishes, for builds that inherit own-mirrors.
+# sources.webos-ports.org, the old mirror, no longer resolves. Weak, so that
+# site.conf or local.conf can point elsewhere; webos-ports-setup's site.conf
+# sets PREMIRRORS to the same place without own-mirrors.
+SOURCE_MIRROR_URL ?= "https://s3.osuosl.org/luneos-sstate/downloads/"
 
 WARN_QA:append = " version-going-backwards"
 WEBOS_ERROR_QA_AUTOREV ?= "webos-enh-sub-autorev-error"
