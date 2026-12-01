@@ -1,0 +1,1183 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Hold SMS status reports that arrive before the
+ send completes
+
+oFono matches a status report to its message by the reference the send
+callback returns, and drops a report whose reference it does not know.
+When the modem answers the send late, the network's report can come
+first and is lost: the message stays "sent" and is never marked
+delivered.
+
+That happens with the MediaTek IMS extension: the modem answers
+sendImsSmsEx only when the network has taken the message or its IMS
+stack gives up, and a Q25 whose firewall dropped the P-CSCF's SIP
+answers took 130 s, while the report came 9 s after sending.
+
+While a send is outstanding, keep status reports (up to 8, dropping the
+oldest beyond that) and hand them to oFono after the send callback, on
+success and failure alike. With no send outstanding they go through at
+once, as before.
+
+[unit] New unit_sms suite: reports while idle, before the extension's
+and the radio's answers, after a failed send, during the fallback from
+the extension to the radio, a send that fails to go out, overflow, and
+removal with reports held or a send pending.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_sms.c               | 120 ++++-
+ unit/Makefile                  |   1 +
+ unit/unit_sms/Makefile         |   7 +
+ unit/unit_sms/test_unreached.c |  65 +++
+ unit/unit_sms/unit_sms.c       | 839 +++++++++++++++++++++++++++++++++
+ 5 files changed, 1024 insertions(+), 8 deletions(-)
+ create mode 100644 unit/unit_sms/Makefile
+ create mode 100644 unit/unit_sms/test_unreached.c
+ create mode 100644 unit/unit_sms/unit_sms.c
+
+diff --git a/src/binder_sms.c b/src/binder_sms.c
+index 7a886ed..a9aad66 100644
+--- a/src/binder_sms.c
++++ b/src/binder_sms.c
+@@ -71,6 +71,8 @@ typedef struct binder_sms {
+     const BinderSmsApi* api;
+     char* log_prefix;
+     guint ext_send_id;
++    guint submits_pending;
++    GPtrArray* held_reports;
+     BinderExtSms* sms_ext;
+     BinderImsReg* ims_reg;
+     RadioRequestGroup* g;
+@@ -220,6 +222,104 @@ binder_sms_submit_cbd_destroy(
+     binder_sms_submit_cbd_unref((BinderSmsSubmitCbData*)cbd);
+ }
+ 
++/*
++ * A status report can arrive before the modem answers the send it is
++ * about: a MediaTek modem answered sendImsSmsEx two minutes after the
++ * network's report had come in. oFono learns the message reference from
++ * that answer and drops a report whose reference it doesn't know yet,
++ * so a report that arrives while a send is in flight is held until the
++ * send completes.
++ */
++#define BINDER_SMS_MAX_HELD_REPORTS (8)
++
++typedef struct binder_sms_held_report {
++    guint8* pdu;
++    int pdu_len;
++    int tpdu_len;
++} BinderSmsHeldReport;
++
++static
++void
++binder_sms_held_report_free(
++    gpointer data)
++{
++    BinderSmsHeldReport* report = data;
++
++    g_free(report->pdu);
++    g_slice_free(BinderSmsHeldReport, report);
++}
++
++static
++void
++binder_sms_flush_reports(
++    BinderSms* self)
++{
++    GPtrArray* held = self->held_reports;
++
++    if (held) {
++        guint i;
++
++        /* Anything held from here on goes into a new array */
++        self->held_reports = NULL;
++        for (i = 0; i < held->len; i++) {
++            const BinderSmsHeldReport* report = held->pdata[i];
++
++            DBG_(self, "delivering a held status report");
++            ofono_sms_status_notify(self->sms, report->pdu,
++                report->pdu_len, report->tpdu_len);
++        }
++        g_ptr_array_free(held, TRUE);
++    }
++}
++
++static
++void
++binder_sms_status_notify(
++    struct ofono_sms* sms,
++    const unsigned char* pdu,
++    int len,
++    int tpdu_len)
++{
++    BinderSms* self = binder_sms_get_data(sms);
++
++    if (self->submits_pending) {
++        BinderSmsHeldReport* report = g_slice_new(BinderSmsHeldReport);
++
++        if (!self->held_reports) {
++            self->held_reports = g_ptr_array_new_with_free_func
++                (binder_sms_held_report_free);
++        } else if (self->held_reports->len >= BINDER_SMS_MAX_HELD_REPORTS) {
++            ofono_warn("Too many early SMS status reports, dropping one");
++            g_ptr_array_remove_index(self->held_reports, 0);
++        }
++        report->pdu = gutil_memdup(pdu, len);
++        report->pdu_len = len;
++        report->tpdu_len = tpdu_len;
++        g_ptr_array_add(self->held_reports, report);
++        DBG_(self, "holding the status report until the send completes");
++    } else {
++        ofono_sms_status_notify(sms, pdu, len, tpdu_len);
++    }
++}
++
++static
++void
++binder_sms_submit_done(
++    BinderSmsSubmitCbData* cbd,
++    const struct ofono_error* err,
++    int msg_ref)
++{
++    BinderSms* self = cbd->self;
++
++    if (self->submits_pending) {
++        self->submits_pending--;
++    }
++
++    /* oFono takes note of the message reference here */
++    cbd->cb(err, msg_ref, cbd->data);
++    binder_sms_flush_reports(self);
++}
++
+ static
+ BinderSmsSimReadData*
+ binder_sms_sim_read_data_new(
+@@ -415,7 +515,6 @@ binder_sms_submit_cb(
+ {
+     BinderSmsSubmitCbData* cbd = user_data;
+     BinderSms* self = cbd->self;
+-    ofono_sms_submit_cb_t cb = cbd->cb;
+     struct ofono_error err;
+ 
+     binder_error_init_failure(&err);
+@@ -439,7 +538,7 @@ binder_sms_submit_cb(
+                 err.error = error_code;
+             } else {
+                 /* Success */
+-                cb(binder_error_ok(&err), msg_ref, cbd->data);
++                binder_sms_submit_done(cbd, binder_error_ok(&err), msg_ref);
+                 return;
+             }
+ 
+@@ -451,7 +550,7 @@ binder_sms_submit_cb(
+     }
+ 
+     /* Error path */
+-    cb(&err, 0, cbd->data);
++    binder_sms_submit_done(cbd, &err, 0);
+ }
+ 
+ static
+@@ -471,7 +570,7 @@ binder_sms_submit_ext_cb(
+     switch (result) {
+     case BINDER_EXT_SMS_SEND_RESULT_OK:
+         /* SMS has been sent */
+-        cbd->cb(binder_error_ok(&err), msg_ref, cbd->data);
++        binder_sms_submit_done(cbd, binder_error_ok(&err), msg_ref);
+         return;
+     case BINDER_EXT_SMS_SEND_RESULT_RETRY:
+     case BINDER_EXT_SMS_SEND_RESULT_ERROR_RADIO_OFF:
+@@ -494,7 +593,7 @@ binder_sms_submit_ext_cb(
+     }
+ 
+     /* Error path */
+-    cbd->cb(&err, 0, cbd->data);
++    binder_sms_submit_done(cbd, &err, 0);
+ }
+ 
+ static
+@@ -603,10 +702,12 @@ binder_sms_submit(
+         BINDER_SMS_SEND_FLAG_EXPECT_MORE : BINDER_SMS_SEND_FLAGS_NONE,
+         pdu, pdu_len, tpdu_len, cb, data);
+ 
++    /* binder_sms_submit_done() counts it down */
++    self->submits_pending++;
+     if (!binder_sms_send(cbd)) {
+         struct ofono_error err;
+ 
+-        cb(binder_error_failure(&err), 0, data);
++        binder_sms_submit_done(cbd, binder_error_failure(&err), 0);
+     }
+     binder_sms_submit_cbd_unref(cbd);
+ }
+@@ -750,7 +851,7 @@ binder_sms_incoming_status_report(
+         const guint pdu_len = (guint) len;
+ 
+         ofono_info("sms status, %u bytes", pdu_len);
+-        if (binder_sms_notify(self, pdu, pdu_len, ofono_sms_status_notify)) {
++        if (binder_sms_notify(self, pdu, pdu_len, binder_sms_status_notify)) {
+             binder_sms_ack(self, TRUE);
+             return;
+         }
+@@ -788,7 +889,7 @@ binder_sms_ext_status_report(
+ {
+     ofono_info("incoming %ssms report, %u bytes", SMS_TYPE_STR(ext), pdu_len);
+     if (binder_sms_notify((BinderSms*) user_data, pdu, pdu_len,
+-        ofono_sms_status_notify)) {
++        binder_sms_status_notify)) {
+         binder_ext_sms_ack_report(ext, msg_ref, TRUE);
+     } else {
+         ofono_error("Unable to parse %sSMS report", SMS_TYPE_STR(ext));
+@@ -1008,6 +1109,9 @@ binder_sms_remove(
+     radio_request_group_cancel(self->g);
+     radio_request_group_unref(self->g);
+ 
++    if (self->held_reports) {
++        g_ptr_array_free(self->held_reports, TRUE);
++    }
+     binder_ims_reg_unref(self->ims_reg);
+     ofono_watch_unref(self->watch);
+     g_free(self->log_prefix);
+diff --git a/unit/Makefile b/unit/Makefile
+index f9e0a80..439786a 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -21,6 +21,7 @@ endif
+ 	@$(MAKE) -C unit_sim $*
+ 	@$(MAKE) -C unit_sim_card $*
+ 	@$(MAKE) -C unit_sim_settings $*
++	@$(MAKE) -C unit_sms $*
+ 	@$(MAKE) -C unit_util $*
+ 	@$(MAKE) -C unit_voicecall $*
+ 
+diff --git a/unit/unit_sms/Makefile b/unit/unit_sms/Makefile
+new file mode 100644
+index 0000000..0faf849
+--- /dev/null
++++ b/unit/unit_sms/Makefile
+@@ -0,0 +1,7 @@
++# -*- Mode: makefile-gmake -*-
++
++EXE = unit_sms
++SRC = unit_sms.c test_unreached.c
++PKGS += ofono
++
++include ../common/Makefile
+diff --git a/unit/unit_sms/test_unreached.c b/unit/unit_sms/test_unreached.c
+new file mode 100644
+index 0000000..4adb4cf
+--- /dev/null
++++ b/unit/unit_sms/test_unreached.c
+@@ -0,0 +1,65 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ */
++
++/*
++ * Linked in with binder_sms.c's neighbours but never reached by unit_sms.
++ * No headers here: only the symbol names matter.
++ */
++
++#include <glib.h>
++
++#define TEST_UNREACHED(name) void name(void); \
++    void name(void) { g_assert_not_reached(); }
++TEST_UNREACHED(gbinder_reader_bytes_remaining)
++TEST_UNREACHED(gbinder_reader_finish_parcelable)
++TEST_UNREACHED(gbinder_reader_read_bool)
++TEST_UNREACHED(gbinder_reader_read_byte_array)
++TEST_UNREACHED(gbinder_reader_read_hidl_string_c)
++TEST_UNREACHED(gbinder_reader_read_hidl_struct1)
++TEST_UNREACHED(gbinder_reader_read_hidl_vec1)
++TEST_UNREACHED(gbinder_reader_read_int32)
++TEST_UNREACHED(gbinder_reader_read_nullable_string16)
++TEST_UNREACHED(gbinder_reader_read_string16)
++TEST_UNREACHED(gbinder_reader_start_parcelable)
++TEST_UNREACHED(gbinder_writer_add_cleanup)
++TEST_UNREACHED(gbinder_writer_append_buffer_object)
++TEST_UNREACHED(gbinder_writer_append_buffer_object_with_parent)
++TEST_UNREACHED(gbinder_writer_append_hidl_string)
++TEST_UNREACHED(gbinder_writer_append_hidl_string_copy)
++TEST_UNREACHED(gbinder_writer_append_string16)
++TEST_UNREACHED(gbinder_writer_finish_parcelable)
++TEST_UNREACHED(gbinder_writer_malloc0)
++TEST_UNREACHED(gbinder_writer_start_parcelable)
++TEST_UNREACHED(ofono_modem_get_data)
++TEST_UNREACHED(ofono_modem_get_path)
++TEST_UNREACHED(ofono_radio_access_max_mode)
++TEST_UNREACHED(ofono_sim_context_create)
++TEST_UNREACHED(ofono_sim_read_record)
++TEST_UNREACHED(ofono_sms_driver_register)
++TEST_UNREACHED(ofono_sms_driver_unregister)
++TEST_UNREACHED(ofono_sms_register)
++TEST_UNREACHED(ofono_watch_new)
++TEST_UNREACHED(radio_client_add_indication_handler)
++TEST_UNREACHED(radio_client_aidl_interface)
++TEST_UNREACHED(radio_client_interface)
++TEST_UNREACHED(radio_request_group_new)
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/unit/unit_sms/unit_sms.c b/unit/unit_sms/unit_sms.c
+new file mode 100644
+index 0000000..09eb13a
+--- /dev/null
++++ b/unit/unit_sms/unit_sms.c
+@@ -0,0 +1,839 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ */
++
++/* binder_sms.c's send and status report paths, on a fake radio */
++
++#include "binder_sms.c"
++
++#include "binder_ext_sms_impl.h"
++
++GLOG_MODULE_DEFINE("unit_sms");
++
++/*==========================================================================*
++ * Fake radio
++ *==========================================================================*/
++
++struct radio_request {
++    int refcount;
++    guint32 code;
++    RadioRequestCompleteFunc complete;
++    GDestroyNotify destroy;
++    gpointer user_data;
++};
++
++typedef enum test_event {
++    TEST_SUBMIT_DONE = 1,
++    TEST_REPORT
++} TEST_EVENT;
++
++typedef struct test_context {
++    RadioRequestGroup group;
++    GSList* pending;         /* RadioRequest* */
++    gboolean submit_fails;
++    char hex[1024];
++
++    /* IRadio sendSms answer, read by the test api */
++    gint32 resp_msg_ref;
++    gint32 resp_error;
++
++    /* What happened, in order */
++    TEST_EVENT events[32];
++    guint event_count;
++    int last_msg_ref;
++    gboolean last_ok;
++    guint reports;           /* ofono_sms_status_notify calls */
++    guint report_acks;       /* Over the extension */
++    guint radio_acks;        /* acknowledgeLastIncomingGsmSms */
++    guint8 report_pdu[64];   /* What the radio indication carries */
++    gsize report_pdu_len;
++    guint8 last_report[64];
++    int last_report_len;
++    int first_report_mr;
++} TestContext;
++
++/* Offset of TP-MR in the status reports these tests use */
++#define TEST_MR_AT 9
++
++static TestContext test;
++
++static
++void
++test_event(
++    TEST_EVENT event)
++{
++    g_assert_cmpuint(test.event_count, <, G_N_ELEMENTS(test.events));
++    test.events[test.event_count++] = event;
++}
++
++static
++void
++test_request_free(
++    RadioRequest* req)
++{
++    if (req->destroy) {
++        req->destroy(req->user_data);
++    }
++    g_free(req);
++}
++
++RadioRequest*
++radio_request_new2(
++    RadioRequestGroup* group,
++    RADIO_REQ code,
++    GBinderWriter* args,
++    RadioRequestCompleteFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    RadioRequest* req = g_new0(RadioRequest, 1);
++
++    req->refcount = 1;
++    req->code = code;
++    req->complete = complete;
++    req->destroy = destroy;
++    req->user_data = user_data;
++    return req;
++}
++
++gboolean
++radio_request_submit(
++    RadioRequest* req)
++{
++    if (req->code == RADIO_REQ_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS) {
++        test.radio_acks++;
++    }
++    if (test.submit_fails) {
++        return FALSE;
++    }
++    if (req->complete) {
++        req->refcount++;
++        test.pending = g_slist_append(test.pending, req);
++    }
++    return TRUE;
++}
++
++void
++radio_request_unref(
++    RadioRequest* req)
++{
++    if (req && !--req->refcount) {
++        test_request_free(req);
++    }
++}
++
++void
++radio_request_group_cancel(
++    RadioRequestGroup* group)
++{
++    GSList* l = test.pending;
++
++    test.pending = NULL;
++    g_slist_free_full(l, (GDestroyNotify) radio_request_unref);
++}
++
++void
++radio_request_group_unref(
++    RadioRequestGroup* group)
++{
++}
++
++void
++radio_client_remove_handlers(
++    RadioClient* client,
++    gulong* ids,
++    int count)
++{
++}
++
++static
++RadioRequest*
++test_find_pending(
++    guint32 code)
++{
++    GSList* l;
++
++    for (l = test.pending; l; l = l->next) {
++        RadioRequest* req = l->data;
++
++        if (req->code == code) {
++            return req;
++        }
++    }
++    return NULL;
++}
++
++/* The IRadio sendSms answer */
++static
++void
++test_respond_send_sms(
++    RADIO_TX_STATUS status,
++    RADIO_ERROR error)
++{
++    RadioRequest* req = test_find_pending(RADIO_REQ_SEND_SMS);
++    GBinderReader reader;
++
++    g_assert(req);
++    memset(&reader, 0, sizeof(reader));
++    test.pending = g_slist_remove(test.pending, req);
++    req->complete(req, status, RADIO_RESP_SEND_SMS, error, &reader,
++        req->user_data);
++    radio_request_unref(req);
++}
++
++void*
++gbinder_writer_malloc(
++    GBinderWriter* writer,
++    gsize size)
++{
++    g_assert_cmpuint(size, <=, sizeof(test.hex));
++    return test.hex;
++}
++
++void
++gbinder_writer_append_int32(
++    GBinderWriter* writer,
++    guint32 value)
++{
++}
++
++void
++gbinder_writer_append_bool(
++    GBinderWriter* writer,
++    gboolean value)
++{
++}
++
++void
++radio_request_set_retry(
++    RadioRequest* req,
++    guint delay_ms,
++    int max_count)
++{
++}
++
++static
++const void*
++test_read_byte_array(
++    GBinderReader* reader,
++    gsize* len)
++{
++    *len = test.report_pdu_len;
++    return test.report_pdu;
++}
++
++static
++void
++test_write_send_sms_args(
++    GBinderWriter* writer,
++    const char* smsc,
++    const char* tpdu_hex)
++{
++}
++
++static
++gboolean
++test_read_send_sms_resp(
++    GBinderReader* reader,
++    gint32* message_ref,
++    gint32* error_code)
++{
++    *message_ref = test.resp_msg_ref;
++    *error_code = test.resp_error;
++    return TRUE;
++}
++
++/*==========================================================================*
++ * Fake oFono
++ *==========================================================================*/
++
++static gpointer test_sms_data;
++
++void
++ofono_sms_set_data(
++    struct ofono_sms* sms,
++    void* data)
++{
++    test_sms_data = data;
++}
++
++void*
++ofono_sms_get_data(
++    struct ofono_sms* sms)
++{
++    return test_sms_data;
++}
++
++void
++ofono_sms_status_notify(
++    struct ofono_sms* sms,
++    const unsigned char* pdu,
++    int len,
++    int tpdu_len)
++{
++    if (!test.reports++) {
++        test.first_report_mr = len > TEST_MR_AT ? pdu[TEST_MR_AT] : -1;
++    }
++    test_event(TEST_REPORT);
++    g_assert_cmpint(len, <=, sizeof(test.last_report));
++    memcpy(test.last_report, pdu, len);
++    test.last_report_len = len;
++}
++
++void
++ofono_sms_deliver_notify(
++    struct ofono_sms* sms,
++    const unsigned char* pdu,
++    int len,
++    int tpdu_len)
++{
++    g_assert_not_reached();
++}
++
++void
++ofono_encode_hex(
++    const void* in,
++    unsigned int size,
++    char* out)
++{
++    static const char hex[] = "0123456789ABCDEF";
++    const guint8* bytes = in;
++    unsigned int i;
++
++    for (i = 0; i < size; i++) {
++        *out++ = hex[bytes[i] >> 4];
++        *out++ = hex[bytes[i] & 0xf];
++    }
++    *out = 0;
++}
++
++void ofono_dbg(const struct ofono_debug_desc* desc, const char* format, ...) {}
++
++void
++gbinder_reader_copy(
++    GBinderReader* dest,
++    const GBinderReader* src)
++{
++    memcpy(dest, src, sizeof(*dest));
++}
++
++void ofono_debug(const char* format, ...) {}
++
++
++void
++ofono_sim_context_free(
++    struct ofono_sim_context* context)
++{
++    g_assert(!context);
++}
++void ofono_info(const char* format, ...) {}
++void ofono_warn(const char* format, ...) {}
++void ofono_error(const char* format, ...) {}
++
++void
++ofono_watch_unref(
++    struct ofono_watch* watch)
++{
++}
++
++/*==========================================================================*
++ * Fake SMS extension
++ *==========================================================================*/
++
++typedef GObject TestExtSmsParent;
++typedef GObjectClass TestExtSmsClass;
++typedef struct test_ext_sms {
++    TestExtSmsParent parent;
++    guint send_id;
++    guint last_send_id;
++    guint sends;
++    guint cancels;
++    BinderExtSmsSendFunc complete;
++    GDestroyNotify destroy;
++    void* user_data;
++} TestExtSms;
++
++static void test_ext_sms_iface_init(BinderExtSmsInterface* iface);
++G_DEFINE_TYPE_WITH_CODE(TestExtSms, test_ext_sms, G_TYPE_OBJECT,
++G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_SMS, test_ext_sms_iface_init))
++#define TEST_TYPE_EXT_SMS test_ext_sms_get_type()
++#define TEST_EXT_SMS(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, \
++    TEST_TYPE_EXT_SMS, TestExtSms)
++
++static
++void
++test_ext_sms_drop(
++    TestExtSms* self)
++{
++    GDestroyNotify destroy = self->destroy;
++    void* user_data = self->user_data;
++
++    self->send_id = 0;
++    self->complete = NULL;
++    self->destroy = NULL;
++    self->user_data = NULL;
++    if (destroy) {
++        destroy(user_data);
++    }
++}
++
++static
++guint
++test_ext_sms_send(
++    BinderExtSms* ext,
++    const char* smsc,
++    const void* pdu,
++    gsize pdu_len,
++    guint msg_ref,
++    BINDER_EXT_SMS_SEND_FLAGS flags,
++    BinderExtSmsSendFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    TestExtSms* self = TEST_EXT_SMS(ext);
++
++    g_assert(!self->send_id);
++    self->sends++;
++    self->send_id = ++self->last_send_id;
++    self->complete = complete;
++    self->destroy = destroy;
++    self->user_data = user_data;
++    return self->send_id;
++}
++
++static
++void
++test_ext_sms_cancel(
++    BinderExtSms* ext,
++    guint id)
++{
++    TestExtSms* self = TEST_EXT_SMS(ext);
++
++    if (id && id == self->send_id) {
++        self->cancels++;
++        test_ext_sms_drop(self);
++    }
++}
++
++static
++void
++test_ext_sms_ack_report(
++    BinderExtSms* ext,
++    guint msg_ref,
++    gboolean ok)
++{
++    g_assert(ok);
++    test.report_acks++;
++}
++
++static
++void
++test_ext_sms_remove_handler(
++    BinderExtSms* ext,
++    gulong id)
++{
++}
++
++static
++void
++test_ext_sms_complete(
++    TestExtSms* self,
++    BINDER_EXT_SMS_SEND_RESULT result,
++    guint msg_ref)
++{
++    BinderExtSmsSendFunc complete = self->complete;
++
++    g_assert(complete);
++    complete(BINDER_EXT_SMS(self), result, msg_ref, self->user_data);
++    test_ext_sms_drop(self);
++}
++
++static
++void
++test_ext_sms_iface_init(
++    BinderExtSmsInterface* iface)
++{
++    iface->version = BINDER_EXT_SMS_INTERFACE_VERSION;
++    iface->send = test_ext_sms_send;
++    iface->cancel = test_ext_sms_cancel;
++    iface->ack_report = test_ext_sms_ack_report;
++    iface->remove_handler = test_ext_sms_remove_handler;
++}
++
++static
++void
++test_ext_sms_init(
++    TestExtSms* self)
++{
++}
++
++static
++void
++test_ext_sms_class_init(
++    TestExtSmsClass* klass)
++{
++}
++
++/*==========================================================================*
++ * Common
++ *==========================================================================*/
++
++/* Status report for message reference 94 (0x5E), as the Q25 got it */
++static const guint8 test_report_pdu[] = {
++    0x07, 0x91, 0x13, 0x26, 0x04, 0x00, 0x00, 0xf2, /* SMSC */
++    0x06, 0x5e, 0x0b, 0x91, 0x13, 0x16, 0x52, 0x64, 0x06, 0xf6,
++    0x62, 0x11, 0x92, 0x90, 0x82, 0x60, 0x40, 0x62, 0x11, 0x92,
++    0x90, 0x82, 0x70, 0x40, 0x00
++};
++
++/* Any submit PDU: no SMSC (zero length), then a TPDU */
++static const guint8 test_submit_pdu[] = {
++    0x00, 0x31, 0x00, 0x0b, 0x91, 0x13, 0x16, 0x52, 0x64, 0x06, 0xf6,
++    0x00, 0x00, 0xa7, 0x01, 0x41
++};
++
++static struct ofono_sms* const test_sms = (struct ofono_sms*) &test;
++static BinderSmsApi test_api;
++static TestExtSms* test_ext;
++
++static
++void
++test_submit_cb(
++    const struct ofono_error* error,
++    int mr,
++    void* data)
++{
++    g_assert(data == &test);
++    test_event(TEST_SUBMIT_DONE);
++    test.last_ok = (error->type == OFONO_ERROR_TYPE_NO_ERROR);
++    test.last_msg_ref = mr;
++}
++
++static
++BinderSms*
++test_start(
++    gboolean with_ext)
++{
++    BinderSms* self = g_new0(BinderSms, 1);
++
++    memset(&test, 0, sizeof(test));
++    test_api = binder_sms_api_hidl;
++    test_api.write_send_sms_args = test_write_send_sms_args;
++    test_api.read_send_sms_resp = test_read_send_sms_resp;
++    test_api.read_byte_array = test_read_byte_array;
++
++    self->log_prefix = g_strdup("");
++    self->sms = test_sms;
++    self->api = &test_api;
++    self->g = &test.group;
++    if (with_ext) {
++        test_ext = g_object_new(TEST_TYPE_EXT_SMS, NULL);
++        self->sms_ext = BINDER_EXT_SMS(test_ext);
++    } else {
++        test_ext = NULL;
++    }
++    ofono_sms_set_data(test_sms, self);
++    return self;
++}
++
++static
++void
++test_finish(
++    void)
++{
++    /* binder_sms_remove drops the extension reference */
++    binder_sms_remove(test_sms);
++    g_assert(!test.pending);
++    g_assert(!test_sms_data);
++}
++
++static
++void
++test_submit(
++    void)
++{
++    binder_sms_submit(test_sms, test_submit_pdu, sizeof(test_submit_pdu),
++        sizeof(test_submit_pdu) - 1, FALSE, test_submit_cb, &test);
++}
++
++/* Offset of TP-MR in test_report_pdu */
++#define TEST_REPORT_MR_OFFSET TEST_MR_AT
++
++/* A newSmsStatusReport indication from the radio */
++static
++void
++test_radio_report_mr(
++    BinderSms* self,
++    guint8 mr)
++{
++    const guint acks = test.radio_acks;
++    GBinderReader reader;
++
++    memset(&reader, 0, sizeof(reader));
++    memcpy(test.report_pdu, test_report_pdu, sizeof(test_report_pdu));
++    test.report_pdu[TEST_REPORT_MR_OFFSET] = mr;
++    test.report_pdu_len = sizeof(test_report_pdu);
++    binder_sms_incoming_status_report(NULL,
++        RADIO_IND_NEW_SMS_STATUS_REPORT, &reader, self);
++
++    /* Acked to the modem at once, whether or not oFono sees it yet */
++    g_assert_cmpuint(test.radio_acks, ==, acks + 1);
++}
++
++static
++void
++test_radio_report(
++    BinderSms* self)
++{
++    test_radio_report_mr(self, test_report_pdu[TEST_REPORT_MR_OFFSET]);
++}
++
++static
++void
++test_ext_report(
++    BinderSms* self)
++{
++    binder_sms_ext_status_report(self->sms_ext, test_report_pdu,
++        sizeof(test_report_pdu), 0x5e, self);
++}
++
++/*==========================================================================*
++ * Tests
++ *==========================================================================*/
++
++/* With nothing being sent, a report goes straight to oFono */
++static
++void
++test_report_idle(
++    void)
++{
++    BinderSms* self = test_start(TRUE);
++
++    test_radio_report(self);
++    g_assert_cmpuint(test.reports, ==, 1);
++    g_assert_cmpint(test.last_report_len, ==, sizeof(test_report_pdu));
++    g_assert(!memcmp(test.last_report, test_report_pdu,
++        sizeof(test_report_pdu)));
++    test_ext_report(self);
++    g_assert_cmpuint(test.reports, ==, 2);
++    g_assert_cmpuint(test.report_acks, ==, 1);
++    test_finish();
++}
++
++/*
++ * What the Q25 did: the report arrived over IRadio while the IMS send
++ * was still waiting for its answer. oFono must get the answer (and the
++ * message reference with it) first.
++ */
++static
++void
++test_report_before_ext_answer(
++    void)
++{
++    BinderSms* self = test_start(TRUE);
++
++    test_submit();
++    g_assert_cmpuint(test_ext->sends, ==, 1);
++    test_radio_report(self);
++    test_ext_report(self);
++    g_assert_cmpuint(test.reports, ==, 0);
++    g_assert_cmpuint(test.report_acks, ==, 1); /* Acked all the same */
++
++    test_ext_sms_complete(test_ext, BINDER_EXT_SMS_SEND_RESULT_OK, 0x5e);
++    g_assert_cmpuint(test.event_count, ==, 3);
++    g_assert_cmpint(test.events[0], ==, TEST_SUBMIT_DONE);
++    g_assert_cmpint(test.events[1], ==, TEST_REPORT);
++    g_assert_cmpint(test.events[2], ==, TEST_REPORT);
++    g_assert(test.last_ok);
++    g_assert_cmpint(test.last_msg_ref, ==, 0x5e);
++    g_assert(!memcmp(test.last_report, test_report_pdu,
++        sizeof(test_report_pdu)));
++
++    /* And the next one goes straight through again */
++    test_radio_report(self);
++    g_assert_cmpuint(test.reports, ==, 3);
++    test_finish();
++}
++
++/* The same over IRadio sendSms */
++static
++void
++test_report_before_radio_answer(
++    void)
++{
++    BinderSms* self = test_start(FALSE);
++
++    test_submit();
++    g_assert(test_find_pending(RADIO_REQ_SEND_SMS));
++    test_radio_report(self);
++    g_assert_cmpuint(test.reports, ==, 0);
++
++    test.resp_msg_ref = 0x5e;
++    test.resp_error = -1;
++    test_respond_send_sms(RADIO_TX_STATUS_OK, RADIO_ERROR_NONE);
++    g_assert_cmpuint(test.event_count, ==, 2);
++    g_assert_cmpint(test.events[0], ==, TEST_SUBMIT_DONE);
++    g_assert_cmpint(test.events[1], ==, TEST_REPORT);
++    g_assert(test.last_ok);
++    g_assert_cmpint(test.last_msg_ref, ==, 0x5e);
++    test_finish();
++}
++
++/* A failed send lets the held reports go too */
++static
++void
++test_report_failed_send(
++    void)
++{
++    BinderSms* self = test_start(TRUE);
++
++    test_submit();
++    test_radio_report(self);
++    test_ext_sms_complete(test_ext, BINDER_EXT_SMS_SEND_RESULT_ERROR, 0);
++    g_assert_cmpuint(test.event_count, ==, 2);
++    g_assert_cmpint(test.events[0], ==, TEST_SUBMIT_DONE);
++    g_assert_cmpint(test.events[1], ==, TEST_REPORT);
++    g_assert(!test.last_ok);
++
++    test_radio_report(self);
++    g_assert_cmpuint(test.reports, ==, 2);
++    test_finish();
++}
++
++/* The extension says retry: it goes over IRadio, the report waits */
++static
++void
++test_report_during_fallback(
++    void)
++{
++    BinderSms* self = test_start(TRUE);
++
++    test_submit();
++    test_radio_report(self);
++    test_ext_sms_complete(test_ext, BINDER_EXT_SMS_SEND_RESULT_RETRY, 0);
++    g_assert(test_find_pending(RADIO_REQ_SEND_SMS));
++    g_assert_cmpuint(test.event_count, ==, 0);
++
++    test.resp_msg_ref = 0x5e;
++    test.resp_error = -1;
++    test_respond_send_sms(RADIO_TX_STATUS_OK, RADIO_ERROR_NONE);
++    g_assert_cmpuint(test.event_count, ==, 2);
++    g_assert_cmpint(test.events[0], ==, TEST_SUBMIT_DONE);
++    g_assert_cmpint(test.events[1], ==, TEST_REPORT);
++    g_assert_cmpint(test.last_msg_ref, ==, 0x5e);
++    test_finish();
++}
++
++/* A send that can't even be submitted doesn't leave reports waiting */
++static
++void
++test_submit_fails(
++    void)
++{
++    BinderSms* self = test_start(FALSE);
++
++    test.submit_fails = TRUE;
++    test_submit();
++    g_assert_cmpuint(test.event_count, ==, 1);
++    g_assert(!test.last_ok);
++
++    test_radio_report(self);
++    g_assert_cmpuint(test.reports, ==, 1);
++    test_finish();
++}
++
++/* Only so many are held; the oldest give way */
++static
++void
++test_report_overflow(
++    void)
++{
++    BinderSms* self = test_start(TRUE);
++    const guint n = BINDER_SMS_MAX_HELD_REPORTS + 3;
++    guint i;
++
++    test_submit();
++    for (i = 0; i < n; i++) {
++        test_radio_report_mr(self, i);
++    }
++    g_assert_cmpuint(test.reports, ==, 0);
++    test_ext_sms_complete(test_ext, BINDER_EXT_SMS_SEND_RESULT_OK, 0x5e);
++    g_assert_cmpuint(test.reports, ==, BINDER_SMS_MAX_HELD_REPORTS);
++
++    /* The oldest ones gave way, in order */
++    g_assert_cmpint(test.first_report_mr, ==, n - BINDER_SMS_MAX_HELD_REPORTS);
++    g_assert_cmpuint(test.last_report[TEST_REPORT_MR_OFFSET], ==, n - 1);
++    test_finish();
++}
++
++/* Removed with a send in flight and reports held: nothing leaks */
++static
++void
++test_remove_held(
++    void)
++{
++    BinderSms* self = test_start(TRUE);
++
++    test_submit();
++    test_radio_report(self);
++    test_radio_report(self);
++    g_object_ref(test_ext);
++    test_finish();
++    g_assert_cmpuint(test_ext->cancels, ==, 1);
++    g_assert_cmpuint(test.reports, ==, 0);
++    g_assert_cmpuint(test.event_count, ==, 0);
++    g_object_unref(test_ext);
++}
++
++/* Removed with an IRadio send in flight */
++static
++void
++test_remove_radio_send(
++    void)
++{
++    BinderSms* self = test_start(FALSE);
++
++    test_submit();
++    test_radio_report(self);
++    test_finish();
++    g_assert_cmpuint(test.event_count, ==, 0);
++}
++
++#define TEST_(name) "/binder_sms/" name
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func(TEST_("report_idle"), test_report_idle);
++    g_test_add_func(TEST_("report_before_ext_answer"),
++        test_report_before_ext_answer);
++    g_test_add_func(TEST_("report_before_radio_answer"),
++        test_report_before_radio_answer);
++    g_test_add_func(TEST_("report_failed_send"), test_report_failed_send);
++    g_test_add_func(TEST_("report_during_fallback"),
++        test_report_during_fallback);
++    g_test_add_func(TEST_("submit_fails"), test_submit_fails);
++    g_test_add_func(TEST_("report_overflow"), test_report_overflow);
++    g_test_add_func(TEST_("remove_held"), test_remove_held);
++    g_test_add_func(TEST_("remove_radio_send"), test_remove_radio_send);
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */

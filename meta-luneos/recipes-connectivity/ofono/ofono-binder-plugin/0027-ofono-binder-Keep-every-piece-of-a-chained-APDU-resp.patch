@@ -1,0 +1,550 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Keep every piece of a chained APDU response
+
+A logical channel APDU whose answer is longer than one response comes
+back as 61 xx, and the terminal fetches the rest with GET RESPONSE.
+The plugin sent one GET RESPONSE itself, but when that came back as
+61 xx with data, the next GET RESPONSE (sent by the LPA) went through
+the same callback, which saw 61 xx, dropped the data that came with it
+and sent another GET RESPONSE. Every second 256-byte piece was lost.
+
+On a Pixel 3a (sargo) the eUICC's AuthenticateServer answer is 1.7 KB:
+three of its seven pieces never reached lpac, the SM-DP+ could not
+verify euiccSignature1 and refused the download with subjectCode 8.1,
+reasonCode 6.1 (Verification Failed).
+
+Gather the whole answer in the session: keep the data of every 61 xx,
+including any a modem sends with the first one, send GET RESPONSEs
+until the card says anything else, and hand oFono the lot with the
+card's last status word, as the AT driver does. A card that keeps
+answering 61 xx past 64 KB gets a failure instead of a loop.
+
+[unit] unit_sim: a short answer, an error status, the sargo's chain of
+four GET RESPONSEs, data with the first 61 xx, and an endless chain.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_sim.c         | 156 +++++++++++------------
+ unit/unit_sim/unit_sim.c | 263 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 341 insertions(+), 78 deletions(-)
+
+diff --git a/src/binder_sim.c b/src/binder_sim.c
+index 5219144..e083d91 100644
+--- a/src/binder_sim.c
++++ b/src/binder_sim.c
+@@ -148,6 +148,7 @@ typedef struct binder_sim_session_cbd {
+     int ref_count;
+     int channel;
+     int cla;
++    GByteArray* resp; /* What the card has sent back so far */
+     gpointer req_id; /* Actually RadioRequest pointer (but not a ref) */
+ } BinderSimSessionCbData;
+ 
+@@ -327,6 +328,9 @@ binder_sim_session_cbd_unref(
+     if (--(cbd->ref_count) < 1) {
+         binder_sim_card_sim_io_finished(cbd->card, cbd->req_id);
+         binder_sim_card_unref(cbd->card);
++        if (cbd->resp) {
++            g_byte_array_free(cbd->resp, TRUE);
++        }
+         gutil_slice_free(cbd);
+     }
+ }
+@@ -2214,61 +2218,22 @@ binder_sim_close_channel(
+     radio_request_unref(req);
+ }
+ 
+-/* As the AT driver does: the whole response, SW1 SW2 included */
+-static
+-void
+-binder_sim_logical_access_complete(
+-    ofono_sim_logical_access_cb_t cb,
+-    const BinderSimIoResponse* res,
+-    void* data)
+-{
+-    struct ofono_error err;
+-    const guint len = res->data_len;
+-    guchar* buf = g_malloc(len + 2);
+-
+-    if (len) {
+-        memcpy(buf, res->data, len);
+-    }
+-    buf[len] = (guchar) res->sw1;
+-    buf[len + 1] = (guchar) res->sw2;
+-    cb(binder_error_ok(&err), buf, len + 2, data);
+-    g_free(buf);
+-}
++/*
++ * The most a chain of GET RESPONSEs may bring back. An eUICC's longest
++ * answer (AuthenticateServer, with two certificates) is a few kilobytes;
++ * this only stops a card that keeps answering 61 xx for ever.
++ */
++#define LOGICAL_ACCESS_MAX_RESPONSE (64 * 1024)
+ 
+ static
+ void
+-binder_sim_logical_access_get_results_cb(
++binder_sim_logical_access_cb(
+     RadioRequest* req,
+     RADIO_TX_STATUS status,
+     RADIO_RESP resp,
+     RADIO_ERROR error,
+     const GBinderReader* args,
+-    gpointer user_data)
+-{
+-    BinderSimSessionCbData* cbd = user_data;
+-    ofono_sim_logical_access_cb_t cb = cbd->cb;
+-    BinderSim* self = cbd->self;
+-    struct ofono_error err;
+-
+-    if (status != RADIO_TX_STATUS_OK) {
+-        DBG_(self, "iccTransmitApduLogicalChannel tx failed");
+-    } else if (error != RADIO_ERROR_NONE) {
+-        ofono_error("APDU transmit error %s", binder_radio_error_string(error));
+-    } else {
+-        BinderSimIoResponse* res = binder_sim_io_response_new(self, args);
+-
+-        if (res) {
+-            binder_sim_logical_access_complete(cb, res, cbd->data);
+-            binder_sim_io_response_free(res);
+-            return;
+-        } else {
+-            ofono_error("Failed to parse APDU response");
+-        }
+-    }
+-
+-    /* Error path */
+-    cb(binder_error_failure(&err), NULL, 0, cbd->data);
+-}
++    gpointer user_data);
+ 
+ static
+ void
+@@ -2278,15 +2243,14 @@ binder_sim_logical_access_transmit(
+     int p1,
+     int p2,
+     int p3,
+-    const char* hex_data,
+-    RadioRequestCompleteFunc cb)
++    const char* hex_data)
+ {
+     BinderSim* self = cbd->self;
+     const BinderSimApi* api = self->api;
+     GBinderWriter args;
+     RadioRequest* req = radio_request_new2(self->g,
+-        api->icc_transmit_apdu_logical_channel_req, &args, cb,
+-        binder_sim_session_cbd_unref, cbd);
++        api->icc_transmit_apdu_logical_channel_req, &args,
++        binder_sim_logical_access_cb, binder_sim_session_cbd_unref, cbd);
+ 
+     DBG_(self, "session=%u,cmd=%02X,%02X,%02X,%02X,%02X,%s", cbd->channel,
+         cbd->cla, ins, p1, p2, p3, hex_data);
+@@ -2297,6 +2261,66 @@ binder_sim_logical_access_transmit(
+     radio_request_unref(req);
+ }
+ 
++/*
++ * One answer from the card, to the command or to a GET RESPONSE.
++ *
++ * TS 102 221
++ * 7.3.1.1.5.2 Case 4 commands
++ *
++ * If the UICC receives a case 4 command, after processing
++ * the data sent with the C-APDU, it shall return:
++ *
++ * a) procedure bytes '61 xx' instructing the transport
++ * layer of the terminal to issue a GET RESPONSE command
++ * with a maximum length of 'xx'; or
++ * b) status indicating a warning or error condition (but
++ * not SW1 SW2 = '90 00').
++ *
++ * The GET RESPONSE command so issued is then treated as
++ * described for case 2 commands.
++ *
++ * A GET RESPONSE can itself end in 61 xx with data before it: there is
++ * more to come. Every piece is kept and the GET RESPONSEs go on until the
++ * card says something else, so oFono gets the whole response once, with
++ * the card's last status word, as the AT driver gives it. A modem may
++ * also hand back data with the first 61 xx; that is kept too.
++ */
++static
++void
++binder_sim_logical_access_response(
++    BinderSimSessionCbData* cbd,
++    const BinderSimIoResponse* res)
++{
++    if (res->data_len) {
++        if (!cbd->resp) {
++            cbd->resp = g_byte_array_sized_new(res->data_len + 2);
++        }
++        g_byte_array_append(cbd->resp, res->data, res->data_len);
++    }
++
++    if (res->sw1 == 0x61) {
++        if (cbd->resp && cbd->resp->len > LOGICAL_ACCESS_MAX_RESPONSE) {
++            struct ofono_error err;
++
++            ofono_error("APDU response too long");
++            cbd->cb(binder_error_failure(&err), NULL, 0, cbd->data);
++        } else {
++            binder_sim_logical_access_transmit(cbd, CMD_GET_RESPONSE,
++                0, 0, res->sw2, NULL);
++        }
++    } else {
++        struct ofono_error err;
++        const guint8 sw[2] = { (guint8) res->sw1, (guint8) res->sw2 };
++
++        if (!cbd->resp) {
++            cbd->resp = g_byte_array_sized_new(2);
++        }
++        g_byte_array_append(cbd->resp, sw, 2);
++        cbd->cb(binder_error_ok(&err), cbd->resp->data, cbd->resp->len,
++            cbd->data);
++    }
++}
++
+ static
+ void
+ binder_sim_logical_access_cb(
+@@ -2308,7 +2332,6 @@ binder_sim_logical_access_cb(
+     gpointer user_data)
+ {
+     BinderSimSessionCbData* cbd = user_data;
+-    ofono_sim_logical_access_cb_t cb = cbd->cb;
+     BinderSim* self = cbd->self;
+     struct ofono_error err;
+ 
+@@ -2320,29 +2343,7 @@ binder_sim_logical_access_cb(
+         BinderSimIoResponse* res = binder_sim_io_response_new(self, args);
+ 
+         if (res) {
+-            /*
+-             * TS 102 221
+-             * 7.3.1.1.5.2 Case 4 commands
+-             *
+-             * If the UICC receives a case 4 command, after processing
+-             * the data sent with the C-APDU, it shall return:
+-             *
+-             * a) procedure bytes '61 xx' instructing the transport
+-             * layer of the terminal to issue a GET RESPONSE command
+-             * with a maximum length of 'xx'; or
+-             * b) status indicating a warning or error condition (but
+-             * not SW1 SW2 = '90 00').
+-             *
+-             * The GET RESPONSE command so issued is then treated as
+-             * described for case 2 commands.
+-             */
+-            if (res->sw1 == 0x61) {
+-                binder_sim_logical_access_transmit(cbd,
+-                    CMD_GET_RESPONSE, 0, 0, res->sw2, NULL,
+-                    binder_sim_logical_access_get_results_cb);
+-            } else {
+-                binder_sim_logical_access_complete(cb, res, cbd->data);
+-            }
++            binder_sim_logical_access_response(cbd, res);
+             binder_sim_io_response_free(res);
+             return;
+         } else {
+@@ -2351,10 +2352,9 @@ binder_sim_logical_access_cb(
+     }
+ 
+     /* Error */
+-    cb(binder_error_failure(&err), NULL, 0, cbd->data);
++    cbd->cb(binder_error_failure(&err), NULL, 0, cbd->data);
+ }
+ 
+-
+ static
+ void
+ binder_sim_logical_access(
+@@ -2381,7 +2381,7 @@ binder_sim_logical_access(
+     }
+ 
+     binder_sim_logical_access_transmit(cbd, pdu[1], pdu[2], pdu[3], pdu[4],
+-        hex_data, binder_sim_logical_access_cb);
++        hex_data);
+     binder_sim_session_cbd_unref(cbd);
+     g_free(tmp);
+ }
+diff --git a/unit/unit_sim/unit_sim.c b/unit/unit_sim/unit_sim.c
+index f970043..79cd7d0 100644
+--- a/unit/unit_sim/unit_sim.c
++++ b/unit/unit_sim/unit_sim.c
+@@ -645,6 +645,263 @@ test_reset_remove(
+     test_setup_deinit(&setup);
+ }
+ 
++
++/*==========================================================================*
++ * Logical channel APDUs and their GET RESPONSE chains
++ *==========================================================================*/
++
++static struct test_apdu {
++    guint calls;
++    enum ofono_error_type error;
++    GByteArray* resp;
++    guint sent;     /* APDUs written for the modem */
++    int last_ins;   /* and the last one's INS and P3 */
++    int last_p3;
++} apdu;
++
++/* The HIDL flavour, but writing nothing: these tests have no binder */
++static BinderSimApi test_apdu_api;
++
++static
++void
++test_apdu_write_args(
++    GBinderWriter* args,
++    BinderSimSessionCbData* cbd,
++    int ins,
++    int p1,
++    int p2,
++    int p3,
++    const char* hex_data)
++{
++    g_assert_cmpint(cbd->channel, ==, 1);
++    g_assert_cmpint(cbd->cla, ==, 0x81);
++    apdu.sent++;
++    apdu.last_ins = ins;
++    apdu.last_p3 = p3;
++}
++
++static
++void
++test_apdu_done(
++    const struct ofono_error* error,
++    const unsigned char* resp,
++    unsigned int len,
++    void* data)
++{
++    g_assert(data == &apdu);
++    apdu.calls++;
++    apdu.error = error->type;
++    g_byte_array_set_size(apdu.resp, 0);
++    if (len) {
++        g_byte_array_append(apdu.resp, resp, len);
++    }
++}
++
++static
++void
++test_apdu_setup(
++    TestSetup* setup)
++{
++    test_setup_init(setup);
++    test_setup_driver(setup);
++    test_apdu_api = binder_sim_api_hidl;
++    test_apdu_api.write_icc_transmit_apdu_logical_channel_args =
++        test_apdu_write_args;
++    setup->self->api = &test_apdu_api;
++    memset(&apdu, 0, sizeof(apdu));
++    apdu.resp = g_byte_array_new();
++}
++
++static
++void
++test_apdu_teardown(
++    TestSetup* setup)
++{
++    g_byte_array_free(apdu.resp, TRUE);
++    test_teardown_driver(setup);
++    test_setup_deinit(setup);
++}
++
++/* Sends ES10x STORE DATA (81 E2 91 00 03 BF 2E 00) on channel 1 */
++static
++void
++test_apdu_send(
++    void)
++{
++    static const guchar pdu[] = { 0x81, 0xE2, 0x91, 0x00, 0x03,
++        0xBF, 0x2E, 0x00 };
++
++    binder_sim_driver.logical_access(NULL, 1, pdu, sizeof(pdu),
++        test_apdu_done, &apdu);
++}
++
++#define TEST_APDU_REQ (binder_sim_api_hidl.icc_transmit_apdu_logical_channel_req)
++
++/* The card answers the one pending APDU with this */
++static
++void
++test_apdu_answer(
++    guint sw1,
++    guint sw2,
++    guint8 first,
++    guint len)
++{
++    guint i;
++
++    for (i = 0; i < test.pending->len; i++) {
++        RadioRequest* req = g_ptr_array_index(test.pending, i);
++
++        if (req->code == TEST_APDU_REQ) {
++            BinderSimIoResponse res;
++            guint8* data = g_malloc(len ? len : 1);
++            guint k;
++
++            for (k = 0; k < len; k++) {
++                data[k] = (guint8) (first + k);
++            }
++            memset(&res, 0, sizeof(res));
++            res.sw1 = sw1;
++            res.sw2 = sw2;
++            res.data = data;
++            res.data_len = len;
++            g_ptr_array_remove_index(test.pending, i);
++            binder_sim_logical_access_response(req->user_data, &res);
++            radio_request_unref(req);
++            g_free(data);
++            return;
++        }
++    }
++    g_assert_not_reached();
++}
++
++/* The response is one run of bytes counting up from first, then SW */
++static
++void
++test_apdu_check(
++    guint8 first,
++    guint len,
++    guint sw1,
++    guint sw2)
++{
++    guint k;
++
++    g_assert_cmpuint(apdu.calls, ==, 1);
++    g_assert_cmpint(apdu.error, ==, OFONO_ERROR_TYPE_NO_ERROR);
++    g_assert_cmpuint(apdu.resp->len, ==, len + 2);
++    for (k = 0; k < len; k++) {
++        g_assert_cmpuint(apdu.resp->data[k], ==, (guint8) (first + k));
++    }
++    g_assert_cmpuint(apdu.resp->data[len], ==, sw1);
++    g_assert_cmpuint(apdu.resp->data[len + 1], ==, sw2);
++}
++
++/* A short answer comes straight back, status word last */
++static
++void
++test_apdu_short(
++    void)
++{
++    TestSetup setup;
++
++    test_apdu_setup(&setup);
++    test_apdu_send();
++    g_assert_cmpuint(test_pending(TEST_APDU_REQ), ==, 1);
++    test_apdu_answer(0x90, 0x00, 0x10, 21);
++    g_assert_cmpuint(test_pending(TEST_APDU_REQ), ==, 0);
++    g_assert_cmpuint(apdu.sent, ==, 1);
++    test_apdu_check(0x10, 21, 0x90, 0x00);
++    test_apdu_teardown(&setup);
++}
++
++/* An error status with no data is passed on as it is */
++static
++void
++test_apdu_error_status(
++    void)
++{
++    TestSetup setup;
++
++    test_apdu_setup(&setup);
++    test_apdu_send();
++    test_apdu_answer(0x6A, 0x82, 0, 0);
++    g_assert_cmpuint(test_pending(TEST_APDU_REQ), ==, 0);
++    test_apdu_check(0, 0, 0x6A, 0x82);
++    test_apdu_teardown(&setup);
++}
++
++/*
++ * What the sargo's modem does with an eUICC's AuthenticateServer answer:
++ * 61 00, then GET RESPONSEs that each bring 256 bytes and 61 xx, and a
++ * last one with the rest and 90 00. Every piece must arrive, in order,
++ * and oFono must be answered once.
++ */
++static
++void
++test_apdu_chain(
++    void)
++{
++    TestSetup setup;
++
++    test_apdu_setup(&setup);
++    test_apdu_send();
++    test_apdu_answer(0x61, 0x00, 0, 0);
++    g_assert_cmpuint(test_pending(TEST_APDU_REQ), ==, 1);
++    test_apdu_answer(0x61, 0x00, 0, 256);
++    g_assert_cmpuint(test_pending(TEST_APDU_REQ), ==, 1);
++    test_apdu_answer(0x61, 0x00, 0, 256);   /* bytes 256.. wrap to 0.. */
++    g_assert_cmpuint(test_pending(TEST_APDU_REQ), ==, 1);
++    test_apdu_answer(0x61, 0xD2, 0, 256);
++    g_assert_cmpuint(test_pending(TEST_APDU_REQ), ==, 1);
++    g_assert_cmpuint(apdu.calls, ==, 0);
++    /* The command, then four GET RESPONSEs, the last asking for D2 */
++    g_assert_cmpuint(apdu.sent, ==, 5);
++    g_assert_cmpint(apdu.last_ins, ==, CMD_GET_RESPONSE);
++    g_assert_cmpint(apdu.last_p3, ==, 0xD2);
++    test_apdu_answer(0x90, 0x00, 0, 0xD2);
++    g_assert_cmpuint(test_pending(TEST_APDU_REQ), ==, 0);
++    /* 3 x 256 + 210, the counting restarts every 256 by construction */
++    test_apdu_check(0, 3 * 256 + 0xD2, 0x90, 0x00);
++    test_apdu_teardown(&setup);
++}
++
++/* A modem that hands back data along with the first 61 xx keeps it */
++static
++void
++test_apdu_data_with_first_61(
++    void)
++{
++    TestSetup setup;
++
++    test_apdu_setup(&setup);
++    test_apdu_send();
++    test_apdu_answer(0x61, 0x04, 0x20, 4);
++    test_apdu_answer(0x90, 0x00, 0x24, 4);
++    test_apdu_check(0x20, 8, 0x90, 0x00);
++    test_apdu_teardown(&setup);
++}
++
++/* A card that never stops saying 61 xx is given up on, once */
++static
++void
++test_apdu_endless(
++    void)
++{
++    TestSetup setup;
++    guint n = 0;
++
++    test_apdu_setup(&setup);
++    test_apdu_send();
++    test_apdu_answer(0x61, 0x00, 0, 0);
++    while (test_pending(TEST_APDU_REQ)) {
++        test_apdu_answer(0x61, 0x00, 0, 256);
++        g_assert_cmpuint(++n, <, 1000);
++    }
++    g_assert_cmpuint(apdu.calls, ==, 1);
++    g_assert_cmpint(apdu.error, ==, OFONO_ERROR_TYPE_FAILURE);
++    g_assert_cmpuint(test.errors, ==, 1);
++    test_apdu_teardown(&setup);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -661,6 +918,12 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("reset_up_fails"), test_reset_up_fails);
+     g_test_add_func(TEST_("reset_busy"), test_reset_busy);
+     g_test_add_func(TEST_("reset_remove"), test_reset_remove);
++    g_test_add_func(TEST_("apdu_short"), test_apdu_short);
++    g_test_add_func(TEST_("apdu_error_status"), test_apdu_error_status);
++    g_test_add_func(TEST_("apdu_chain"), test_apdu_chain);
++    g_test_add_func(TEST_("apdu_data_with_first_61"),
++        test_apdu_data_with_first_61);
++    g_test_add_func(TEST_("apdu_endless"), test_apdu_endless);
+     return g_test_run();
+ }
+ 
