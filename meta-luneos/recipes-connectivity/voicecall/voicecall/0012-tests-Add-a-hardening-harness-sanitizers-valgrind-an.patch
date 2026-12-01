@@ -1,44 +1,33 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Herman van Hazendonk <github.com@herrie.org>
-Date: Wed, 11 Nov 2026 09:35:13 +0100
+Date: Sat, 28 Nov 2026 17:29:10 +0100
 Subject: [PATCH] [tests] Add a hardening harness: sanitizers, valgrind and
  static analysis.
 
-tests/hardening/run builds tests/tests.pro from clean in a shadow build
-directory and runs every test under ASan+UBSan and TSan, with one or more
-compilers, and under valgrind memcheck, failing on any report.
-TEST_RUNNER runs a cross build on the build host through a sysroot's
-loader.
-
-tests/hardening/static-analysis builds the tree with g++ and clang++
-through a wrapper that records the compile commands, then runs gcc
--fanalyzer (-O0 and -O2), clang --analyze with the alpha checkers,
-clang-tidy, cppcheck and flawfinder over src/, lib/ and plugins/, and
-shellcheck over the scripts run as root at install time. Every -c
-compiler (with -q giving that target's qmake) builds the tree with a
-strict warning set; link errors are ignored so the plugins can be
-checked against header-only dependencies. Findings are compared,
-without line numbers, with a baseline in which every accepted finding
-has the reason it was accepted, so only new ones fail the run.
-
-sparse is not run, it parses C only and there is no C here; nor is
-Coccinelle, whose C++ parser gets through 3 of the 39 sources.
+tests/hardening/run runs the tests under ASan+UBSan, TSan and valgrind.
+tests/hardening/static-analysis runs gcc -fanalyzer, clang --analyze,
+clang-tidy, cppcheck, flawfinder and shellcheck, and builds with strict
+warnings for each -c compiler; findings are compared with a baseline
+that gives each accepted one a reason. See tests/hardening/README.
 
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
-Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Submitted [https://github.com/sailfishos/voicecall/pull/33]
 ---
  tests/hardening/.gitignore               |   1 +
- tests/hardening/README                   |  79 +++++
- tests/hardening/run                      | 134 ++++++++
- tests/hardening/static-analysis          | 383 +++++++++++++++++++++++
- tests/hardening/static-analysis.baseline | 138 ++++++++
- tests/tests.pro                          |   6 +-
- 6 files changed, 740 insertions(+), 1 deletion(-)
+ tests/hardening/README                   |  96 +++++++
+ tests/hardening/run                      | 110 ++++++++
+ tests/hardening/static-analysis          | 328 +++++++++++++++++++++++
+ tests/hardening/static-analysis.baseline | 142 ++++++++++
+ tests/hardening/tsan.supp                |   8 +
+ tests/tests.pro                          |   7 +-
+ 7 files changed, 691 insertions(+), 1 deletion(-)
  create mode 100644 tests/hardening/.gitignore
  create mode 100644 tests/hardening/README
  create mode 100755 tests/hardening/run
  create mode 100755 tests/hardening/static-analysis
  create mode 100644 tests/hardening/static-analysis.baseline
+ create mode 100644 tests/hardening/tsan.supp
 
 diff --git a/tests/hardening/.gitignore b/tests/hardening/.gitignore
 new file mode 100644
@@ -49,10 +38,10 @@ index 0000000..98d8a5a
 +logs
 diff --git a/tests/hardening/README b/tests/hardening/README
 new file mode 100644
-index 0000000..5369126
+index 0000000..8e90d63
 --- /dev/null
 +++ b/tests/hardening/README
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,96 @@
 +Hardening harness
 +=================
 +
@@ -70,7 +59,8 @@ index 0000000..5369126
 +
 +  asan       AddressSanitizer + UndefinedBehaviorSanitizer, any report
 +             is fatal, leaks included
-+  tsan       ThreadSanitizer, with ASLR off as TSan needs
++  tsan       ThreadSanitizer, with ASLR off as TSan needs, and the
++             suppressions in tsan.supp (a race inside Qt at exit)
 +  valgrind   memcheck; fails on any error or definite leak
 +
 +Pass -c once per C++ compiler to build the sanitizer runs with (GCC and
@@ -124,6 +114,22 @@ index 0000000..5369126
 +Third-party headers (Qt, TelepathyQt, GStreamer, libcommhistory) are
 +outside the gate: only diagnostics located in our own files count.
 +
++Dependencies are found with pkg-config, as the build does: set
++PKG_CONFIG_LIBDIR for a sysroot. Other variables:
++
++  GCC_ANALYZER, CLANG_ANALYZER  compilers for the recorded builds
++                                (default: g++ and clang++)
++  QMAKE_ARGS                    extra qmake arguments (default: the
++                                CONFIG of the rpm build)
++  ONLY="cppcheck ..."           run only these of fanalyzer,
++                                clang-analyze, clang-tidy, cppcheck,
++                                flawfinder and shellcheck; the baseline
++                                comparison is then meaningless
++  KEEP_BUILDS=1                 keep the recorded builds and their
++                                compile_commands.json under logs/
++
++A tool that isn't installed is reported as skipped, not passed.
++
 +Adding tests
 +------------
 +
@@ -134,38 +140,15 @@ index 0000000..5369126
 +application object: use QTEST_GUILESS_MAIN, not QTEST_APPLESS_MAIN.
 diff --git a/tests/hardening/run b/tests/hardening/run
 new file mode 100755
-index 0000000..6ab058f
+index 0000000..75f6e18
 --- /dev/null
 +++ b/tests/hardening/run
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,110 @@
 +#!/bin/bash
 +#
-+# Runs the unit tests under the runtime checkers:
++# run [-c compiler]... [asan|tsan|valgrind]...
 +#
-+#   asan       AddressSanitizer + UndefinedBehaviorSanitizer
-+#   tsan       ThreadSanitizer (run with ASLR off, as TSan needs)
-+#   valgrind   memcheck, failing on any error or definite leak
-+#
-+#   run [-c compiler]... [check]...
-+#
-+# With no checks given, all three run. Each -c adds a C++ compiler to
-+# build the sanitizer runs with (default: $CXX or g++), e.g. -c g++ -c
-+# clang++. Valgrind uses the first one, without instrumentation.
-+#
-+# Every run builds tests/tests.pro from clean in a shadow build directory
-+# under tests/hardening/logs, with the checker's flags added to
-+# QMAKE_CXXFLAGS/QMAKE_LFLAGS, and runs every tst_* binary it produced.
-+# QMAKE selects the qmake to use (default: qmake). To test a cross build
-+# on the build host, point TEST_RUNNER at the sysroot's dynamic loader,
-+# e.g.
-+#
-+#   TEST_RUNNER="$SYSROOT/usr/lib/ld-linux-x86-64.so.2 \
-+#       --library-path $SYSROOT/usr/lib" \
-+#   QMAKE=$SYSROOT/usr/bin/qmake tests/hardening/run \
-+#       -c "x86_64-linux-g++ --sysroot=$SYSROOT"
-+#
-+# A compiler without the sanitizer runtime fails to link, and that run
-+# is reported as failed, not skipped.
++# Runs the unit tests under ASan+UBSan, TSan and valgrind. See README.
 +#
 +
 +set -u
@@ -192,9 +175,7 @@ index 0000000..6ab058f
 +mkdir -p "$LOG_DIR"
 +failed=()
 +
-+# Clang's -fsanitize=function flags calls through Qt's and GLib's
-+# function pointer casts (signal/slot thunks, G_CALLBACK); they are fine
-+# on every ABI we run on.
++# -fsanitize=function flags Qt's and GLib's function pointer casts
 +san_flags() {
 +    case "$1" in *clang*) echo "$2 -fno-sanitize=function";; *) echo "$2";; esac
 +}
@@ -258,7 +239,8 @@ index 0000000..6ab058f
 +    tsan)
 +        for cc in "${COMPILERS[@]}"; do
 +            check "tsan-$(cc_name "$cc")" "$cc" "$TSAN_FLAGS" \
-+                "setarch $(uname -m) -R $RUNNER" TSAN_OPTIONS=halt_on_error=1
++                "setarch $(uname -m) -R $RUNNER" \
++                TSAN_OPTIONS=halt_on_error=1:suppressions="$TOP_DIR/tests/hardening/tsan.supp"
 +        done;;
 +    valgrind)
 +        check valgrind "${COMPILERS[0]}" "-O1 -g" "valgrind -q \
@@ -274,57 +256,16 @@ index 0000000..6ab058f
 +echo "All checks passed"
 diff --git a/tests/hardening/static-analysis b/tests/hardening/static-analysis
 new file mode 100755
-index 0000000..d848f4c
+index 0000000..0da6367
 --- /dev/null
 +++ b/tests/hardening/static-analysis
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,328 @@
 +#!/bin/bash
 +#
-+# Static analysis gate for the daemon, the library and the plugins.
++# static-analysis [-c name=compiler [-q qmake]]... [-u]
 +#
-+#   static-analysis [-c name=compiler [-q qmake]]... [-u]
-+#
-+# Builds the whole tree (voicecall.pro) once with g++ and once with
-+# clang++ through a wrapper that records every compile command, and runs
-+# over the recorded commands of our own sources (src/, lib/, plugins/):
-+#
-+#   gcc -fanalyzer    use after free, double free, leaks, NULL
-+#                     dereference; at -O0 and -O2
-+#   clang --analyze   the same from a second engine, with the alpha
-+#                     core/cplusplus/unix/security checkers
-+#   clang-tidy        bugprone-*, cert-*, clang-analyzer-*, misc-*
-+#   cppcheck          everything, exhaustive, inconclusive included
-+#   flawfinder        race-prone calls (TOCTOU), unsafe string and
-+#                     buffer functions
-+#   ShellCheck        the scripts run as root at install time (oneshot/)
-+#
-+# sparse is not run: it parses C only and there is no C in this tree.
-+#
-+# Every -c compiler then builds the tree with a strict warning set, e.g.
-+# -c armv7-gcc="arm-linux-gnueabihf-g++ --sysroot=..." -q <armv7 qmake>
-+# -c x86_64-clang="clang++ --target=x86_64-linux-gnu --sysroot=...".
-+# -q gives the qmake for the -c before it (default: $QMAKE or qmake). Build
-+# all supported targets with both GCC and Clang: armv7 is 32-bit and
-+# finds what the 64-bit ones don't. Link errors are ignored, so this works
-+# against header-only dependencies as well.
-+#
-+# Findings are compared, without line numbers, against
-+# static-analysis.baseline: the findings that were triaged as false
-+# positives or accepted, each with the reason. Anything not in there
-+# fails the run. -u rewrites the baseline from this run (review the diff
-+# and give every new entry a reason before committing it).
-+#
-+# Dependencies are found with pkg-config, as the build does; set
-+# PKG_CONFIG_LIBDIR for a sysroot. GCC_ANALYZER and CLANG_ANALYZER are the
-+# compilers for the recorded builds (default: g++ and clang++), QMAKE_ARGS
-+# what else qmake needs (default: the CONFIG of the rpm build). A tool
-+# that isn't installed is reported as skipped, not passed.
-+#
-+# ONLY="clang-analyze cppcheck ..." runs just those of fanalyzer,
-+# clang-analyze, clang-tidy, cppcheck, flawfinder and shellcheck (the
-+# baseline comparison is then meaningless; use it to look at one tool).
-+# KEEP_BUILDS=1 keeps the recorded builds and their compile_commands.json
-+# under logs/.
++# Runs the analyzers over our sources and compares the findings with
++# static-analysis.baseline. See README.
 +#
 +
 +set -u
@@ -360,7 +301,7 @@ index 0000000..d848f4c
 +WARNINGS="-Wall -Wextra -Wshadow -Wformat=2 -Wcast-align -Wpointer-arith -Wvla \
 +-Wnon-virtual-dtor -Wnull-dereference -Wimplicit-fallthrough"
 +
-+# Idioms of this code base and of Qt that these checks flag everywhere:
++# Off: style, or Qt idioms flagged everywhere
 +#   bugprone-easily-swappable-parameters   style
 +#   misc-include-cleaner                   not about correctness
 +#   misc-non-private-member-variables-in-classes   d-pointer privates
@@ -394,20 +335,15 @@ index 0000000..d848f4c
 +    return 1
 +}
 +
-+# Compiler style output to "tool: file: message" for our own files.
-+# Paths are absolute, relative to the top or relative to a shadow build
-+# directory (any number of ../); moc output and the build directories
-+# themselves are not ours.
++# Compiler output to "tool: file: message", for our own files only
 +collect() {
 +    sed -E "s#^$TOP_DIR/##; s#^(\.\./)+##" |
 +        sed -nE "s#^(${OURS}[^:]+):[0-9]+:[0-9]+: (warning|error): #$1: \1: #p" |
 +        grep -v '/moc_' | sort -u >> "$FOUND"
 +}
 +
-+# Builds the tree in $LOG_DIR/build-<name> with compiler, qmake, flags;
-+# with record=1 through the wrapper that writes compile_commands.json.
-+# make runs with -k: link errors against stubbed dependencies don't
-+# matter here, only what the compiler said.
++# Builds the tree in $LOG_DIR/build-<name>; record=1 writes
++# compile_commands.json. Link errors don't matter.
 +build() {
 +    local name=$1 cxx=$2 qmake=$3 flags=$4 record=$5 dir="$LOG_DIR/build-$1"
 +    local spec=linux-g++ compiler=$2
@@ -426,8 +362,7 @@ index 0000000..d848f4c
 +            "${QARGS[@]}" "$TOP_DIR/voicecall.pro" &&
 +        RECORD_CXX="$cxx" RECORD_DB="$dir/commands.jsonl" \
 +            make -k -j"$JOBS" --output-sync=target
-+        # A subdirectory that .depends on one that failed to link was not
-+        # entered at all: build every leaf directory on its own as well.
++        # Dependents of a failed link are skipped: build each leaf too
 +        find . -name Makefile -printf '%h\n' | sort | while read -r d; do
 +            grep -q '^SUBTARGETS' "$d/Makefile" && continue
 +            RECORD_CXX="$cxx" RECORD_DB="$dir/commands.jsonl" \
@@ -470,9 +405,7 @@ index 0000000..d848f4c
 +EOF
 +chmod +x "$LOG_DIR/record-cxx"
 +
-+# The recorded command for a file, for an analyzer: its build directory,
-+# then its arguments without compiler, output, -c, optimisation and the
-+# file itself. NUL separated.
++# A file's build directory and analyzer arguments, NUL separated
 +db_files() {
 +    python3 -I -c 'import json,sys; [print(e["file"]) for e in json.load(open(sys.argv[1]))]' "$1"
 +}
@@ -540,8 +473,7 @@ index 0000000..d848f4c
 +    # Annex K advice (memcpy, snprintf) is not about these sources
 +    for f in $(db_files "$CLANG_DB"); do
 +        mapfile -d '' args < <(db_args "$CLANG_DB" "$f")
-+        # Text output: the default plist one drops a report whose path
-+        # crosses into a header
++        # Text output: plist drops reports that cross into a header
 +        (cd "${args[0]}" && $CLANG_ANALYZER "${args[@]:1}" --analyze \
 +            --analyzer-output text \
 +            -Xanalyzer -analyzer-checker=core,cplusplus,unix,security,deadcode,\
@@ -565,13 +497,8 @@ index 0000000..d848f4c
 +    fi
 +fi
 +
-+# cppcheck reads Qt's headers badly (no platform macros, templates it
-+# can't parse), and a header it can't parse ends the file silently. It
-+# gets the recorded commands without the system include directories and
-+# knows Qt from --library=qt instead, the usual setup for Qt code.
-+# Style and performance advice is suppressed: const correctness, override,
-+# explicit, pass/iterate by reference, static/STL hints, argument names
-+# in prototypes, unused functions (QML and D-Bus call them).
++# cppcheck can't parse Qt's headers: use --library=qt without system
++# includes. Style advice is off; QML and D-Bus call the "unused" functions.
 +if [ -n "$GCC_DB" ] && want cppcheck && have cppcheck cppcheck; then
 +    echo "== cppcheck"
 +    python3 -I - "$GCC_DB" "$LOG_DIR/cppcheck-commands.json" <<'EOF2'
@@ -663,10 +590,10 @@ index 0000000..d848f4c
 +echo "No new findings ($(wc -l < "$FOUND") in the baseline)"
 diff --git a/tests/hardening/static-analysis.baseline b/tests/hardening/static-analysis.baseline
 new file mode 100644
-index 0000000..157aaae
+index 0000000..29f0962
 --- /dev/null
 +++ b/tests/hardening/static-analysis.baseline
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,142 @@
 +# Triaged findings of tests/hardening/static-analysis, without line numbers.
 +# Each finding is followed by the reason it is accepted. Generated with
 +# GCC 15, Clang 21, cppcheck 2.19, flawfinder 2.0.19 and shellcheck 0.11 on
@@ -719,7 +646,7 @@ index 0000000..157aaae
 +  why: deliberate: unknown D-Bus integers map to 3, inside the enumeration's value range ([dcl.enum]/8, two bits) but no action, so filter() rejects it
 +clang-tidy: src/dbus/voicecallhandlerdbusadapter.cpp: returning a constant reference parameter may cause use-after-free when the parameter is constructed from a temporary [bugprone-return-const-ref-from-parameter]
 +  why: QDBusArgument operator>> must return the const QDBusArgument & it was given; Qt's D-Bus marshalling signature
-+cppcheck: plugins/providers/ofono/src/ofonovoicecallhandler.h: Virtual function 'status' is called from constructor 'OfonoVoiceCallHandler(const QString&handlerId,const QString&path,OfonoVoiceCallProvider*provider,QOfonoVoiceCallManager*manager)' at line 74. Dynamic binding is not used. [virtualCallInConstructor]
++cppcheck: plugins/providers/ofono/src/ofonovoicecallhandler.h: Virtual function 'status' is called from constructor 'OfonoVoiceCallHandler(const QString&handlerId,const QString&path,OfonoVoiceCallProvider*provider,QOfonoVoiceCallManager*manager)' at line 73. Dynamic binding is not used. [virtualCallInConstructor]
 +  why: the handler classes are not subclassed; the call is meant to reach this class's own implementation
 +cppcheck: plugins/providers/ofono/src/ofonovoicecallprovider.cpp: Condition '!d->ofonoManager->isValid()' is always false [knownConditionTrueFalse]
 +  why: false positive: QOfonoManager::isValid() is only declared in the header, cppcheck guesses its value
@@ -805,11 +732,29 @@ index 0000000..157aaae
 +  why: QLocale::system(), not system(3)
 +flawfinder: src/cellbroadcaststore.h: [2] (misc) open
 +  why: QFile/QSqlDatabase::open(), not open(2): the files are the catalog (root-owned), the database and recordings in the user's own private directory, with sanitised names
++shellcheck: oneshot/phone-move-recordings-dir: Double quote to prevent globbing and word splitting. [SC2086]
++  why: fixed by #32 ("[oneshot] Don't follow user-controlled links when moving recordings."); drop once that is in
++shellcheck: oneshot/phone-move-recordings-dir: Prefer [ p ] && [ q ] as [ p -a q ] is not well defined. [SC2166]
++  why: fixed by #32 ("[oneshot] Don't follow user-controlled links when moving recordings."); drop once that is in
+diff --git a/tests/hardening/tsan.supp b/tests/hardening/tsan.supp
+new file mode 100644
+index 0000000..d1e721b
+--- /dev/null
++++ b/tests/hardening/tsan.supp
+@@ -0,0 +1,8 @@
++# ThreadSanitizer suppressions for tests/hardening/run.
++#
++# At exit the main thread destroys a QWaitCondition that the system Qt
++# created at startup and that a Qt-internal QThread last woke with
++# wakeAll(). Both accesses are inside the uninstrumented libQt5Core,
++# which joins that thread in a way TSan does not see. It shows up now
++# and then in any test binary, with no voicecall code in either stack.
++race:QWaitCondition::~QWaitCondition
 diff --git a/tests/tests.pro b/tests/tests.pro
-index 7d3156d..73ff093 100644
+index 7d3156d..4b3dfe0 100644
 --- a/tests/tests.pro
 +++ b/tests/tests.pro
-@@ -14,4 +14,8 @@ tests_xml.files = tests.xml
+@@ -14,4 +14,9 @@ tests_xml.files = tests.xml
  
  INSTALLS += tests_xml
  
@@ -818,4 +763,5 @@ index 7d3156d..73ff093 100644
 +    hardening/README \
 +    hardening/run \
 +    hardening/static-analysis \
-+    hardening/static-analysis.baseline
++    hardening/static-analysis.baseline \
++    hardening/tsan.supp

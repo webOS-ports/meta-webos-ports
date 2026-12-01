@@ -1,60 +1,42 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Herman van Hazendonk <github.com@herrie.org>
-Date: Wed, 11 Nov 2026 07:07:25 +0100
-Subject: [PATCH] [voicecall] Forget a provider's calls when the provider goes
- away.
+Date: Sat, 28 Nov 2026 17:29:10 +0100
+Subject: [PATCH] [voicecall] Forget a provider's calls when it goes away,
+ check plugins and filter actions.
 
-removeProvider() dropped the provider but kept its calls. Providers
-delete their handlers themselves, without telling the manager once it no
-longer listens: the ofono factory deletes the provider and its calls
-when a modem goes away mid-call (ofono or the RIL restarting), and the
-telepathy provider removes itself when its account goes offline. The
-manager, the active call and the MCE plugin were then left with dangling
-handler pointers. Reading the activeVoiceCall D-Bus property crashed,
-and no later call ever became active, since the stale pointer kept the
-slot taken. A telepathy account coming back announced its surviving
-calls a second time, so plugins counted them twice and the D-Bus service
-adapted them twice, sending every call signal twice.
-
-Remove a provider's calls along with it, ignore calls that are already
-registered, and adapt each handler for D-Bus once. Hold the active call
-in a QPointer, and the MCE plugin's handlers as well.
-
-The active call was also only ever the first call added, and none after
-it ended, even with another call still up: DTMF went to a held call
-after answering a waiting one, and to nothing after the first of two
-calls ended. Recompute it whenever calls come, go or change state:
-the connected call, else one being set up, else one ringing, else a held
-one, keeping the current choice on a tie. Re-register /calls/active when
-it moves from one call to another, as registerObject() refuses a path
-that is still taken.
-
-MCE also kept reporting an emergency call after it had ended; only
-count calls that are still up.
-
-Add a unit test of the manager's call bookkeeping against a fake
-provider.
+- removeProvider() kept the provider's calls, which the provider then
+  deleted: dangling pointers in the manager, the active call and MCE.
+  Remove them, ignore re-announced calls, adapt each for D-Bus once.
+- Recompute the active call when calls change: connected, else dialing,
+  else ringing, else held.
+- MCE: an ended emergency call no longer keeps emergency mode.
+- Register a plugin only once configure() succeeded.
+- filter(): refuse unknown actions, without the undefined conversion.
+- Add tst_voicecallmanager.
 
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
-Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Submitted [https://github.com/sailfishos/voicecall/pull/33]
 ---
- plugins/mce/src/mceplugin.cpp            |  14 +-
+ plugins/mce/src/mceplugin.cpp            |  13 +-
  rpm/voicecall-qt5.spec                   |   1 +
- src/dbus/voicecallmanagerdbusservice.cpp |  11 +-
- src/voicecallmanager.cpp                 | 102 +++++++--
+ src/basicvoicecallconfigurator.cpp       |   5 +-
+ src/dbus/voicecallhandlerdbusadapter.cpp |  16 +-
+ src/dbus/voicecallmanagerdbusservice.cpp |   8 +-
+ src/voicecallmanager.cpp                 |  97 +++++++--
  src/voicecallmanager.h                   |   4 +
- tests/fakes/fake_voicecall.h             | 155 ++++++++++++++
+ tests/fakes/fake_voicecall.h             | 152 ++++++++++++++
  tests/manager.pro                        |  26 +++
  tests/tests.pro                          |   3 +-
  tests/tests.xml                          |   9 +
- tests/tst_voicecallmanager.cpp           | 257 +++++++++++++++++++++++
- 10 files changed, 561 insertions(+), 21 deletions(-)
+ tests/tst_voicecallmanager.cpp           | 251 +++++++++++++++++++++++
+ 12 files changed, 560 insertions(+), 25 deletions(-)
  create mode 100644 tests/fakes/fake_voicecall.h
  create mode 100644 tests/manager.pro
  create mode 100644 tests/tst_voicecallmanager.cpp
 
 diff --git a/plugins/mce/src/mceplugin.cpp b/plugins/mce/src/mceplugin.cpp
-index 7172969..eac9e0d 100644
+index 7172969..0199c29 100644
 --- a/plugins/mce/src/mceplugin.cpp
 +++ b/plugins/mce/src/mceplugin.cpp
 @@ -28,6 +28,7 @@
@@ -92,17 +74,16 @@ index 7172969..eac9e0d 100644
                  continue;
  
              case AbstractVoiceCallHandler::STATUS_DIALING:
-@@ -161,6 +162,9 @@ void McePlugin::onVoiceCallsChanged()
+@@ -161,6 +162,8 @@ void McePlugin::onVoiceCallsChanged()
                  DEBUG_T("ACTIVE");
                  if (state != "ringing")
                      state = "active";
-+                // Only calls that are still up: an emergency call that has
-+                // just ended must not keep MCE in emergency mode.
++                // An ended emergency call must not keep MCE in emergency mode
 +                isEmergency |= call->isEmergency();
                  continue;
              }
          }
-@@ -170,11 +174,13 @@ void McePlugin::onVoiceCallsChanged()
+@@ -170,11 +173,13 @@ void McePlugin::onVoiceCallsChanged()
              if (handlerIds.contains(callId))
                  continue;
  
@@ -118,37 +99,87 @@ index 7172969..eac9e0d 100644
              d->calls.remove(callId);
          }
 diff --git a/rpm/voicecall-qt5.spec b/rpm/voicecall-qt5.spec
-index c55558e..ada6aea 100644
+index c0f3608..7cf6ab2 100644
 --- a/rpm/voicecall-qt5.spec
 +++ b/rpm/voicecall-qt5.spec
-@@ -166,3 +166,4 @@ fi
+@@ -167,3 +167,4 @@ fi
  %files tests
  /opt/tests/voicecall/filter
  /opt/tests/voicecall/cellbroadcast
 +/opt/tests/voicecall/manager
+diff --git a/src/basicvoicecallconfigurator.cpp b/src/basicvoicecallconfigurator.cpp
+index 6df8b42..a752746 100644
+--- a/src/basicvoicecallconfigurator.cpp
++++ b/src/basicvoicecallconfigurator.cpp
+@@ -115,11 +115,12 @@ bool BasicVoiceCallConfigurator::installPlugin(AbstractVoiceCallManagerPlugin *p
+         return false;
+     }
+ 
+-    d->plugins.insert(plugin->pluginId(), plugin);
+-
+     plugin->initialize();
++    // The caller deletes a plugin that fails to configure
+     if (!plugin->configure(d->manager))
+         return false;
++
++    d->plugins.insert(plugin->pluginId(), plugin);
+     plugin->start();
+     return true;
+ }
+diff --git a/src/dbus/voicecallhandlerdbusadapter.cpp b/src/dbus/voicecallhandlerdbusadapter.cpp
+index 10e673d..8d987a7 100644
+--- a/src/dbus/voicecallhandlerdbusadapter.cpp
++++ b/src/dbus/voicecallhandlerdbusadapter.cpp
+@@ -224,8 +224,16 @@ bool VoiceCallHandlerDBusAdapter::filter(AbstractVoiceCallHandler::VoiceCallFilt
+ {
+     TRACE
+     Q_D(VoiceCallHandlerDBusAdapter);
+-    d->handler->filter(action);
+-    return true;
++    // Any session bus client can call this with any integer.
++    switch (action) {
++    case AbstractVoiceCallHandler::ACTION_CONTINUE:
++    case AbstractVoiceCallHandler::ACTION_IGNORE:
++    case AbstractVoiceCallHandler::ACTION_REJECT:
++        d->handler->filter(action);
++        return true;
++    }
++    WARNING_T("Ignoring unknown filter action %d", int(action));
++    return false;
+ }
+ 
+ /*!
+@@ -344,6 +352,10 @@ const QDBusArgument &operator>>(const QDBusArgument &argument, AbstractVoiceCall
+     argument.beginStructure();
+     argument >> value;
+     argument.endStructure();
++    // Out-of-range enum conversion is UB; 3 fits but filter() rejects it
++    if (value < AbstractVoiceCallHandler::ACTION_CONTINUE
++            || value > AbstractVoiceCallHandler::ACTION_REJECT)
++        value = 3;
+     action = static_cast<AbstractVoiceCallHandler::VoiceCallFilterAction>(value);
+     return argument;
+ }
 diff --git a/src/dbus/voicecallmanagerdbusservice.cpp b/src/dbus/voicecallmanagerdbusservice.cpp
-index 8d80a75..7e0dbe5 100644
+index 8d80a75..53d7641 100644
 --- a/src/dbus/voicecallmanagerdbusservice.cpp
 +++ b/src/dbus/voicecallmanagerdbusservice.cpp
-@@ -124,7 +124,11 @@ void VoiceCallManagerDBusService::onVoiceCallAdded(AbstractVoiceCallHandler *han
+@@ -124,7 +124,9 @@ void VoiceCallManagerDBusService::onVoiceCallAdded(AbstractVoiceCallHandler *han
  {
      TRACE
  
 -    new VoiceCallHandlerDBusAdapter(handler);
-+    // A provider that goes away and comes back (a telepathy account going
-+    // offline and online again) announces its surviving calls again. Adapt
-+    // each handler once, or every D-Bus signal of the call is sent twice.
++    // A provider coming back re-announces its calls: adapt each only once
 +    if (!handler->findChild<VoiceCallHandlerDBusAdapter *>(QString(), Qt::FindDirectChildrenOnly))
 +        new VoiceCallHandlerDBusAdapter(handler);
  
      if (!QDBusConnection::sessionBus().registerObject("/calls/" + handler->handlerId(), handler)) {
          WARNING_T("Failed to register DBus object: %s", qPrintable(QDBusConnection::sessionBus().lastError().message()));
-@@ -143,10 +147,11 @@ void VoiceCallManagerDBusService::onActiveVoiceCallChanged()
+@@ -143,10 +145,10 @@ void VoiceCallManagerDBusService::onActiveVoiceCallChanged()
      TRACE
      Q_D(VoiceCallManagerDBusService);
  
-+    // registerObject() refuses a path that is still registered, and the
-+    // active call can change from one call to another.
++    // registerObject() refuses a path still registered
 +    QDBusConnection::sessionBus().unregisterObject("/calls/active");
      if (d->manager->activeVoiceCall()) {
          DEBUG_T("VoiceCallManagerDBusService:: registering active voice call interface.");
@@ -158,7 +189,7 @@ index 8d80a75..7e0dbe5 100644
      }
  }
 diff --git a/src/voicecallmanager.cpp b/src/voicecallmanager.cpp
-index 4ca5abe..cc366aa 100644
+index 4ca5abe..1e389b2 100644
 --- a/src/voicecallmanager.cpp
 +++ b/src/voicecallmanager.cpp
 @@ -22,6 +22,7 @@
@@ -178,12 +209,11 @@ index 4ca5abe..cc366aa 100644
            audioMode("earpiece"), isAudioRouted(false), isMicrophoneMuted(false), isSpeakerMuted(false)
      {/* ... */}
  
-@@ -48,8 +49,12 @@ public:
+@@ -48,8 +49,11 @@ public:
      QHash<QString, AbstractVoiceCallProvider*> providers;
  
      QHash<QString, AbstractVoiceCallHandler*> voiceCalls;
-+    // Handler ids in the order the calls were added, to break ties when
-+    // picking the active call.
++    // In the order added, to break ties for the active call
 +    QStringList callOrder;
  
 -    AbstractVoiceCallHandler *activeVoiceCall;
@@ -192,13 +222,11 @@ index 4ca5abe..cc366aa 100644
  
  #ifdef WITH_NEMO_DEVICELOCK
      NemoDeviceLock::DeviceLock deviceLock;
-@@ -153,6 +158,14 @@ void VoiceCallManager::removeProvider(AbstractVoiceCallProvider *provider)
+@@ -153,6 +157,12 @@ void VoiceCallManager::removeProvider(AbstractVoiceCallProvider *provider)
                          this,
                          SLOT(setError(QString)));
  
-+    // The provider's calls go with it: providers delete their handlers
-+    // without announcing it once they are no longer registered, so keeping
-+    // them would leave dangling pointers here and in every plugin.
++    // Its handlers are deleted unannounced once it's unregistered
 +    foreach (AbstractVoiceCallHandler *handler, d->voiceCalls.values()) {
 +        if (handler->provider() == provider)
 +            forgetVoiceCall(handler);
@@ -207,7 +235,7 @@ index 4ca5abe..cc366aa 100644
      d->providers.remove(provider->providerId());
      emit this->providersChanged();
      emit this->providerRemoved(provider->providerId());
-@@ -349,6 +362,10 @@ void VoiceCallManager::onVoiceCallAdded(AbstractVoiceCallHandler *handler)
+@@ -349,6 +359,10 @@ void VoiceCallManager::onVoiceCallAdded(AbstractVoiceCallHandler *handler)
      TRACE
      Q_D(VoiceCallManager);
  
@@ -218,7 +246,7 @@ index 4ca5abe..cc366aa 100644
  #ifdef WITH_NEMO_DEVICELOCK
      if (!handler->isEmergency()
              && d->deviceLock.state() == NemoDeviceLock::DeviceLock::ManagerLockout) {
-@@ -367,34 +384,93 @@ void VoiceCallManager::onVoiceCallAdded(AbstractVoiceCallHandler *handler)
+@@ -367,34 +381,91 @@ void VoiceCallManager::onVoiceCallAdded(AbstractVoiceCallHandler *handler)
  
      //AudioCallPolicyProxy *pHandler = new AudioCallPolicyProxy(handler, this);
      d->voiceCalls.insert(handler->handlerId(), handler);
@@ -235,10 +263,8 @@ index 4ca5abe..cc366aa 100644
 +    updateActiveVoiceCall();
 +}
 +
-+// The call that DTMF, the audio routing and the UI act on: the connected
-+// call if there is one, else one being set up, else one ringing, else a held
-+// one. The current choice is kept while no better call exists, and ties go
-+// to the call that was added first.
++// Connected, else dialing, else ringing, else held. The current call is
++// kept while none is better; ties go to the first added.
 +static int activeCallRank(AbstractVoiceCallHandler::VoiceCallStatus status)
 +{
 +    switch (status) {
@@ -340,10 +366,10 @@ index b181ec7..92ce166 100644
      class VoiceCallManagerPrivate *d_ptr;
 diff --git a/tests/fakes/fake_voicecall.h b/tests/fakes/fake_voicecall.h
 new file mode 100644
-index 0000000..f00c56a
+index 0000000..1a28945
 --- /dev/null
 +++ b/tests/fakes/fake_voicecall.h
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,152 @@
 +/*
 + * This file is a part of the Voice Call Manager project
 + *
@@ -358,10 +384,7 @@ index 0000000..f00c56a
 +#define FAKE_VOICECALL_H
 +
 +/*
-+ * In-memory provider and call handler for tests of the manager and its
-+ * plugins. The test drives them directly: addCall()/removeCall() emit what a
-+ * real provider emits, setStatus() what a real call emits, and the handler
-+ * records the requests made of it.
++ * In-memory provider and call handler that emit what real ones do.
 + */
 +
 +#include <abstractvoicecallhandler.h>
@@ -566,10 +589,10 @@ index 4275b8e..f0464d9 100644
  </testdefinition>
 diff --git a/tests/tst_voicecallmanager.cpp b/tests/tst_voicecallmanager.cpp
 new file mode 100644
-index 0000000..bd7bc93
+index 0000000..38b2295
 --- /dev/null
 +++ b/tests/tst_voicecallmanager.cpp
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,251 @@
 +/*
 + * This file is a part of the Voice Call Manager project
 + *
@@ -627,9 +650,7 @@ index 0000000..bd7bc93
 +
 +void tst_VoiceCallManager::initTestCase()
 +{
-+    // Keep the call counters (QSettings) out of the user's configuration,
-+    // and in a directory that can be written: Qt 5.6 reads back what it
-+    // failed to write as nothing (a runner without a home directory).
++    // Keep QSettings out of the user's configuration, somewhere writable
 +    QVERIFY(m_home.isValid());
 +    qputenv("HOME", QFile::encodeName(m_home.path()));
 +    qunsetenv("XDG_CONFIG_HOME");
@@ -659,9 +680,7 @@ index 0000000..bd7bc93
 +    QCOMPARE(manager.activeVoiceCall()->handlerId(), QStringLiteral("a"));
 +}
 +
-+// A provider that disappears mid-call (modem removed, telepathy account
-+// offline) used to leave its calls, and the active call, behind as dangling
-+// pointers once it deleted them.
++// A provider disappearing mid-call leaves no dangling calls
 +void tst_VoiceCallManager::removeProviderForgetsItsCalls()
 +{
 +    VoiceCallManager manager;
@@ -687,16 +706,14 @@ index 0000000..bd7bc93
 +    QVERIFY(activeChanged.count() >= 1);
 +    QCOMPARE(manager.activeVoiceCall(), static_cast<AbstractVoiceCallHandler *>(survivor));
 +
-+    // The provider then deletes itself and its calls, as the ofono factory
-+    // does. Nothing in the manager may refer to them any more.
++    // Then it deletes itself and its calls, as the ofono factory does
 +    delete provider.data();
 +    QCOMPARE(manager.activeVoiceCall(), static_cast<AbstractVoiceCallHandler *>(survivor));
 +    survivor->setStatus(H::STATUS_ACTIVE);
 +    QCOMPARE(manager.voiceCallCount(), 1);
 +}
 +
-+// A telepathy account going offline and online again removes and re-appends
-+// its provider while calls survive. They must be announced once each time.
++// A provider removed and re-appended announces surviving calls once
 +void tst_VoiceCallManager::reappendedProviderIsNotDoubleCounted()
 +{
 +    VoiceCallManager manager;
