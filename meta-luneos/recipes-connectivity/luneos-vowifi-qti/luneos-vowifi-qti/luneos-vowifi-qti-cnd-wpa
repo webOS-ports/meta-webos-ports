@@ -19,6 +19,10 @@
 #   STATUS-NO_EVENTS     the connection (BSSID, frequency, SSID, state,
 #                        addresses), from "iw link"; cnd asks for these two
 #                        when Wi-Fi connects
+#   BSS <bssid>          that access point from the kernel's scan results
+#                        (nl80211), in wpa_supplicant's format; cnd's libwms
+#                        asks right after STATUS and reads the "ie" line,
+#                        the raw information elements (Mi A1, 1 Dec 2026)
 #   ATTACH, DETACH       OK
 #   PING                 PONG
 #   anything else        FAIL, logged (the first three of each)
@@ -46,14 +50,28 @@ LOGGED_PER_COMMAND = 3
 # linux/nl80211.h)
 NETLINK_GENERIC = 16
 NLMSG_ERROR = 2
+NLMSG_DONE = 3
 NLM_F_REQUEST = 1
 NLM_F_ACK = 4
+NLM_F_DUMP = 0x300
 GENL_ID_CTRL = 16
 CTRL_CMD_GETFAMILY = 3
 CTRL_ATTR_FAMILY_ID = 1
 CTRL_ATTR_FAMILY_NAME = 2
 NL80211_CMD_VENDOR = 103
+NL80211_CMD_GET_SCAN = 32
 NL80211_ATTR_IFINDEX = 3
+NL80211_ATTR_BSS = 47
+NL80211_BSS_BSSID = 1
+NL80211_BSS_FREQUENCY = 2
+NL80211_BSS_TSF = 3
+NL80211_BSS_BEACON_INTERVAL = 4
+NL80211_BSS_CAPABILITY = 5
+NL80211_BSS_INFORMATION_ELEMENTS = 6
+NL80211_BSS_SIGNAL_MBM = 7
+NL80211_BSS_SEEN_MS_AGO = 10
+NL80211_BSS_BEACON_IES = 11
+WLAN_EID_SSID = 0
 NL80211_ATTR_VENDOR_ID = 195
 NL80211_ATTR_VENDOR_SUBCMD = 196
 
@@ -119,6 +137,32 @@ class Nl80211:
                     return result
                 result = msg[4:]
 
+    def dump(self, cmd, attrs):
+        """A dump request: the attributes of each reply message."""
+        self.seq += 1
+        body = struct.pack('=BBH', cmd, 0, 0) + attrs
+        self.sock.send(struct.pack('=IHHII', 16 + len(body), self.family,
+                                   NLM_F_REQUEST | NLM_F_DUMP, self.seq, 0) + body)
+        results = []
+        while True:
+            data = self.sock.recv(1 << 20)
+            while len(data) >= 16:
+                length, rtype, _flags, seq, _pid = struct.unpack_from('=IHHII', data)
+                if length < 16 or length > len(data):
+                    break
+                msg = data[16:length]
+                data = data[(length + 3) & ~3:]
+                if seq != self.seq:
+                    continue
+                if rtype == NLMSG_DONE:
+                    return results
+                if rtype == NLMSG_ERROR:
+                    err = struct.unpack_from('=i', msg)[0]
+                    if err:
+                        raise OSError(-err, os.strerror(-err))
+                    return results
+                results.append(nla_parse(msg[4:]))
+
     def vendor(self, ifindex, oui, subcmd):
         self.request(self.family, NL80211_CMD_VENDOR,
                      nla(NL80211_ATTR_IFINDEX, struct.pack('=I', ifindex)) +
@@ -132,14 +176,87 @@ NL = None
 def stats_ext():
     global NL  # pylint: disable=global-statement
     try:
-        if NL is None:
-            NL = Nl80211()
-        NL.vendor(socket.if_nametoindex(IFACE), QCA_OUI, QCA_STATS_EXT)
+        nl80211().vendor(socket.if_nametoindex(IFACE), QCA_OUI, QCA_STATS_EXT)
         return True
     except OSError as e:
         log('STATS_EXT failed:', e)
         NL = None
         return False
+
+
+def nl80211():
+    global NL  # pylint: disable=global-statement
+    if NL is None:
+        NL = Nl80211()
+    return NL
+
+
+def ie_ssid(ies):
+    """The SSID element's bytes, or None."""
+    while len(ies) >= 2:
+        eid, length = ies[0], ies[1]
+        if eid == WLAN_EID_SSID:
+            return ies[2:2 + length]
+        ies = ies[2 + length:]
+    return None
+
+
+def u(attrs, key, fmt):
+    value = attrs.get(key)
+    if value is None or len(value) < struct.calcsize(fmt):
+        return None
+    return struct.unpack_from(fmt, value)[0]
+
+
+def bss(bssid):
+    """wpa_supplicant's BSS answer for one access point, from the scan
+    results, or FAIL when it isn't there."""
+    global NL  # pylint: disable=global-statement
+    want = bssid.strip().lower()
+    try:
+        replies = nl80211().dump(NL80211_CMD_GET_SCAN, nla(
+            NL80211_ATTR_IFINDEX, struct.pack('=I', socket.if_nametoindex(IFACE))))
+    except OSError as e:
+        log('GET_SCAN failed:', e)
+        NL = None
+        return b'FAIL\n'
+    for reply in replies:
+        attrs = nla_parse(reply.get(NL80211_ATTR_BSS, b''))
+        mac = attrs.get(NL80211_BSS_BSSID, b'')
+        if len(mac) != 6 or ':'.join('%02x' % b for b in mac) != want:
+            continue
+        ies = attrs.get(NL80211_BSS_INFORMATION_ELEMENTS) or \
+            attrs.get(NL80211_BSS_BEACON_IES) or b''
+        lines = ['id=0', 'bssid=' + want]
+        freq = u(attrs, NL80211_BSS_FREQUENCY, '=I')
+        if freq is not None:
+            lines.append('freq=%d' % freq)
+        beacon = u(attrs, NL80211_BSS_BEACON_INTERVAL, '=H')
+        if beacon is not None:
+            lines.append('beacon_int=%d' % beacon)
+        caps = u(attrs, NL80211_BSS_CAPABILITY, '=H')
+        if caps is not None:
+            lines.append('capabilities=0x%04x' % caps)
+        lines += ['qual=0', 'noise=0']
+        # The scan entry can be old: the link's signal for the one in use
+        link = iw_link()
+        level = number(link.get('signal')) if link.get('bssid', '').lower() == want else None
+        if level is None:
+            mbm = u(attrs, NL80211_BSS_SIGNAL_MBM, '=i')
+            level = mbm // 100 if mbm is not None else None
+        if level is not None:
+            lines.append('level=%d' % level)
+        tsf = u(attrs, NL80211_BSS_TSF, '=Q')
+        lines.append('tsf=%016d' % (tsf or 0))
+        age = u(attrs, NL80211_BSS_SEEN_MS_AGO, '=I')
+        if age is not None:
+            lines.append('age=%d' % (age // 1000))
+        lines.append('ie=' + ies.hex())
+        ssid = ie_ssid(ies)
+        if ssid is not None:
+            lines.append('ssid=' + ssid.decode(errors='replace'))
+        return ('\n'.join(lines) + '\n').encode()
+    return b'FAIL\n'
 
 
 def iw_link():
@@ -230,6 +347,8 @@ def answer(cmd):
         return b'OK\n'
     if cmd == 'PING':
         return b'PONG\n'
+    if cmd.startswith('BSS '):
+        return bss(cmd[4:])
     return b'FAIL\n'
 
 
