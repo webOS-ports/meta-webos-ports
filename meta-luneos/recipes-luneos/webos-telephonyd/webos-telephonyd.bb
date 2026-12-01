@@ -7,9 +7,7 @@ DEPENDS = "luna-service2 json-c glib-2.0 luna-prefs glib-2.0-native python3-pack
 RRECOMMENDS:${PN} += "${VIRTUAL-RUNTIME_ofono} mmsd-tng"
 
 PV = "0.1.0-1+git"
-SRCREV = "319e0df021e60a72c978bcac5c9b8b5912f8986a"
-# 319e0df0 is on herrie/ims-registration-technology (webos-telephonyd PR #47), not yet merged into webOS-OSE; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/ims-registration-technology"
+SRCREV = "506de7d7e91073c791f08775ae586ef7a05c791a"
 
 inherit webos_ports_ose_repo
 inherit webos_filesystem_paths
