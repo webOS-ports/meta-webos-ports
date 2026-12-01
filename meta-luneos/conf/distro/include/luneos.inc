@@ -33,7 +33,11 @@ WEBOS_DISTRO_RELEASE_CODENAME ?= "${WEBOS_DISTRO_PLATFORM_CODENAME}${@oe.utils.c
 # This is the codename for the series of builds that are made from a branch.
 # It appears in the image filenames. It is expected that other distros will
 # override this based on their codename schemes.
-WEBOS_DISTRO_BUILD_CODENAME ?= "${WEBOS_DISTRO_TOPDIR_BRANCH}"
+# A "/" would become a directory in every image path: a webos-ports-setup topic
+# branch such as herrie/bucket-cache failed do_rootfs writing
+# ...rootfs-herrie/bucket-cache-testing-0-38.testdata.json (luneos-ci job
+# 18515307790). Other branch names are unchanged.
+WEBOS_DISTRO_BUILD_CODENAME ?= "${@(d.getVar('WEBOS_DISTRO_TOPDIR_BRANCH') or '').replace('/', '-')}"
 
 # "devel" builds luna-service2, pmloglib and nyx-modules with their development
 # options (for luna-service2: asserts, and validation of replies and of its
