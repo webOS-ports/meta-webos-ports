@@ -10,6 +10,7 @@ SRC_URI += "file://serial-uart-present"
 SRC_URI += "file://coredump-limits.conf"
 SRC_URI += "file://luneos-coredump-clean.service"
 SRC_URI += "file://luneos-coredump-clean.timer"
+SRC_URI += "file://luneos-coredump-pattern-oldkernel.service"
 
 do_install:append() {
     install -D -m0644 ${S}/shutdown-timeouts.conf \
@@ -43,6 +44,14 @@ do_install:append() {
     install -d ${D}${systemd_system_unitdir}/timers.target.wants
     ln -sf ../luneos-coredump-clean.timer \
         ${D}${systemd_system_unitdir}/timers.target.wants/luneos-coredump-clean.timer
+
+    # Kernels before 3.12 cannot expand systemd's core_pattern; see the file.
+    # The unit does nothing on newer kernels (ConditionKernelVersion).
+    install -D -m0644 ${S}/luneos-coredump-pattern-oldkernel.service \
+        ${D}${systemd_system_unitdir}/luneos-coredump-pattern-oldkernel.service
+    install -d ${D}${systemd_system_unitdir}/sysinit.target.wants
+    ln -sf ../luneos-coredump-pattern-oldkernel.service \
+        ${D}${systemd_system_unitdir}/sysinit.target.wants/luneos-coredump-pattern-oldkernel.service
 }
 
 FILES:${PN} += " \
@@ -52,6 +61,8 @@ FILES:${PN} += " \
     ${systemd_system_unitdir}/luneos-coredump-clean.service \
     ${systemd_system_unitdir}/luneos-coredump-clean.timer \
     ${systemd_system_unitdir}/timers.target.wants/luneos-coredump-clean.timer \
+    ${systemd_system_unitdir}/luneos-coredump-pattern-oldkernel.service \
+    ${systemd_system_unitdir}/sysinit.target.wants/luneos-coredump-pattern-oldkernel.service \
 "
 
 # Halium: keep PIDs within 32-bit bionic's limit; see the file.
@@ -66,4 +77,4 @@ FILES:${PN} += "${nonarch_libdir}/sysctl.d/"
 
 # Bumped when the drop-ins shipped from here change, so installed images pick
 # them up on upgrade: the base recipe's revision does not move for it.
-PR = "r7"
+PR = "r8"
