@@ -1,0 +1,623 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Bring IMS up without Sailfish's oFono
+
+Sailfish's oFono registers IMS by itself, according to its Registration
+setting, and provisions an "ims" context. Upstream oFono does neither,
+so IMS was never registered, or stayed in whatever state the modem
+remembered.
+
+Ask the IMS extension to register once the atom is up (a client can
+still change that), and when the slot's extension does IMS but no
+context of type "ims" exists, send a data profile with the well-known
+APN of 3GPP TS 23.003.
+
+[unit] Add unit_ims and test the default IMS context.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [only needed with upstream oFono; Sailfish oFono registers IMS and provisions an ims context itself]
+---
+ src/binder_ims.c           |  20 +++
+ src/binder_network.c       |  23 +++
+ src/binder_network.h       |   5 +
+ src/binder_plugin.c        |   8 +
+ src/binder_util.c          |  13 ++
+ src/binder_util.h          |   6 +
+ unit/Makefile              |   1 +
+ unit/coverage/run          |   1 +
+ unit/unit_ims/Makefile     |   6 +
+ unit/unit_ims/unit_ims.c   | 330 +++++++++++++++++++++++++++++++++++++
+ unit/unit_util/unit_util.c |  21 +++
+ 11 files changed, 434 insertions(+)
+ create mode 100644 unit/unit_ims/Makefile
+ create mode 100644 unit/unit_ims/unit_ims.c
+
+diff --git a/src/binder_ims.c b/src/binder_ims.c
+index f88571c..ebe6648 100644
+--- a/src/binder_ims.c
++++ b/src/binder_ims.c
+@@ -178,6 +178,19 @@ binder_ims_registration_status(
+         ims->registered ? ims->caps : 0, data);
+ }
+ 
++static
++void
++binder_ims_auto_register_complete(
++    BinderExtIms* ext,
++    BINDER_EXT_IMS_RESULT result,
++    void* user_data)
++{
++    BinderIms* self = user_data;
++
++    DBG_(self, "%s", result == BINDER_EXT_IMS_RESULT_OK ? "ok" : "failed");
++    self->ext_req_id = 0;
++}
++
+ static
+ gboolean
+ binder_ims_start(
+@@ -195,6 +208,13 @@ binder_ims_start(
+         self);
+ 
+     ofono_ims_register(self->handle);
++
++    /* Upstream oFono doesn't register by itself */
++    if (self->ext) {
++        self->ext_req_id = binder_ext_ims_set_registration(self->ext,
++            BINDER_EXT_IMS_REGISTRATION_ON,
++            binder_ims_auto_register_complete, NULL, self);
++    }
+     return G_SOURCE_REMOVE;
+ }
+ 
+diff --git a/src/binder_network.c b/src/binder_network.c
+index 4a010e3..8912fb3 100644
+--- a/src/binder_network.c
++++ b/src/binder_network.c
+@@ -158,6 +158,7 @@ typedef struct binder_network_object {
+     gboolean force_gsm_when_radio_off;
+     BinderDataProfileConfig data_profile_config;
+     GSList* data_profiles;
++    gboolean default_ims_profile;
+ } BinderNetworkObject;
+ 
+ struct binder_network_api {
+@@ -930,6 +931,13 @@ binder_network_check_data_profiles(
+             DBG_(self, "ims apn \"%s\"", ims->apn);
+             l = g_slist_append(l, binder_network_data_profile_new(ims,
+                 RADIO_DATA_PROFILE_IMS));
++        } else if (self->default_ims_profile) {
++            struct ofono_gprs_primary_context def;
++
++            binder_default_ims_context(&def);
++            DBG_(self, "default ims apn \"%s\"", def.apn);
++            l = g_slist_append(l, binder_network_data_profile_new(&def,
++                RADIO_DATA_PROFILE_IMS));
+         }
+ 
+         if (binder_network_data_profiles_equal(self->data_profiles, l)) {
+@@ -3073,6 +3081,21 @@ binder_network_unref(
+     }
+ }
+ 
++/* Upstream oFono provisions no IMS context */
++void
++binder_network_enable_default_ims_profile(
++    BinderNetwork* net)
++{
++    BinderNetworkObject* self = binder_network_cast(net);
++
++    if (self && !self->default_ims_profile) {
++        self->default_ims_profile = TRUE;
++        if (self->data_profile_config.use_data_profiles) {
++            binder_network_check_data_profiles(self);
++        }
++    }
++}
++
+ void
+ binder_network_query_registration_state(
+     BinderNetwork* net)
+diff --git a/src/binder_network.h b/src/binder_network.h
+index 176623b..11217ea 100644
+--- a/src/binder_network.h
++++ b/src/binder_network.h
+@@ -97,6 +97,11 @@ binder_network_max_supported_mode(
+     BinderNetwork* self)
+     BINDER_INTERNAL;
+ 
++void
++binder_network_enable_default_ims_profile(
++    BinderNetwork* net)
++    BINDER_INTERNAL;
++
+ void
+ binder_network_query_registration_state(
+     BinderNetwork* net)
+diff --git a/src/binder_plugin.c b/src/binder_plugin.c
+index 521ce15..2d2c12d 100644
+--- a/src/binder_plugin.c
++++ b/src/binder_plugin.c
+@@ -44,6 +44,7 @@
+ #include "binder_voicecall.h"
+ 
+ #include "binder_ext_plugin.h"
++#include "binder_ext_ims.h"
+ #include "binder_ext_slot.h"
+ 
+ #include <ofono/conf.h>
+@@ -1437,6 +1438,13 @@ binder_slot_check(
+             slot->ext_slot = binder_ext_slot_new(slot->ext_plugin,
+                 binder_slot_find_service(slot, RADIO_MODEM_INTERFACE)->
+                 instance, slot->ext_params);
++
++            /* An extension doing IMS needs a data profile to do it on */
++            if ((slot->config.features & BINDER_FEATURE_IMS) &&
++                binder_ext_slot_get_interface(slot->ext_slot,
++                    BINDER_EXT_TYPE_IMS)) {
++                binder_network_enable_default_ims_profile(io->network);
++            }
+         }
+ 
+         if (!slot->handle->enabled) {
+diff --git a/src/binder_util.c b/src/binder_util.c
+index 9b6a1b2..4de87dd 100644
+--- a/src/binder_util.c
++++ b/src/binder_util.c
+@@ -28,6 +28,8 @@
+ #include <gutil_idlepool.h>
+ #include <gutil_misc.h>
+ 
++#include <string.h>
++
+ static GUtilIdlePool* binder_util_pool = NULL;
+ static const char binder_empty_str[] = "";
+ static const char PROTO_IP_STR[] = "IP";
+@@ -91,6 +93,17 @@ binder_radio_access_network_for_tech(
+     return RADIO_ACCESS_NETWORK_UNKNOWN;
+ }
+ 
++/* The well-known IMS APN of 3GPP TS 23.003, for when no context names one */
++void
++binder_default_ims_context(
++    struct ofono_gprs_primary_context* ctx)
++{
++    memset(ctx, 0, sizeof(*ctx));
++    g_strlcpy(ctx->apn, "ims", sizeof(ctx->apn));
++    ctx->proto = OFONO_GPRS_PROTO_IPV4V6;
++    ctx->auth_method = OFONO_GPRS_AUTH_METHOD_NONE;
++}
++
+ RADIO_APN_TYPES
+ binder_radio_apn_types_for_profile(
+     guint profile_id,
+diff --git a/src/binder_util.h b/src/binder_util.h
+index 28e5d4f..d634005 100644
+--- a/src/binder_util.h
++++ b/src/binder_util.h
+@@ -20,6 +20,7 @@
+ #include "binder_types.h"
+ 
+ #include <ofono/gprs.h>
++#include <ofono/gprs-context.h>
+ #include <ofono/radio-settings.h>
+ 
+ #include <radio_request.h>
+@@ -65,6 +66,11 @@ binder_radio_access_network_for_tech(
+     RADIO_TECH tech)
+     BINDER_INTERNAL;
+ 
++void
++binder_default_ims_context(
++    struct ofono_gprs_primary_context* ctx)
++    BINDER_INTERNAL;
++
+ RADIO_APN_TYPES
+ binder_radio_apn_types_for_profile(
+     guint profile_id,
+diff --git a/unit/Makefile b/unit/Makefile
+index 4e079c9..32788ec 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -12,6 +12,7 @@ all:
+ 	@$(MAKE) -C unit_ext_ims $*
+ 	@$(MAKE) -C unit_ext_plugin $*
+ 	@$(MAKE) -C unit_ext_slot $*
++	@$(MAKE) -C unit_ims $*
+ 	@$(MAKE) -C unit_oplist $*
+ 	@$(MAKE) -C unit_radio_caps $*
+ 	@$(MAKE) -C unit_sim $*
+diff --git a/unit/coverage/run b/unit/coverage/run
+index 65c6235..83a8986 100755
+--- a/unit/coverage/run
++++ b/unit/coverage/run
+@@ -12,6 +12,7 @@ unit_ext_call \
+ unit_ext_ims \
+ unit_ext_plugin \
+ unit_ext_slot \
++unit_ims \
+ unit_oplist \
+ unit_radio_caps \
+ unit_sim \
+diff --git a/unit/unit_ims/Makefile b/unit/unit_ims/Makefile
+new file mode 100644
+index 0000000..6f8a96e
+--- /dev/null
++++ b/unit/unit_ims/Makefile
+@@ -0,0 +1,6 @@
++# -*- Mode: makefile-gmake -*-
++
++EXE = unit_ims
++PKGS += ofono
++
++include ../common/Makefile
+diff --git a/unit/unit_ims/unit_ims.c b/unit/unit_ims/unit_ims.c
+new file mode 100644
+index 0000000..ff2b672
+--- /dev/null
++++ b/unit/unit_ims/unit_ims.c
+@@ -0,0 +1,330 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ */
++
++#include "binder_ims.c"
++
++#include "binder_ext_ims_impl.h"
++
++#include <gutil_log.h>
++
++GLOG_MODULE_DEFINE("unit_ims");
++
++#define TEST_CALL_ID 42
++
++/*==========================================================================*
++ * Stubs
++ *==========================================================================*/
++
++static void* test_ims_data;
++static void* test_modem_data;
++static int test_ofono_registered;
++static gpointer test_ext_iface;
++
++void ofono_debug(const char* format, ...)
++    { }
++void ofono_error(const char* format, ...)
++    { }
++void ofono_warn(const char* format, ...)
++    { }
++
++void* ofono_modem_get_data(struct ofono_modem* modem)
++    { return test_modem_data; }
++void* ofono_ims_get_data(const struct ofono_ims* ims)
++    { return test_ims_data; }
++void ofono_ims_set_data(struct ofono_ims* ims, void* data)
++    { test_ims_data = data; }
++void ofono_ims_register(struct ofono_ims* ims)
++    { test_ofono_registered++; }
++void ofono_ims_status_notify(struct ofono_ims* ims, int reg_info, int ext_info)
++    { }
++int ofono_ims_driver_register(const struct ofono_ims_driver* driver)
++    { return 0; }
++void ofono_ims_driver_unregister(const struct ofono_ims_driver* driver)
++    { }
++
++BinderImsReg* binder_ims_reg_ref(BinderImsReg* ims)
++    { return ims; }
++void binder_ims_reg_unref(BinderImsReg* ims)
++    { }
++gulong binder_ims_reg_add_property_handler(BinderImsReg* ims,
++    BINDER_IMS_REG_PROPERTY property, BinderImsRegPropertyFunc callback,
++    void* user_data)
++    { return 1; }
++void binder_ims_reg_remove_handler(BinderImsReg* ims, gulong id)
++    { }
++
++gpointer binder_ext_slot_get_interface(BinderExtSlot* slot, GType type)
++    { return test_ext_iface; }
++
++/*==========================================================================*
++ * Test BinderExtImsInterface implementation
++ *==========================================================================*/
++
++typedef GObjectClass TestExtImsClass;
++typedef struct test_ext_ims {
++    GObject parent;
++    int requests;
++    BINDER_EXT_IMS_REGISTRATION last;
++    BinderExtImsResultFunc complete;
++    GDestroyNotify destroy;
++    void* user_data;
++    guint cancelled;
++} TestExtIms;
++
++static void test_ext_ims_iface_init(BinderExtImsInterface* iface);
++G_DEFINE_TYPE_WITH_CODE(TestExtIms, test_ext_ims, G_TYPE_OBJECT,
++G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_IMS, test_ext_ims_iface_init))
++
++#define TEST_TYPE_EXT_IMS test_ext_ims_get_type()
++#define TEST_EXT_IMS(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, TEST_TYPE_EXT_IMS, \
++    TestExtIms)
++
++static
++guint
++test_ext_ims_set_registration(
++    BinderExtIms* ext,
++    BINDER_EXT_IMS_REGISTRATION registration,
++    BinderExtImsResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    TestExtIms* self = TEST_EXT_IMS(ext);
++
++    self->requests++;
++    self->last = registration;
++    self->complete = complete;
++    self->destroy = destroy;
++    self->user_data = user_data;
++    return TEST_CALL_ID;
++}
++
++static
++void
++test_ext_ims_cancel(
++    BinderExtIms* ext,
++    guint id)
++{
++    TestExtIms* self = TEST_EXT_IMS(ext);
++
++    if (id) {
++        GDestroyNotify destroy = self->destroy;
++
++        self->cancelled = id;
++        self->destroy = NULL;
++        if (destroy) {
++            destroy(self->user_data);
++        }
++    }
++}
++
++static
++void
++test_ext_ims_iface_init(
++    BinderExtImsInterface* iface)
++{
++    iface->version = BINDER_EXT_IMS_INTERFACE_VERSION;
++    iface->set_registration = test_ext_ims_set_registration;
++    iface->cancel = test_ext_ims_cancel;
++}
++
++static
++void
++test_ext_ims_init(
++    TestExtIms* self)
++{
++}
++
++static
++void
++test_ext_ims_class_init(
++    TestExtImsClass* klass)
++{
++}
++
++/*==========================================================================*
++ * Common
++ *==========================================================================*/
++
++static struct ofono_ims* const test_handle = (struct ofono_ims*)&test_handle;
++static BinderImsReg test_reg;
++static BinderModem test_modem;
++
++static
++void
++test_probe(
++    TestExtIms* ext)
++{
++    test_ofono_registered = 0;
++    test_ext_iface = ext;
++    memset(&test_modem, 0, sizeof(test_modem));
++    test_modem.log_prefix = "";
++    test_modem.ims = &test_reg;
++    test_modem_data = &test_modem;
++    g_assert_cmpint(binder_ims_driver.probe(test_handle, 0, NULL), == ,0);
++}
++
++static
++void
++test_run_idle(
++    void)
++{
++    while (g_main_context_iteration(NULL, FALSE));
++}
++
++static
++void
++test_ims_noop_cb(
++    const struct ofono_error* error,
++    void* data)
++{
++}
++
++/*==========================================================================*
++ * Tests
++ *==========================================================================*/
++
++static
++void
++test_requests_registration_on_start(
++    void)
++{
++    TestExtIms* ext = g_object_new(TEST_TYPE_EXT_IMS, NULL);
++    BinderIms* self;
++
++    test_probe(ext);
++    self = test_ims_data;
++
++    /* Not before the atom has been registered */
++    g_assert_cmpint(ext->requests, == ,0);
++    test_run_idle();
++    g_assert_cmpint(test_ofono_registered, == ,1);
++    g_assert_cmpint(ext->requests, == ,1);
++    g_assert_cmpint(ext->last, == ,BINDER_EXT_IMS_REGISTRATION_ON);
++    g_assert_cmpuint(self->ext_req_id, == ,TEST_CALL_ID);
++
++    /* A finished request has nothing left to cancel */
++    ext->complete(BINDER_EXT_IMS(ext), BINDER_EXT_IMS_RESULT_OK,
++        ext->user_data);
++    g_assert_cmpuint(self->ext_req_id, == ,0);
++    binder_ims_driver.remove(test_handle);
++    g_assert_cmpuint(ext->cancelled, == ,0);
++    g_object_unref(ext);
++}
++
++static
++void
++test_failure_is_not_fatal(
++    void)
++{
++    TestExtIms* ext = g_object_new(TEST_TYPE_EXT_IMS, NULL);
++    BinderIms* self;
++
++    test_probe(ext);
++    self = test_ims_data;
++    test_run_idle();
++    ext->complete(BINDER_EXT_IMS(ext), BINDER_EXT_IMS_RESULT_ERROR,
++        ext->user_data);
++    g_assert_cmpuint(self->ext_req_id, == ,0);
++    binder_ims_driver.remove(test_handle);
++    g_assert_cmpuint(ext->cancelled, == ,0);
++    g_object_unref(ext);
++}
++
++static
++void
++test_remove_cancels_pending(
++    void)
++{
++    TestExtIms* ext = g_object_new(TEST_TYPE_EXT_IMS, NULL);
++
++    test_probe(ext);
++    test_run_idle();
++    binder_ims_driver.remove(test_handle);
++    g_assert_cmpuint(ext->cancelled, == ,TEST_CALL_ID);
++    g_object_unref(ext);
++}
++
++static
++void
++test_remove_before_start(
++    void)
++{
++    TestExtIms* ext = g_object_new(TEST_TYPE_EXT_IMS, NULL);
++
++    test_probe(ext);
++    binder_ims_driver.remove(test_handle);
++    test_run_idle();
++    g_assert_cmpint(ext->requests, == ,0);
++    g_assert_cmpint(test_ofono_registered, == ,0);
++    g_object_unref(ext);
++}
++
++static
++void
++test_client_request_replaces_it(
++    void)
++{
++    TestExtIms* ext = g_object_new(TEST_TYPE_EXT_IMS, NULL);
++
++    test_probe(ext);
++    test_run_idle();
++    binder_ims_driver.ims_unregister(test_handle, test_ims_noop_cb, NULL);
++    g_assert_cmpuint(ext->cancelled, == ,TEST_CALL_ID);
++    g_assert_cmpint(ext->requests, == ,2);
++    g_assert_cmpint(ext->last, == ,BINDER_EXT_IMS_REGISTRATION_OFF);
++    binder_ims_driver.remove(test_handle);
++    g_object_unref(ext);
++}
++
++static
++void
++test_no_extension(
++    void)
++{
++    test_probe(NULL);
++    test_run_idle();
++    g_assert_cmpint(test_ofono_registered, == ,1);
++    binder_ims_driver.remove(test_handle);
++}
++
++#define TEST_(t) "/ims/" t
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func(TEST_("requests_registration_on_start"),
++        test_requests_registration_on_start);
++    g_test_add_func(TEST_("failure_is_not_fatal"), test_failure_is_not_fatal);
++    g_test_add_func(TEST_("remove_cancels_pending"),
++        test_remove_cancels_pending);
++    g_test_add_func(TEST_("remove_before_start"), test_remove_before_start);
++    g_test_add_func(TEST_("client_request_replaces_it"),
++        test_client_request_replaces_it);
++    g_test_add_func(TEST_("no_extension"), test_no_extension);
++
++    gutil_log_default.level = g_test_verbose() ?
++        GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;
++    gutil_log_timestamp = FALSE;
++
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/unit/unit_util/unit_util.c b/unit/unit_util/unit_util.c
+index fb322f1..8fa74d6 100644
+--- a/unit/unit_util/unit_util.c
++++ b/unit/unit_util/unit_util.c
+@@ -274,9 +274,30 @@ test_strv_from_hidl_link_address_vec(
+ #define TEST_PREFIX "/util/"
+ #define TEST_(t) TEST_PREFIX t
+ 
++/*==========================================================================*
++ * default_ims_context
++ *==========================================================================*/
++
++static
++void
++test_default_ims_context(
++    void)
++{
++    struct ofono_gprs_primary_context ctx;
++
++    memset(&ctx, 0xff, sizeof(ctx));
++    binder_default_ims_context(&ctx);
++    g_assert_cmpstr(ctx.apn, == ,"ims");
++    g_assert_cmpstr(ctx.username, == ,"");
++    g_assert_cmpstr(ctx.password, == ,"");
++    g_assert_cmpint(ctx.proto, == ,OFONO_GPRS_PROTO_IPV4V6);
++    g_assert_cmpint(ctx.auth_method, == ,OFONO_GPRS_AUTH_METHOD_NONE);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
++    g_test_add_func(TEST_("default_ims_context"), test_default_ims_context);
+     g_test_add_func(TEST_("array_count"), test_array_count);
+     g_test_add_func(TEST_("copy_hidl_string"), test_copy_hidl_string);
+     g_test_add_func(TEST_("strv_from_hidl_link_address_vec"),

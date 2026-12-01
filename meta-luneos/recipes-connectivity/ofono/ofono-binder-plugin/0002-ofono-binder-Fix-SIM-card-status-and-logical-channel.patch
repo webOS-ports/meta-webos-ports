@@ -1,0 +1,1455 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Fix SIM card status and logical channel
+ handling
+
+- A card without apps, e.g. an eUICC with no enabled profile, left the
+  slot's request group blocked for good, so nothing else, logical
+  channels included, reached the card. Finish the status transaction
+  once the card has had its time to come up.
+- Since IRadio 1.5 the apps come in a list of their own, and a RIL may
+  leave the 1.0 list empty (the q25's MediaTek one does). Read the 1.5
+  list and fall back to the 1.0 one.
+- logical_access returned the data without SW1 SW2 and failed anything
+  but 90 00. Return the whole response, as the AT driver does: an LPA
+  needs the status word.
+
+[unit] Add unit_sim_card for the status transaction and the 1.5 status,
+and unit_sim for what oFono hears when the card comes and goes.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Submitted [https://github.com/mer-hybris/ofono-binder-plugin/pull/97]
+---
+ src/binder_sim.c                   |  34 +-
+ src/binder_sim_card.c              |  60 ++-
+ unit/Makefile                      |   2 +
+ unit/coverage/run                  |   2 +
+ unit/unit_sim/Makefile             |   7 +
+ unit/unit_sim/unit_sim.c           | 432 +++++++++++++++++
+ unit/unit_sim_card/Makefile        |   7 +
+ unit/unit_sim_card/unit_sim_card.c | 740 +++++++++++++++++++++++++++++
+ 8 files changed, 1266 insertions(+), 18 deletions(-)
+ create mode 100644 unit/unit_sim/Makefile
+ create mode 100644 unit/unit_sim/unit_sim.c
+ create mode 100644 unit/unit_sim_card/Makefile
+ create mode 100644 unit/unit_sim_card/unit_sim_card.c
+
+diff --git a/src/binder_sim.c b/src/binder_sim.c
+index 5574f9d..a6ecc21 100644
+--- a/src/binder_sim.c
++++ b/src/binder_sim.c
+@@ -2204,6 +2204,27 @@ binder_sim_close_channel(
+     radio_request_unref(req);
+ }
+ 
++/* As the AT driver does: the whole response, SW1 SW2 included */
++static
++void
++binder_sim_logical_access_complete(
++    ofono_sim_logical_access_cb_t cb,
++    const BinderSimIoResponse* res,
++    void* data)
++{
++    struct ofono_error err;
++    const guint len = res->data_len;
++    guchar* buf = g_malloc(len + 2);
++
++    if (len) {
++        memcpy(buf, res->data, len);
++    }
++    buf[len] = (guchar) res->sw1;
++    buf[len + 1] = (guchar) res->sw2;
++    cb(binder_error_ok(&err), buf, len + 2, data);
++    g_free(buf);
++}
++
+ static
+ void
+ binder_sim_logical_access_get_results_cb(
+@@ -2227,12 +2248,7 @@ binder_sim_logical_access_get_results_cb(
+         BinderSimIoResponse* res = binder_sim_io_response_new(self, args);
+ 
+         if (res) {
+-            if (binder_sim_io_response_ok(res)) {
+-                cb(binder_error_ok(&err), res->data, res->data_len, cbd->data);
+-            } else {
+-                cb(binder_error_sim(&err, res->sw1, res->sw2), NULL, 0,
+-                    cbd->data);
+-            }
++            binder_sim_logical_access_complete(cb, res, cbd->data);
+             binder_sim_io_response_free(res);
+             return;
+         } else {
+@@ -2314,12 +2330,8 @@ binder_sim_logical_access_cb(
+                 binder_sim_logical_access_transmit(cbd,
+                     CMD_GET_RESPONSE, 0, 0, res->sw2, NULL,
+                     binder_sim_logical_access_get_results_cb);
+-            } else if (binder_sim_io_response_ok(res)) {
+-                cb(binder_error_ok(&err), res->data, res->data_len,
+-                    cbd->data);
+             } else {
+-                cb(binder_error_sim(&err, res->sw1, res->sw2), NULL, 0,
+-                    cbd->data);
++                binder_sim_logical_access_complete(cb, res, cbd->data);
+             }
+             binder_sim_io_response_free(res);
+             return;
+diff --git a/src/binder_sim_card.c b/src/binder_sim_card.c
+index bd7f45e..acae90f 100644
+--- a/src/binder_sim_card.c
++++ b/src/binder_sim_card.c
+@@ -200,6 +200,11 @@ binder_sim_card_status_free(
+     }
+ }
+ 
++static
++int
++binder_sim_card_select_app(
++    const BinderSimCardStatus* status);
++
+ static
+ void
+ binder_sim_card_tx_start(
+@@ -234,6 +239,13 @@ binder_sim_card_tx_check(
+                 status->gsm_umts_index < status->num_apps) {
+                 DBG("status tx for slot %u finished", card->slot);
+                 radio_request_group_unblock(self->g);
++            } else if (!self->status_req && !self->sub_req &&
++                !self->sub_start_timer &&
++                binder_sim_card_select_app(status) < 0) {
++                /* No app to wait for, e.g. a blank eUICC */
++                DBG("status tx for slot %u finished, no apps",
++                    card->slot);
++                radio_request_group_unblock(self->g);
+             }
+         } else {
+             DBG("status tx for slot %u cancelled", card->slot);
+@@ -358,6 +370,8 @@ binder_sim_card_update_app(
+             app_index = binder_sim_card_select_app(status);
+             if (app_index >= 0 && !self->sub_start_timer) {
+                 binder_sim_card_subscribe(self, app_index);
++            } else if (app_index < 0) {
++                binder_sim_card_tx_check(self);
+             }
+         }
+     } else {
+@@ -440,12 +454,17 @@ binder_sim_card_update_status(
+     }
+ }
+ 
++/* apps points to RadioAppStatus_1_5 if apps_1_5, RadioAppStatus otherwise */
+ static
+ BinderSimCardStatus*
+-binder_sim_card_status_new(
+-    const RadioCardStatus* radio_status)
++binder_sim_card_status_new_with_apps(
++    const RadioCardStatus* radio_status,
++    const void* apps,
++    guint num_apps,
++    gboolean apps_1_5)
+ {
+-    const guint num_apps = radio_status->apps.count;
++    const gsize app_size = apps_1_5 ? sizeof(RadioAppStatus_1_5) :
++        sizeof(RadioAppStatus);
+     BinderSimCardStatus* status = g_malloc0(sizeof(BinderSimCardStatus) +
+         num_apps * sizeof(BinderSimCardApp));
+ 
+@@ -461,17 +480,19 @@ binder_sim_card_status_new(
+     status->ims_index = radio_status->imsSubscriptionAppIndex;
+ 
+     if ((status->num_apps = num_apps) > 0) {
+-        const RadioAppStatus* radio_apps = radio_status->apps.data.ptr;
+         guint i;
+ 
+         status->apps = (BinderSimCardApp*)(status + 1);
+         for (i = 0; i < num_apps; i++) {
+-            const RadioAppStatus* radio_app = radio_apps + i;
++            const void* entry = (const guint8*)apps + i * app_size;
++            const RadioAppStatus* radio_app = entry;
+             BinderSimCardApp* app = status->apps + i;
+ 
+             app->app_type = radio_app->appType;
+             app->app_state = radio_app->appState;
+-            app->perso_substate = radio_app->persoSubstate;
++            app->perso_substate = apps_1_5 ?
++                ((const RadioAppStatus_1_5*)entry)->persoSubstate :
++                radio_app->persoSubstate;
+             app->pin_replaced = radio_app->pinReplaced;
+             app->pin1_state = radio_app->pin1;
+             app->pin2_state = radio_app->pin2;
+@@ -489,6 +510,31 @@ binder_sim_card_status_new(
+     return status;
+ }
+ 
++static
++BinderSimCardStatus*
++binder_sim_card_status_new(
++    const RadioCardStatus* radio_status)
++{
++    return binder_sim_card_status_new_with_apps(radio_status,
++        radio_status->apps.data.ptr, radio_status->apps.count, FALSE);
++}
++
++/* Some RILs fill only the 1.5 list, some only the 1.0 one */
++static
++BinderSimCardStatus*
++binder_sim_card_status_new_1_5(
++    const RadioCardStatus_1_5* status_1_5)
++{
++    const RadioCardStatus* base = &status_1_5->base.base;
++
++    if (status_1_5->applications.count) {
++        return binder_sim_card_status_new_with_apps(base,
++            status_1_5->applications.data.ptr,
++            status_1_5->applications.count, TRUE);
++    }
++    return binder_sim_card_status_new(base);
++}
++
+ static
+ void
+ binder_sim_card_status_cb(
+@@ -644,7 +690,7 @@ binder_sim_card_api_read_icc_card_status_hidl(
+                     RadioCardStatus_1_5);
+ 
+             if (status_1_5) {
+-                return binder_sim_card_status_new(&status_1_5->base.base);
++                return binder_sim_card_status_new_1_5(status_1_5);
+             }
+         }
+         break;
+diff --git a/unit/Makefile b/unit/Makefile
+index 1d1572d..f34195e 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -11,6 +11,8 @@ all:
+ 	@$(MAKE) -C unit_ext_slot $*
+ 	@$(MAKE) -C unit_oplist $*
+ 	@$(MAKE) -C unit_radio_caps $*
++	@$(MAKE) -C unit_sim $*
++	@$(MAKE) -C unit_sim_card $*
+ 	@$(MAKE) -C unit_sim_settings $*
+ 	@$(MAKE) -C unit_util $*
+ 
+diff --git a/unit/coverage/run b/unit/coverage/run
+index a6dd76f..dfe1e69 100755
+--- a/unit/coverage/run
++++ b/unit/coverage/run
+@@ -11,6 +11,8 @@ unit_ext_plugin \
+ unit_ext_slot \
+ unit_oplist \
+ unit_radio_caps \
++unit_sim \
++unit_sim_card \
+ unit_sim_settings \
+ unit_util"
+ 
+diff --git a/unit/unit_sim/Makefile b/unit/unit_sim/Makefile
+new file mode 100644
+index 0000000..630e91e
+--- /dev/null
++++ b/unit/unit_sim/Makefile
+@@ -0,0 +1,7 @@
++# -*- Mode: makefile-gmake -*-
++
++LINK_PKGS += libgbinder
++
++EXE = unit_sim
++
++include ../common/Makefile
+diff --git a/unit/unit_sim/unit_sim.c b/unit/unit_sim/unit_sim.c
+new file mode 100644
+index 0000000..6d77ef6
+--- /dev/null
++++ b/unit/unit_sim/unit_sim.c
+@@ -0,0 +1,432 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ */
++
++/* What binder_sim.c tells oFono about the SIM as the card status changes */
++
++#include "binder_sim.c"
++
++#include <gutil_log.h>
++
++GLOG_MODULE_DEFINE("unit_sim");
++
++#define TEST_PREFIX "/sim/"
++#define TEST_(t) TEST_PREFIX t
++
++struct radio_request {
++    int refcount;
++    GDestroyNotify destroy;
++    gpointer user_data;
++};
++
++typedef struct test_request_group {
++    RadioRequestGroup pub;
++    RADIO_BLOCK block;
++} TestRequestGroup;
++
++/* pub comes first, so a group is its TestRequestGroup */
++#define TEST_GROUP(g) ((TestRequestGroup*)(g))
++
++struct radio_client {
++    int dummy;
++};
++
++static struct test_state {
++    GPtrArray* pending; /* Submitted, not yet completed */
++    guint inserted; /* ofono_sim_inserted_notify(TRUE) calls */
++    guint removed;  /* ofono_sim_inserted_notify(FALSE) calls */
++} test;
++
++/*==========================================================================*
++ * Stubs for the oFono core
++ *==========================================================================*/
++
++void ofono_dbg(const struct ofono_debug_desc* desc,
++    const char* format, ...) {}
++void ofono_info(const char* format, ...) {}
++void ofono_warn(const char* format, ...) {}
++void ofono_error(const char* format, ...) {}
++
++void
++ofono_encode_hex(
++    const void* in,
++    unsigned int n,
++    char out[])
++{
++    out[0] = 0;
++}
++
++enum ofono_radio_access_mode
++ofono_radio_access_max_mode(
++    enum ofono_radio_access_mode mask)
++{
++    return mask;
++}
++
++void
++ofono_sim_inserted_notify(
++    struct ofono_sim* sim,
++    ofono_bool_t inserted)
++{
++    if (inserted) {
++        test.inserted++;
++    } else {
++        test.removed++;
++    }
++}
++
++/* Nothing else in the oFono core is reached by these tests */
++#define TEST_NOT_REACHED(ret) \
++    do { g_assert_not_reached(); return ret; } while (0)
++
++unsigned int ofono_get_ef_path_2g(unsigned short id, unsigned char path[])
++    { TEST_NOT_REACHED(0); }
++unsigned int ofono_get_ef_path_3g(unsigned short id, unsigned char path[])
++    { TEST_NOT_REACHED(0); }
++void* ofono_modem_get_data(struct ofono_modem* modem)
++    { TEST_NOT_REACHED(NULL); }
++const char* ofono_modem_get_path(struct ofono_modem* modem)
++    { TEST_NOT_REACHED(NULL); }
++ofono_bool_t ofono_parse_get_response_2g(const void* response,
++    unsigned int len, unsigned int* file_len, unsigned int* record_len,
++    unsigned int* structure, unsigned char* access,
++    unsigned char* file_status)
++    { TEST_NOT_REACHED(FALSE); }
++ofono_bool_t ofono_parse_get_response_3g(const void* response,
++    unsigned int len, unsigned int* file_len, unsigned int* record_len,
++    unsigned int* structure, unsigned char* access, unsigned short* efid)
++    { TEST_NOT_REACHED(FALSE); }
++void* ofono_sim_get_data(struct ofono_sim* sim)
++    { TEST_NOT_REACHED(NULL); }
++enum ofono_sim_state ofono_sim_get_state(struct ofono_sim* sim)
++    { TEST_NOT_REACHED(OFONO_SIM_STATE_NOT_PRESENT); }
++void ofono_sim_initialized_notify(struct ofono_sim* sim)
++    { g_assert_not_reached(); }
++enum ofono_sim_password_type ofono_sim_puk2pin(
++    enum ofono_sim_password_type type)
++    { TEST_NOT_REACHED(OFONO_SIM_PASSWORD_INVALID); }
++void ofono_sim_refresh_full(struct ofono_sim* sim)
++    { g_assert_not_reached(); }
++void ofono_sim_register(struct ofono_sim* sim)
++    { g_assert_not_reached(); }
++void ofono_sim_set_active_card_slot(struct ofono_sim* sim, unsigned int val)
++    { g_assert_not_reached(); }
++void ofono_sim_set_card_slot_count(struct ofono_sim* sim, unsigned int val)
++    { g_assert_not_reached(); }
++void ofono_sim_set_data(struct ofono_sim* sim, void* data)
++    { g_assert_not_reached(); }
++int ofono_sim_driver_register_version(const struct ofono_sim_driver* d,
++    int version)
++    { TEST_NOT_REACHED(0); }
++void ofono_sim_driver_unregister(const struct ofono_sim_driver* d)
++    { g_assert_not_reached(); }
++unsigned long ofono_watch_add_sim_state_changed_handler(struct ofono_watch* w,
++    ofono_watch_cb_t cb, void* user_data)
++    { TEST_NOT_REACHED(0); }
++struct ofono_watch* ofono_watch_new(const char* path)
++    { TEST_NOT_REACHED(NULL); }
++void ofono_watch_remove_handler(struct ofono_watch* w, unsigned long id)
++    { g_assert_not_reached(); }
++void ofono_watch_unref(struct ofono_watch* w)
++    { g_assert_not_reached(); }
++
++/*==========================================================================*
++ * Fake libgbinder-radio, enough for binder_sim_card to come up
++ *==========================================================================*/
++
++RadioRequest*
++radio_request_new2(
++    RadioRequestGroup* group,
++    RADIO_REQ code,
++    GBinderWriter* args,
++    RadioRequestCompleteFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    RadioRequest* req = g_new0(RadioRequest, 1);
++
++    if (args) {
++        memset(args, 0, sizeof(*args));
++    }
++    req->refcount = 1;
++    req->destroy = destroy;
++    req->user_data = user_data;
++    return req;
++}
++
++void
++radio_request_unref(
++    RadioRequest* req)
++{
++    if (req && !--req->refcount) {
++        if (req->destroy) {
++            req->destroy(req->user_data);
++        }
++        g_free(req);
++    }
++}
++
++gboolean
++radio_request_submit(
++    RadioRequest* req)
++{
++    req->refcount++;
++    g_ptr_array_add(test.pending, req);
++    return TRUE;
++}
++
++RadioRequest*
++radio_request_try_submit(
++    RadioRequest* req)
++{
++    radio_request_submit(req);
++    return req;
++}
++
++void
++radio_request_drop(
++    RadioRequest* req)
++{
++    if (req) {
++        /*
++         * Cancel it if it's still pending. The caller's ref is still
++         * held then, so dropping the pending one doesn't free it.
++         */
++        if (g_ptr_array_remove(test.pending, req)) {
++            g_assert_cmpint(req->refcount, >, 1);
++            req->refcount--;
++        }
++        radio_request_unref(req);
++    }
++}
++
++gboolean radio_request_retry(RadioRequest* req)
++    { return TRUE; }
++void radio_request_set_timeout(RadioRequest* req, guint ms)
++    {}
++void radio_request_set_retry(RadioRequest* req, guint ms, int count)
++    {}
++void radio_request_set_retry_func(RadioRequest* req,
++    RadioRequestRetryFunc retry)
++    {}
++void radio_request_set_blocking(RadioRequest* req, gboolean blocking)
++    {}
++
++RadioRequestGroup*
++radio_request_group_new(
++    RadioClient* client)
++{
++    TestRequestGroup* group = g_new0(TestRequestGroup, 1);
++
++    group->pub.client = client;
++    return &group->pub;
++}
++
++void radio_request_group_unref(RadioRequestGroup* group)
++    { g_free(TEST_GROUP(group)); }
++void radio_request_group_cancel(RadioRequestGroup* group)
++    {}
++RADIO_BLOCK radio_request_group_block_status(RadioRequestGroup* group)
++    { return TEST_GROUP(group)->block; }
++RADIO_BLOCK radio_request_group_block(RadioRequestGroup* group)
++    { return (TEST_GROUP(group)->block = RADIO_BLOCK_ACQUIRED); }
++void radio_request_group_unblock(RadioRequestGroup* group)
++    { TEST_GROUP(group)->block = RADIO_BLOCK_NONE; }
++
++RADIO_AIDL_INTERFACE radio_client_aidl_interface(RadioClient* client)
++    { return RADIO_AIDL_INTERFACE_NONE; }
++RADIO_INTERFACE radio_client_interface(RadioClient* client)
++    { return RADIO_INTERFACE_1_4; }
++gulong radio_client_add_indication_handler(RadioClient* client,
++    RADIO_IND code, RadioClientIndicationFunc func, gpointer user_data)
++    { return 1; }
++
++void
++radio_client_remove_handlers(
++    RadioClient* client,
++    gulong* ids,
++    int count)
++{
++    memset(ids, 0, sizeof(*ids) * count);
++}
++
++RadioConfig* radio_config_new(void)
++    { TEST_NOT_REACHED(NULL); }
++void radio_config_unref(RadioConfig* config)
++    { g_assert_not_reached(); }
++RADIO_INTERFACE_TYPE radio_config_interface_type(RadioConfig* config)
++    { TEST_NOT_REACHED(RADIO_INTERFACE_TYPE_NONE); }
++RadioRequest* radio_config_request_new(RadioConfig* config,
++    RADIO_CONFIG_REQ code, GBinderWriter* args,
++    RadioConfigRequestCompleteFunc complete, GDestroyNotify destroy,
++    void* user_data)
++    { TEST_NOT_REACHED(NULL); }
++
++/*==========================================================================*
++ * The SIM under test
++ *==========================================================================*/
++
++typedef struct test_setup {
++    RadioClient client;
++    BinderSimCard* card;
++    BinderSim* self;
++} TestSetup;
++
++static
++void
++test_setup_init(
++    TestSetup* setup)
++{
++    memset(&test, 0, sizeof(test));
++    test.pending = g_ptr_array_new();
++    memset(setup, 0, sizeof(*setup));
++    setup->card = binder_sim_card_new(&setup->client, 1);
++    setup->self = g_new0(BinderSim, 1);
++    setup->self->card = setup->card;
++    binder_sim_invalidate_passwd_state(setup->self);
++}
++
++static
++void
++test_setup_deinit(
++    TestSetup* setup)
++{
++    binder_sim_card_unref(setup->card);
++    g_free(setup->self);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    g_ptr_array_free(test.pending, TRUE);
++}
++
++/* As binder_sim_card leaves it: apps in the same block, the USIM picked */
++static
++void
++test_card_status(
++    TestSetup* setup,
++    RADIO_CARD_STATE card_state,
++    guint num_apps)
++{
++    BinderSimCard* card = setup->card;
++    BinderSimCardStatus* status = g_malloc0(sizeof(BinderSimCardStatus) +
++        num_apps * sizeof(BinderSimCardApp));
++
++    status->card_state = card_state;
++    status->pin_state = RADIO_PIN_STATE_UNKNOWN;
++    status->gsm_umts_index = num_apps ? 0 : -1;
++    status->ims_index = -1;
++    status->num_apps = num_apps;
++    if (num_apps) {
++        status->apps = (BinderSimCardApp*)(status + 1);
++        status->apps[0].app_type = RADIO_APP_TYPE_USIM;
++        status->apps[0].app_state = RADIO_APP_STATE_READY;
++    }
++
++    g_free(card->status);
++    card->status = status;
++    card->app = num_apps ? status->apps : NULL;
++    binder_sim_status_changed_cb(card, setup->self);
++}
++
++/*==========================================================================*
++ * Tests
++ *==========================================================================*/
++
++/* A SIM shows up, and is reported once */
++static
++void
++test_inserted(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 1);
++    g_assert_cmpuint(test.inserted, ==, 1);
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 1);
++    g_assert_cmpuint(test.inserted, ==, 1);
++    g_assert_cmpuint(test.removed, ==, 0);
++    test_setup_deinit(&setup);
++}
++
++/* The SIM is taken out */
++static
++void
++test_removed(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 1);
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    g_assert_cmpuint(test.inserted, ==, 1);
++    g_assert_cmpuint(test.removed, ==, 1);
++    test_setup_deinit(&setup);
++}
++
++/* A blank eSIM is a SIM with no apps */
++static
++void
++test_no_apps(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 0);
++    g_assert_cmpuint(test.inserted, ==, 1);
++    g_assert_cmpuint(test.removed, ==, 0);
++    test_setup_deinit(&setup);
++}
++
++/* The apps come and go, the card stays */
++static
++void
++test_apps_gone(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 1);
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 0);
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 1);
++    g_assert_cmpuint(test.inserted, ==, 1);
++    g_assert_cmpuint(test.removed, ==, 0);
++
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    g_assert_cmpuint(test.removed, ==, 1);
++    test_setup_deinit(&setup);
++}
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    gutil_log_default.level = g_test_verbose() ?
++        GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;
++    gutil_log_timestamp = FALSE;
++
++    g_test_add_func(TEST_("inserted"), test_inserted);
++    g_test_add_func(TEST_("removed"), test_removed);
++    g_test_add_func(TEST_("no_apps"), test_no_apps);
++    g_test_add_func(TEST_("apps_gone"), test_apps_gone);
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/unit/unit_sim_card/Makefile b/unit/unit_sim_card/Makefile
+new file mode 100644
+index 0000000..0510605
+--- /dev/null
++++ b/unit/unit_sim_card/Makefile
+@@ -0,0 +1,7 @@
++# -*- Mode: makefile-gmake -*-
++
++LINK_PKGS += libgbinder
++
++EXE = unit_sim_card
++
++include ../common/Makefile
+diff --git a/unit/unit_sim_card/unit_sim_card.c b/unit/unit_sim_card/unit_sim_card.c
+new file mode 100644
+index 0000000..bb2793d
+--- /dev/null
++++ b/unit/unit_sim_card/unit_sim_card.c
+@@ -0,0 +1,740 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ */
++
++/* When the SIM status transaction lets the slot's other requests through */
++
++#include "binder_sim_card.c"
++
++#include <gutil_log.h>
++
++GLOG_MODULE_DEFINE("unit_sim_card");
++
++#define TEST_PREFIX "/sim_card/"
++#define TEST_(t) TEST_PREFIX t
++
++struct radio_request {
++    int refcount;
++    RADIO_REQ code;
++    RadioRequestCompleteFunc complete;
++    GDestroyNotify destroy;
++    gpointer user_data;
++};
++
++typedef struct test_request_group {
++    RadioRequestGroup pub;
++    RADIO_BLOCK block;
++} TestRequestGroup;
++
++/* pub comes first, so a group is its TestRequestGroup */
++#define TEST_GROUP(g) ((TestRequestGroup*)(g))
++
++struct radio_client {
++    int dummy;
++};
++
++static struct test_state {
++    GPtrArray* pending; /* Submitted, not yet completed */
++    BinderSimCardStatus* next_status; /* Returned by the next status read */
++} test;
++
++/*==========================================================================*
++ * Stubs for the oFono core
++ *==========================================================================*/
++
++void
++ofono_dbg(
++    const struct ofono_debug_desc* desc,
++    const char* format,
++    ...)
++{
++}
++
++void
++ofono_warn(
++    const char* format,
++    ...)
++{
++}
++
++void
++ofono_encode_hex(
++    const void* in,
++    unsigned int n,
++    char out[])
++{
++    out[0] = 0;
++}
++
++enum ofono_radio_access_mode
++ofono_radio_access_max_mode(
++    enum ofono_radio_access_mode mask)
++{
++    return mask;
++}
++
++/*==========================================================================*
++ * Fake libgbinder-radio
++ *==========================================================================*/
++
++RadioRequest*
++radio_request_new2(
++    RadioRequestGroup* group,
++    RADIO_REQ code,
++    GBinderWriter* args,
++    RadioRequestCompleteFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    RadioRequest* req = g_new0(RadioRequest, 1);
++
++    if (args) {
++        memset(args, 0, sizeof(*args));
++    }
++    req->refcount = 1;
++    req->code = code;
++    req->complete = complete;
++    req->destroy = destroy;
++    req->user_data = user_data;
++    return req;
++}
++
++static
++RadioRequest*
++test_request_ref(
++    RadioRequest* req)
++{
++    req->refcount++;
++    return req;
++}
++
++void
++radio_request_unref(
++    RadioRequest* req)
++{
++    if (req && !--req->refcount) {
++        if (req->destroy) {
++            req->destroy(req->user_data);
++        }
++        g_free(req);
++    }
++}
++
++gboolean
++radio_request_submit(
++    RadioRequest* req)
++{
++    if (req) {
++        g_ptr_array_add(test.pending, test_request_ref(req));
++        return TRUE;
++    }
++    return FALSE;
++}
++
++RadioRequest*
++radio_request_try_submit(
++    RadioRequest* req)
++{
++    if (radio_request_submit(req)) {
++        return req;
++    } else {
++        radio_request_unref(req);
++        return NULL;
++    }
++}
++
++void
++radio_request_drop(
++    RadioRequest* req)
++{
++    if (req) {
++        /* Cancel it if it's still pending, then drop the caller's ref */
++        if (g_ptr_array_remove(test.pending, req)) {
++            radio_request_unref(req);
++        }
++        radio_request_unref(req);
++    }
++}
++
++gboolean
++radio_request_retry(
++    RadioRequest* req)
++{
++    return TRUE;
++}
++
++void
++radio_request_set_timeout(
++    RadioRequest* req,
++    guint ms)
++{
++}
++
++void
++radio_request_set_retry(
++    RadioRequest* req,
++    guint delay_ms,
++    int max_count)
++{
++}
++
++RadioRequestGroup*
++radio_request_group_new(
++    RadioClient* client)
++{
++    TestRequestGroup* group = g_new0(TestRequestGroup, 1);
++
++    group->pub.client = client;
++    return &group->pub;
++}
++
++void
++radio_request_group_unref(
++    RadioRequestGroup* group)
++{
++    g_free(TEST_GROUP(group));
++}
++
++void
++radio_request_group_cancel(
++    RadioRequestGroup* group)
++{
++}
++
++RADIO_BLOCK
++radio_request_group_block_status(
++    RadioRequestGroup* group)
++{
++    return TEST_GROUP(group)->block;
++}
++
++RADIO_BLOCK
++radio_request_group_block(
++    RadioRequestGroup* group)
++{
++    /* Nothing else is going on, the block is acquired right away */
++    return (TEST_GROUP(group)->block = RADIO_BLOCK_ACQUIRED);
++}
++
++void
++radio_request_group_unblock(
++    RadioRequestGroup* group)
++{
++    TEST_GROUP(group)->block = RADIO_BLOCK_NONE;
++}
++
++RADIO_AIDL_INTERFACE
++radio_client_aidl_interface(
++    RadioClient* client)
++{
++    return RADIO_AIDL_INTERFACE_NONE;
++}
++
++gulong
++radio_client_add_indication_handler(
++    RadioClient* client,
++    RADIO_IND code,
++    RadioClientIndicationFunc func,
++    gpointer user_data)
++{
++    return 1;
++}
++
++void
++radio_client_remove_handlers(
++    RadioClient* client,
++    gulong* ids,
++    int count)
++{
++    memset(ids, 0, sizeof(*ids) * count);
++}
++
++/*==========================================================================*
++ * The card under test
++ *==========================================================================*/
++
++static
++BinderSimCardStatus*
++test_read_icc_card_status(
++    GBinderReader* reader,
++    RADIO_RESP resp)
++{
++    BinderSimCardStatus* status = test.next_status;
++
++    test.next_status = NULL;
++    return status;
++}
++
++static
++void
++test_write_set_uicc_subscription_args(
++    GBinderWriter* writer,
++    const RadioSelectUiccSub* sub)
++{
++}
++
++/* The HIDL codes with a status parser that hands out test.next_status */
++static const BinderSimCardApi test_api = {
++    "test",
++    RADIO_IND_SIM_STATUS_CHANGED,
++    RADIO_IND_SUBSCRIPTION_STATUS_CHANGED,
++    RADIO_REQ_GET_ICC_CARD_STATUS,
++    test_read_icc_card_status,
++    RADIO_REQ_SET_UICC_SUBSCRIPTION,
++    test_write_set_uicc_subscription_args
++};
++
++/*
++ * A status allocated the way binder_sim_card_status_free() frees it:
++ * the apps in the same block as the status.
++ */
++static
++BinderSimCardStatus*
++test_status_new(
++    RADIO_CARD_STATE card_state,
++    int gsm_umts_index,
++    guint num_apps,
++    RADIO_APP_TYPE app_type)
++{
++    BinderSimCardStatus* status = g_malloc0(sizeof(BinderSimCardStatus) +
++        num_apps * sizeof(BinderSimCardApp));
++    guint i;
++
++    status->card_state = card_state;
++    status->pin_state = RADIO_PIN_STATE_UNKNOWN;
++    status->gsm_umts_index = gsm_umts_index;
++    status->ims_index = -1;
++    status->num_apps = num_apps;
++    if (num_apps) {
++        status->apps = (BinderSimCardApp*)(status + 1);
++        for (i = 0; i < num_apps; i++) {
++            status->apps[i].app_type = app_type;
++            status->apps[i].app_state = RADIO_APP_STATE_READY;
++        }
++    }
++    return status;
++}
++
++typedef struct test_setup {
++    RadioClient client;
++    BinderSimCard* card;
++    BinderSimCardObject* self;
++} TestSetup;
++
++static
++void
++test_setup_init(
++    TestSetup* setup)
++{
++    memset(&test, 0, sizeof(test));
++    test.pending = g_ptr_array_new();
++    memset(setup, 0, sizeof(*setup));
++    setup->card = binder_sim_card_new(&setup->client, 1);
++    setup->self = THIS(setup->card);
++    setup->self->api = &test_api;
++}
++
++static
++void
++test_setup_deinit(
++    TestSetup* setup)
++{
++    binder_sim_card_unref(setup->card);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    g_ptr_array_free(test.pending, TRUE);
++    g_free(test.next_status);
++}
++
++static
++guint
++test_pending_count(
++    RADIO_REQ code)
++{
++    guint i, n = 0;
++
++    for (i = 0; i < test.pending->len; i++) {
++        const RadioRequest* req = g_ptr_array_index(test.pending, i);
++
++        if (req->code == code) {
++            n++;
++        }
++    }
++    return n;
++}
++
++/* Complete the pending request with this code, successfully */
++static
++void
++test_complete(
++    RADIO_REQ code)
++{
++    guint i;
++
++    for (i = 0; i < test.pending->len; i++) {
++        RadioRequest* req = g_ptr_array_index(test.pending, i);
++
++        if (req->code == code) {
++            GBinderReader reader;
++
++            memset(&reader, 0, sizeof(reader));
++            g_ptr_array_remove_index(test.pending, i);
++            req->complete(req, RADIO_TX_STATUS_OK, RADIO_RESP_NONE,
++                RADIO_ERROR_NONE, &reader, req->user_data);
++            radio_request_unref(req);
++            return;
++        }
++    }
++    g_assert_not_reached();
++}
++
++/* Answer the pending status query */
++static
++void
++test_answer_status(
++    BinderSimCardStatus* status)
++{
++    g_assert_cmpuint(test_pending_count(RADIO_REQ_GET_ICC_CARD_STATUS),
++        ==, 1);
++    g_free(test.next_status);
++    test.next_status = status;
++    test_complete(RADIO_REQ_GET_ICC_CARD_STATUS);
++}
++
++/* Fire the subscription start timer now instead of in 5 seconds */
++static
++void
++test_sub_start_timeout(
++    TestSetup* setup)
++{
++    BinderSimCardObject* self = setup->self;
++
++    g_assert(self->sub_start_timer);
++    g_source_remove(self->sub_start_timer);
++    binder_sim_card_sub_start_timeout(self);
++}
++
++static
++RADIO_BLOCK
++test_block(
++    TestSetup* setup)
++{
++    return radio_request_group_block_status(setup->self->g);
++}
++
++/*==========================================================================*
++ * Tests
++ *==========================================================================*/
++
++/* No card: the status query was all there was to it */
++static
++void
++test_absent(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_ACQUIRED);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_ABSENT, -1, 0,
++        RADIO_APP_TYPE_UNKNOWN));
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_NONE);
++    g_assert(!setup.card->app);
++    test_setup_deinit(&setup);
++}
++
++/* A SIM with its USIM app already active */
++static
++void
++test_usim(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_PRESENT, 0, 1,
++        RADIO_APP_TYPE_USIM));
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_NONE);
++    g_assert(setup.card->app);
++    g_assert_cmpuint(test_pending_count(RADIO_REQ_SET_UICC_SUBSCRIPTION),
++        ==, 0);
++    test_setup_deinit(&setup);
++}
++
++/*
++ * A USIM app that doesn't activate by itself. The card gets subscribed,
++ * and nothing else may reach the slot until that is done.
++ */
++static
++void
++test_subscribe(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_PRESENT, -1, 1,
++        RADIO_APP_TYPE_USIM));
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_ACQUIRED);
++
++    test_sub_start_timeout(&setup);
++    g_assert_cmpuint(test_pending_count(RADIO_REQ_SET_UICC_SUBSCRIPTION),
++        ==, 1);
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_ACQUIRED);
++
++    /* The subscription is done, but the app isn't active yet */
++    test_complete(RADIO_REQ_SET_UICC_SUBSCRIPTION);
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_ACQUIRED);
++
++    /* Now it is */
++    binder_sim_card_get_status(setup.self);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_PRESENT, 0, 1,
++        RADIO_APP_TYPE_USIM));
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_NONE);
++    test_setup_deinit(&setup);
++}
++
++/* A blank eUICC: once it has had time to come up, unblock the slot */
++static
++void
++test_no_apps(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_PRESENT, -1, 0,
++        RADIO_APP_TYPE_UNKNOWN));
++
++    /* The card has just appeared, give it time */
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_ACQUIRED);
++
++    test_sub_start_timeout(&setup);
++    g_assert_cmpuint(test_pending_count(RADIO_REQ_SET_UICC_SUBSCRIPTION),
++        ==, 0);
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_NONE);
++    g_assert(!setup.card->app);
++
++    /* Asking again with nothing changed doesn't block it for good */
++    binder_sim_card_get_status(setup.self);
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_ACQUIRED);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_PRESENT, -1, 0,
++        RADIO_APP_TYPE_UNKNOWN));
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_NONE);
++    test_setup_deinit(&setup);
++}
++
++/* A profile gets enabled on the eUICC: its USIM app shows up later */
++static
++void
++test_no_apps_then_usim(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_PRESENT, -1, 0,
++        RADIO_APP_TYPE_UNKNOWN));
++    test_sub_start_timeout(&setup);
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_NONE);
++
++    binder_sim_card_get_status(setup.self);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_PRESENT, 0, 1,
++        RADIO_APP_TYPE_USIM));
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_NONE);
++    g_assert(setup.card->app);
++    test_setup_deinit(&setup);
++}
++
++/*==========================================================================*
++ * Card status 1.5: the applications in their own list
++ *==========================================================================*/
++
++/* Hands out test_hidl_struct instead of reading a parcel */
++static const void* test_hidl_struct;
++static gsize test_hidl_struct_size;
++
++const void*
++gbinder_reader_read_hidl_struct1(
++    GBinderReader* reader,
++    gsize size)
++{
++    if (test_hidl_struct && size == test_hidl_struct_size) {
++        const void* data = test_hidl_struct;
++
++        test_hidl_struct = NULL;
++        return data;
++    }
++    return NULL;
++}
++
++/* The card status as binder_sim_card_api_read_icc_card_status_hidl reads it */
++static
++BinderSimCardStatus*
++test_read_status_1_5(
++    const RadioCardStatus_1_5* radio_status)
++{
++    GBinderReader reader;
++
++    memset(&reader, 0, sizeof(reader));
++    test_hidl_struct = radio_status;
++    test_hidl_struct_size = sizeof(*radio_status);
++    return binder_sim_card_api_read_icc_card_status_hidl(&reader,
++        RADIO_RESP_GET_ICC_CARD_STATUS_1_5);
++}
++
++/* An app in the 1.0 shape */
++static
++void
++test_app_init(
++    RadioAppStatus* app,
++    RADIO_APP_TYPE type,
++    RADIO_PERSO_SUBSTATE perso,
++    const char* aid)
++{
++    memset(app, 0, sizeof(*app));
++    app->appType = type;
++    app->appState = RADIO_APP_STATE_READY;
++    app->persoSubstate = perso;
++    app->aid.data.str = aid;
++    app->aid.len = strlen(aid);
++    app->aid.owns_buffer = TRUE;
++    app->label.data.str = "";
++    app->pin1 = RADIO_PIN_STATE_ENABLED_VERIFIED;
++    app->pin2 = RADIO_PIN_STATE_UNKNOWN;
++}
++
++/* A 1.5 card status around base_apps (1.0 list) and apps (1.5 list) */
++static
++void
++test_status_1_5_init(
++    RadioCardStatus_1_5* status,
++    const RadioAppStatus* base_apps,
++    guint base_count,
++    const RadioAppStatus_1_5* apps,
++    guint count)
++{
++    RadioCardStatus* base = &status->base.base;
++
++    memset(status, 0, sizeof(*status));
++    base->cardState = RADIO_CARD_STATE_PRESENT;
++    base->universalPinState = RADIO_PIN_STATE_UNKNOWN;
++    base->gsmUmtsSubscriptionAppIndex = 0;
++    base->imsSubscriptionAppIndex = -1;
++    base->apps.data.ptr = base_apps;
++    base->apps.count = base_count;
++    status->applications.data.ptr = apps;
++    status->applications.count = count;
++}
++
++/* The RIL fills only the 1.5 list, as the q25's MediaTek RIL does */
++static
++void
++test_status_1_5_apps(
++    void)
++{
++    RadioAppStatus_1_5 apps[2];
++    RadioCardStatus_1_5 radio_status;
++    BinderSimCardStatus* status;
++
++    memset(apps, 0, sizeof(apps));
++    test_app_init(&apps[0].base, RADIO_APP_TYPE_USIM,
++        RADIO_PERSO_SUBSTATE_UNKNOWN, "a0000000871002");
++    apps[0].persoSubstate = RADIO_PERSO_SUBSTATE_READY;
++    test_app_init(&apps[1].base, RADIO_APP_TYPE_ISIM,
++        RADIO_PERSO_SUBSTATE_UNKNOWN, "a0000000871004");
++    apps[1].persoSubstate = RADIO_PERSO_SUBSTATE_SIM_NETWORK;
++    test_status_1_5_init(&radio_status, NULL, 0, apps, 2);
++
++    status = test_read_status_1_5(&radio_status);
++    g_assert_cmpuint(status->num_apps, ==, 2);
++    g_assert_cmpint(status->card_state, ==, RADIO_CARD_STATE_PRESENT);
++    g_assert_cmpint(status->gsm_umts_index, ==, 0);
++    g_assert_cmpint(status->apps[0].app_type, ==, RADIO_APP_TYPE_USIM);
++    g_assert_cmpint(status->apps[0].app_state, ==, RADIO_APP_STATE_READY);
++    g_assert_cmpstr(status->apps[0].aid, ==, "a0000000871002");
++    /* The 1.5 persoSubstate, not the one in the 1.0 part */
++    g_assert_cmpint(status->apps[0].perso_substate, ==,
++        RADIO_PERSO_SUBSTATE_READY);
++    g_assert_cmpint(status->apps[0].pin1_state, ==,
++        RADIO_PIN_STATE_ENABLED_VERIFIED);
++    /* The second entry is a whole RadioAppStatus_1_5 further on */
++    g_assert_cmpint(status->apps[1].app_type, ==, RADIO_APP_TYPE_ISIM);
++    g_assert_cmpstr(status->apps[1].aid, ==, "a0000000871004");
++    g_assert_cmpint(status->apps[1].perso_substate, ==,
++        RADIO_PERSO_SUBSTATE_SIM_NETWORK);
++    binder_sim_card_status_free(status);
++}
++
++/* A RIL that fills only the 1.0 list still works */
++static
++void
++test_status_1_5_base_apps(
++    void)
++{
++    RadioAppStatus base_apps[1];
++    RadioCardStatus_1_5 radio_status;
++    BinderSimCardStatus* status;
++
++    test_app_init(&base_apps[0], RADIO_APP_TYPE_USIM,
++        RADIO_PERSO_SUBSTATE_READY, "a0000000871002");
++    test_status_1_5_init(&radio_status, base_apps, 1, NULL, 0);
++
++    status = test_read_status_1_5(&radio_status);
++    g_assert_cmpuint(status->num_apps, ==, 1);
++    g_assert_cmpint(status->apps[0].app_type, ==, RADIO_APP_TYPE_USIM);
++    g_assert_cmpstr(status->apps[0].aid, ==, "a0000000871002");
++    binder_sim_card_status_free(status);
++}
++
++/* Both lists empty: a card without applications */
++static
++void
++test_status_1_5_no_apps(
++    void)
++{
++    RadioCardStatus_1_5 radio_status;
++    BinderSimCardStatus* status;
++
++    test_status_1_5_init(&radio_status, NULL, 0, NULL, 0);
++    status = test_read_status_1_5(&radio_status);
++    g_assert_cmpuint(status->num_apps, ==, 0);
++    g_assert(!status->apps);
++    binder_sim_card_status_free(status);
++}
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    gutil_log_default.level = g_test_verbose() ?
++        GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;
++    gutil_log_timestamp = FALSE;
++
++    g_test_add_func(TEST_("absent"), test_absent);
++    g_test_add_func(TEST_("usim"), test_usim);
++    g_test_add_func(TEST_("subscribe"), test_subscribe);
++    g_test_add_func(TEST_("no_apps"), test_no_apps);
++    g_test_add_func(TEST_("no_apps_then_usim"), test_no_apps_then_usim);
++    g_test_add_func(TEST_("status_1_5_apps"), test_status_1_5_apps);
++    g_test_add_func(TEST_("status_1_5_base_apps"), test_status_1_5_base_apps);
++    g_test_add_func(TEST_("status_1_5_no_apps"), test_status_1_5_no_apps);
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */

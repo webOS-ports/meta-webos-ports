@@ -12,45 +12,42 @@ DEPENDS += "luna-service2 json-c"
 inherit pkgconfig
 
 SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;protocol=https \
-           file://0001-binder_connman-do-not-read-non-basic-property-varian.patch \
-           file://0002-ofono-binder-Return-SW1-SW2-with-logical-channel-APD.patch \
+           file://0001-ofono-binder-Don-t-read-non-basic-connman-technology.patch \
+           file://0002-ofono-binder-Fix-SIM-card-status-and-logical-channel.patch \
            file://0003-ofono-binder-Implement-set_active_card_slot-with-set.patch \
-           file://0004-Build-against-upstream-oFono-2.x-plus-ofono-ext.patch \
-           file://0005-binder_voicecall-do-not-poll-calls-during-a-call-con.patch \
-           file://0006-unit-test-when-binder_voicecall-asks-for-the-call-li.patch \
-           file://0007-binder_call_barring-don-t-keep-asking-a-modem-which-.patch \
-           file://0008-ofono-binder-Don-t-make-supplementary-service-reques.patch \
-           file://0009-unit-test-the-call-settings-requests.patch \
-           file://0010-unit-free-failed-voicecall-requests-the-way-libgbind.patch \
-           file://0011-ofono-binder-Don-t-keep-the-slot-blocked-for-a-card-.patch \
-           file://0012-unit-Add-SIM-card-status-transaction-test.patch \
-           file://0013-ofono-binder-Reset-the-SIM-card-on-request-by-poweri.patch \
-           file://0014-unit-Test-the-SIM-card-power-cycle.patch \
-           file://0015-ofono-binder-Report-a-present-card-without-applicati.patch \
-           file://0016-unit-Test-when-the-SIM-driver-reports-a-SIM-inserted.patch \
-           file://0017-unit-Test-the-SIM-driver-s-card-reset.patch \
-           file://0018-ofono-binder-Ask-for-IMS-registration-when-the-IMS-a.patch \
-           file://0019-ofono-binder-Give-an-IMS-extension-a-default-IMS-dat.patch \
-           file://0020-ofono-binder-Add-support-for-RadioConfig-1.3-interfa.patch \
-           file://0021-ofono-binder-Add-support-for-Radio-1.6-interface.-JB.patch \
-           file://0022-ofono-binder-Read-the-card-s-applications-from-the-1.patch \
-           file://0023-unit-Test-reading-the-1.5-card-status.patch \
-           file://0024-ofono-binder-Use-the-1.6-voice-call-API-on-IRadio-1..patch \
-           file://0025-unit-Test-which-API-the-voice-call-driver-uses.patch \
-           file://0026-ofono-binder-Take-the-display-as-on-while-MCE-hasn-t.patch \
-           file://0027-unit-Test-what-the-device-monitors-take-the-display-.patch \
-           file://0028-ofono-binder-Send-setupDataCall_1_6-s-safe_unions-as.patch \
-           file://0029-unit-Test-how-setupDataCall-s-arguments-are-written.patch \
-           file://0030-ofono-binder-Keep-the-display-state-in-one-object-fo.patch \
-           file://0031-ofono-binder-Take-the-display-state-from-luna-displa.patch \
-           file://0032-unit-Test-the-luna-displaymanager-display-state.patch \
-           file://0033-ofono-binder-Tell-the-modem-the-XCAP-access-point.patch \
-           file://0034-unit-Test-the-APN-types-of-the-XCAP-data-profile.patch \
+           file://0004-ofono-binder-Fix-call-list-polls-during-call-control.patch \
+           file://0005-ofono-binder-Don-t-block-or-repeat-supplementary-ser.patch \
+           file://0006-ofono-binder-Keep-the-IMS-atom-while-the-modem-is-of.patch \
+           file://0007-ofono-binder-Take-the-display-as-on-until-its-state-.patch \
+           file://0008-ofono-binder-Add-support-for-RadioConfig-1.3-interfa.patch \
+           file://0009-ofono-binder-Add-support-for-Radio-1.6-interface.-JB.patch \
+           file://0010-ofono-binder-Fix-the-Radio-1.6-voice-call-API-and-se.patch \
+           file://0011-ofono-binder-Build-against-upstream-oFono-2.x-plus-o.patch \
+           file://0012-ofono-binder-Bring-IMS-up-without-Sailfish-s-oFono.patch \
+           file://0013-ofono-binder-Reset-the-SIM-card-by-powering-it-down-.patch \
+           file://0014-ofono-binder-Take-the-display-state-from-luna-displa.patch \
+           file://0015-ofono-binder-Tell-the-modem-the-XCAP-access-point.patch \
+           file://0016-ofono-binder-Tell-oFono-which-calls-are-carried-over.patch \
+           file://0017-ofono-binder-Let-IMS-and-XCAP-data-profiles-use-IWLA.patch \
+           file://0018-ofono-binder-Report-a-present-card-without-applicati.patch \
+           file://0019-ofono-binder-Hold-SMS-status-reports-that-arrive-bef.patch \
+           file://0020-ofono-binder-Add-VoWiFi-transport-to-the-extension-A.patch \
+           file://0021-ofono-binder-Add-VoWiFi-transport-and-offline-IMS-su.patch \
+           file://0022-unit-Test-the-IMS-registration-technology-call-beare.patch \
+           file://0023-ofono-binder-Let-an-IMS-extension-say-its-Wi-Fi-call.patch \
+           file://0024-ofono-binder-Tell-oFono-the-Wi-Fi-calling-preference.patch \
+           file://0025-ofono-binder-Let-an-SMS-extension-fail-a-send-withou.patch \
+           file://0026-ofono-binder-Don-t-resend-an-SMS-the-extension-says-.patch \
+           file://0027-ofono-binder-Keep-every-piece-of-a-chained-APDU-resp.patch \
+           file://0028-ofono-binder-Hand-the-extension-s-calls-over-to-IRad.patch \
+           file://0029-ofono-binder-Give-the-IMS-atom-the-extension-s-state.patch \
+           file://0030-ofono-binder-Let-a-call-extension-say-which-call-a-n.patch \
+           file://0031-ofono-binder-Pass-the-extension-s-call-id-with-its-n.patch \
 "
 
-PV = "1.1.41"
-PR = "r7"
-SRCREV = "204dea1593be95e60bad9f2c0282c35a9f8ba272"
+PV = "1.1.42"
+PR = "r18"
+SRCREV = "11a9f8a5d7112aaf973210049e782f95dbdfb63f"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "

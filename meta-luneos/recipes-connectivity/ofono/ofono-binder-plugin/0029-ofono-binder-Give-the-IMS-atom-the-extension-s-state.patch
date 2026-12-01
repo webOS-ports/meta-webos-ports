@@ -1,0 +1,163 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Give the IMS atom the extension's state when
+ it comes up
+
+binder_ims_start() added its BinderImsReg handler and registered the
+atom, but only passed the registration on when it changed. The
+registration object reads the extension's state when it is created,
+so whatever the extension already had then never reached oFono: after
+an oFono restart with IMS registered over Wi-Fi, ofono_ims_register()
+picked the registration up through registration_status(), but
+RegistrationTechnology stayed "unknown" until the next change, which
+can be hours away. Every extension was affected.
+
+Send the state and the technology to the atom right after
+ofono_ims_register(), the same way a change does. oFono ignores the
+values it already has.
+
+[unit] The state on start with IWLAN, cellular and not registered, and
+without an extension; notifications only once the atom is registered.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ src/binder_ims.c         |  7 ++++
+ unit/unit_ims/unit_ims.c | 73 ++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 77 insertions(+), 3 deletions(-)
+
+diff --git a/src/binder_ims.c b/src/binder_ims.c
+index b0c8e4e..8d0620b 100644
+--- a/src/binder_ims.c
++++ b/src/binder_ims.c
+@@ -258,6 +258,13 @@ binder_ims_start(
+ 
+     ofono_ims_register(self->handle);
+ 
++    /*
++     * What the extension said before the handler was added (e.g. a
++     * registration over Wi-Fi that outlived an oFono restart) would
++     * otherwise only reach oFono with its next change.
++     */
++    binder_ims_notify(self);
++
+     /* Only an extension that knows the preference puts it on D-Bus */
+     if (binder_ext_ims_get_interface_flags(self->ext) &
+         BINDER_EXT_IMS_INTERFACE_FLAG_WFC_PREFERENCE_SUPPORT) {
+diff --git a/unit/unit_ims/unit_ims.c b/unit/unit_ims/unit_ims.c
+index 692612a..751fd7a 100644
+--- a/unit/unit_ims/unit_ims.c
++++ b/unit/unit_ims/unit_ims.c
+@@ -62,7 +62,8 @@ void ofono_ims_status_notify(struct ofono_ims* ims, int reg_info, int ext_info)
+ void ofono_ims_registration_technology_notify(struct ofono_ims* ims,
+     enum ofono_ims_registration_technology technology)
+ {
+-    /* Before the registration state, which oFono may signal right away */
++    /* Only on a registered atom, and before the registration state */
++    g_assert_cmpint(test_ofono_registered, == ,1);
+     g_assert_cmpint(test_technology_notified, == ,test_status_notified);
+     test_technology_notified++;
+     test_technology = technology;
+@@ -449,10 +450,12 @@ test_registration_technology(
+           OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN }
+     };
+     TestExtIms* ext = g_object_new(TEST_TYPE_EXT_IMS, NULL);
++    int base;
+     guint i;
+ 
+     test_probe(ext);
+     test_run_idle();
++    base = test_technology_notified;
+ 
+     /* Any property: the technology changes without the registration */
+     g_assert_cmpint(test_reg_property, == ,BINDER_IMS_REG_PROPERTY_ANY);
+@@ -464,9 +467,9 @@ test_registration_technology(
+         test_reg_handler(&test_reg,
+             BINDER_IMS_REG_PROPERTY_REGISTRATION_TECHNOLOGY,
+             test_reg_handler_data);
+-        g_assert_cmpint(test_technology_notified, == ,i + 1);
++        g_assert_cmpint(test_technology_notified, == ,base + i + 1);
+         g_assert_cmpint(test_technology, == ,tests[i].expected);
+-        g_assert_cmpint(test_status_notified, == ,i + 1);
++        g_assert_cmpint(test_status_notified, == ,base + i + 1);
+         g_assert_cmpint(test_status_reg_info, == ,tests[i].registered);
+     }
+ 
+@@ -474,6 +477,69 @@ test_registration_technology(
+     g_object_unref(ext);
+ }
+ 
++/*
++ * The state the extension had before the atom came up (an oFono restart
++ * with IMS registered) goes to oFono with the atom, not with the next
++ * change, which may never come.
++ */
++static
++void
++test_state_on_start(
++    void)
++{
++    static const struct test_start {
++        gboolean registered;
++        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY technology;
++        enum ofono_ims_registration_technology expected;
++    } tests[] = {
++        { TRUE, BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN,
++          OFONO_IMS_REGISTRATION_TECHNOLOGY_IWLAN },
++        { TRUE, BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR,
++          OFONO_IMS_REGISTRATION_TECHNOLOGY_CELLULAR },
++        { FALSE, BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN,
++          OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN }
++    };
++    guint i;
++
++    for (i = 0; i < G_N_ELEMENTS(tests); i++) {
++        TestExtIms* ext = g_object_new(TEST_TYPE_EXT_IMS, NULL);
++
++        test_probe(ext);
++        test_reg.registered = tests[i].registered;
++        test_reg.caps = OFONO_IMS_VOICE_CAPABLE;
++        test_reg.registration_technology = tests[i].technology;
++
++        /* Nothing before the atom is registered */
++        g_assert_cmpint(test_technology_notified, == ,0);
++        g_assert_cmpint(test_status_notified, == ,0);
++        test_run_idle();
++        g_assert_cmpint(test_technology_notified, == ,1);
++        g_assert_cmpint(test_technology, == ,tests[i].expected);
++        g_assert_cmpint(test_status_notified, == ,1);
++        g_assert_cmpint(test_status_reg_info, == ,tests[i].registered);
++
++        /* Then only changes, as before */
++        test_reg_handler(&test_reg, BINDER_IMS_REG_PROPERTY_REGISTERED,
++            test_reg_handler_data);
++        g_assert_cmpint(test_technology_notified, == ,2);
++        binder_ims_driver.remove(test_handle);
++        g_object_unref(ext);
++    }
++
++    /* Without an extension too: the registration object is still there */
++    test_probe(NULL);
++    test_reg.registered = TRUE;
++    test_reg.caps = OFONO_IMS_VOICE_CAPABLE;
++    test_reg.registration_technology =
++        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR;
++    test_run_idle();
++    g_assert_cmpint(test_technology_notified, == ,1);
++    g_assert_cmpint(test_technology, == ,
++        OFONO_IMS_REGISTRATION_TECHNOLOGY_CELLULAR);
++    g_assert_cmpint(test_status_reg_info, == ,1);
++    binder_ims_driver.remove(test_handle);
++}
++
+ static
+ void
+ test_reports_wfc_preference(
+@@ -540,6 +606,7 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("no_extension"), test_no_extension);
+     g_test_add_func(TEST_("registration_technology"),
+         test_registration_technology);
++    g_test_add_func(TEST_("state_on_start"), test_state_on_start);
+     g_test_add_func(TEST_("reports_wfc_preference"),
+         test_reports_wfc_preference);
+     g_test_add_func(TEST_("no_wfc_support"), test_no_wfc_support);

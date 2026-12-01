@@ -1,0 +1,1230 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Reset the SIM card by powering it down and up
+
+An eUICC applies an enabled or disabled profile only when the card is
+reset. It may ask for that with a REFRESH, but a modem with no STK
+session on the card never fetches it (a blank eUICC on the Brax3: the
+enable got SW 91 0B and nothing followed). setSimCardPower down and up
+made the modem read the card at once.
+
+Implement oFono's reset_card with binder_sim_card_power_cycle(), which
+uses setSimCardPower (IRadioSim), setSimCardPower_1_1 (IRadio 1.1+) or
+the boolean 1.0 one, through the card's own request group so that the
+power up isn't held up by the status query of a card that's gone.
+
+[unit] Test the power cycle in unit_sim_card and reset_card in unit_sim.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [needs the reset_card sim driver op, which Sailfish oFono lacks]
+---
+ src/binder_sim.c                   |  66 +++++-
+ src/binder_sim_card.c              | 206 ++++++++++++++++-
+ src/binder_sim_card.h              |  19 ++
+ unit/unit_sim/unit_sim.c           | 253 ++++++++++++++++++++-
+ unit/unit_sim_card/unit_sim_card.c | 345 ++++++++++++++++++++++++++++-
+ 5 files changed, 869 insertions(+), 20 deletions(-)
+
+diff --git a/src/binder_sim.c b/src/binder_sim.c
+index 6936553..2922f28 100644
+--- a/src/binder_sim.c
++++ b/src/binder_sim.c
+@@ -109,6 +109,12 @@ typedef struct binder_sim {
+     void* query_passwd_state_cb_data;
+     guint query_passwd_state_timeout_id;
+     gulong query_passwd_state_sim_status_refresh_id;
++
++#if OFONO_SIM_DRIVER_API_VERSION >= 3
++    /* reset_card context */
++    ofono_sim_reset_card_cb_t reset_card_cb;
++    void* reset_card_cb_data;
++#endif
+ } BinderSim;
+ 
+ typedef struct binder_sim_io_response {
+@@ -2712,6 +2718,54 @@ binder_sim_set_active_card_slot(
+     }
+ }
+ 
++#if OFONO_SIM_DRIVER_API_VERSION >= 3
++
++static
++void
++binder_sim_reset_card_done(
++    BinderSimCard* card,
++    gboolean ok,
++    void* user_data)
++{
++    BinderSim* self = user_data;
++    ofono_sim_reset_card_cb_t cb = self->reset_card_cb;
++    void* data = self->reset_card_cb_data;
++    struct ofono_error err;
++
++    self->reset_card_cb = NULL;
++    self->reset_card_cb_data = NULL;
++    cb(ok ? binder_error_ok(&err) : binder_error_failure(&err), data);
++}
++
++/* Power cycled: a modem with no STK session ignores the eUICC's REFRESH */
++static
++void
++binder_sim_reset_card(
++    struct ofono_sim* sim,
++    ofono_sim_reset_card_cb_t cb,
++    void* data)
++{
++    BinderSim* self = binder_sim_get_data(sim);
++    struct ofono_error err;
++
++    DBG_(self, "");
++    if (self->reset_card_cb) {
++        ofono_error("SIM card reset already in progress");
++    } else {
++        self->reset_card_cb = cb;
++        self->reset_card_cb_data = data;
++        if (binder_sim_card_power_cycle(self->card,
++            binder_sim_reset_card_done, self)) {
++            return;
++        }
++        self->reset_card_cb = NULL;
++        self->reset_card_cb_data = NULL;
++    }
++    cb(binder_error_failure(&err), data);
++}
++
++#endif /* OFONO_SIM_DRIVER_API_VERSION >= 3 */
++
+ static
+ gboolean
+ binder_sim_register(
+@@ -2812,6 +2866,13 @@ static void binder_sim_remove(struct ofono_sim *sim)
+     ofono_watch_remove_handler(self->watch, self->sim_state_watch_id);
+     ofono_watch_unref(self->watch);
+ 
++#if OFONO_SIM_DRIVER_API_VERSION >= 3
++    /* Like a slot switch, a reset in progress goes unanswered */
++    if (self->reset_card_cb) {
++        binder_sim_card_power_cycle_cancel(self->card);
++    }
++#endif
++
+     binder_sim_card_remove_all_handlers(self->card, self->card_event_id);
+     binder_sim_card_unref(self->card);
+ 
+@@ -3152,7 +3213,10 @@ static const struct ofono_sim_driver binder_sim_driver = {
+     .session_read_record    = binder_sim_session_read_record,
+     .session_read_info      = binder_sim_session_read_info,
+     .logical_access         = binder_sim_logical_access,
+-    .set_active_card_slot   = binder_sim_set_active_card_slot
++    .set_active_card_slot   = binder_sim_set_active_card_slot,
++#if OFONO_SIM_DRIVER_API_VERSION >= 3
++    .reset_card             = binder_sim_reset_card
++#endif
+ };
+ 
+ void
+diff --git a/src/binder_sim_card.c b/src/binder_sim_card.c
+index acae90f..0713b97 100644
+--- a/src/binder_sim_card.c
++++ b/src/binder_sim_card.c
+@@ -68,6 +68,10 @@ typedef struct binder_sim_card_object {
+     guint sim_io_idle_id;
+     guint sim_io_idle_count;
+     GHashTable* sim_io_pending;
++    RadioRequest* power_req;
++    gboolean power_up;
++    BinderSimCardPowerCycleFunc power_cycle_fn;
++    void* power_cycle_data;
+ } BinderSimCardObject;
+ 
+ struct binder_sim_card_api {
+@@ -82,8 +86,21 @@ struct binder_sim_card_api {
+     void (*write_set_uicc_subscription_args)(
+         GBinderWriter* writer,
+         const RadioSelectUiccSub* sub);
++    RADIO_REQ set_sim_card_power_req;
++    void (*write_set_sim_card_power_args)(
++        GBinderWriter* writer,
++        gboolean up);
+ };
+ 
++/*
++ * CardPowerState, in IRadio@1.1 types.hal and in IRadioSim.aidl.
++ * POWER_UP_PASS_THROUGH isn't used here.
++ */
++typedef enum binder_sim_card_power_state {
++    BINDER_SIM_CARD_POWER_DOWN = 0,
++    BINDER_SIM_CARD_POWER_UP = 1
++} BINDER_SIM_CARD_POWER_STATE;
++
+ enum binder_sim_card_signal {
+     SIGNAL_STATUS_RECEIVED,
+     SIGNAL_STATUS_CHANGED,
+@@ -717,6 +734,36 @@ binder_sim_card_api_write_set_uicc_subscription_args_hidl(
+         sizeof(*sub));
+ }
+ 
++/*
++ * IRadio.hal:
++ * oneway setSimCardPower(int32_t serial, bool powerUp);
++ */
++static
++void
++binder_sim_card_api_write_set_sim_card_power_args_hidl_1_0(
++    GBinderWriter* writer,
++    gboolean up)
++{
++    gbinder_writer_append_bool(writer, up);
++}
++
++/*
++ * IRadio.hal 1.1:
++ * oneway setSimCardPower_1_1(int32_t serial, CardPowerState powerUp);
++ *
++ * IRadioSim.aidl:
++ * void setSimCardPower(in int serial, in CardPowerState powerUp);
++ */
++static
++void
++binder_sim_card_api_write_set_sim_card_power_args(
++    GBinderWriter* writer,
++    gboolean up)
++{
++    gbinder_writer_append_int32(writer, up ?
++        BINDER_SIM_CARD_POWER_UP : BINDER_SIM_CARD_POWER_DOWN);
++}
++
+ static const BinderSimCardApi binder_sim_card_api_hidl = {
+     "hidl",
+     RADIO_IND_SIM_STATUS_CHANGED,
+@@ -724,7 +771,22 @@ static const BinderSimCardApi binder_sim_card_api_hidl = {
+     RADIO_REQ_GET_ICC_CARD_STATUS,
+     binder_sim_card_api_read_icc_card_status_hidl,
+     RADIO_REQ_SET_UICC_SUBSCRIPTION,
+-    binder_sim_card_api_write_set_uicc_subscription_args_hidl
++    binder_sim_card_api_write_set_uicc_subscription_args_hidl,
++    RADIO_REQ_SET_SIM_CARD_POWER_1_1,
++    binder_sim_card_api_write_set_sim_card_power_args
++};
++
++/* IRadio 1.0 has no setSimCardPower_1_1, only the boolean one */
++static const BinderSimCardApi binder_sim_card_api_hidl_1_0 = {
++    "hidl_1_0",
++    RADIO_IND_SIM_STATUS_CHANGED,
++    RADIO_IND_SUBSCRIPTION_STATUS_CHANGED,
++    RADIO_REQ_GET_ICC_CARD_STATUS,
++    binder_sim_card_api_read_icc_card_status_hidl,
++    RADIO_REQ_SET_UICC_SUBSCRIPTION,
++    binder_sim_card_api_write_set_uicc_subscription_args_hidl,
++    RADIO_REQ_SET_SIM_CARD_POWER,
++    binder_sim_card_api_write_set_sim_card_power_args_hidl_1_0
+ };
+ 
+ /*==========================================================================*
+@@ -876,9 +938,108 @@ static const BinderSimCardApi binder_sim_card_api_aidl = {
+     RADIO_SIM_REQ_GET_ICC_CARD_STATUS,
+     binder_sim_card_api_read_icc_card_status_aidl,
+     RADIO_SIM_REQ_SET_UICC_SUBSCRIPTION,
+-    binder_sim_card_api_write_set_uicc_subscription_args_aidl
++    binder_sim_card_api_write_set_uicc_subscription_args_aidl,
++    (RADIO_REQ) RADIO_SIM_REQ_SET_SIM_CARD_POWER, /* Holds AIDL codes too */
++    binder_sim_card_api_write_set_sim_card_power_args
+ };
+ 
++/*==========================================================================*
++ * Power cycle
++ *==========================================================================*/
++
++static
++void
++binder_sim_card_power_cycle_finish(
++    BinderSimCardObject* self,
++    gboolean ok)
++{
++    BinderSimCardPowerCycleFunc fn = self->power_cycle_fn;
++    void* data = self->power_cycle_data;
++
++    self->power_cycle_fn = NULL;
++    self->power_cycle_data = NULL;
++    if (fn) {
++        fn(&self->card, ok, data);
++    }
++}
++
++static
++gboolean
++binder_sim_card_power_submit(
++    BinderSimCardObject* self,
++    gboolean up);
++
++static
++void
++binder_sim_card_power_cb(
++    RadioRequest* req,
++    RADIO_TX_STATUS status,
++    RADIO_RESP resp,
++    RADIO_ERROR error,
++    const GBinderReader* args,
++    gpointer user_data)
++{
++    BinderSimCardObject* self = THIS(user_data);
++    const gboolean up = self->power_up;
++
++    GASSERT(self->power_req == req);
++    radio_request_unref(self->power_req);
++    self->power_req = NULL;
++
++    if (status != RADIO_TX_STATUS_OK) {
++        ofono_error("setSimCardPower(%s) tx failed for slot %u",
++            up ? "up" : "down", self->card.slot);
++    } else if (error != RADIO_ERROR_NONE) {
++        ofono_error("setSimCardPower(%s) failed for slot %u: %s",
++            up ? "up" : "down", self->card.slot,
++            binder_radio_error_string(error));
++    } else if (!up) {
++        DBG("slot %u powered down", self->card.slot);
++        if (binder_sim_card_power_submit(self, TRUE)) {
++            return;
++        }
++    } else {
++        DBG("slot %u powered up", self->card.slot);
++        binder_sim_card_power_cycle_finish(self, TRUE);
++        return;
++    }
++
++    if (up) {
++        /* Nothing else would bring it back */
++        ofono_error("SIM card in slot %u may be left powered down",
++            self->card.slot);
++    }
++    binder_sim_card_power_cycle_finish(self, FALSE);
++}
++
++static
++gboolean
++binder_sim_card_power_submit(
++    BinderSimCardObject* self,
++    gboolean up)
++{
++    const BinderSimCardApi* api = self->api;
++    GBinderWriter writer;
++
++    /* The card's own group: power up can't wait for the status */
++    RadioRequest* req = radio_request_new2(self->g,
++        api->set_sim_card_power_req, &writer,
++        binder_sim_card_power_cb, NULL, self);
++
++    api->write_set_sim_card_power_args(&writer, up);
++    if (up) {
++        /* Retry, the card mustn't be left off */
++        radio_request_set_retry(req, BINDER_RETRY_MS, 3);
++    }
++    if (radio_request_submit(req)) {
++        self->power_req = req;
++        self->power_up = up;
++        return TRUE;
++    }
++    radio_request_unref(req);
++    return FALSE;
++}
++
+ /*==========================================================================*
+  * API
+  *==========================================================================*/
+@@ -892,7 +1053,9 @@ binder_sim_card_new(
+     BinderSimCard *card = &self->card;
+     const BinderSimCardApi* api =
+         (radio_client_aidl_interface(client) == RADIO_SIM_INTERFACE) ?
+-        &binder_sim_card_api_aidl : &binder_sim_card_api_hidl;
++        &binder_sim_card_api_aidl :
++        (radio_client_interface(client) >= RADIO_INTERFACE_1_1) ?
++        &binder_sim_card_api_hidl : &binder_sim_card_api_hidl_1_0;
+ 
+     DBG("%u %s api", slot, api->name);
+     card->slot = slot;
+@@ -956,6 +1119,42 @@ binder_sim_card_request_status(
+     }
+ }
+ 
++/*
++ * fn is called once the card is powered up again or the cycle failed,
++ * unless cancelled. FALSE (fn not called) if one is already going on.
++ */
++gboolean
++binder_sim_card_power_cycle(
++    BinderSimCard* card,
++    BinderSimCardPowerCycleFunc fn,
++    void* user_data)
++{
++    BinderSimCardObject* self = binder_sim_card_cast(card);
++
++    if (G_LIKELY(self) && !self->power_req) {
++        DBG("powering slot %u down and up", card->slot);
++        if (binder_sim_card_power_submit(self, FALSE)) {
++            self->power_cycle_fn = fn;
++            self->power_cycle_data = user_data;
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++/* Drops the callback only, the card mustn't be left powered down */
++void
++binder_sim_card_power_cycle_cancel(
++    BinderSimCard* card)
++{
++    BinderSimCardObject* self = binder_sim_card_cast(card);
++
++    if (G_LIKELY(self)) {
++        self->power_cycle_fn = NULL;
++        self->power_cycle_data = NULL;
++    }
++}
++
+ void
+ binder_sim_card_sim_io_started(
+     BinderSimCard* card,
+@@ -1111,6 +1310,7 @@ binder_sim_card_finalize(
+ 
+     radio_request_drop(self->status_req);
+     radio_request_drop(self->sub_req);
++    radio_request_drop(self->power_req);
+ 
+     radio_client_remove_all_handlers(self->g->client, self->event_id);
+     radio_request_group_unblock(self->g);
+diff --git a/src/binder_sim_card.h b/src/binder_sim_card.h
+index 2698b2a..78e7478 100644
+--- a/src/binder_sim_card.h
++++ b/src/binder_sim_card.h
+@@ -55,6 +55,13 @@ void
+     BinderSimCard* card,
+     void* user_data);
+ 
++typedef
++void
++(*BinderSimCardPowerCycleFunc)(
++    BinderSimCard* card,
++    gboolean ok,
++    void* user_data);
++
+ BinderSimCard*
+ binder_sim_card_new(
+     RadioClient* client,
+@@ -81,6 +88,18 @@ binder_sim_card_request_status(
+     BinderSimCard* card)
+     BINDER_INTERNAL;
+ 
++gboolean
++binder_sim_card_power_cycle(
++    BinderSimCard* card,
++    BinderSimCardPowerCycleFunc fn,
++    void* user_data)
++    BINDER_INTERNAL;
++
++void
++binder_sim_card_power_cycle_cancel(
++    BinderSimCard* card)
++    BINDER_INTERNAL;
++
+ void
+ binder_sim_card_sim_io_started(
+     BinderSimCard* card,
+diff --git a/unit/unit_sim/unit_sim.c b/unit/unit_sim/unit_sim.c
+index 2b4a393..619c7a3 100644
+--- a/unit/unit_sim/unit_sim.c
++++ b/unit/unit_sim/unit_sim.c
+@@ -13,7 +13,7 @@
+  *  GNU General Public License for more details.
+  */
+ 
+-/* What binder_sim.c tells oFono about the SIM as the card status changes */
++/* What binder_sim.c tells oFono about the SIM, and its card reset */
+ 
+ #include "binder_sim.c"
+ 
+@@ -26,6 +26,8 @@ GLOG_MODULE_DEFINE("unit_sim");
+ 
+ struct radio_request {
+     int refcount;
++    RADIO_REQ code;
++    RadioRequestCompleteFunc complete;
+     GDestroyNotify destroy;
+     gpointer user_data;
+ };
+@@ -46,6 +48,10 @@ static struct test_state {
+     GPtrArray* pending; /* Submitted, not yet completed */
+     guint inserted; /* ofono_sim_inserted_notify(TRUE) calls */
+     guint removed;  /* ofono_sim_inserted_notify(FALSE) calls */
++    guint errors;   /* ofono_error() calls */
++    void* sim_data; /* ofono_sim_get_data() */
++    guint reset_done;   /* reset_card callbacks */
++    enum ofono_error_type reset_error; /* What the last one got */
+ } test;
+ 
+ /*==========================================================================*
+@@ -57,7 +63,7 @@ void ofono_dbg(const struct ofono_debug_desc* desc,
+ void ofono_debug(const char* format, ...) {}
+ void ofono_info(const char* format, ...) {}
+ void ofono_warn(const char* format, ...) {}
+-void ofono_error(const char* format, ...) {}
++void ofono_error(const char* format, ...) { test.errors++; }
+ 
+ void
+ ofono_encode_hex(
+@@ -109,7 +115,7 @@ ofono_bool_t ofono_parse_get_response_3g(const void* response,
+     unsigned int* structure, unsigned char* access, unsigned short* efid)
+     { TEST_NOT_REACHED(FALSE); }
+ void* ofono_sim_get_data(struct ofono_sim* sim)
+-    { TEST_NOT_REACHED(NULL); }
++    { return test.sim_data; }
+ enum ofono_sim_state ofono_sim_get_state(struct ofono_sim* sim)
+     { TEST_NOT_REACHED(OFONO_SIM_STATE_NOT_PRESENT); }
+ void ofono_sim_initialized_notify(struct ofono_sim* sim)
+@@ -126,7 +132,7 @@ void ofono_sim_set_active_card_slot(struct ofono_sim* sim, unsigned int val)
+ void ofono_sim_set_card_slot_count(struct ofono_sim* sim, unsigned int val)
+     { g_assert_not_reached(); }
+ void ofono_sim_set_data(struct ofono_sim* sim, void* data)
+-    { g_assert_not_reached(); }
++    { test.sim_data = data; }
+ int ofono_sim_driver_register_version(const struct ofono_sim_driver* d,
+     int version)
+     { TEST_NOT_REACHED(0); }
+@@ -138,9 +144,9 @@ unsigned long ofono_watch_add_sim_state_changed_handler(struct ofono_watch* w,
+ struct ofono_watch* ofono_watch_new(const char* path)
+     { TEST_NOT_REACHED(NULL); }
+ void ofono_watch_remove_handler(struct ofono_watch* w, unsigned long id)
+-    { g_assert_not_reached(); }
++    { g_assert(!w); }
+ void ofono_watch_unref(struct ofono_watch* w)
+-    { g_assert_not_reached(); }
++    { g_assert(!w); }
+ 
+ /*==========================================================================*
+  * Fake libgbinder-radio, enough for binder_sim_card to come up
+@@ -161,6 +167,8 @@ radio_request_new2(
+         memset(args, 0, sizeof(*args));
+     }
+     req->refcount = 1;
++    req->code = code;
++    req->complete = complete;
+     req->destroy = destroy;
+     req->user_data = user_data;
+     return req;
+@@ -265,7 +273,7 @@ radio_client_remove_handlers(
+ RadioConfig* radio_config_new(void)
+     { TEST_NOT_REACHED(NULL); }
+ void radio_config_unref(RadioConfig* config)
+-    { g_assert_not_reached(); }
++    { g_assert(!config); }
+ RADIO_INTERFACE_TYPE radio_config_interface_type(RadioConfig* config)
+     { TEST_NOT_REACHED(RADIO_INTERFACE_TYPE_NONE); }
+ RadioRequest* radio_config_request_new(RadioConfig* config,
+@@ -410,6 +418,232 @@ test_apps_gone(
+     test_setup_deinit(&setup);
+ }
+ 
++/*==========================================================================*
++ * reset_card
++ *==========================================================================*/
++
++/* What binder_sim_card asks for on a HIDL 1.4 radio */
++#define TEST_POWER_REQ RADIO_REQ_SET_SIM_CARD_POWER_1_1
++
++/* The SIM as binder_sim_probe() leaves it, for what reset_card needs */
++static
++void
++test_setup_driver(
++    TestSetup* setup)
++{
++    setup->self->g = radio_request_group_new(&setup->client);
++    setup->self->network_g = radio_request_group_new(&setup->client);
++    ofono_sim_set_data(NULL, setup->self);
++}
++
++static
++void
++test_reset_done(
++    const struct ofono_error* error,
++    void* data)
++{
++    g_assert(data == &test);
++    test.reset_done++;
++    test.reset_error = error->type;
++}
++
++static
++void
++test_reset_card(
++    void)
++{
++    binder_sim_driver.reset_card(NULL, test_reset_done, &test);
++}
++
++/* How many requests with this code are pending */
++static
++guint
++test_pending(
++    RADIO_REQ code)
++{
++    guint i, n = 0;
++
++    for (i = 0; i < test.pending->len; i++) {
++        const RadioRequest* req = g_ptr_array_index(test.pending, i);
++
++        if (req->code == code) {
++            n++;
++        }
++    }
++    return n;
++}
++
++/* Complete the pending request with this code */
++static
++void
++test_complete_error(
++    RADIO_REQ code,
++    RADIO_ERROR error)
++{
++    guint i;
++
++    for (i = 0; i < test.pending->len; i++) {
++        RadioRequest* req = g_ptr_array_index(test.pending, i);
++
++        if (req->code == code) {
++            GBinderReader reader;
++
++            memset(&reader, 0, sizeof(reader));
++            g_ptr_array_remove_index(test.pending, i);
++            req->complete(req, RADIO_TX_STATUS_OK, RADIO_RESP_NONE,
++                error, &reader, req->user_data);
++            radio_request_unref(req);
++            return;
++        }
++    }
++    g_assert_not_reached();
++}
++
++static
++void
++test_complete(
++    RADIO_REQ code)
++{
++    test_complete_error(code, RADIO_ERROR_NONE);
++}
++
++static
++void
++test_teardown_driver(
++    TestSetup* setup)
++{
++    radio_request_group_unref(setup->self->network_g);
++    radio_request_group_unref(setup->self->g);
++}
++
++/* The card is powered down, then up, and only then is oFono answered */
++static
++void
++test_reset_ok(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_driver(&setup);
++    test_reset_card();
++    g_assert_cmpuint(test_pending(TEST_POWER_REQ), ==, 1);
++    g_assert_cmpuint(test.reset_done, ==, 0);
++
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpuint(test_pending(TEST_POWER_REQ), ==, 1);
++    g_assert_cmpuint(test.reset_done, ==, 0);
++
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpuint(test_pending(TEST_POWER_REQ), ==, 0);
++    g_assert_cmpuint(test.reset_done, ==, 1);
++    g_assert_cmpint(test.reset_error, ==, OFONO_ERROR_TYPE_NO_ERROR);
++
++    /* And it can be done again */
++    test_reset_card();
++    test_complete(TEST_POWER_REQ);
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpuint(test.reset_done, ==, 2);
++    g_assert_cmpint(test.reset_error, ==, OFONO_ERROR_TYPE_NO_ERROR);
++    g_assert_cmpuint(test.errors, ==, 0);
++    test_teardown_driver(&setup);
++    test_setup_deinit(&setup);
++}
++
++/* The modem won't power the card down: a failure, and no power up */
++static
++void
++test_reset_down_fails(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_driver(&setup);
++    test_reset_card();
++    test_complete_error(TEST_POWER_REQ, RADIO_ERROR_GENERIC_FAILURE);
++    g_assert_cmpuint(test_pending(TEST_POWER_REQ), ==, 0);
++    g_assert_cmpuint(test.reset_done, ==, 1);
++    g_assert_cmpint(test.reset_error, ==, OFONO_ERROR_TYPE_FAILURE);
++    test_teardown_driver(&setup);
++    test_setup_deinit(&setup);
++}
++
++/* The card went down but won't come up */
++static
++void
++test_reset_up_fails(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_driver(&setup);
++    test_reset_card();
++    test_complete(TEST_POWER_REQ);
++    test_complete_error(TEST_POWER_REQ, RADIO_ERROR_GENERIC_FAILURE);
++    g_assert_cmpuint(test.reset_done, ==, 1);
++    g_assert_cmpint(test.reset_error, ==, OFONO_ERROR_TYPE_FAILURE);
++    test_teardown_driver(&setup);
++    test_setup_deinit(&setup);
++}
++
++/*
++ * A second reset while one is going on fails straight away, and leaves
++ * the first one alone.
++ */
++static
++void
++test_reset_busy(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_driver(&setup);
++    test_reset_card();
++    test_reset_card();
++    g_assert_cmpuint(test.reset_done, ==, 1);
++    g_assert_cmpint(test.reset_error, ==, OFONO_ERROR_TYPE_FAILURE);
++    g_assert_cmpuint(test.errors, ==, 1);
++    g_assert_cmpuint(test_pending(TEST_POWER_REQ), ==, 1);
++
++    test_complete(TEST_POWER_REQ);
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpuint(test.reset_done, ==, 2);
++    g_assert_cmpint(test.reset_error, ==, OFONO_ERROR_TYPE_NO_ERROR);
++    test_teardown_driver(&setup);
++    test_setup_deinit(&setup);
++}
++
++/*
++ * The SIM driver goes away halfway. The card, which outlives it (it
++ * belongs to the slot), still gets powered up, and the gone driver
++ * isn't called back.
++ */
++static
++void
++test_reset_remove(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_driver(&setup);
++    test_reset_card();
++
++    binder_sim_card_ref(setup.card); /* binder_sim_remove() drops one */
++    binder_sim_driver.remove(NULL);
++    setup.self = NULL;
++    g_assert(!test.sim_data);
++
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpuint(test_pending(TEST_POWER_REQ), ==, 1);
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpuint(test.reset_done, ==, 0);
++    test_setup_deinit(&setup);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -421,6 +655,11 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("removed"), test_removed);
+     g_test_add_func(TEST_("no_apps"), test_no_apps);
+     g_test_add_func(TEST_("apps_gone"), test_apps_gone);
++    g_test_add_func(TEST_("reset_ok"), test_reset_ok);
++    g_test_add_func(TEST_("reset_down_fails"), test_reset_down_fails);
++    g_test_add_func(TEST_("reset_up_fails"), test_reset_up_fails);
++    g_test_add_func(TEST_("reset_busy"), test_reset_busy);
++    g_test_add_func(TEST_("reset_remove"), test_reset_remove);
+     return g_test_run();
+ }
+ 
+diff --git a/unit/unit_sim_card/unit_sim_card.c b/unit/unit_sim_card/unit_sim_card.c
+index 3cdfaa3..08666ae 100644
+--- a/unit/unit_sim_card/unit_sim_card.c
++++ b/unit/unit_sim_card/unit_sim_card.c
+@@ -26,6 +26,7 @@ GLOG_MODULE_DEFINE("unit_sim_card");
+ 
+ struct radio_request {
+     int refcount;
++    RadioRequestGroup* group;
+     RADIO_REQ code;
+     RadioRequestCompleteFunc complete;
+     GDestroyNotify destroy;
+@@ -47,6 +48,11 @@ struct radio_client {
+ static struct test_state {
+     GPtrArray* pending; /* Submitted, not yet completed */
+     BinderSimCardStatus* next_status; /* Returned by the next status read */
++    RADIO_AIDL_INTERFACE aidl;
++    RADIO_INTERFACE hidl;
++    GString* power; /* 'd' and 'u' for each setSimCardPower written */
++    guint power_cycle_done;
++    gboolean power_cycle_ok;
+ } test;
+ 
+ /*==========================================================================*
+@@ -75,6 +81,13 @@ ofono_warn(
+ {
+ }
+ 
++void
++ofono_error(
++    const char* format,
++    ...)
++{
++}
++
+ void
+ ofono_encode_hex(
+     const void* in,
+@@ -110,6 +123,7 @@ radio_request_new2(
+         memset(args, 0, sizeof(*args));
+     }
+     req->refcount = 1;
++    req->group = group;
+     req->code = code;
+     req->complete = complete;
+     req->destroy = destroy;
+@@ -166,9 +180,13 @@ radio_request_drop(
+     RadioRequest* req)
+ {
+     if (req) {
+-        /* Cancel it if it's still pending, then drop the caller's ref */
++        /*
++         * Cancel it if it's still pending. The caller's ref is still
++         * held then, so dropping the pending one doesn't free it.
++         */
+         if (g_ptr_array_remove(test.pending, req)) {
+-            radio_request_unref(req);
++            g_assert_cmpint(req->refcount, >, 1);
++            req->refcount--;
+         }
+         radio_request_unref(req);
+     }
+@@ -245,7 +263,14 @@ RADIO_AIDL_INTERFACE
+ radio_client_aidl_interface(
+     RadioClient* client)
+ {
+-    return RADIO_AIDL_INTERFACE_NONE;
++    return test.aidl;
++}
++
++RADIO_INTERFACE
++radio_client_interface(
++    RadioClient* client)
++{
++    return test.hidl;
+ }
+ 
+ gulong
+@@ -291,7 +316,19 @@ test_write_set_uicc_subscription_args(
+ {
+ }
+ 
+-/* The HIDL codes with a status parser that hands out test.next_status */
++static
++void
++test_write_set_sim_card_power_args(
++    GBinderWriter* writer,
++    gboolean up)
++{
++    g_string_append_c(test.power, up ? 'u' : 'd');
++}
++
++/*
++ * The HIDL codes with a status parser that hands out test.next_status,
++ * and a power writer that notes down what was asked for
++ */
+ static const BinderSimCardApi test_api = {
+     "test",
+     RADIO_IND_SIM_STATUS_CHANGED,
+@@ -299,7 +336,9 @@ static const BinderSimCardApi test_api = {
+     RADIO_REQ_GET_ICC_CARD_STATUS,
+     test_read_icc_card_status,
+     RADIO_REQ_SET_UICC_SUBSCRIPTION,
+-    test_write_set_uicc_subscription_args
++    test_write_set_uicc_subscription_args,
++    RADIO_REQ_SET_SIM_CARD_POWER_1_1,
++    test_write_set_sim_card_power_args
+ };
+ 
+ /*
+@@ -346,6 +385,8 @@ test_setup_init(
+ {
+     memset(&test, 0, sizeof(test));
+     test.pending = g_ptr_array_new();
++    test.power = g_string_new(NULL);
++    test.hidl = RADIO_INTERFACE_1_4;
+     memset(setup, 0, sizeof(*setup));
+     setup->card = binder_sim_card_new(&setup->client, 1);
+     setup->self = THIS(setup->card);
+@@ -360,6 +401,7 @@ test_setup_deinit(
+     binder_sim_card_unref(setup->card);
+     g_assert_cmpuint(test.pending->len, ==, 0);
+     g_ptr_array_free(test.pending, TRUE);
++    g_string_free(test.power, TRUE);
+     g_free(test.next_status);
+ }
+ 
+@@ -380,11 +422,12 @@ test_pending_count(
+     return n;
+ }
+ 
+-/* Complete the pending request with this code, successfully */
++/* Complete the pending request with this code */
+ static
+ void
+-test_complete(
+-    RADIO_REQ code)
++test_complete_error(
++    RADIO_REQ code,
++    RADIO_ERROR error)
+ {
+     guint i;
+ 
+@@ -397,7 +440,7 @@ test_complete(
+             memset(&reader, 0, sizeof(reader));
+             g_ptr_array_remove_index(test.pending, i);
+             req->complete(req, RADIO_TX_STATUS_OK, RADIO_RESP_NONE,
+-                RADIO_ERROR_NONE, &reader, req->user_data);
++                error, &reader, req->user_data);
+             radio_request_unref(req);
+             return;
+         }
+@@ -405,6 +448,15 @@ test_complete(
+     g_assert_not_reached();
+ }
+ 
++/* Complete the pending request with this code, successfully */
++static
++void
++test_complete(
++    RADIO_REQ code)
++{
++    test_complete_error(code, RADIO_ERROR_NONE);
++}
++
+ /* Answer the pending status query */
+ static
+ void
+@@ -439,6 +491,53 @@ test_block(
+     return radio_request_group_block_status(setup->self->g);
+ }
+ 
++#define TEST_POWER_REQ RADIO_REQ_SET_SIM_CARD_POWER_1_1
++
++static
++void
++test_power_cycle_done(
++    BinderSimCard* card,
++    gboolean ok,
++    void* user_data)
++{
++    TestSetup* setup = user_data;
++
++    g_assert(card == setup->card);
++    test.power_cycle_done++;
++    test.power_cycle_ok = ok;
++}
++
++/* The pending setSimCardPower, which goes through the card's own group */
++static
++void
++test_assert_power_pending(
++    TestSetup* setup)
++{
++    guint i, n = 0;
++
++    for (i = 0; i < test.pending->len; i++) {
++        const RadioRequest* req = g_ptr_array_index(test.pending, i);
++
++        if (req->code == TEST_POWER_REQ) {
++            g_assert(req->group == setup->self->g);
++            n++;
++        }
++    }
++    g_assert_cmpuint(n, ==, 1);
++}
++
++/* A card with its USIM up, nothing pending */
++static
++void
++test_setup_usim(
++    TestSetup* setup)
++{
++    test_setup_init(setup);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_PRESENT, 0, 1,
++        RADIO_APP_TYPE_USIM));
++    g_assert_cmpuint(test.pending->len, ==, 0);
++}
++
+ /*==========================================================================*
+  * Tests
+  *==========================================================================*/
+@@ -720,6 +819,226 @@ test_status_1_5_no_apps(
+     binder_sim_card_status_free(status);
+ }
+ 
++/* Down, then up, then the caller hears about it, once */
++static
++void
++test_power_cycle(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_usim(&setup);
++    g_assert(binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    test_assert_power_pending(&setup);
++    g_assert_cmpstr(test.power->str, ==, "d");
++    g_assert_cmpuint(test.power_cycle_done, ==, 0);
++
++    test_complete(TEST_POWER_REQ);
++    test_assert_power_pending(&setup);
++    g_assert_cmpstr(test.power->str, ==, "du");
++    g_assert_cmpuint(test.power_cycle_done, ==, 0);
++
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    g_assert_cmpuint(test.power_cycle_done, ==, 1);
++    g_assert(test.power_cycle_ok);
++    test_setup_deinit(&setup);
++}
++
++/*
++ * The modem reports the card gone after it's powered down, and the
++ * status query that follows blocks the group. Powering up must still
++ * be sent, and the new card picked up afterwards.
++ */
++static
++void
++test_power_cycle_status(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_usim(&setup);
++    g_assert(binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    test_complete(TEST_POWER_REQ);
++
++    /* simStatusChanged */
++    binder_sim_card_get_status(setup.self);
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_ACQUIRED);
++    test_assert_power_pending(&setup);
++    g_assert_cmpstr(test.power->str, ==, "du");
++
++    test_answer_status(test_status_new(RADIO_CARD_STATE_ABSENT, -1, 0,
++        RADIO_APP_TYPE_UNKNOWN));
++    g_assert(!setup.card->app);
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpuint(test.power_cycle_done, ==, 1);
++    g_assert(test.power_cycle_ok);
++
++    /* The eUICC with its newly enabled profile */
++    binder_sim_card_get_status(setup.self);
++    test_answer_status(test_status_new(RADIO_CARD_STATE_PRESENT, 0, 1,
++        RADIO_APP_TYPE_USIM));
++    g_assert(setup.card->app);
++    g_assert_cmpint(test_block(&setup), ==, RADIO_BLOCK_NONE);
++    test_setup_deinit(&setup);
++}
++
++/* One power cycle at a time; the one going on isn't disturbed */
++static
++void
++test_power_cycle_busy(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_usim(&setup);
++    g_assert(binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    g_assert(!binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    g_assert_cmpstr(test.power->str, ==, "d");
++
++    test_complete(TEST_POWER_REQ);
++    g_assert(!binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpstr(test.power->str, ==, "du");
++    g_assert_cmpuint(test.power_cycle_done, ==, 1);
++    g_assert(test.power_cycle_ok);
++
++    /* Done, so the next one may start */
++    g_assert(binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    test_complete(TEST_POWER_REQ);
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpstr(test.power->str, ==, "dudu");
++    g_assert_cmpuint(test.power_cycle_done, ==, 2);
++    test_setup_deinit(&setup);
++}
++
++/* The modem won't power the card down: don't try to power it up */
++static
++void
++test_power_down_fails(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_usim(&setup);
++    g_assert(binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    test_complete_error(TEST_POWER_REQ, RADIO_ERROR_REQUEST_NOT_SUPPORTED);
++    g_assert_cmpstr(test.power->str, ==, "d");
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    g_assert_cmpuint(test.power_cycle_done, ==, 1);
++    g_assert(!test.power_cycle_ok);
++    test_setup_deinit(&setup);
++}
++
++static
++void
++test_power_up_fails(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_usim(&setup);
++    g_assert(binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    test_complete(TEST_POWER_REQ);
++    test_complete_error(TEST_POWER_REQ, RADIO_ERROR_GENERIC_FAILURE);
++    g_assert_cmpstr(test.power->str, ==, "du");
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    g_assert_cmpuint(test.power_cycle_done, ==, 1);
++    g_assert(!test.power_cycle_ok);
++    test_setup_deinit(&setup);
++}
++
++/* Cancelled halfway: no callback, but the card is powered up again */
++static
++void
++test_power_cycle_cancel(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_usim(&setup);
++    g_assert(binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    binder_sim_card_power_cycle_cancel(setup.card);
++    test_complete(TEST_POWER_REQ);
++    test_assert_power_pending(&setup);
++    g_assert_cmpstr(test.power->str, ==, "du");
++    test_complete(TEST_POWER_REQ);
++    g_assert_cmpuint(test.power_cycle_done, ==, 0);
++    test_setup_deinit(&setup);
++}
++
++/* The card goes away with a power cycle going on */
++static
++void
++test_power_cycle_unref(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_usim(&setup);
++    g_assert(binder_sim_card_power_cycle(setup.card,
++        test_power_cycle_done, &setup));
++    test_complete(TEST_POWER_REQ);
++    test_assert_power_pending(&setup);
++
++    /* test_setup_deinit() checks that nothing is left pending */
++    test_setup_deinit(&setup);
++    g_assert_cmpuint(test.power_cycle_done, ==, 0);
++}
++
++/* The power request that each kind of radio takes */
++static
++void
++test_power_api(
++    void)
++{
++    static const struct test_power_api {
++        RADIO_AIDL_INTERFACE aidl;
++        RADIO_INTERFACE hidl;
++        const BinderSimCardApi* api;
++        RADIO_REQ req;
++    } tests[] = {
++        { RADIO_SIM_INTERFACE, RADIO_INTERFACE_NONE,
++          &binder_sim_card_api_aidl,
++          (RADIO_REQ) RADIO_SIM_REQ_SET_SIM_CARD_POWER },
++        { RADIO_AIDL_INTERFACE_NONE, RADIO_INTERFACE_1_0,
++          &binder_sim_card_api_hidl_1_0, RADIO_REQ_SET_SIM_CARD_POWER },
++        { RADIO_AIDL_INTERFACE_NONE, RADIO_INTERFACE_1_1,
++          &binder_sim_card_api_hidl, RADIO_REQ_SET_SIM_CARD_POWER_1_1 },
++        { RADIO_AIDL_INTERFACE_NONE, RADIO_INTERFACE_1_4,
++          &binder_sim_card_api_hidl, RADIO_REQ_SET_SIM_CARD_POWER_1_1 }
++    };
++    guint i;
++
++    for (i = 0; i < G_N_ELEMENTS(tests); i++) {
++        const struct test_power_api* t = tests + i;
++        RadioClient client;
++        BinderSimCard* card;
++        BinderSimCardObject* self;
++
++        memset(&test, 0, sizeof(test));
++        test.pending = g_ptr_array_new();
++        test.aidl = t->aidl;
++        test.hidl = t->hidl;
++        card = binder_sim_card_new(&client, 0);
++        self = THIS(card);
++        g_assert(self->api == t->api);
++        g_assert_cmpint(self->api->set_sim_card_power_req, ==, t->req);
++        binder_sim_card_unref(card);
++        g_assert_cmpuint(test.pending->len, ==, 0);
++        g_ptr_array_free(test.pending, TRUE);
++    }
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -735,6 +1054,14 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("status_1_5_apps"), test_status_1_5_apps);
+     g_test_add_func(TEST_("status_1_5_base_apps"), test_status_1_5_base_apps);
+     g_test_add_func(TEST_("status_1_5_no_apps"), test_status_1_5_no_apps);
++    g_test_add_func(TEST_("power_cycle"), test_power_cycle);
++    g_test_add_func(TEST_("power_cycle_status"), test_power_cycle_status);
++    g_test_add_func(TEST_("power_cycle_busy"), test_power_cycle_busy);
++    g_test_add_func(TEST_("power_down_fails"), test_power_down_fails);
++    g_test_add_func(TEST_("power_up_fails"), test_power_up_fails);
++    g_test_add_func(TEST_("power_cycle_cancel"), test_power_cycle_cancel);
++    g_test_add_func(TEST_("power_cycle_unref"), test_power_cycle_unref);
++    g_test_add_func(TEST_("power_api"), test_power_api);
+     return g_test_run();
+ }
+ 
