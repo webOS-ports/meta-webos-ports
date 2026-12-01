@@ -1,0 +1,2053 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] dummy_netd: Implement the OEM network calls of netd@1.1
+
+Qualcomm's netmgrd brings iWLAN (VoWiFi over ePDG) up through the netd
+HAL: createOemNetwork, addInterfaceToOemNetwork for the reverse rmnet
+link, setForwardingBetweenInterfaces to wlan0 and dummy0, the
+255.0.1.0/32 and fd95:d1e:12::/128 routes, and setIpForwardEnable.
+dummy_netd answered none of them, so netmgrd logged "HAL invocation
+failed" and never set iWLAN up.
+
+Answer them as Android's netd does: netIds 50-99 with the
+libandroid_net handle (netId << 32 | 0xcafed00d) and the netd fwmark
+(0xf0000 | netId); per-interface tables (1000 + ifindex) selected by
+the explicit fwmark and by oif; an iif rule per forwarding pair into
+the output's table (main for interfaces we don't manage); ip_forward
+saved and restored. Adding an interface to the network it is already
+in succeeds, as in netd; netmgrd tears iWLAN down otherwise. Two
+forwardings from one input by the same table share their rule, which
+the kernel takes only once (r_rmnet_data0 to wlan0 and to dummy0 both
+go by main). The calls run /sbin/ip without a shell, check
+interface names and addresses first, and everything is removed again
+on destroy and on exit. Rules left at our priorities by a previous
+instance are deleted at start.
+
+The 1.0 interface goes into the descriptor chain, as the 1.0 methods
+arrive with the 1.0 descriptor. --no-oem-networks keeps the old
+behaviour; --ipv6-forward also turns on IPv6 forwarding, which is off
+by default because it stops wlan0 accepting router advertisements.
+
+The service needs CAP_NET_ADMIN for this.
+
+Host unit tests in unit/ (make -C unit run|valgrind, SAN=1).
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ Makefile                |   2 +-
+ dummy_netd.c            | 241 ++++++++++++-
+ dummy_netd.service      |   3 +-
+ oem_network.c           | 765 ++++++++++++++++++++++++++++++++++++++++
+ oem_network.h           | 177 ++++++++++
+ unit/Makefile           |  25 ++
+ unit/gutil_log.h        |   9 +
+ unit/test_oem_network.c | 669 +++++++++++++++++++++++++++++++++++
+ 8 files changed, 1886 insertions(+), 5 deletions(-)
+ create mode 100644 oem_network.c
+ create mode 100644 oem_network.h
+ create mode 100644 unit/Makefile
+ create mode 100644 unit/gutil_log.h
+ create mode 100644 unit/test_oem_network.c
+
+diff --git a/Makefile b/Makefile
+index 6aadfae..272bb7c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -28,7 +28,7 @@ all: debug release
+ # Sources
+ #
+ 
+-SRC = dummy_netd.c dns_proxy.c
++SRC = dummy_netd.c dns_proxy.c oem_network.c
+ 
+ #
+ # Directories
+diff --git a/dummy_netd.c b/dummy_netd.c
+index 1aa15e2..61d6c65 100644
+--- a/dummy_netd.c
++++ b/dummy_netd.c
+@@ -38,10 +38,14 @@
+ #include <systemd/sd-daemon.h>
+ #endif
+ #include <stdio.h>
++#include <string.h>
++#include <errno.h>
++#include <net/if.h>
+ 
+ #define BINDER_DEVICE "/dev/binder"
+ #define HWBINDER_DEVICE "/dev/hwbinder"
+ #define NETD_IFACE "android.system.net.netd@1.1::INetd"
++#define NETD_IFACE_1_0 "android.system.net.netd@1.0::INetd"
+ #define NETD_AIDL_IFACE "android.system.net.netd.INetd"
+ #define NETD_SLOT "default"
+ #define NETD_AIDL_SLOT "android.system.net.netd.INetd/default"
+@@ -51,6 +55,28 @@
+ #define RET_ERR     2
+ 
+ #include "dns_proxy.h"
++#include "oem_network.h"
++
++#define IP_PATH "/sbin/ip"
++
++/* android.system.net.netd@1.0::INetd */
++enum netd_1_0_code {
++    NETD_1_0_CREATE_OEM_NETWORK = GBINDER_FIRST_CALL_TRANSACTION,
++    NETD_1_0_DESTROY_OEM_NETWORK
++};
++
++/* android.system.net.netd@1.1::INetd */
++enum netd_1_1_code {
++    NETD_1_1_ADD_ROUTE_TO_OEM_NETWORK = NETD_1_0_DESTROY_OEM_NETWORK + 1,
++    NETD_1_1_REMOVE_ROUTE_FROM_OEM_NETWORK,
++    NETD_1_1_ADD_INTERFACE_TO_OEM_NETWORK,
++    NETD_1_1_REMOVE_INTERFACE_FROM_OEM_NETWORK,
++    NETD_1_1_SET_IP_FORWARD_ENABLE,
++    NETD_1_1_SET_FORWARDING_BETWEEN_INTERFACES
++};
++
++static gboolean netd_ipv6_forward = FALSE;
++static gboolean netd_no_oem = FALSE;
+ 
+ static
+ gboolean
+@@ -62,6 +88,188 @@ netd_signal(
+     return G_SOURCE_CONTINUE;
+ }
+ 
++static
++gboolean
++netd_exec(
++    const char* const* argv,
++    void* user_data)
++{
++    gint wait_status = 0;
++    char* err = NULL;
++    GError* error = NULL;
++    gboolean ok;
++    guint n = g_strv_length((char**) argv);
++    const char** args = g_new0(const char*, n + 1);
++
++    /* No shell, no PATH lookup */
++    memcpy(args, argv, sizeof(char*) * n);
++    args[0] = IP_PATH;
++    ok = g_spawn_sync(NULL, (char**) args, NULL, G_SPAWN_STDOUT_TO_DEV_NULL,
++        NULL, NULL, NULL, &err, &wait_status, &error);
++    if (!ok) {
++        GWARN("%s: %s", IP_PATH, error->message);
++        g_error_free(error);
++    } else {
++        ok = g_spawn_check_wait_status(wait_status, NULL);
++        if (!ok && err && err[0]) {
++            GDEBUG("%s", g_strchomp(err));
++        }
++    }
++    g_free(err);
++    g_free(args);
++    return ok;
++}
++
++static
++gboolean
++netd_sysctl_write(
++    const char* path,
++    const char* value,
++    void* user_data)
++{
++    gboolean ok = FALSE;
++    FILE* f = fopen(path, "w");
++
++    if (f) {
++        ok = fputs(value, f) >= 0;
++        ok = (fclose(f) == 0) && ok;
++    }
++    if (!ok) {
++        GWARN("%s: %s", path, strerror(errno));
++    }
++    return ok;
++}
++
++static
++char*
++netd_sysctl_read(
++    const char* path,
++    void* user_data)
++{
++    char* value = NULL;
++
++    if (g_file_get_contents(path, &value, NULL, NULL)) {
++        return g_strstrip(value);
++    }
++    return NULL;
++}
++
++static
++guint
++netd_ifindex(
++    const char* ifname,
++    void* user_data)
++{
++    return if_nametoindex(ifname);
++}
++
++static const OemOps netd_oem_ops = {
++    netd_exec,
++    netd_sysctl_write,
++    netd_sysctl_read,
++    netd_ifindex
++};
++
++static
++GBinderLocalReply*
++netd_status_reply(
++    GBinderLocalObject* obj,
++    OEM_STATUS status)
++{
++    GBinderLocalReply* reply = gbinder_local_object_new_reply(obj);
++
++    /* android::hardware::Status::ok(), then the StatusCode */
++    gbinder_local_reply_append_int32(reply, GBINDER_STATUS_OK);
++    gbinder_local_reply_append_int32(reply, status);
++    return reply;
++}
++
++static
++GBinderLocalReply*
++netd_oem_transact(
++    GBinderLocalObject* obj,
++    GBinderRemoteRequest* req,
++    guint code,
++    OemNetworks* oem,
++    int* status)
++{
++    GBinderReader reader;
++    guint64 handle = 0;
++    gboolean on = FALSE;
++    const char* s1;
++    const char* s2;
++    const char* s3;
++    OEM_STATUS st;
++
++    gbinder_remote_request_init_reader(req, &reader);
++    *status = GBINDER_STATUS_OK;
++    switch (code) {
++    case NETD_1_0_CREATE_OEM_NETWORK:
++        {
++            guint32 mark = 0;
++            GBinderLocalReply* reply = gbinder_local_object_new_reply(obj);
++
++            st = oem_networks_create(oem, &handle, &mark);
++            gbinder_local_reply_append_int32(reply, GBINDER_STATUS_OK);
++            gbinder_local_reply_append_int64(reply, handle);
++            gbinder_local_reply_append_int32(reply, mark);
++            gbinder_local_reply_append_int32(reply, st);
++            GINFO("createOemNetwork: 0x%" G_GINT64_MODIFIER "x 0x%x %d",
++                handle, mark, st);
++            return reply;
++        }
++    case NETD_1_0_DESTROY_OEM_NETWORK:
++        if (!gbinder_reader_read_uint64(&reader, &handle)) break;
++        st = oem_networks_destroy(oem, handle);
++        GINFO("destroyOemNetwork: 0x%" G_GINT64_MODIFIER "x %d", handle, st);
++        return netd_status_reply(obj, st);
++    case NETD_1_1_ADD_ROUTE_TO_OEM_NETWORK:
++    case NETD_1_1_REMOVE_ROUTE_FROM_OEM_NETWORK:
++        if (!gbinder_reader_read_uint64(&reader, &handle)) break;
++        s1 = gbinder_reader_read_hidl_string_c(&reader);
++        s2 = gbinder_reader_read_hidl_string_c(&reader);
++        s3 = gbinder_reader_read_hidl_string_c(&reader);
++        if (!s1 || !s2 || !s3) break;
++        st = (code == NETD_1_1_ADD_ROUTE_TO_OEM_NETWORK) ?
++            oem_networks_add_route(oem, handle, s1, s2, s3) :
++            oem_networks_remove_route(oem, handle, s1, s2, s3);
++        GINFO("%sRouteOemNetwork: 0x%" G_GINT64_MODIFIER "x %s %s via '%s' %d",
++            (code == NETD_1_1_ADD_ROUTE_TO_OEM_NETWORK) ? "add" : "remove",
++            handle, s1, s2, s3, st);
++        return netd_status_reply(obj, st);
++    case NETD_1_1_ADD_INTERFACE_TO_OEM_NETWORK:
++    case NETD_1_1_REMOVE_INTERFACE_FROM_OEM_NETWORK:
++        if (!gbinder_reader_read_uint64(&reader, &handle)) break;
++        s1 = gbinder_reader_read_hidl_string_c(&reader);
++        if (!s1) break;
++        st = (code == NETD_1_1_ADD_INTERFACE_TO_OEM_NETWORK) ?
++            oem_networks_add_interface(oem, handle, s1) :
++            oem_networks_remove_interface(oem, handle, s1);
++        GINFO("%sInterfaceOemNetwork: 0x%" G_GINT64_MODIFIER "x %s %d",
++            (code == NETD_1_1_ADD_INTERFACE_TO_OEM_NETWORK) ? "add" :
++            "remove", handle, s1, st);
++        return netd_status_reply(obj, st);
++    case NETD_1_1_SET_IP_FORWARD_ENABLE:
++        if (!gbinder_reader_read_bool(&reader, &on)) break;
++        st = oem_networks_set_ip_forward(oem, on);
++        GINFO("setIpForwardEnable: %d %d", on, st);
++        return netd_status_reply(obj, st);
++    case NETD_1_1_SET_FORWARDING_BETWEEN_INTERFACES:
++        s1 = gbinder_reader_read_hidl_string_c(&reader);
++        s2 = gbinder_reader_read_hidl_string_c(&reader);
++        if (!s1 || !s2 || !gbinder_reader_read_bool(&reader, &on)) break;
++        st = oem_networks_set_forwarding(oem, s1, s2, on);
++        GINFO("setForwardingBetweenInterfaces: %s %s %d %d", s1, s2, on, st);
++        return netd_status_reply(obj, st);
++    default:
++        GDEBUG("Unhandled code %u", code);
++        return NULL;
++    }
++    GWARN("Malformed request, code %u", code);
++    *status = -EINVAL;
++    return NULL;
++}
++
+ static
+ GBinderLocalReply*
+ netd_handler(
+@@ -72,7 +280,18 @@ netd_handler(
+     int* status,
+     void* user_data)
+ {
+-    GDEBUG("%s %d", gbinder_remote_request_interface(req), code);
++    const char* iface = gbinder_remote_request_interface(req);
++    OemNetworks* oem = user_data;
++
++    GDEBUG("%s %d", iface, code);
++    /* The 1.0 methods arrive with the 1.0 descriptor */
++    if (oem && !(flags & GBINDER_TX_FLAG_ONEWAY) &&
++        ((code <= NETD_1_0_DESTROY_OEM_NETWORK &&
++            !g_strcmp0(iface, NETD_IFACE_1_0)) ||
++         (code > NETD_1_0_DESTROY_OEM_NETWORK &&
++            !g_strcmp0(iface, NETD_IFACE)))) {
++        return netd_oem_transact(obj, req, code, oem, status);
++    }
+     return NULL;
+ }
+ 
+@@ -102,9 +321,19 @@ netd_run(
+         guint sigint = g_unix_signal_add(SIGINT, netd_signal, loop);
+         GBinderLocalObject* obj;
+         GBinderServiceName* name;
++        OemNetworks* oem = NULL;
++
+         if (!g_strcmp0(dev, HWBINDER_DEVICE)) {
+-            obj = gbinder_servicemanager_new_local_object
+-                (svcmgr, NETD_IFACE, netd_handler, NULL);
++            static const char* const ifaces[] = {
++                NETD_IFACE, NETD_IFACE_1_0, NULL
++            };
++
++            if (!netd_no_oem) {
++                oem = oem_networks_new(&netd_oem_ops, netd_ipv6_forward, NULL);
++                oem_networks_flush_stale(oem);
++            }
++            obj = gbinder_servicemanager_new_local_object2
++                (svcmgr, ifaces, netd_handler, oem);
+             name = gbinder_servicename_new
+                 (svcmgr, obj, NETD_SLOT);
+         } else {
+@@ -136,6 +365,8 @@ netd_run(
+         gbinder_servicename_unref(name);
+         gbinder_servicemanager_unref(svcmgr);
+         gbinder_local_object_drop(obj);
++        /* Undo the rules, routes and forwarding netmgrd asked for */
++        oem_networks_free(oem);
+         return RET_OK;
+     } else {
+         /* libgbinder prints the error in this case */
+@@ -154,6 +385,10 @@ int main(int argc, char* argv[])
+            netd_opt_verbose, "Enable debug output", NULL },
+         { "device", 'd', 0, G_OPTION_ARG_STRING, &dev,
+           "Binder device [" HWBINDER_DEVICE "]", "DEVICE" },
++        { "ipv6-forward", '6', 0, G_OPTION_ARG_NONE, &netd_ipv6_forward,
++          "Let setIpForwardEnable turn on IPv6 forwarding too", NULL },
++        { "no-oem-networks", 'n', 0, G_OPTION_ARG_NONE, &netd_no_oem,
++          "Don't implement the OEM network calls", NULL },
+         { NULL }
+     };
+ 
+diff --git a/dummy_netd.service b/dummy_netd.service
+index 344aea0..2c8af3a 100644
+--- a/dummy_netd.service
++++ b/dummy_netd.service
+@@ -13,7 +13,8 @@ TimeoutStartSec=60
+ # Stay in the host netns so getaddrinfo reaches systemd-resolved.
+ Group=inet
+ # Sandboxing
+-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
++# CAP_NET_ADMIN: the OEM network ip rules, routes and ip_forward for netmgrd
++CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+ DeviceAllow=/dev/binder rw
+ DeviceAllow=/dev/hwbinder rw
+ DevicePolicy=closed
+diff --git a/oem_network.c b/oem_network.c
+new file mode 100644
+index 0000000..07e54b5
+--- /dev/null
++++ b/oem_network.c
+@@ -0,0 +1,765 @@
++/*
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * You may use this file under the terms of BSD license as follows:
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ *   1. Redistributions of source code must retain the above copyright
++ *      notice, this list of conditions and the following disclaimer.
++ *   2. Redistributions in binary form must reproduce the above copyright
++ *      notice, this list of conditions and the following disclaimer in the
++ *      documentation and/or other materials provided with the distribution.
++ *   3. Neither the names of the copyright holders nor the names of its
++ *      contributors may be used to endorse or promote products derived
++ *      from this software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "oem_network.h"
++
++#include <gutil_log.h>
++
++#include <string.h>
++
++#define IPV4_FORWARD "/proc/sys/net/ipv4/ip_forward"
++#define IPV6_FORWARD "/proc/sys/net/ipv6/conf/all/forwarding"
++#define IFNAME_MAX 15 /* IFNAMSIZ - 1 */
++
++typedef struct oem_route {
++    char* dest;
++    char* nexthop;  /* "" for none */
++} OemRoute;
++
++typedef struct oem_iface {
++    char* name;
++    guint table;
++    GPtrArray* routes;  /* OemRoute */
++} OemIface;
++
++typedef struct oem_net {
++    guint id;
++    GPtrArray* ifaces;  /* OemIface */
++} OemNet;
++
++typedef struct oem_fwd {
++    char* in;
++    char* out;
++    char* table;    /* what the iif rules look up */
++} OemFwd;
++
++struct oem_networks {
++    OemOps ops;
++    void* user_data;
++    gboolean ipv6_forward;
++    OemNet* nets[OEM_NETID_LAST - OEM_NETID_FIRST + 1];
++    GPtrArray* fwds;    /* OemFwd */
++    /* What forwarding was before we turned it on, NULL if we haven't */
++    char* saved_ipv4_forward;
++    char* saved_ipv6_forward;
++};
++
++static const char* const oem_families[] = { "-4", "-6" };
++
++static
++gboolean
++oem_exec(
++    OemNetworks* self,
++    const char* const* argv)
++{
++    char* cmd = g_strjoinv(" ", (char**) argv);
++    const gboolean ok = self->ops.exec(argv, self->user_data);
++
++    if (ok) {
++        GDEBUG("%s", cmd);
++    } else {
++        GWARN("Failed: %s", cmd);
++    }
++    g_free(cmd);
++    return ok;
++}
++
++static
++gboolean
++oem_valid_ifname(
++    const char* ifname)
++{
++    gsize len;
++
++    if (!ifname) {
++        return FALSE;
++    }
++    len = strlen(ifname);
++    if (!len || len > IFNAME_MAX || ifname[0] == '-') {
++        return FALSE;
++    }
++    for (gsize i = 0; i < len; i++) {
++        const char c = ifname[i];
++
++        if (!g_ascii_isalnum(c) && c != '_' && c != '-' && c != '.') {
++            return FALSE;
++        }
++    }
++    return TRUE;
++}
++
++/* An address or prefix: hex digits, '.', ':' and one '/' */
++static
++gboolean
++oem_valid_addr(
++    const char* addr,
++    gboolean allow_empty)
++{
++    gsize len;
++    guint slashes = 0;
++
++    if (!addr) {
++        return allow_empty;
++    }
++    len = strlen(addr);
++    if (!len) {
++        return allow_empty;
++    }
++    if (len > 49) {
++        return FALSE;
++    }
++    for (gsize i = 0; i < len; i++) {
++        const char c = addr[i];
++
++        if (c == '/') {
++            slashes++;
++        } else if (!g_ascii_isxdigit(c) && c != '.' && c != ':') {
++            return FALSE;
++        }
++    }
++    return slashes <= 1 && addr[0] != '/';
++}
++
++static
++const char*
++oem_route_family(
++    const char* dest)
++{
++    return strchr(dest, ':') ? "-6" : "-4";
++}
++
++static
++OemNet*
++oem_net_find(
++    OemNetworks* self,
++    guint64 handle)
++{
++    if ((guint32) handle == OEM_HANDLE_MAGIC) {
++        const guint64 id = handle >> 32;
++
++        if (id >= OEM_NETID_FIRST && id <= OEM_NETID_LAST) {
++            return self->nets[id - OEM_NETID_FIRST];
++        }
++    }
++    return NULL;
++}
++
++static
++OemIface*
++oem_net_find_iface(
++    OemNet* net,
++    const char* ifname)
++{
++    for (guint i = 0; i < net->ifaces->len; i++) {
++        OemIface* iface = net->ifaces->pdata[i];
++
++        if (!strcmp(iface->name, ifname)) {
++            return iface;
++        }
++    }
++    return NULL;
++}
++
++/* The OEM network interface with this name, if any */
++static
++OemIface*
++oem_networks_find_iface(
++    OemNetworks* self,
++    const char* ifname)
++{
++    for (guint i = 0; i < G_N_ELEMENTS(self->nets); i++) {
++        OemNet* net = self->nets[i];
++
++        if (net) {
++            OemIface* iface = oem_net_find_iface(net, ifname);
++
++            if (iface) {
++                return iface;
++            }
++        }
++    }
++    return NULL;
++}
++
++static
++gboolean
++oem_route_cmd(
++    OemNetworks* self,
++    const char* op,
++    const OemIface* iface,
++    const OemRoute* route)
++{
++    char table[16];
++    const char* argv[12];
++    guint n = 0;
++
++    g_snprintf(table, sizeof(table), "%u", iface->table);
++    argv[n++] = "ip";
++    argv[n++] = oem_route_family(route->dest);
++    argv[n++] = "route";
++    argv[n++] = op;
++    argv[n++] = route->dest;
++    if (route->nexthop[0]) {
++        argv[n++] = "via";
++        argv[n++] = route->nexthop;
++    }
++    argv[n++] = "dev";
++    argv[n++] = iface->name;
++    argv[n++] = "table";
++    argv[n++] = table;
++    argv[n] = NULL;
++    return oem_exec(self, argv);
++}
++
++/* The explicit-network and output-interface rules of one interface */
++static
++gboolean
++oem_iface_rules(
++    OemNetworks* self,
++    const char* op,
++    const OemNet* net,
++    const OemIface* iface)
++{
++    char table[16], mark[32], prio_explicit[16], prio_oif[16];
++    gboolean ok = TRUE;
++
++    g_snprintf(table, sizeof(table), "%u", iface->table);
++    g_snprintf(mark, sizeof(mark), "0x%x/0x%x", net->id | OEM_FWMARK_EXPLICIT,
++        0xffffu | OEM_FWMARK_EXPLICIT);
++    g_snprintf(prio_explicit, sizeof(prio_explicit), "%u", OEM_PRIO_EXPLICIT);
++    g_snprintf(prio_oif, sizeof(prio_oif), "%u", OEM_PRIO_OIF);
++    for (guint i = 0; i < G_N_ELEMENTS(oem_families); i++) {
++        const char* const explicit_argv[] = { "ip", oem_families[i], "rule",
++            op, "iif", "lo", "fwmark", mark, "lookup", table, "priority",
++            prio_explicit, NULL };
++        const char* const oif_argv[] = { "ip", oem_families[i], "rule",
++            op, "iif", "lo", "oif", iface->name, "lookup", table, "priority",
++            prio_oif, NULL };
++
++        ok = oem_exec(self, explicit_argv) && ok;
++        ok = oem_exec(self, oif_argv) && ok;
++    }
++    return ok;
++}
++
++static
++gboolean
++oem_fwd_rules(
++    OemNetworks* self,
++    const char* op,
++    const OemFwd* fwd)
++{
++    char prio[16];
++    gboolean ok = TRUE;
++
++    g_snprintf(prio, sizeof(prio), "%u", OEM_PRIO_FORWARD);
++    for (guint i = 0; i < G_N_ELEMENTS(oem_families); i++) {
++        const char* const argv[] = { "ip", oem_families[i], "rule", op,
++            "iif", fwd->in, "lookup", fwd->table, "priority", prio, NULL };
++
++        ok = oem_exec(self, argv) && ok;
++    }
++    return ok;
++}
++
++static
++void
++oem_route_free(
++    gpointer data)
++{
++    OemRoute* route = data;
++
++    g_free(route->dest);
++    g_free(route->nexthop);
++    g_free(route);
++}
++
++static
++void
++oem_fwd_free(
++    gpointer data)
++{
++    OemFwd* fwd = data;
++
++    g_free(fwd->in);
++    g_free(fwd->out);
++    g_free(fwd->table);
++    g_free(fwd);
++}
++
++/* Deletes the interface's routes and rules, and frees it */
++static
++void
++oem_iface_drop(
++    OemNetworks* self,
++    const OemNet* net,
++    OemIface* iface)
++{
++    for (guint i = 0; i < iface->routes->len; i++) {
++        oem_route_cmd(self, "del", iface, iface->routes->pdata[i]);
++    }
++    oem_iface_rules(self, "del", net, iface);
++    g_ptr_array_free(iface->routes, TRUE);
++    g_free(iface->name);
++    g_free(iface);
++}
++
++OemNetworks*
++oem_networks_new(
++    const OemOps* ops,
++    gboolean ipv6_forward,
++    void* user_data)
++{
++    OemNetworks* self = g_new0(OemNetworks, 1);
++
++    self->ops = *ops;
++    self->user_data = user_data;
++    self->ipv6_forward = ipv6_forward;
++    self->fwds = g_ptr_array_new_with_free_func(oem_fwd_free);
++    return self;
++}
++
++void
++oem_networks_flush_stale(
++    OemNetworks* self)
++{
++    static const guint prios[] = {
++        OEM_PRIO_EXPLICIT, OEM_PRIO_OIF, OEM_PRIO_FORWARD
++    };
++
++    for (guint i = 0; i < G_N_ELEMENTS(oem_families); i++) {
++        for (guint k = 0; k < G_N_ELEMENTS(prios); k++) {
++            char prio[16];
++            const char* const argv[] = { "ip", oem_families[i], "rule",
++                "del", "priority", prio, NULL };
++
++            g_snprintf(prio, sizeof(prio), "%u", prios[k]);
++            /* One rule per call, until there are none left */
++            for (guint n = 0; n < 64 &&
++                self->ops.exec(argv, self->user_data); n++) {
++                GDEBUG("Deleted a stale rule at priority %s", prio);
++            }
++        }
++    }
++}
++
++OEM_STATUS
++oem_networks_create(
++    OemNetworks* self,
++    guint64* handle,
++    guint32* mark)
++{
++    for (guint i = 0; i < G_N_ELEMENTS(self->nets); i++) {
++        if (!self->nets[i]) {
++            OemNet* net = g_new0(OemNet, 1);
++
++            net->id = OEM_NETID_FIRST + i;
++            net->ifaces = g_ptr_array_new();
++            self->nets[i] = net;
++            *handle = (((guint64) net->id) << 32) | OEM_HANDLE_MAGIC;
++            *mark = net->id | OEM_FWMARK_EXPLICIT | OEM_FWMARK_PROTECTED |
++                OEM_FWMARK_PERMISSION_SYSTEM;
++            GINFO("OEM network %u, mark 0x%x", net->id, *mark);
++            return OEM_STATUS_OK;
++        }
++    }
++    *handle = 0;
++    *mark = 0;
++    return OEM_STATUS_UNKNOWN_ERROR;
++}
++
++OEM_STATUS
++oem_networks_destroy(
++    OemNetworks* self,
++    guint64 handle)
++{
++    OemNet* net = oem_net_find(self, handle);
++
++    if (!net) {
++        return OEM_STATUS_NO_NETWORK;
++    }
++    for (guint i = 0; i < net->ifaces->len; i++) {
++        oem_iface_drop(self, net, net->ifaces->pdata[i]);
++    }
++    g_ptr_array_free(net->ifaces, TRUE);
++    self->nets[net->id - OEM_NETID_FIRST] = NULL;
++    GINFO("OEM network %u destroyed", net->id);
++    g_free(net);
++    return OEM_STATUS_OK;
++}
++
++OEM_STATUS
++oem_networks_add_interface(
++    OemNetworks* self,
++    guint64 handle,
++    const char* ifname)
++{
++    OemNet* net = oem_net_find(self, handle);
++    OemIface* iface;
++    guint index;
++
++    if (!net) {
++        return OEM_STATUS_NO_NETWORK;
++    }
++    if (!oem_valid_ifname(ifname)) {
++        return OEM_STATUS_INVALID_ARGUMENTS;
++    }
++    if (oem_net_find_iface(net, ifname)) {
++        /* Android's netd takes that as done, and netmgrd relies on it */
++        return OEM_STATUS_OK;
++    }
++    if (oem_networks_find_iface(self, ifname)) {
++        return OEM_STATUS_ALREADY_EXISTS;
++    }
++    index = self->ops.ifindex(ifname, self->user_data);
++    if (!index) {
++        GWARN("No interface %s", ifname);
++        return OEM_STATUS_INVALID_ARGUMENTS;
++    }
++    iface = g_new0(OemIface, 1);
++    iface->name = g_strdup(ifname);
++    iface->table = OEM_TABLE_OFFSET + index;
++    iface->routes = g_ptr_array_new_with_free_func(oem_route_free);
++    if (!oem_iface_rules(self, "add", net, iface)) {
++        oem_iface_rules(self, "del", net, iface);
++        g_ptr_array_free(iface->routes, TRUE);
++        g_free(iface->name);
++        g_free(iface);
++        return OEM_STATUS_UNKNOWN_ERROR;
++    }
++    g_ptr_array_add(net->ifaces, iface);
++    return OEM_STATUS_OK;
++}
++
++OEM_STATUS
++oem_networks_remove_interface(
++    OemNetworks* self,
++    guint64 handle,
++    const char* ifname)
++{
++    OemNet* net = oem_net_find(self, handle);
++    OemIface* iface;
++
++    if (!net) {
++        return OEM_STATUS_NO_NETWORK;
++    }
++    if (!oem_valid_ifname(ifname)) {
++        return OEM_STATUS_INVALID_ARGUMENTS;
++    }
++    iface = oem_net_find_iface(net, ifname);
++    if (!iface) {
++        return OEM_STATUS_INVALID_ARGUMENTS;
++    }
++    g_ptr_array_remove(net->ifaces, iface);
++    oem_iface_drop(self, net, iface);
++    return OEM_STATUS_OK;
++}
++
++static
++OemRoute*
++oem_iface_find_route(
++    OemIface* iface,
++    const char* dest,
++    const char* nexthop)
++{
++    for (guint i = 0; i < iface->routes->len; i++) {
++        OemRoute* route = iface->routes->pdata[i];
++
++        if (!strcmp(route->dest, dest) && !strcmp(route->nexthop, nexthop)) {
++            return route;
++        }
++    }
++    return NULL;
++}
++
++/* Looks up the interface, and checks the arguments */
++static
++OEM_STATUS
++oem_networks_route_target(
++    OemNetworks* self,
++    guint64 handle,
++    const char* ifname,
++    const char* dest,
++    const char* nexthop,
++    OemIface** iface)
++{
++    OemNet* net = oem_net_find(self, handle);
++
++    *iface = NULL;
++    if (!net) {
++        return OEM_STATUS_NO_NETWORK;
++    }
++    if (!oem_valid_ifname(ifname) || !oem_valid_addr(dest, FALSE) ||
++        !oem_valid_addr(nexthop, TRUE)) {
++        return OEM_STATUS_INVALID_ARGUMENTS;
++    }
++    *iface = oem_net_find_iface(net, ifname);
++    return *iface ? OEM_STATUS_OK : OEM_STATUS_INVALID_ARGUMENTS;
++}
++
++OEM_STATUS
++oem_networks_add_route(
++    OemNetworks* self,
++    guint64 handle,
++    const char* ifname,
++    const char* dest,
++    const char* nexthop)
++{
++    OemIface* iface;
++    OemRoute* route;
++    const OEM_STATUS status = oem_networks_route_target(self, handle, ifname,
++        dest, nexthop, &iface);
++
++    if (status != OEM_STATUS_OK) {
++        return status;
++    }
++    if (!nexthop) {
++        nexthop = "";
++    }
++    if (oem_iface_find_route(iface, dest, nexthop)) {
++        return OEM_STATUS_ALREADY_EXISTS;
++    }
++    route = g_new0(OemRoute, 1);
++    route->dest = g_strdup(dest);
++    route->nexthop = g_strdup(nexthop);
++    if (!oem_route_cmd(self, "replace", iface, route)) {
++        oem_route_free(route);
++        return OEM_STATUS_UNKNOWN_ERROR;
++    }
++    g_ptr_array_add(iface->routes, route);
++    return OEM_STATUS_OK;
++}
++
++OEM_STATUS
++oem_networks_remove_route(
++    OemNetworks* self,
++    guint64 handle,
++    const char* ifname,
++    const char* dest,
++    const char* nexthop)
++{
++    OemIface* iface;
++    OemRoute* route;
++    const OEM_STATUS status = oem_networks_route_target(self, handle, ifname,
++        dest, nexthop, &iface);
++
++    if (status != OEM_STATUS_OK) {
++        return status;
++    }
++    route = oem_iface_find_route(iface, dest, nexthop ? nexthop : "");
++    if (!route) {
++        return OEM_STATUS_INVALID_ARGUMENTS;
++    }
++    oem_route_cmd(self, "del", iface, route);
++    g_ptr_array_remove(iface->routes, route);
++    return OEM_STATUS_OK;
++}
++
++static
++gboolean
++oem_forward_set(
++    OemNetworks* self,
++    const char* path,
++    char** saved)
++{
++    if (!*saved) {
++        char* old = self->ops.sysctl_read(path, self->user_data);
++
++        if (!old) {
++            GWARN("Can't read %s", path);
++            return FALSE;
++        }
++        if (!self->ops.sysctl(path, "1", self->user_data)) {
++            GWARN("Can't write %s", path);
++            g_free(old);
++            return FALSE;
++        }
++        *saved = old;
++    }
++    return TRUE;
++}
++
++static
++gboolean
++oem_forward_restore(
++    OemNetworks* self,
++    const char* path,
++    char** saved)
++{
++    gboolean ok = TRUE;
++
++    if (*saved) {
++        ok = self->ops.sysctl(path, *saved, self->user_data);
++        g_free(*saved);
++        *saved = NULL;
++    }
++    return ok;
++}
++
++OEM_STATUS
++oem_networks_set_ip_forward(
++    OemNetworks* self,
++    gboolean enable)
++{
++    gboolean ok;
++
++    /* Leaves forwarding as it found it once netmgrd is done with it */
++    if (enable) {
++        ok = oem_forward_set(self, IPV4_FORWARD, &self->saved_ipv4_forward);
++        if (self->ipv6_forward) {
++            ok = oem_forward_set(self, IPV6_FORWARD,
++                &self->saved_ipv6_forward) && ok;
++        }
++    } else {
++        ok = oem_forward_restore(self, IPV4_FORWARD,
++            &self->saved_ipv4_forward);
++        ok = oem_forward_restore(self, IPV6_FORWARD,
++            &self->saved_ipv6_forward) && ok;
++    }
++    return ok ? OEM_STATUS_OK : OEM_STATUS_UNKNOWN_ERROR;
++}
++
++/*
++ * Whether another forwarding needs the same rule: from one input to two
++ * outputs that both route by the main table is one rule, which the
++ * kernel won't take twice.
++ */
++static
++gboolean
++oem_fwd_rule_shared(
++    OemNetworks* self,
++    const OemFwd* fwd)
++{
++    for (guint i = 0; i < self->fwds->len; i++) {
++        const OemFwd* other = self->fwds->pdata[i];
++
++        if (other != fwd && !strcmp(other->in, fwd->in) &&
++            !strcmp(other->table, fwd->table)) {
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++static
++OemFwd*
++oem_networks_find_fwd(
++    OemNetworks* self,
++    const char* in,
++    const char* out)
++{
++    for (guint i = 0; i < self->fwds->len; i++) {
++        OemFwd* fwd = self->fwds->pdata[i];
++
++        if (!strcmp(fwd->in, in) && !strcmp(fwd->out, out)) {
++            return fwd;
++        }
++    }
++    return NULL;
++}
++
++OEM_STATUS
++oem_networks_set_forwarding(
++    OemNetworks* self,
++    const char* in,
++    const char* out,
++    gboolean enable)
++{
++    OemFwd* fwd;
++
++    if (!oem_valid_ifname(in) || !oem_valid_ifname(out) || !strcmp(in, out)) {
++        return OEM_STATUS_INVALID_ARGUMENTS;
++    }
++    fwd = oem_networks_find_fwd(self, in, out);
++    if (enable) {
++        OemIface* iface;
++
++        if (fwd) {
++            return OEM_STATUS_OK;
++        }
++        /* The output's own table if it's ours, else where ConnMan routes */
++        iface = oem_networks_find_iface(self, out);
++        fwd = g_new0(OemFwd, 1);
++        fwd->in = g_strdup(in);
++        fwd->out = g_strdup(out);
++        fwd->table = iface ? g_strdup_printf("%u", iface->table) :
++            g_strdup("main");
++        if (!oem_fwd_rule_shared(self, fwd) &&
++            !oem_fwd_rules(self, "add", fwd)) {
++            oem_fwd_rules(self, "del", fwd);
++            oem_fwd_free(fwd);
++            return OEM_STATUS_UNKNOWN_ERROR;
++        }
++        g_ptr_array_add(self->fwds, fwd);
++    } else if (fwd) {
++        if (!oem_fwd_rule_shared(self, fwd)) {
++            oem_fwd_rules(self, "del", fwd);
++        }
++        g_ptr_array_remove(self->fwds, fwd);
++    }
++    return OEM_STATUS_OK;
++}
++
++void
++oem_networks_free(
++    OemNetworks* self)
++{
++    if (self) {
++        /* Last first, so that a shared rule goes with its last user */
++        while (self->fwds->len) {
++            const OemFwd* fwd = self->fwds->pdata[self->fwds->len - 1];
++
++            if (!oem_fwd_rule_shared(self, fwd)) {
++                oem_fwd_rules(self, "del", fwd);
++            }
++            g_ptr_array_remove_index(self->fwds, self->fwds->len - 1);
++        }
++        g_ptr_array_free(self->fwds, TRUE);
++        for (guint i = 0; i < G_N_ELEMENTS(self->nets); i++) {
++            OemNet* net = self->nets[i];
++
++            if (net) {
++                oem_networks_destroy(self, (((guint64) net->id) << 32) |
++                    OEM_HANDLE_MAGIC);
++            }
++        }
++        oem_networks_set_ip_forward(self, FALSE);
++        g_free(self);
++    }
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/oem_network.h b/oem_network.h
+new file mode 100644
+index 0000000..3976573
+--- /dev/null
++++ b/oem_network.h
+@@ -0,0 +1,177 @@
++/*
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * You may use this file under the terms of BSD license as follows:
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ *   1. Redistributions of source code must retain the above copyright
++ *      notice, this list of conditions and the following disclaimer.
++ *   2. Redistributions in binary form must reproduce the above copyright
++ *      notice, this list of conditions and the following disclaimer in the
++ *      documentation and/or other materials provided with the distribution.
++ *   3. Neither the names of the copyright holders nor the names of its
++ *      contributors may be used to endorse or promote products derived
++ *      from this software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#ifndef DUMMY_NETD_OEM_NETWORK_H
++#define DUMMY_NETD_OEM_NETWORK_H
++
++#include <glib.h>
++
++/*
++ * The OEM networks of android.system.net.netd@1.0/1.1 INetd, which
++ * Qualcomm's netmgrd uses to route iWLAN (ePDG) traffic between the
++ * modem's reverse rmnet links and wlan0:
++ *
++ *   createOemNetwork() -> (u64 netHandle, u32 packetMark, StatusCode)
++ *   addInterfaceToOemNetwork(netHandle, "r_rmnet_data0")
++ *   setForwardingBetweenInterfaces("r_rmnet_data0", "wlan0", true)
++ *   addRouteToOemNetwork(netHandle, "r_rmnet_data0", "255.0.1.0/32", "")
++ *   setIpForwardEnable(true)
++ *
++ * Done with ip rules and routes the way Android's netd does it: every
++ * interface gets its own table (1000 + ifindex), the network's explicit
++ * fwmark and the interface's oif select that table for locally generated
++ * packets, and forwarding adds an iif rule into the output's table (the
++ * main table for interfaces we don't manage, such as wlan0).
++ */
++
++/* android.system.net.netd@1.0::INetd::StatusCode */
++typedef enum oem_status {
++    OEM_STATUS_OK = 0,
++    OEM_STATUS_INVALID_ARGUMENTS = 1,
++    OEM_STATUS_NO_NETWORK = 2,
++    OEM_STATUS_ALREADY_EXISTS = 3,
++    OEM_STATUS_PERMISSION_DENIED = 4,
++    OEM_STATUS_UNKNOWN_ERROR = 5
++} OEM_STATUS;
++
++/* Android's OEM netId range, and the libandroid_net handle magic */
++#define OEM_NETID_FIRST 50
++#define OEM_NETID_LAST 99
++#define OEM_HANDLE_MAGIC 0xcafed00du
++
++/* Fwmark bits: netId 0-15, explicitlySelected 16, protectedFromVpn 17,
++ * permission 18-19 (3 = SYSTEM) */
++#define OEM_FWMARK_EXPLICIT 0x10000u
++#define OEM_FWMARK_PROTECTED 0x20000u
++#define OEM_FWMARK_PERMISSION_SYSTEM 0xc0000u
++
++/* Rule priorities, below the main table (32766), unused by LuneOS */
++#define OEM_PRIO_EXPLICIT 12500
++#define OEM_PRIO_OIF 12600
++#define OEM_PRIO_FORWARD 12700
++
++#define OEM_TABLE_OFFSET 1000
++
++/* Runs one command (argv[0] is "ip"), TRUE if it succeeded */
++typedef gboolean (*OemExecFunc)(const char* const* argv, void* user_data);
++/* Writes a sysctl file, TRUE if it succeeded */
++typedef gboolean (*OemSysctlFunc)(const char* path, const char* value,
++    void* user_data);
++/* Reads a sysctl file without the newline, NULL on error; g_free() it */
++typedef char* (*OemSysctlReadFunc)(const char* path, void* user_data);
++/* Interface index, 0 if there's no such interface */
++typedef guint (*OemIfIndexFunc)(const char* ifname, void* user_data);
++
++typedef struct oem_ops {
++    OemExecFunc exec;
++    OemSysctlFunc sysctl;
++    OemSysctlReadFunc sysctl_read;
++    OemIfIndexFunc ifindex;
++} OemOps;
++
++typedef struct oem_networks OemNetworks;
++
++OemNetworks*
++oem_networks_new(
++    const OemOps* ops,
++    gboolean ipv6_forward,
++    void* user_data);
++
++/* Removes every rule and route it added, restores forwarding */
++void
++oem_networks_free(
++    OemNetworks* self);
++
++/* Deletes rules left at our priorities by an earlier instance */
++void
++oem_networks_flush_stale(
++    OemNetworks* self);
++
++OEM_STATUS
++oem_networks_create(
++    OemNetworks* self,
++    guint64* handle,
++    guint32* mark);
++
++OEM_STATUS
++oem_networks_destroy(
++    OemNetworks* self,
++    guint64 handle);
++
++OEM_STATUS
++oem_networks_add_interface(
++    OemNetworks* self,
++    guint64 handle,
++    const char* ifname);
++
++OEM_STATUS
++oem_networks_remove_interface(
++    OemNetworks* self,
++    guint64 handle,
++    const char* ifname);
++
++OEM_STATUS
++oem_networks_add_route(
++    OemNetworks* self,
++    guint64 handle,
++    const char* ifname,
++    const char* dest,
++    const char* nexthop);
++
++OEM_STATUS
++oem_networks_remove_route(
++    OemNetworks* self,
++    guint64 handle,
++    const char* ifname,
++    const char* dest,
++    const char* nexthop);
++
++OEM_STATUS
++oem_networks_set_ip_forward(
++    OemNetworks* self,
++    gboolean enable);
++
++OEM_STATUS
++oem_networks_set_forwarding(
++    OemNetworks* self,
++    const char* in,
++    const char* out,
++    gboolean enable);
++
++#endif /* DUMMY_NETD_OEM_NETWORK_H */
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/unit/Makefile b/unit/Makefile
+new file mode 100644
+index 0000000..e9d5774
+--- /dev/null
++++ b/unit/Makefile
+@@ -0,0 +1,25 @@
++# Host unit tests: make [SAN=1] [run|valgrind]
++# Needs glib-2.0 on the host; gutil_log.h here stands in for libglibutil
++CC ?= gcc
++CFLAGS = -g -O1 -Wall -Wextra -Wno-unused-parameter -I. -I.. \
++  $(shell pkg-config --cflags glib-2.0)
++LIBS = $(shell pkg-config --libs glib-2.0)
++ifeq ($(SAN),1)
++CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer \
++  -fno-sanitize-recover=all
++endif
++TEST = test_oem_network
++
++all: $(TEST)
++
++$(TEST): $(TEST).c ../oem_network.c ../oem_network.h gutil_log.h
++	$(CC) $(CFLAGS) $(TEST).c ../oem_network.c -o $@ $(LIBS)
++
++run: $(TEST)
++	./$(TEST)
++
++valgrind: $(TEST)
++	valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite ./$(TEST)
++
++clean:
++	rm -f $(TEST)
+diff --git a/unit/gutil_log.h b/unit/gutil_log.h
+new file mode 100644
+index 0000000..825425b
+--- /dev/null
++++ b/unit/gutil_log.h
+@@ -0,0 +1,9 @@
++/* Host test shim for libglibutil's logging macros */
++#ifndef TEST_GUTIL_LOG_H
++#define TEST_GUTIL_LOG_H
++#include <glib.h>
++#define GDEBUG(...) g_debug(__VA_ARGS__)
++#define GINFO(...) g_info(__VA_ARGS__)
++#define GWARN(...) g_message(__VA_ARGS__)
++#define GERR(...) g_message(__VA_ARGS__)
++#endif
+diff --git a/unit/test_oem_network.c b/unit/test_oem_network.c
+new file mode 100644
+index 0000000..84e4969
+--- /dev/null
++++ b/unit/test_oem_network.c
+@@ -0,0 +1,669 @@
++/*
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * You may use this file under the terms of BSD license, see LICENSE.
++ */
++
++#include "oem_network.h"
++
++#include <string.h>
++
++typedef struct test_env {
++    GPtrArray* cmds;        /* char*, what exec ran */
++    GHashTable* sysctl;     /* path -> value */
++    int fail_at;            /* fail the exec call with this index, -1 never */
++    int calls;
++    int flush_left;         /* stale rules for the del-by-priority loop */
++    gboolean sysctl_fail;
++} TestEnv;
++
++static
++gboolean
++test_exec(
++    const char* const* argv,
++    void* user_data)
++{
++    TestEnv* env = user_data;
++    const int call = env->calls++;
++
++    /* The stale-rule flush: "ip -4 rule del priority N" */
++    if (g_strv_length((char**) argv) == 6 && !strcmp(argv[4], "priority")) {
++        if (env->flush_left > 0) {
++            env->flush_left--;
++            return TRUE;
++        }
++        return FALSE;
++    }
++    g_ptr_array_add(env->cmds, g_strjoinv(" ", (char**) argv));
++    return call != env->fail_at;
++}
++
++static
++gboolean
++test_sysctl(
++    const char* path,
++    const char* value,
++    void* user_data)
++{
++    TestEnv* env = user_data;
++
++    if (env->sysctl_fail) {
++        return FALSE;
++    }
++    g_hash_table_insert(env->sysctl, g_strdup(path), g_strdup(value));
++    return TRUE;
++}
++
++static
++char*
++test_sysctl_read(
++    const char* path,
++    void* user_data)
++{
++    TestEnv* env = user_data;
++    const char* value = g_hash_table_lookup(env->sysctl, path);
++
++    return g_strdup(value);
++}
++
++static
++guint
++test_ifindex(
++    const char* ifname,
++    void* user_data)
++{
++    if (!strcmp(ifname, "r_rmnet_data0")) return 12;
++    if (!strcmp(ifname, "r_rmnet_data1")) return 13;
++    if (!strcmp(ifname, "wlan0")) return 30;
++    return 0;
++}
++
++static const OemOps test_ops = {
++    test_exec, test_sysctl, test_sysctl_read, test_ifindex
++};
++
++#define V4F "/proc/sys/net/ipv4/ip_forward"
++#define V6F "/proc/sys/net/ipv6/conf/all/forwarding"
++
++static
++void
++test_env_init(
++    TestEnv* env)
++{
++    memset(env, 0, sizeof(*env));
++    env->cmds = g_ptr_array_new_with_free_func(g_free);
++    env->sysctl = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
++        g_free);
++    env->fail_at = -1;
++    g_hash_table_insert(env->sysctl, g_strdup(V4F), g_strdup("0"));
++    g_hash_table_insert(env->sysctl, g_strdup(V6F), g_strdup("0"));
++}
++
++static
++void
++test_env_deinit(
++    TestEnv* env)
++{
++    g_ptr_array_free(env->cmds, TRUE);
++    g_hash_table_destroy(env->sysctl);
++}
++
++static
++gboolean
++test_has(
++    TestEnv* env,
++    const char* cmd)
++{
++    for (guint i = 0; i < env->cmds->len; i++) {
++        if (!strcmp(env->cmds->pdata[i], cmd)) {
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++/* What a netmgrd iWLAN bring-up does (nm_mdmprxy_hal_prov_add_route) */
++#define NM_IF "r_rmnet_data0"
++
++static
++void
++test_create(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h1 = 0, h2 = 0;
++    guint32 m1 = 0, m2 = 0;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, &h1, &m1), == ,OEM_STATUS_OK);
++    /* netId 50, libandroid_net's 0xcafed00d, netd's 0xf0000 | netId */
++    g_assert_cmphex(h1, == ,G_GUINT64_CONSTANT(0x32cafed00d));
++    g_assert_cmphex(m1, == ,0xf0032);
++    g_assert_cmpint(oem_networks_create(oem, &h2, &m2), == ,OEM_STATUS_OK);
++    g_assert_cmphex(h2, == ,G_GUINT64_CONSTANT(0x33cafed00d));
++    g_assert_cmphex(m2, == ,0xf0033);
++    g_assert_cmpuint(env.cmds->len, == ,0);
++    g_assert_cmpint(oem_networks_destroy(oem, h1), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_destroy(oem, h1), == ,
++        OEM_STATUS_NO_NETWORK);
++    /* The freed id gets reused */
++    g_assert_cmpint(oem_networks_create(oem, &h1, &m1), == ,OEM_STATUS_OK);
++    g_assert_cmphex(h1, == ,G_GUINT64_CONSTANT(0x32cafed00d));
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++static
++void
++test_exhaust(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h;
++    guint32 m;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    for (guint i = OEM_NETID_FIRST; i <= OEM_NETID_LAST; i++) {
++        g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++        g_assert_cmpuint(h >> 32, == ,i);
++    }
++    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,
++        OEM_STATUS_UNKNOWN_ERROR);
++    g_assert_cmphex(h, == ,0);
++    g_assert_cmphex(m, == ,0);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++static
++void
++test_bad_handle(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h;
++    guint32 m;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_interface(oem, 0, NM_IF), == ,
++        OEM_STATUS_NO_NETWORK);
++    g_assert_cmpint(oem_networks_add_interface(oem, h ^ 1, NM_IF), == ,
++        OEM_STATUS_NO_NETWORK);
++    g_assert_cmpint(oem_networks_add_interface(oem,
++        G_GUINT64_CONSTANT(0x64cafed00d), NM_IF), == ,OEM_STATUS_NO_NETWORK);
++    g_assert_cmpint(oem_networks_add_interface(oem,
++        G_GUINT64_CONSTANT(0x31cafed00d), NM_IF), == ,OEM_STATUS_NO_NETWORK);
++    g_assert_cmpint(oem_networks_add_route(oem, 0, NM_IF, "1.2.3.4/32", ""),
++        == ,OEM_STATUS_NO_NETWORK);
++    g_assert_cmpint(oem_networks_destroy(oem, h + (G_GUINT64_CONSTANT(1)
++        << 32)), == ,OEM_STATUS_NO_NETWORK);
++    g_assert_cmpuint(env.cmds->len, == ,0);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++static
++void
++test_bringup(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h;
++    guint32 m;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_interface(oem, h, NM_IF), == ,
++        OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -4 rule add iif lo fwmark 0x10032/0x1ffff "
++        "lookup 1012 priority 12500"));
++    g_assert(test_has(&env, "ip -6 rule add iif lo fwmark 0x10032/0x1ffff "
++        "lookup 1012 priority 12500"));
++    g_assert(test_has(&env, "ip -4 rule add iif lo oif r_rmnet_data0 "
++        "lookup 1012 priority 12600"));
++    g_assert(test_has(&env, "ip -6 rule add iif lo oif r_rmnet_data0 "
++        "lookup 1012 priority 12600"));
++    g_assert_cmpuint(env.cmds->len, == ,4);
++    /* Again into the same network is done, as netmgrd expects; seen on sargo */
++    g_assert_cmpint(oem_networks_add_interface(oem, h, NM_IF), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpuint(env.cmds->len, == ,4);
++
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", TRUE),
++        == ,OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -4 rule add iif r_rmnet_data0 lookup main "
++        "priority 12700"));
++    g_assert(test_has(&env, "ip -6 rule add iif r_rmnet_data0 lookup main "
++        "priority 12700"));
++    g_assert_cmpuint(env.cmds->len, == ,6);
++    /* Again is a no-op */
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", TRUE),
++        == ,OEM_STATUS_OK);
++    g_assert_cmpuint(env.cmds->len, == ,6);
++
++    g_assert_cmpint(oem_networks_add_route(oem, h, NM_IF, "255.0.1.0/32",
++        ""), == ,OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -4 route replace 255.0.1.0/32 dev "
++        "r_rmnet_data0 table 1012"));
++    g_assert_cmpint(oem_networks_add_route(oem, h, NM_IF, "255.0.1.0/32",
++        NULL), == ,OEM_STATUS_ALREADY_EXISTS);
++    g_assert_cmpint(oem_networks_add_route(oem, h, NM_IF,
++        "fd95:d1e:12::/128", ""), == ,OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -6 route replace fd95:d1e:12::/128 dev "
++        "r_rmnet_data0 table 1012"));
++    g_assert_cmpint(oem_networks_add_route(oem, h, NM_IF, "0.0.0.0/0",
++        "10.0.0.1"), == ,OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -4 route replace 0.0.0.0/0 via 10.0.0.1 dev "
++        "r_rmnet_data0 table 1012"));
++    /* Not in the network */
++    g_assert_cmpint(oem_networks_add_route(oem, h, "r_rmnet_data1",
++        "1.2.3.4/32", ""), == ,OEM_STATUS_INVALID_ARGUMENTS);
++
++    g_assert_cmpint(oem_networks_set_ip_forward(oem, TRUE), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V4F), == ,"1");
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V6F), == ,"0");
++
++    /* Teardown, as nm_mdmprxy_hal_prov_remove_route + deinit */
++    g_ptr_array_set_size(env.cmds, 0);
++    g_assert_cmpint(oem_networks_remove_route(oem, h, NM_IF, "255.0.1.0/32",
++        ""), == ,OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -4 route del 255.0.1.0/32 dev "
++        "r_rmnet_data0 table 1012"));
++    g_assert_cmpint(oem_networks_remove_route(oem, h, NM_IF, "255.0.1.0/32",
++        ""), == ,OEM_STATUS_INVALID_ARGUMENTS);
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", FALSE),
++        == ,OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -4 rule del iif r_rmnet_data0 lookup main "
++        "priority 12700"));
++    g_assert_cmpint(oem_networks_set_ip_forward(oem, FALSE), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V4F), == ,"0");
++
++    g_ptr_array_set_size(env.cmds, 0);
++    g_assert_cmpint(oem_networks_destroy(oem, h), == ,OEM_STATUS_OK);
++    /* The two routes left, then the four rules */
++    g_assert(test_has(&env, "ip -6 route del fd95:d1e:12::/128 dev "
++        "r_rmnet_data0 table 1012"));
++    g_assert(test_has(&env, "ip -4 route del 0.0.0.0/0 via 10.0.0.1 dev "
++        "r_rmnet_data0 table 1012"));
++    g_assert(test_has(&env, "ip -6 rule del iif lo oif r_rmnet_data0 "
++        "lookup 1012 priority 12600"));
++    g_assert(test_has(&env, "ip -4 rule del iif lo fwmark 0x10032/0x1ffff "
++        "lookup 1012 priority 12500"));
++    g_assert_cmpuint(env.cmds->len, == ,6);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++static
++void
++test_forward_own_table(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h;
++    guint32 m;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_interface(oem, h, NM_IF), == ,
++        OEM_STATUS_OK);
++    /* Into an OEM interface: its own table */
++    g_assert_cmpint(oem_networks_set_forwarding(oem, "wlan0", NM_IF, TRUE),
++        == ,OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -4 rule add iif wlan0 lookup 1012 "
++        "priority 12700"));
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, NM_IF, TRUE),
++        == ,OEM_STATUS_INVALID_ARGUMENTS);
++    /* Removing one that isn't there is fine */
++    g_assert_cmpint(oem_networks_set_forwarding(oem, "wlan0", "dummy0",
++        FALSE), == ,OEM_STATUS_OK);
++    /* free() deletes the forwarding rules too */
++    g_ptr_array_set_size(env.cmds, 0);
++    oem_networks_free(oem);
++    g_assert(test_has(&env, "ip -4 rule del iif wlan0 lookup 1012 "
++        "priority 12700"));
++    g_assert(test_has(&env, "ip -6 rule del iif wlan0 lookup 1012 "
++        "priority 12700"));
++    g_assert(test_has(&env, "ip -4 rule del iif lo oif r_rmnet_data0 "
++        "lookup 1012 priority 12600"));
++    test_env_deinit(&env);
++}
++
++/* From one input by two tables: two rules */
++static
++void
++test_forward_two_tables(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h;
++    guint32 m;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_interface(oem, h, "r_rmnet_data1"), == ,
++        OEM_STATUS_OK);
++    g_ptr_array_set_size(env.cmds, 0);
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", TRUE),
++        == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "r_rmnet_data1",
++        TRUE), == ,OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -4 rule add iif r_rmnet_data0 lookup main "
++        "priority 12700"));
++    g_assert(test_has(&env, "ip -4 rule add iif r_rmnet_data0 lookup 1013 "
++        "priority 12700"));
++    g_assert_cmpuint(env.cmds->len, == ,4);
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", FALSE),
++        == ,OEM_STATUS_OK);
++    g_assert(test_has(&env, "ip -4 rule del iif r_rmnet_data0 lookup main "
++        "priority 12700"));
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++/* An interface is in one network at most */
++static
++void
++test_iface_other_network(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h1, h2;
++    guint32 m;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, &h1, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_create(oem, &h2, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_interface(oem, h1, NM_IF), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_interface(oem, h2, NM_IF), == ,
++        OEM_STATUS_ALREADY_EXISTS);
++    g_assert_cmpuint(env.cmds->len, == ,4);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++static
++guint
++test_count(
++    TestEnv* env,
++    const char* cmd)
++{
++    guint n = 0;
++
++    for (guint i = 0; i < env->cmds->len; i++) {
++        if (!strcmp(env->cmds->pdata[i], cmd)) {
++            n++;
++        }
++    }
++    return n;
++}
++
++/*
++ * netmgrd forwards r_rmnet_data0 to wlan0 and to dummy0, both by the main
++ * table: one rule, which the kernel refuses twice (EEXIST, seen on sargo).
++ */
++static
++void
++test_forward_shared(
++    void)
++{
++    static const char* const add4 = "ip -4 rule add iif r_rmnet_data0 "
++        "lookup main priority 12700";
++    static const char* const add6 = "ip -6 rule add iif r_rmnet_data0 "
++        "lookup main priority 12700";
++    static const char* const del4 = "ip -4 rule del iif r_rmnet_data0 "
++        "lookup main priority 12700";
++    TestEnv env;
++    OemNetworks* oem;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", TRUE),
++        == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "dummy0", TRUE),
++        == ,OEM_STATUS_OK);
++    g_assert_cmpuint(test_count(&env, add4), == ,1);
++    g_assert_cmpuint(test_count(&env, add6), == ,1);
++    g_assert_cmpuint(env.cmds->len, == ,2);
++    /* The rule stays while dummy0 still needs it */
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", FALSE),
++        == ,OEM_STATUS_OK);
++    g_assert_cmpuint(test_count(&env, del4), == ,0);
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "dummy0", FALSE),
++        == ,OEM_STATUS_OK);
++    g_assert_cmpuint(test_count(&env, del4), == ,1);
++
++    /* Both still there at the end: deleted once */
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", TRUE),
++        == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "dummy0", TRUE),
++        == ,OEM_STATUS_OK);
++    g_ptr_array_set_size(env.cmds, 0);
++    oem_networks_free(oem);
++    g_assert_cmpuint(test_count(&env, del4), == ,1);
++    g_assert_cmpuint(env.cmds->len, == ,2);
++    test_env_deinit(&env);
++}
++
++static
++void
++test_invalid_args(
++    void)
++{
++    static const char* const bad_if[] = {
++        "", "-rf", "0123456789abcdef", "a b", "a;b", "a/b", "wlan0\n"
++    };
++    static const char* const bad_addr[] = {
++        "", "/32", "1.2.3.4/32/1", "1.2.3.4 dev lo", "x.y", "1;2",
++        "--help", "123456789012345678901234567890123456789012345678901"
++    };
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h;
++    guint32 m;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_add_interface(oem, h, NULL), == ,
++        OEM_STATUS_INVALID_ARGUMENTS);
++    for (guint i = 0; i < G_N_ELEMENTS(bad_if); i++) {
++        g_assert_cmpint(oem_networks_add_interface(oem, h, bad_if[i]), == ,
++            OEM_STATUS_INVALID_ARGUMENTS);
++        g_assert_cmpint(oem_networks_remove_interface(oem, h, bad_if[i]), == ,
++            OEM_STATUS_INVALID_ARGUMENTS);
++        g_assert_cmpint(oem_networks_set_forwarding(oem, bad_if[i], "wlan0",
++            TRUE), == ,OEM_STATUS_INVALID_ARGUMENTS);
++    }
++    /* Valid name, no such interface */
++    g_assert_cmpint(oem_networks_add_interface(oem, h, "rmnet_data7"), == ,
++        OEM_STATUS_INVALID_ARGUMENTS);
++    g_assert_cmpint(oem_networks_add_interface(oem, h, NM_IF), == ,
++        OEM_STATUS_OK);
++    for (guint i = 0; i < G_N_ELEMENTS(bad_addr); i++) {
++        g_assert_cmpint(oem_networks_add_route(oem, h, NM_IF, bad_addr[i],
++            ""), == ,OEM_STATUS_INVALID_ARGUMENTS);
++        if (bad_addr[i][0]) {
++            g_assert_cmpint(oem_networks_add_route(oem, h, NM_IF,
++                "1.2.3.4/32", bad_addr[i]), == ,OEM_STATUS_INVALID_ARGUMENTS);
++        }
++    }
++    g_assert_cmpint(oem_networks_add_route(oem, h, NM_IF, NULL, ""), == ,
++        OEM_STATUS_INVALID_ARGUMENTS);
++    /* The interface is in a network already */
++    {
++        guint64 h2;
++
++        g_assert_cmpint(oem_networks_create(oem, &h2, &m), == ,OEM_STATUS_OK);
++        g_assert_cmpint(oem_networks_add_interface(oem, h2, NM_IF), == ,
++            OEM_STATUS_ALREADY_EXISTS);
++        g_assert_cmpint(oem_networks_remove_interface(oem, h2, NM_IF), == ,
++            OEM_STATUS_INVALID_ARGUMENTS);
++    }
++    /* Only the 4 rules of the one good add_interface ran */
++    g_assert_cmpuint(env.cmds->len, == ,4);
++    g_assert_cmpint(oem_networks_remove_interface(oem, h, NM_IF), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpuint(env.cmds->len, == ,8);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++static
++void
++test_exec_failure(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++    guint64 h;
++    guint32 m;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    g_assert_cmpint(oem_networks_create(oem, &h, &m), == ,OEM_STATUS_OK);
++    /* The third rule fails: everything is rolled back, nothing recorded */
++    env.fail_at = 2;
++    g_assert_cmpint(oem_networks_add_interface(oem, h, NM_IF), == ,
++        OEM_STATUS_UNKNOWN_ERROR);
++    g_assert(test_has(&env, "ip -4 rule del iif lo fwmark 0x10032/0x1ffff "
++        "lookup 1012 priority 12500"));
++    env.fail_at = -1;
++    g_assert_cmpint(oem_networks_add_interface(oem, h, NM_IF), == ,
++        OEM_STATUS_OK);
++    env.fail_at = env.calls;
++    g_assert_cmpint(oem_networks_add_route(oem, h, NM_IF, "1.2.3.4/32", ""),
++        == ,OEM_STATUS_UNKNOWN_ERROR);
++    /* Not recorded, so a retry is not ALREADY_EXISTS */
++    env.fail_at = -1;
++    g_assert_cmpint(oem_networks_add_route(oem, h, NM_IF, "1.2.3.4/32", ""),
++        == ,OEM_STATUS_OK);
++    env.fail_at = env.calls;
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", TRUE),
++        == ,OEM_STATUS_UNKNOWN_ERROR);
++    env.fail_at = -1;
++    g_ptr_array_set_size(env.cmds, 0);
++    g_assert_cmpint(oem_networks_set_forwarding(oem, NM_IF, "wlan0", TRUE),
++        == ,OEM_STATUS_OK);
++    g_assert_cmpuint(env.cmds->len, == ,2);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++static
++void
++test_ip_forward(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++
++    test_env_init(&env);
++    /* Already on: left on afterwards */
++    g_hash_table_insert(env.sysctl, g_strdup(V4F), g_strdup("1"));
++    oem = oem_networks_new(&test_ops, TRUE, &env);
++    g_assert_cmpint(oem_networks_set_ip_forward(oem, TRUE), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V4F), == ,"1");
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V6F), == ,"1");
++    /* A second enable doesn't overwrite the saved values */
++    g_assert_cmpint(oem_networks_set_ip_forward(oem, TRUE), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpint(oem_networks_set_ip_forward(oem, FALSE), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V4F), == ,"1");
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V6F), == ,"0");
++    /* Disable without enable touches nothing */
++    g_hash_table_insert(env.sysctl, g_strdup(V6F), g_strdup("7"));
++    g_assert_cmpint(oem_networks_set_ip_forward(oem, FALSE), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V6F), == ,"7");
++    /* free() restores what an enable changed */
++    g_hash_table_insert(env.sysctl, g_strdup(V4F), g_strdup("0"));
++    g_assert_cmpint(oem_networks_set_ip_forward(oem, TRUE), == ,
++        OEM_STATUS_OK);
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V4F), == ,"1");
++    oem_networks_free(oem);
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V4F), == ,"0");
++    g_assert_cmpstr(g_hash_table_lookup(env.sysctl, V6F), == ,"7");
++    test_env_deinit(&env);
++}
++
++static
++void
++test_ip_forward_fail(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    env.sysctl_fail = TRUE;
++    g_assert_cmpint(oem_networks_set_ip_forward(oem, TRUE), == ,
++        OEM_STATUS_UNKNOWN_ERROR);
++    env.sysctl_fail = FALSE;
++    /* Unreadable */
++    g_hash_table_remove(env.sysctl, V4F);
++    g_assert_cmpint(oem_networks_set_ip_forward(oem, TRUE), == ,
++        OEM_STATUS_UNKNOWN_ERROR);
++    g_assert_null(g_hash_table_lookup(env.sysctl, V4F));
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++static
++void
++test_flush_stale(
++    void)
++{
++    TestEnv env;
++    OemNetworks* oem;
++
++    test_env_init(&env);
++    oem = oem_networks_new(&test_ops, FALSE, &env);
++    env.flush_left = 5;
++    oem_networks_flush_stale(oem);
++    g_assert_cmpint(env.flush_left, == ,0);
++    /* 5 deletes that worked, plus one failing call per (family, prio) */
++    g_assert_cmpint(env.calls, == ,5 + 6);
++    oem_networks_free(oem);
++    test_env_deinit(&env);
++}
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/oem/create", test_create);
++    g_test_add_func("/oem/exhaust", test_exhaust);
++    g_test_add_func("/oem/bad_handle", test_bad_handle);
++    g_test_add_func("/oem/bringup", test_bringup);
++    g_test_add_func("/oem/forward_own_table", test_forward_own_table);
++    g_test_add_func("/oem/iface_other_network", test_iface_other_network);
++    g_test_add_func("/oem/forward_shared", test_forward_shared);
++    g_test_add_func("/oem/forward_two_tables", test_forward_two_tables);
++    g_test_add_func("/oem/invalid_args", test_invalid_args);
++    g_test_add_func("/oem/exec_failure", test_exec_failure);
++    g_test_add_func("/oem/ip_forward", test_ip_forward);
++    g_test_add_func("/oem/ip_forward_fail", test_ip_forward_fail);
++    g_test_add_func("/oem/flush_stale", test_flush_stale);
++    return g_test_run();
++}

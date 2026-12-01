@@ -1,8 +1,9 @@
 # Copyright (c) 2026 Herman van Hazendonk <github.com@herrie.org>
 
 SUMMARY = "Stand-in Android netd with a DNS proxy for vendor processes"
-DESCRIPTION = "dummy_netd registers a do-nothing android.system.net.netd INetd, \
-for vendor services that wait for netd, and answers bionic's getaddrinfo() on \
+DESCRIPTION = "dummy_netd registers an android.system.net.netd INetd, for \
+vendor services that wait for netd, with the OEM networks Qualcomm's netmgrd \
+sets Wi-Fi calling up with, and answers bionic's getaddrinfo() on \
 /dev/socket/dnsproxyd with the host resolver. LuneOS runs no netd, so without \
 it no vendor daemon can resolve a name: on MediaTek devices epdg_wod never \
 finds the ePDG and VoWiFi never registers."
@@ -16,11 +17,16 @@ DEPENDS = "glib-2.0 libgbinder libglibutil systemd"
 inherit pkgconfig systemd
 
 # Upstream master, ea3e678 being the merge of the DNS proxy (mer-hybris PR #9).
-# The patches are mer-hybris/dummy_netd#10 without its host tests, which
-# nothing here builds or installs.
+# 0001-0002 are mer-hybris/dummy_netd#10 without its host tests, which
+# nothing here builds or installs. 0003-0005 answer the OEM network calls
+# Qualcomm's netmgrd makes for Wi-Fi calling (iWLAN); their host tests in
+# unit/ are not built here either.
 SRC_URI = "git://github.com/mer-hybris/dummy_netd.git;branch=master;protocol=https \
     file://0001-dummy_netd-Fix-DNS-proxy-error-handling.patch \
     file://0002-dummy_netd-Create-the-DNS-proxy-socket-with-its-mode.patch \
+    file://0003-dummy_netd-Implement-the-OEM-network-calls-of-netd-1.patch \
+    file://0004-dummy_netd-Log-a-line-at-a-time.patch \
+    file://0005-dummy_netd-Drop-the-OEM-networks-of-a-client-that-ha.patch \
 "
 
 PV = "1.0.4+git"
