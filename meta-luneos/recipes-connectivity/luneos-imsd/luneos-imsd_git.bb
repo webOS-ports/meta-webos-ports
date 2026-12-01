@@ -11,13 +11,13 @@ DEPENDS = "glib-2.0 libosip2 gstreamer1.0 luna-service2 ofono libofonobinderplug
 HOMEPAGE = "https://github.com/webOS-ports/luneos-imsd"
 
 PV = "0.1.0+git"
-SRCREV = "396fb66d67147c72419731fdb755d5c81b5486f0"
+SRCREV = "5cb31875d0c6dec7987ad9cedfd8723c2e7ef89e"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 inherit webos_ports_repo
 inherit meson pkgconfig systemd
 
-PR = "r0"
+PR = "r1"
 
 RDEPENDS:${PN} = "luneos-vowifi \
     gstreamer1.0-plugins-base-audioconvert gstreamer1.0-plugins-base-audioresample \
