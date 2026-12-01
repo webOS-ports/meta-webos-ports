@@ -5,7 +5,7 @@ LIC_FILES_CHKSUM = "file://src/main.cpp;beginline=1;endline=18;md5=a513bca9b1708
 DEPENDS += "qtbase qtmultimedia qtpositioning libqofono"
 
 PV = "0.9.0+git"
-PR = "r1"
+PR = "r2"
 SRCREV = "648ff950747c572091ba40327afb1aea22955ba8"
 
 inherit qt6-qmake
@@ -33,6 +33,7 @@ SRC_URI = "git://github.com/sailfishos/voicecall.git;protocol=https;branch=maste
            file://0014-voicecall-Expose-VoWiFi-call-bearers.-JB-64920.patch \
            file://0015-voicecall-Say-whether-a-call-is-carried-over-IMS.patch \
            file://0016-oneshot-Don-t-follow-user-controlled-links-when-movi.patch \
+           file://0017-ofono-Report-a-call-held-by-the-remote-party.patch \
 "
 
 #enable debugging in voicecall. This is now merged upstream so we don't need patches anymore to enable this for each individual file.
