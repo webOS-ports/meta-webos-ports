@@ -15,11 +15,12 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0020-ofono-binder-Add-VoWiFi-transport-to-the-extension-A.patch;patchdir=.. \
            file://0023-ofono-binder-Let-an-IMS-extension-say-its-Wi-Fi-call.patch;patchdir=.. \
            file://0025-ofono-binder-Let-an-SMS-extension-fail-a-send-withou.patch;patchdir=.. \
+           file://0030-ofono-binder-Let-a-call-extension-say-which-call-a-n.patch;patchdir=.. \
 "
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}/lib"
 
 PV = "1.1.41"
-PR = "r3"
+PR = "r4"
 SRCREV = "204dea1593be95e60bad9f2c0282c35a9f8ba272"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
