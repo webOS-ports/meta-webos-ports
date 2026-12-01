@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Branson <andrew.branson@jolla.com>
+Date: Mon, 17 Aug 2026 09:44:08 +0200
+Subject: [PATCH] [voicecall] Expose VoWiFi call bearers. JB#64920
+
+Carry the oFono bearer through the voicecall provider, D-Bus API and
+declarative call model for Wi-Fi call presentation.
+
+The rpm/ spec changes of the original are left out: they conflict with
+the layer's base and the layer doesn't use them. AudioCallPolicyProxy::
+bearer() is declared without override, like the rest of that class, so
+Clang's -Winconsistent-missing-override stays quiet.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Backport [https://github.com/sailfishos/voicecall/commit/4ae454939f1558f1d3c27730ee5cf00bd5c5f177, on upstream's jb64920 branch, not yet merged to master]
+---
+ lib/src/abstractvoicecallhandler.h            |  5 +++
+ lib/src/src.pro                               |  1 +
+ plugins/declarative/src/voicecallhandler.cpp  | 43 +++++++++++++++++++
+ plugins/declarative/src/voicecallhandler.h    |  4 ++
+ .../ofono/src/ofonovoicecallhandler.cpp       | 19 ++++++++
+ .../ofono/src/ofonovoicecallhandler.h         |  1 +
+ src/audiocallpolicyproxy.cpp                  |  8 ++++
+ src/audiocallpolicyproxy.h                    |  1 +
+ src/dbus/voicecallhandlerdbusadapter.cpp      |  9 ++++
+ src/dbus/voicecallhandlerdbusadapter.h        |  3 ++
+ 10 files changed, 94 insertions(+)
+
+diff --git a/lib/src/abstractvoicecallhandler.h b/lib/src/abstractvoicecallhandler.h
+index cf2784f..91bd7d0 100644
+--- a/lib/src/abstractvoicecallhandler.h
++++ b/lib/src/abstractvoicecallhandler.h
+@@ -47,6 +47,7 @@ class AbstractVoiceCallHandler : public QObject
+     Q_PROPERTY(bool isMultiparty READ isMultiparty NOTIFY multipartyChanged)
+     Q_PROPERTY(bool isForwarded READ isForwarded NOTIFY forwardedChanged)
+     Q_PROPERTY(bool isRemoteHeld READ isRemoteHeld NOTIFY remoteHeldChanged)
++    Q_PROPERTY(QString bearer READ bearer NOTIFY bearerChanged)
+     Q_PROPERTY(QString parentHandlerId READ parentHandlerId NOTIFY parentHandlerIdChanged)
+     Q_PROPERTY(QList<AbstractVoiceCallHandler*> childCalls READ childCalls NOTIFY childCallsChanged)
+ 
+@@ -106,6 +107,7 @@ Q_SIGNALS:
+     void remoteHeldChanged(bool);
+     void parentHandlerIdChanged(QString);
+     void childCallsChanged();
++    void bearerChanged(const QString &bearer);
+ 
+ public Q_SLOTS:
+     virtual void answer() = 0;
+@@ -116,6 +118,9 @@ public Q_SLOTS:
+     virtual void merge(const QString &callHandle) = 0;
+     virtual void split() = 0;
+     virtual void filter(VoiceCallFilterAction action) = 0;
++
++public:
++    virtual QString bearer() const { return QStringLiteral("unknown"); }
+ };
+ 
+ #endif // ABSTRACTVOICECALLHANDLER_H
+diff --git a/lib/src/src.pro b/lib/src/src.pro
+index 51d4bea..2191c86 100644
+--- a/lib/src/src.pro
++++ b/lib/src/src.pro
+@@ -1,5 +1,6 @@
+ TEMPLATE = lib
+ TARGET = voicecall
++VERSION = 2.0.0
+ 
+ QT = core
+ 
+diff --git a/plugins/declarative/src/voicecallhandler.cpp b/plugins/declarative/src/voicecallhandler.cpp
+index 08e3a62..effe535 100644
+--- a/plugins/declarative/src/voicecallhandler.cpp
++++ b/plugins/declarative/src/voicecallhandler.cpp
+@@ -10,6 +10,23 @@
+ #include <QVariantMap>
+ #include <QSharedPointer>
+ 
++class VoiceCallBearerInterface : public QDBusAbstractInterface
++{
++    Q_OBJECT
++
++public:
++    VoiceCallBearerInterface(const QString &path, QObject *parent)
++        : QDBusAbstractInterface(QStringLiteral("org.nemomobile.voicecall"),
++                                 path,
++                                 "org.nemomobile.voicecall.VoiceCall",
++                                 QDBusConnection::sessionBus(),
++                                 parent)
++    {}
++
++Q_SIGNALS:
++    void bearerChanged(const QString &bearer);
++};
++
+ /*!
+   \class VoiceCallHandler
+   \brief This is the D-Bus proxy for communicating with the voice call manager
+@@ -25,6 +42,7 @@ public:
+         : q_ptr(q)
+         , handlerId(pHandlerId)
+         , interface(NULL)
++        , bearerInterface(NULL)
+         , childCalls(0)
+         , parentCall(0)
+         , connected(false)
+@@ -41,6 +59,7 @@ public:
+     QString handlerId;
+ 
+     QDBusInterface *interface;
++    VoiceCallBearerInterface *bearerInterface;
+ 
+     VoiceCallModel *childCalls;
+     QSharedPointer<VoiceCallHandler> parentCall;
+@@ -57,6 +76,7 @@ public:
+     bool multiparty;
+     bool forwarded;
+     bool remoteHeld;
++    QString bearer;
+ };
+ 
+ /*!
+@@ -69,6 +89,8 @@ VoiceCallHandler::VoiceCallHandler(const QString &handlerId, QObject *parent)
+     Q_D(VoiceCallHandler);
+     DEBUG_T("Creating D-Bus interface to: %s", qPrintable(handlerId));
+     d->interface = createInterface();
++    d->bearerInterface = new VoiceCallBearerInterface("/calls/" + handlerId,
++                                                       this);
+ 
+     QTimer::singleShot(0, this, SLOT(initialize()));
+ }
+@@ -120,6 +142,10 @@ void VoiceCallHandler::initialize()
+         success &= (bool)QObject::connect(d->interface, SIGNAL(multipartyChanged(bool)), SLOT(onMultipartyChanged(bool)));
+         success &= (bool)QObject::connect(d->interface, SIGNAL(forwardedChanged(bool)), SLOT(onForwardedChanged(bool)));
+         success &= (bool)QObject::connect(d->interface, SIGNAL(remoteHeldChanged(bool)), SLOT(onRemoteHeldChanged(bool)));
++        success &= (bool)QObject::connect(d->bearerInterface,
++                                          &VoiceCallBearerInterface::bearerChanged,
++                                          this,
++                                          &VoiceCallHandler::onBearerChanged);
+         success &= (bool)QObject::connect(d->interface, SIGNAL(parentHandlerIdChanged(QString)), SLOT(onMultipartyHandlerIdChanged(QString)));
+         success &= (bool)QObject::connect(d->interface, SIGNAL(childCallsChanged(QStringList)), SLOT(onChildCallsChanged(QStringList)));
+     }
+@@ -154,12 +180,14 @@ void VoiceCallHandler::onGetPropertiesFinished(QDBusPendingCallWatcher *watcher)
+         d->emergency = props["isEmergency"].toBool();
+         d->forwarded = props["isForwarded"].toBool();
+         d->remoteHeld = props["isRemoteHeld"].toBool();
++        d->bearer = props["bearer"].toString();
+         d->parentHandlerId = props["parentHandlerId"].toString();
+ 
+         emit durationChanged();
+         emit statusChanged();
+         emit lineIdChanged();
+         emit startedAtChanged();
++        emit bearerChanged();
+         if (d->multiparty)
+             emit multipartyChanged();
+         if (d->emergency)
+@@ -254,6 +282,13 @@ void VoiceCallHandler::onRemoteHeldChanged(bool remoteHeld)
+     emit remoteHeldChanged();
+ }
+ 
++void VoiceCallHandler::onBearerChanged(const QString &bearer)
++{
++    Q_D(VoiceCallHandler);
++    d->bearer = bearer;
++    emit bearerChanged();
++}
++
+ void VoiceCallHandler::onMultipartyHandlerIdChanged(QString handlerId)
+ {
+     TRACE
+@@ -373,6 +408,12 @@ bool VoiceCallHandler::isRemoteHeld() const
+     return d->remoteHeld;
+ }
+ 
++QString VoiceCallHandler::bearer() const
++{
++    Q_D(const VoiceCallHandler);
++    return d->bearer.isEmpty() ? QStringLiteral("unknown") : d->bearer;
++}
++
+ VoiceCallModel* VoiceCallHandler::childCalls() const
+ {
+     Q_D(const VoiceCallHandler);
+@@ -514,3 +555,5 @@ void VoiceCallHandler::onPendingVoidCallFinished(QDBusPendingCallWatcher *watche
+     }
+     watcher->deleteLater();
+ }
++
++#include "voicecallhandler.moc"
+diff --git a/plugins/declarative/src/voicecallhandler.h b/plugins/declarative/src/voicecallhandler.h
+index a9d398c..e0f05a9 100644
+--- a/plugins/declarative/src/voicecallhandler.h
++++ b/plugins/declarative/src/voicecallhandler.h
+@@ -30,6 +30,7 @@ class VoiceCallHandler : public QObject
+     Q_PROPERTY(bool isMultiparty READ isMultiparty NOTIFY multipartyChanged)
+     Q_PROPERTY(bool isForwarded READ isForwarded NOTIFY forwardedChanged)
+     Q_PROPERTY(bool isRemoteHeld READ isRemoteHeld NOTIFY remoteHeldChanged)
++    Q_PROPERTY(QString bearer READ bearer NOTIFY bearerChanged)
+     Q_PROPERTY(VoiceCallModel* childCalls READ childCalls NOTIFY childCallsChanged)
+     Q_PROPERTY(VoiceCallHandler* parentCall READ parentCall NOTIFY parentCallChanged)
+ 
+@@ -63,6 +64,7 @@ public:
+     bool isEmergency() const;
+     bool isForwarded() const;
+     bool isRemoteHeld() const;
++    QString bearer() const;
+     VoiceCallModel* childCalls() const;
+     VoiceCallHandler* parentCall() const;
+ 
+@@ -76,6 +78,7 @@ Q_SIGNALS:
+     void multipartyChanged();
+     void forwardedChanged();
+     void remoteHeldChanged();
++    void bearerChanged();
+     void childCallsChanged();
+     void childCallsListChanged();
+     void parentCallChanged();
+@@ -102,6 +105,7 @@ private Q_SLOTS:
+     void onMultipartyChanged(bool multiparty);
+     void onForwardedChanged(bool forwarded);
+     void onRemoteHeldChanged(bool remoteHeld);
++    void onBearerChanged(const QString &bearer);
+     void onMultipartyHandlerIdChanged(QString handlerId);
+     void onChildCallsChanged(const QStringList &);
+     void onGetPropertiesFinished(QDBusPendingCallWatcher *watcher);
+diff --git a/plugins/providers/ofono/src/ofonovoicecallhandler.cpp b/plugins/providers/ofono/src/ofonovoicecallhandler.cpp
+index 6247aa3..84e1e8b 100644
+--- a/plugins/providers/ofono/src/ofonovoicecallhandler.cpp
++++ b/plugins/providers/ofono/src/ofonovoicecallhandler.cpp
+@@ -29,6 +29,15 @@
+ #include <QPointer>
+ #include <QTimerEvent>
+ 
++namespace {
++
++QString normalizedBearer(const QString &bearer)
++{
++    return bearer.isEmpty() ? QStringLiteral("unknown") : bearer;
++}
++
++}
++
+ class OfonoVoiceCallHandlerPrivate
+ {
+     Q_DECLARE_PUBLIC(OfonoVoiceCallHandler)
+@@ -69,6 +78,10 @@ OfonoVoiceCallHandler::OfonoVoiceCallHandler(const QString &handlerId, const QSt
+     QObject::connect(d->ofonoVoiceCall, SIGNAL(lineIdentificationChanged(QString)), SIGNAL(lineIdChanged(QString)));
+     QObject::connect(d->ofonoVoiceCall, SIGNAL(emergencyChanged(bool)), SIGNAL(emergencyChanged(bool)));
+     QObject::connect(d->ofonoVoiceCall, SIGNAL(multipartyChanged(bool)), SIGNAL(multipartyChanged(bool)));
++    QObject::connect(d->ofonoVoiceCall, &QOfonoVoiceCall::bearerChanged,
++        this, [this](const QString &bearer) {
++            Q_EMIT bearerChanged(normalizedBearer(bearer));
++        });
+ 
+     QObject::connect(d->ofonoVoiceCall, SIGNAL(stateChanged(QString)), SLOT(onStatusChanged()));
+     QObject::connect(d->ofonoVoiceCall, &QOfonoVoiceCall::startTimeChanged, this, [this]() {
+@@ -194,6 +207,12 @@ bool OfonoVoiceCallHandler::isRemoteHeld() const
+     return false;
+ }
+ 
++QString OfonoVoiceCallHandler::bearer() const
++{
++    Q_D(const OfonoVoiceCallHandler);
++    return normalizedBearer(d->ofonoVoiceCall->bearer());
++}
++
+ AbstractVoiceCallHandler::VoiceCallStatus OfonoVoiceCallHandler::status() const
+ {
+     TRACE
+diff --git a/plugins/providers/ofono/src/ofonovoicecallhandler.h b/plugins/providers/ofono/src/ofonovoicecallhandler.h
+index 76bd0c2..69bf7fe 100644
+--- a/plugins/providers/ofono/src/ofonovoicecallhandler.h
++++ b/plugins/providers/ofono/src/ofonovoicecallhandler.h
+@@ -54,6 +54,7 @@ public:
+     bool isEmergency() const override;
+     bool isForwarded() const override;
+     bool isRemoteHeld() const override;
++    QString bearer() const override;
+ 
+     // TODO: unimplemented - JB#35997
+     QString parentHandlerId() const override { return QString(); }
+diff --git a/src/audiocallpolicyproxy.cpp b/src/audiocallpolicyproxy.cpp
+index 8bafb39..f213182 100644
+--- a/src/audiocallpolicyproxy.cpp
++++ b/src/audiocallpolicyproxy.cpp
+@@ -51,6 +51,8 @@ AudioCallPolicyProxy::AudioCallPolicyProxy(AbstractVoiceCallHandler *subject, QO
+     QObject::connect(subject, SIGNAL(durationChanged(int)), SIGNAL(durationChanged(int)));
+     QObject::connect(subject, SIGNAL(emergencyChanged()), SIGNAL(emergencyChanged()));
+     QObject::connect(subject, SIGNAL(multipartyChanged()), SIGNAL(multipartyChanged()));
++    QObject::connect(subject, &AbstractVoiceCallHandler::bearerChanged,
++        this, &AbstractVoiceCallHandler::bearerChanged);
+ }
+ 
+ AudioCallPolicyProxy::~AudioCallPolicyProxy()
+@@ -117,6 +119,12 @@ bool AudioCallPolicyProxy::isEmergency() const
+     return d->subject->isEmergency();
+ }
+ 
++QString AudioCallPolicyProxy::bearer() const
++{
++    Q_D(const AudioCallPolicyProxy);
++    return d->subject->bearer();
++}
++
+ AbstractVoiceCallHandler::VoiceCallStatus AudioCallPolicyProxy::status() const
+ {
+     TRACE
+diff --git a/src/audiocallpolicyproxy.h b/src/audiocallpolicyproxy.h
+index 392086e..daf90d9 100644
+--- a/src/audiocallpolicyproxy.h
++++ b/src/audiocallpolicyproxy.h
+@@ -41,6 +41,7 @@ public:
+     bool isIncoming() const;
+     bool isMultiparty() const;
+     bool isEmergency() const;
++    QString bearer() const;
+ 
+     VoiceCallStatus status() const;
+     QString statusText() const;
+diff --git a/src/dbus/voicecallhandlerdbusadapter.cpp b/src/dbus/voicecallhandlerdbusadapter.cpp
+index 8d987a7..2d06fec 100644
+--- a/src/dbus/voicecallhandlerdbusadapter.cpp
++++ b/src/dbus/voicecallhandlerdbusadapter.cpp
+@@ -59,6 +59,8 @@ VoiceCallHandlerDBusAdapter::VoiceCallHandlerDBusAdapter(AbstractVoiceCallHandle
+     QObject::connect(d->handler, SIGNAL(multipartyChanged(bool)), SIGNAL(multipartyChanged(bool)));
+     QObject::connect(d->handler, SIGNAL(forwardedChanged(bool)), SIGNAL(forwardedChanged(bool)));
+     QObject::connect(d->handler, SIGNAL(remoteHeldChanged(bool)), SIGNAL(remoteHeldChanged(bool)));
++    QObject::connect(d->handler, &AbstractVoiceCallHandler::bearerChanged,
++        this, &VoiceCallHandlerDBusAdapter::bearerChanged);
+     QObject::connect(d->handler, SIGNAL(parentHandlerIdChanged(QString)), SIGNAL(parentHandlerIdChanged(QString)));
+     QObject::connect(d->handler, &AbstractVoiceCallHandler::childCallsChanged, this, [this]() { emit childCallsChanged(childCalls()); });
+ }
+@@ -152,6 +154,12 @@ bool VoiceCallHandlerDBusAdapter::isRemoteHeld() const
+     return d->handler->isRemoteHeld();
+ }
+ 
++QString VoiceCallHandlerDBusAdapter::bearer() const
++{
++    Q_D(const VoiceCallHandlerDBusAdapter);
++    return d->handler->bearer();
++}
++
+ /*!
+   Returns this voice calls' multiparty call handlerId property.
+ */
+@@ -326,6 +334,7 @@ QVariantMap VoiceCallHandlerDBusAdapter::getProperties()
+     props.insert("isMultiparty", QVariant(isMultiparty()));
+     props.insert("isForwarded", QVariant(isForwarded()));
+     props.insert("isRemoteHeld", QVariant(isRemoteHeld()));
++    props.insert("bearer", QVariant(bearer()));
+     props.insert("parentHandlerId", QVariant(parentHandlerId()));
+     props.insert("childCalls", QVariant(childCalls()));
+ 
+diff --git a/src/dbus/voicecallhandlerdbusadapter.h b/src/dbus/voicecallhandlerdbusadapter.h
+index b258e75..5df6018 100644
+--- a/src/dbus/voicecallhandlerdbusadapter.h
++++ b/src/dbus/voicecallhandlerdbusadapter.h
+@@ -44,6 +44,7 @@ class VoiceCallHandlerDBusAdapter : public QDBusAbstractAdaptor
+     Q_PROPERTY(bool isMultiparty READ isMultiparty NOTIFY multipartyChanged)
+     Q_PROPERTY(bool isForwarded READ isForwarded NOTIFY forwardedChanged)
+     Q_PROPERTY(bool isRemoteHeld READ isRemoteHeld NOTIFY remoteHeldChanged)
++    Q_PROPERTY(QString bearer READ bearer NOTIFY bearerChanged)
+     Q_PROPERTY(QString parentHandlerId READ parentHandlerId NOTIFY parentHandlerIdChanged)
+     Q_PROPERTY(QStringList childCalls READ childCalls NOTIFY childCallsChanged)
+ 
+@@ -63,6 +64,7 @@ public:
+     bool isEmergency() const;
+     bool isForwarded() const;
+     bool isRemoteHeld() const;
++    QString bearer() const;
+     QString parentHandlerId() const;
+     QStringList childCalls() const;
+ 
+@@ -76,6 +78,7 @@ Q_SIGNALS:
+     void multipartyChanged(bool);
+     void forwardedChanged(bool);
+     void remoteHeldChanged(bool);
++    void bearerChanged(QString);
+     void parentHandlerIdChanged(QString);
+     void childCallsChanged(QStringList);
+ 
+-- 
+2.53.0
+
