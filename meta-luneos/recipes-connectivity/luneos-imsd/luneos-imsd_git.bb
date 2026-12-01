@@ -6,12 +6,12 @@ system bus as org.webosports.Ims. Runs only where deviceinfo_vowifi_userspace=\"
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
-DEPENDS = "glib-2.0 libosip2 gstreamer1.0 luna-service2 ofono libofonobinderpluginext"
+DEPENDS = "glib-2.0 libosip2 gstreamer1.0 luna-service2 ofono libofonobinderpluginext webrtc-audio-processing-1"
 
 HOMEPAGE = "https://github.com/webOS-ports/luneos-imsd"
 
 PV = "0.1.0+git"
-SRCREV = "e5738d8501b061d5e24a99dab43a9be4bee3a2b5"
+SRCREV = "6a9fd8c593a481b1597ddc03eb6f3e62f747788b"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 inherit webos_ports_repo
@@ -34,7 +34,7 @@ FILES:${PN} += "${systemd_system_unitdir}/luneos-imsd.service ${datadir}/dbus-1/
 
 # The ofono-binder-plugin extension ("extPlugin = imsd" in binder.conf) that
 # shows luneos-imsd's calls to oFono as the modem's IMS calls
-EXTRA_OEMESON += "-Dofono_plugin=enabled"
+EXTRA_OEMESON += "-Dofono_plugin=enabled -Daec=enabled"
 PACKAGES =+ "${PN}-ofono-plugin"
 FILES:${PN}-ofono-plugin = "${libdir}/ofono/plugins/imsd.so"
 RDEPENDS:${PN}-ofono-plugin = "${PN} ofono-binder-plugin"
