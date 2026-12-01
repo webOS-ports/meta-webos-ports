@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+# Unit tests for luneos-vowifi's tunnel decisions, on the build host:
+#     python3 -m unittest test_luneos_vowifi -v
+# run from this directory. Not installed. gi is replaced by a stub, oFono,
+# connman and swanctl by fakes, and time.monotonic by a clock the tests move.
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_daemon():
+    gi = types.ModuleType("gi")
+    repo = types.ModuleType("gi.repository")
+    repo.Gio = mock.MagicMock()
+    repo.GLib = mock.MagicMock()
+    repo.GLib.Error = type("GLibError", (Exception,), {})
+    gi.repository = repo
+    with mock.patch.dict(sys.modules, {"gi": gi, "gi.repository": repo}):
+        loader = importlib.machinery.SourceFileLoader("luneos_vowifi", os.path.join(HERE, "luneos-vowifi"))
+        spec = importlib.util.spec_from_loader("luneos_vowifi", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+    return mod
+
+
+vw = load_daemon()
+
+SIM = ("/ril_0", "001010123456789", "001", "01")
+OTHER_SIM = ("/ril_0", "001010987654321", "001", "01")
+WIFI = ("/net/connman/service/wifi_x", "wlan0", "192.168.1.2", "192.168.1.1")
+
+
+class Proc:
+    def __init__(self, rc=0, out=""):
+        self.returncode, self.stdout, self.stderr = rc, out, ""
+
+
+class Harness(unittest.TestCase):
+    """A daemon whose tunnel is up for SIM over WIFI at t=1000."""
+
+    def setUp(self):
+        self.now = 1000.0
+        self.sim, self.wifi = SIM, WIFI
+        self.cmds = []
+        self.logs = []
+        self.wakes = []
+        patches = [
+            mock.patch.object(vw.time, "monotonic", lambda: self.now),
+            mock.patch.object(vw, "sim_state", lambda: self.sim),
+            mock.patch.object(vw, "wifi_state", lambda: self.wifi),
+            mock.patch.object(vw, "run", self.fake_run),
+            mock.patch.object(vw, "resolve", lambda name: ["192.0.2.1"]),
+            mock.patch.object(vw, "write_conf", lambda *a: None),
+            mock.patch.object(vw, "log", self.logs.append),
+            mock.patch.object(vw.VoWiFi, "forget_env", lambda s: self.cmds.append(("forget_env",))),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.v = vw.VoWiFi()
+        self.v.wake_in = self.wakes.append
+        self.v.tick()
+        self.assertIsNotNone(self.v.up_key, "tunnel did not come up: %s" % self.logs)
+        self.cmds.clear()
+        self.logs.clear()
+
+    def fake_run(self, *cmd, quiet=False):
+        self.cmds.append(cmd)
+        if cmd[:2] == ("swanctl", "--list-sas"):
+            return Proc(0, "ESTABLISHED INSTALLED")
+        return Proc(0)
+
+    def terminated(self):
+        return any(c[:2] == ("swanctl", "--terminate") for c in self.cmds)
+
+    def initiated(self):
+        return any(c[:2] == ("swanctl", "--initiate") for c in self.cmds)
+
+
+class SimGrace(Harness):
+    def test_short_loss_keeps_the_tunnel(self):
+        self.sim = None
+        self.v.tick()
+        self.now += 10
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertNotIn(("forget_env",), self.cmds)
+        self.assertEqual(self.wakes, [vw.SIM_GRACE])
+        self.sim = SIM
+        self.now += 5
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertFalse(self.initiated(), "a kept tunnel must not be set up again")
+        self.assertIn("SIM back, tunnel kept", self.logs)
+        self.assertIsNone(self.v.sim_lost_at)
+
+    def test_loss_past_the_grace_takes_it_down(self):
+        self.sim = None
+        self.v.tick()
+        self.now += vw.SIM_GRACE - 1
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.now += 1
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertIsNone(self.v.up_key)
+        self.assertIn("taking the ePDG tunnel down: no SIM", self.logs)
+
+    def test_a_new_grace_after_the_sim_came_back(self):
+        self.sim = None
+        self.v.tick()
+        self.now += vw.SIM_GRACE - 1
+        self.sim = SIM
+        self.v.tick()
+        self.sim = None
+        self.now += 1
+        self.v.tick()
+        self.now += vw.SIM_GRACE - 1
+        self.v.tick()
+        self.assertFalse(self.terminated(), "the second loss got the first loss's clock")
+
+    def test_a_different_sim_takes_it_down_at_once(self):
+        self.sim = None
+        self.v.tick()
+        self.sim = OTHER_SIM
+        self.now += 3
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertIn("taking the ePDG tunnel down: SIM or Wi-Fi changed", self.logs)
+        self.assertNotIn("SIM back, tunnel kept", self.logs)
+
+    def test_wifi_loss_takes_it_down_at_once_even_in_a_grace(self):
+        self.sim = None
+        self.v.tick()
+        self.wifi = None
+        self.now += 1
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertIn(("swanctl", "--terminate", "--ike", vw.CONN, "--force"), self.cmds)
+        self.assertIsNone(self.v.sim_lost_at)
+
+    def test_no_tunnel_no_grace(self):
+        self.v.down("test")
+        self.cmds.clear()
+        self.logs.clear()
+        self.sim = None
+        self.v.tick()
+        self.assertIsNone(self.v.sim_lost_at)
+        self.assertEqual(self.wakes, [])
+        self.assertFalse(self.initiated())
+
+
+class SimState(unittest.TestCase):
+    def calls(self, modems, sims):
+        def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
+            if method == "GetModems":
+                return (modems,)
+            return (sims[path],) if path in sims else None
+        return mock.patch.object(vw, "call", call)
+
+    SIMPROPS = {"Present": True, "SubscriberIdentity": SIM[1], "MobileCountryCode": "001",
+                "MobileNetworkCode": "01"}
+
+    def test_offline_powered_modem_counts(self):
+        with self.calls([("/ril_0", {"Powered": True, "Online": False})], {"/ril_0": self.SIMPROPS}):
+            self.assertEqual(vw.sim_state(), SIM)
+
+    def test_unpowered_modem_does_not(self):
+        with self.calls([("/ril_0", {"Powered": False, "Online": False})], {"/ril_0": self.SIMPROPS}):
+            self.assertIsNone(vw.sim_state())
+
+    def test_sim_without_imsi_does_not(self):
+        props = dict(self.SIMPROPS, SubscriberIdentity="")
+        with self.calls([("/ril_0", {"Powered": True, "Online": True})], {"/ril_0": props}):
+            self.assertIsNone(vw.sim_state())
+
+    def test_no_ofono(self):
+        with mock.patch.object(vw, "call", lambda *a, **k: None):
+            self.assertIsNone(vw.sim_state())
+
+
+if __name__ == "__main__":
+    unittest.main()

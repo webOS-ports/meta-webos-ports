@@ -40,6 +40,11 @@ BACKOFF_MIN = 60
 BACKOFF_MAX = 3600
 # never initiate more often than this, whatever happened last time
 MIN_INTERVAL = 60
+# How long a tunnel that is up outlives its SIM going missing. When ofonod
+# restarts (it crashed during a conference merge on 1 Dec 2026) the SIM is
+# unread for a few seconds; tearing the tunnel down then also ended the
+# calls and the IMS registration luneos-imsd still had over it.
+SIM_GRACE = 60
 
 bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
 
@@ -59,12 +64,17 @@ def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
 
 
 def sim_state():
-    """(modem path, imsi, mcc, mnc) of the first modem with a ready SIM."""
+    """(modem path, imsi, mcc, mnc) of the first modem with a ready SIM.
+
+    A powered modem will do, online or not: in airplane mode the radio is
+    off (Online false) but the SIM still answers, and EAP-AKA through oFono
+    brought the tunnel up that way on the Galaxy A3 (2015) (1 Dec 2026).
+    """
     r = call("org.ofono", "/", "org.ofono.Manager", "GetModems", "(a(oa{sv}))")
     if not r:
         return None
     for path, props in r[0]:
-        if not props.get("Online"):
+        if not props.get("Powered"):
             continue
         sim = call("org.ofono", path, "org.ofono.SimManager", "GetProperties", "(a{sv})")
         if not sim:
@@ -178,6 +188,8 @@ class VoWiFi:
         self.next_try = 0
         self.backoff = BACKOFF_MIN
         self.routes = []
+        self.sim_lost_at = None     # when the SIM went missing under a tunnel that is up
+        self.wake_in = None         # wake_in(seconds): have tick() run again then
 
     def tunnel_established(self):
         p = run("swanctl", "--list-sas", "--ike", CONN, quiet=True)
@@ -213,11 +225,36 @@ class VoWiFi:
         self.drop_routes()
         self.up_key = None
 
+    def sim_missing(self):
+        """The SIM is gone: keep a tunnel that is up for SIM_GRACE first."""
+        if self.up_key is None:
+            self.sim_lost_at = None
+            return
+        now = time.monotonic()
+        if self.sim_lost_at is None:
+            self.sim_lost_at = now
+            log("SIM not ready, keeping the tunnel for up to %d s" % SIM_GRACE)
+            if self.wake_in:
+                self.wake_in(SIM_GRACE)
+        elif now - self.sim_lost_at >= SIM_GRACE:
+            log("SIM still gone after %d s" % SIM_GRACE)
+            self.sim_lost_at = None
+            self.down("no SIM")
+
     def tick(self):
         sim, wifi = sim_state(), wifi_state()
-        if not sim or not wifi:
-            self.down("no SIM" if not sim else "no Wi-Fi")
+        if not wifi:
+            # nothing to keep: the tunnel cannot outlive the Wi-Fi it runs over
+            self.sim_lost_at = None
+            self.down("no Wi-Fi")
             return
+        if not sim:
+            self.sim_missing()
+            return
+        if self.sim_lost_at is not None:
+            self.sim_lost_at = None
+            if self.up_key is not None and self.up_key[:3] == sim[1:]:
+                log("SIM back, tunnel kept")
         _modem, imsi, mcc, mnc = sim
         service, iface, _addr, gw = wifi
         # Not the address: it can change under DHCP without the ePDG minding,
@@ -292,6 +329,14 @@ def main():
         except Exception as e:  # keep the daemon alive; the next tick retries
             log("error: %s" % e)
         return False
+
+    def wake_in(seconds):
+        def fire():
+            kick()
+            return False
+        GLib.timeout_add_seconds(seconds, fire)
+
+    v.wake_in = wake_in
 
     for sender, iface in (("org.ofono", "org.ofono.SimManager"),
                           ("org.ofono", "org.ofono.Modem"),
