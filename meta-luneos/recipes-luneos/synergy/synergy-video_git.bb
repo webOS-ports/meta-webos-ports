@@ -1,4 +1,4 @@
-SUMMARY = "Video servers for Videos: Jellyfin, Emby, Plex, PeerTube, UPnP/DLNA media servers and M3U playlists"
+SUMMARY = "Video servers for Videos: Jellyfin, Emby, Plex, PeerTube, UPnP/DLNA media servers, M3U playlists, Mediathek, the Internet Archive and Owncast"
 DESCRIPTION = "org.webosports.service.videos, the node service that gives Videos the video \
 servers of the accounts (capability Video, subtype STREAMING): Jellyfin, Emby, PeerTube instances and \
 the UPnP/DLNA media servers on the network. With its account templates and the shared sign-in \
@@ -14,7 +14,10 @@ require synergy-accounts-reload.inc
 
 VIDEO_SERVICE = "org.webosports.service.videos"
 # emby is Jellyfin's provider with Emby's differences: providers/emby.js requires providers/jellyfin.js.
-VIDEO_PROVIDERS = "emby jellyfin m3u peertube plex upnp"
+# Every name in config.js's PROVIDERS must be here: the service requires each one at start, and a
+# missing one stops the whole service ("org.webosports.service.videos is not running" for every
+# account). do_install checks this.
+VIDEO_PROVIDERS = "archive emby jellyfin m3u mediathek owncast peertube plex upnp"
 
 do_install() {
     src=${S}/video
@@ -30,6 +33,12 @@ do_install() {
         cp -R --no-preserve=ownership $src/$p/account/$t/. ${D}${webos_accttemplatesdir}/$t/
         grep -q '"appId"[[:space:]]*:[[:space:]]*"org.webosports.app.videoauth"' ${D}${webos_accttemplatesdir}/$t/$t.json || \
             bbfatal "$t.json does not name org.webosports.app.videoauth as its validator app"
+    done
+    wanted=$(sed -n 's/^[[:space:]]*PROVIDERS:[[:space:]]*\[\(.*\)\].*/\1/p' $src/_core/service/${VIDEO_SERVICE}/config.js | tr -d '" ' | tr ',' ' ')
+    [ -n "$wanted" ] || bbfatal "no PROVIDERS list found in ${VIDEO_SERVICE}/config.js"
+    for p in $wanted; do
+        [ -f ${D}${webos_servicesdir}/${VIDEO_SERVICE}/providers/$p.js ] || \
+            bbfatal "config.js lists provider $p but VIDEO_PROVIDERS does not install it; the service would not start"
     done
 
     install -d ${D}${webos_applicationsdir}
