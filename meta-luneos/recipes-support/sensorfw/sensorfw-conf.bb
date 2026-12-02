@@ -33,8 +33,11 @@ do_install() {
 
 FILES:${PN} = "${sysconfdir}"
 
-# These files were in the sensorfw package until the split.
-RREPLACES:${PN} = "sensorfw"
+# These files were in the sensorfw package until the split (epoch 1 and
+# older). Unversioned, opkg's solver reads this as "obsoletes sensorfw" and
+# then cannot install the current sensorfw, which RDEPENDS on this package.
+# OE writes "<" to the ipk as "<<" (package_ipk.bbclass); QA refuses "<<".
+RREPLACES:${PN} = "sensorfw (< 2:0)"
 
 SRC_URI:append:tenderloin-halium = " \
     file://sensord-tenderloin-halium.conf \
