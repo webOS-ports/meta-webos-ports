@@ -18,7 +18,9 @@ RRECOMMENDS:${PN} += "ofono"
 
 PE = "1"
 PV = "0.1.0-1+git"
-SRCREV = "985da5ca8a80d6d637c5725b7860c7cda6ca797b"
+SRCREV = "a9ae8b383f0ae67a0d832573426bbfb90749af26"
+# a9ae8b38 is on herrie/esim-adapter-fixes (luneos-esim-adapter PR #3), not yet merged into master; back to that branch once it is.
+WEBOS_GIT_PARAM_BRANCH = "herrie/esim-adapter-fixes"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths
