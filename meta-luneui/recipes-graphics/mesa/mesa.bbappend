@@ -13,9 +13,35 @@ PACKAGECONFIG:append:class-target:qemuall = " svga virtio"
 
 PACKAGECONFIG:append:class-target = " gbm"
 
-# Enable freedreno driver
-PACKAGECONFIG:append = " freedreno"
+# Every GPU driver a LuneOS machine needs, on every machine:
+#
+#   freedreno  Adreno (tissot, mido, rosy, a3-2015, hammerhead, ...)
+#   etnaviv    Vivante (Mecha Comet, i.MX8M Plus)
+#   lima       Mali-400/450 (PinePhone)
+#   panfrost   Mali Midgard/Bifrost/Valhall (PinePhone Pro, PineTab2, Comet i.MX95)
+#   libclc     the OpenCL C library panfrost needs
+#
+# All machines on one tune share their target packages, webruntime included,
+# but only while mesa's task hashes agree, and bitbake hashes PACKAGECONFIG as
+# a string: a driver more or less, a different order or the same driver twice
+# all give a different mesa and so a separate webruntime. One list in one place
+# keeps it identical; a machine layer must not add drivers of its own.
+# meta-rockchip's mesa.bbappend would add panfrost and libclc a second time on
+# the Rockchip machines, so it is masked (meta-luneui/conf/layer.conf) and its
+# one other line, the rk3588s firmware, is carried below.
+PACKAGECONFIG:append = " freedreno etnaviv lima panfrost libclc"
 GALLIUMDRIVERS:append = ",freedreno"
+RRECOMMENDS:mesa-megadriver:append:rk3588s = " linux-firmware-mali-csffw-arch108"
+
+# mesa-native has to build the CLC compiler itself (libclc sets -Dmesa-clc=enabled
+# there), and mesa refuses that with "Feature llvm cannot be disabled: CLC requires
+# LLVM" unless -Dllvm=enabled, which only PACKAGECONFIG[gallium-llvm] sets.
+#
+# Keep it class-native: the target build uses -Dmesa-clc=system and just consumes
+# the mesa-clc that mesa-native installs, so it does not need llvm itself. Adding
+# gallium-llvm unconditionally instead would make libgallium depend on llvm at
+# runtime and pull LLVM into every device image.
+PACKAGECONFIG:append:class-native = " gallium-llvm"
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 
