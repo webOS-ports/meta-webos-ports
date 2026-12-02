@@ -51,11 +51,12 @@ SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder
     file://0033-qti_ims_call-report-a-remote-hold-to-oFono-HIDL-onSu.patch \
     file://0034-qti_cne-get-cnd-s-IServer-from-its-data-HAL-factory-.patch \
     file://0035-qti_cne-send-the-Wi-Fi-status-as-2.2-where-cnd-s-ISe.patch \
+    file://0036-qti_ims-check-the-Wi-Fi-calling-preference-too-and-t.patch \
 "
 SRCREV = "71b9d419c3628b10208b04d0e5117f33815a1ac6"
 
 PV = "0.0.1+git"
-PR = "r9"
+PR = "r10"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
