@@ -5,7 +5,7 @@ LIC_FILES_CHKSUM = "file://COPYING;md5=d32239bcb673463ab874e80d47fae504"
 PV = "0.5+git"
 PE = "5"
 
-SRCREV = "f5c7aeecf6297f3b6344dafeb7eca5b383f05e73"
+SRCREV = "643c280bb0c7bc231303c3ff05f41717d137358a"
 
 PR = "r4"
 
