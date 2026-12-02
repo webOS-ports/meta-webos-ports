@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Herman van Hazendonk <github.com@herrie.org>
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Rewrite what a legacy webOS app's HTML needs to load in a modern browser.
+
+webOS 1.x-3.x shipped a 2009-2011 WebKit that accepted a self-closing script
+tag,
+
+    <script src="/usr/palm/frameworks/mojo/mojo.js" type="text/javascript" />
+
+as if it were closed. An HTML parser does not: <script .../> opens a script
+element, everything after it up to a "</script>" that never comes is taken as
+its text, and the page loses every later script, stylesheet and its body. A
+Mojo app then comes up as an empty black card. 68 of the 140-odd web apps among
+the most popular catalogue packages do this, in their main page.
+
+This helper writes such a tag as <script ...></script> in every .html/.htm file
+of the application, and changes nothing else. Files without one are not
+written to. Running it twice changes nothing the second time.
+
+    luneos-legacy-html <app-dir>...
+    luneos-legacy-html --all-installed /media/cryptofs/apps/usr/palm/applications
+
+Exit status: 0 when every directory could be handled, 1 otherwise.
+"""
+
+import argparse
+import os
+import re
+import sys
+import tempfile
+
+# <script ...attributes.../>: nothing between "<script" and "/>" may be ">",
+# so <script>...a/>b...</script> (a closed tag followed by text) never matches.
+SELF_CLOSING_SCRIPT = re.compile(rb"<(script)\b([^>]*?)\s*/\s*>", re.IGNORECASE)
+
+HTML_SUFFIXES = (".html", ".htm")
+
+# Larger than any page a legacy app ships; anything bigger is not one of them.
+MAX_FILE_SIZE = 8 * 1024 * 1024
+
+
+def fix_markup(data):
+    """Return (data with self-closing script tags closed, number of tags)."""
+    return SELF_CLOSING_SCRIPT.subn(rb"<\1\2></\1>", data)
+
+
+def rewrite_file(path, dry_run=False):
+    """Fix one file in place. Returns the number of tags changed."""
+    st = os.lstat(path)
+    # never follow a link out of the package, nor read something huge
+    if not os.path.isfile(path) or os.path.islink(path) or st.st_size > MAX_FILE_SIZE:
+        return 0
+    with open(path, "rb") as f:
+        data = f.read()
+    fixed, count = fix_markup(data)
+    if count == 0 or dry_run:
+        return count
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".legacy-html.", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(fixed)
+        os.chmod(tmp, st.st_mode & 0o7777)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return count
+
+
+def fix_app(app_dir, dry_run=False, log=print):
+    """Fix every HTML file under app_dir. Returns (files changed, tags)."""
+    files = tags = 0
+    for root, dirs, names in os.walk(app_dir, followlinks=False):
+        dirs.sort()
+        for name in sorted(names):
+            if not name.lower().endswith(HTML_SUFFIXES):
+                continue
+            path = os.path.join(root, name)
+            n = rewrite_file(path, dry_run)
+            if n:
+                files += 1
+                tags += n
+                log("%s: %d self-closing script tag%s %s" % (
+                    os.path.relpath(path, app_dir), n, "" if n == 1 else "s",
+                    "would be closed" if dry_run else "closed"))
+    return files, tags
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        description="Close self-closing script tags in legacy webOS apps' HTML.")
+    parser.add_argument("app_dir", nargs="*", help="application directory")
+    parser.add_argument("--all-installed", action="append", default=[],
+                        metavar="DIR",
+                        help="every application directory directly under DIR")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report, change nothing")
+    args = parser.parse_args(argv)
+
+    apps = list(args.app_dir)
+    for parent in args.all_installed:
+        try:
+            apps += [os.path.join(parent, d) for d in sorted(os.listdir(parent))
+                     if os.path.isdir(os.path.join(parent, d))]
+        except OSError as e:
+            print("luneos-legacy-html: %s: %s" % (parent, e.strerror), file=sys.stderr)
+            return 1
+    if not apps:
+        parser.print_usage(sys.stderr)
+        return 1
+
+    status = 0
+    for app in apps:
+        if not os.path.isdir(app):
+            print("luneos-legacy-html: %s: not a directory" % app, file=sys.stderr)
+            status = 1
+            continue
+        try:
+            fix_app(app, args.dry_run,
+                    log=lambda m, a=app: print("%s: %s" % (os.path.basename(a.rstrip("/")), m)))
+        except OSError as e:
+            print("luneos-legacy-html: %s: %s" % (app, e), file=sys.stderr)
+            status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

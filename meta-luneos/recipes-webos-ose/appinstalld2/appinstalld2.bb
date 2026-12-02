@@ -11,7 +11,8 @@ LIC_FILES_CHKSUM = " \
 "
 
 DEPENDS = "glib-2.0 luna-service2 libpbnjson pmloglib pmtrace boost icu"
-# python3 is for luneos-app-permissions, see do_install:append below
+# python3 is for luneos-app-permissions and luneos-legacy-html, see
+# do_install:append below
 RDEPENDS:${PN} = " \
     applicationinstallerutility \
     ecryptfs-utils \
@@ -24,7 +25,7 @@ RDEPENDS:${PN} = " \
 SRCREV = "abf32a07753e1650f36ae1d7c24a3d8a31825bf2"
 
 PV = "1.0.0-49"
-PR = "r11"
+PR = "r12"
 
 inherit webos_component
 inherit webos_cmake
@@ -35,6 +36,7 @@ inherit webos_system_bus
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
     file://luneos-app-permissions \
     file://luneos-app-permissions.json \
+    file://luneos-legacy-html \
     file://third-party-grantable.json \
 "
 
@@ -45,6 +47,13 @@ SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
 do_install:append() {
     install -d ${D}${bindir}
     install -m 0755 ${UNPACKDIR}/luneos-app-permissions ${D}${bindir}/luneos-app-permissions
+
+    # Legacy pages close script tags as <script src="..." />, which an HTML
+    # parser does not: the rest of the page becomes script text and a Mojo app
+    # comes up empty. appinstalld runs this over every application it unpacks
+    # (from the commit "installer: close legacy apps' self-closing script tags"
+    # on), and it can be run by hand over apps installed before.
+    install -m 0755 ${UNPACKDIR}/luneos-legacy-html ${D}${bindir}/luneos-legacy-html
 
     install -d ${D}${sysconfdir}/palm
     install -m 0644 ${UNPACKDIR}/luneos-app-permissions.json ${D}${sysconfdir}/palm/luneos-app-permissions.json
