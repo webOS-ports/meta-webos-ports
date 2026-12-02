@@ -1,0 +1,1471 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] unit: test qti_ims, qti_ims_call and qti_ims_sms on the host
+
+fake_radio_ext.c stands in for QtiRadioExt.
+
+  make -C unit SYSROOT=<sysroot> [SAN=1] [CC=clang] check
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ unit/.gitignore       |   3 +
+ unit/Makefile         |  44 +++-
+ unit/fake_radio_ext.c | 578 ++++++++++++++++++++++++++++++++++++++++++
+ unit/fake_radio_ext.h |  56 ++++
+ unit/test_ims.c       | 162 ++++++++++++
+ unit/test_ims_call.c  | 359 ++++++++++++++++++++++++++
+ unit/test_ims_sms.c   | 196 ++++++++++++++
+ 7 files changed, 1393 insertions(+), 5 deletions(-)
+ create mode 100644 unit/fake_radio_ext.c
+ create mode 100644 unit/fake_radio_ext.h
+ create mode 100644 unit/test_ims.c
+ create mode 100644 unit/test_ims_call.c
+ create mode 100644 unit/test_ims_sms.c
+
+diff --git a/unit/.gitignore b/unit/.gitignore
+index f7ec3c8..bc7c6c9 100644
+--- a/unit/.gitignore
++++ b/unit/.gitignore
+@@ -1,2 +1,5 @@
+ test_conf_info
+ vgcore.*
++test_ims_call
++test_ims_sms
++test_ims
+diff --git a/unit/Makefile b/unit/Makefile
+index d3a523d..74f3baa 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -1,12 +1,46 @@
+-# Host unit tests: make -C unit [SAN=1] && ./unit/test_conf_info
++# Host unit tests: make -C unit [SAN=1] [CC=clang] check
++#
++# test_conf_info needs GLib only. The other tests build qti_ims_call.c,
++# qti_ims_sms.c and qti_ims.c against fake_radio_ext.c, and need the
++# headers of libgbinder, libgbinder-radio, libgutil, oFono and
++# ofono-binder-plugin-ext: point SYSROOT at a tree that has them under
++# usr/include (a Yocto recipe-sysroot will do). Only those headers are
++# taken from it; libc and GLib come from the host.
+ CC ?= gcc
+-CFLAGS = -g -O1 -Wall -Wextra -Wno-unused-parameter -I../src $(shell pkg-config --cflags glib-2.0)
+-LIBS = $(shell pkg-config --libs glib-2.0)
++SYSROOT ?=
++CFLAGS = -g -O1 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -I../src \
++  $(shell pkg-config --cflags gobject-2.0)
++LIBS = $(shell pkg-config --libs gobject-2.0)
+ ifdef SAN
+ CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+ endif
++EXT_CFLAGS = -DOFONO_API_SUBJECT_TO_CHANGE \
++  $(foreach d,gbinder gbinder-radio gutil ofonobinderpluginext,-I$(SYSROOT)/usr/include/$(d)) \
++  -idirafter $(SYSROOT)/usr/include
++FAKE = fake_radio_ext.c fake_radio_ext.h
++
++TESTS = test_conf_info
++ifneq ($(SYSROOT),)
++TESTS += test_ims_call test_ims_sms test_ims
++endif
++
++all: $(TESTS)
++
+ test_conf_info: test_conf_info.c ../src/qti_conf_info.c ../src/qti_conf_info.h
+ 	$(CC) $(CFLAGS) -o $@ test_conf_info.c ../src/qti_conf_info.c $(LIBS)
++
++test_ims_call: test_ims_call.c ../src/qti_ims_call.c ../src/qti_conf_info.c $(FAKE)
++	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_ims_call.c fake_radio_ext.c ../src/qti_conf_info.c $(LIBS)
++
++test_ims_sms: test_ims_sms.c ../src/qti_ims_sms.c $(FAKE)
++	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_ims_sms.c fake_radio_ext.c $(LIBS)
++
++test_ims: test_ims.c ../src/qti_ims.c $(FAKE)
++	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_ims.c fake_radio_ext.c $(LIBS)
++
++check: $(TESTS)
++	for t in $(TESTS); do ./$$t || exit 1; done
++
+ clean:
+-	rm -f test_conf_info
+-.PHONY: clean
++	rm -f test_conf_info test_ims_call test_ims_sms test_ims
++.PHONY: all check clean
+diff --git a/unit/fake_radio_ext.c b/unit/fake_radio_ext.c
+new file mode 100644
+index 0000000..f7373c5
+--- /dev/null
++++ b/unit/fake_radio_ext.c
+@@ -0,0 +1,578 @@
++#include "fake_radio_ext.h"
++
++#include <binder_ext_call_impl.h>
++#include <binder_ext_ims_impl.h>
++#include <binder_ext_sms_impl.h>
++#include <gbinder_reader.h>
++#include <gutil_idlepool.h>
++#include <gutil_log.h>
++#include <ofono/log.h>
++
++#include <string.h>
++
++/*==========================================================================*
++ * libgutil, oFono
++ *==========================================================================*/
++
++void
++gutil_log(
++    const GLogModule* module,
++    int level,
++    const char* format,
++    ...)
++{
++    if (g_getenv("FAKE_VERBOSE")) {
++        va_list va;
++
++        va_start(va, format);
++        vfprintf(stderr, format, va);
++        va_end(va);
++        fputc('\n', stderr);
++    }
++}
++
++void
++ofono_warn(
++    const char* format,
++    ...)
++{
++}
++
++GUtilIdlePool*
++gutil_idle_pool_new(void)
++{
++    return (GUtilIdlePool*) g_malloc0(1);
++}
++
++void
++gutil_idle_pool_destroy(
++    GUtilIdlePool* pool)
++{
++    g_free(pool);
++}
++
++/*==========================================================================*
++ * libgbinder: a reader over an array of int32 words
++ *==========================================================================*/
++
++typedef struct fake_reader {
++    const gint32* ptr;
++    const gint32* end;
++} FakeReader;
++
++G_STATIC_ASSERT(sizeof(FakeReader) <= sizeof(GBinderReader));
++
++gboolean
++gbinder_reader_read_int32(
++    GBinderReader* reader,
++    gint32* value)
++{
++    FakeReader* r = (FakeReader*) reader;
++
++    if (r->ptr < r->end) {
++        if (value) {
++            *value = *r->ptr;
++        }
++        r->ptr++;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++void
++gbinder_reader_copy(
++    GBinderReader* dest,
++    const GBinderReader* src)
++{
++    memcpy(dest, src, sizeof(*dest));
++}
++
++/*==========================================================================*
++ * binder-plugin-ext interfaces
++ *==========================================================================*/
++
++static void binder_ext_call_default_init(BinderExtCallInterface* i) {}
++static void binder_ext_ims_default_init(BinderExtImsInterface* i) {}
++static void binder_ext_sms_default_init(BinderExtSmsInterface* i) {}
++
++G_DEFINE_INTERFACE(BinderExtCall, binder_ext_call, G_TYPE_OBJECT)
++G_DEFINE_INTERFACE(BinderExtIms, binder_ext_ims, G_TYPE_OBJECT)
++G_DEFINE_INTERFACE(BinderExtSms, binder_ext_sms, G_TYPE_OBJECT)
++
++BinderExtCall* binder_ext_call_ref(BinderExtCall* e)
++    { if (e) g_object_ref(e); return e; }
++void binder_ext_call_unref(BinderExtCall* e)
++    { if (e) g_object_unref(e); }
++BinderExtIms* binder_ext_ims_ref(BinderExtIms* e)
++    { if (e) g_object_ref(e); return e; }
++void binder_ext_ims_unref(BinderExtIms* e)
++    { if (e) g_object_unref(e); }
++BinderExtSms* binder_ext_sms_ref(BinderExtSms* e)
++    { if (e) g_object_ref(e); return e; }
++void binder_ext_sms_unref(BinderExtSms* e)
++    { if (e) g_object_unref(e); }
++
++/*==========================================================================*
++ * QtiRadioExt
++ *==========================================================================*/
++
++typedef GObjectClass FakeRadioExtClass;
++typedef struct qti_radio_ext FakeRadioExt;
++struct qti_radio_ext {
++    GObject parent;
++    GHashTable* requests;
++    guint cancelled;
++    guint acks;
++    guint report_acks;
++    guint fail_next;
++};
++
++enum {
++    SIG_CALL_STATE,
++    SIG_RING,
++    SIG_RINGBACK,
++    SIG_CONF_INFO,
++    SIG_VOICE_DISABLED,
++    SIG_HANDOVER,
++    SIG_INCOMING_SMS,
++    SIG_SMS_REPORT,
++    SIG_REG_STATUS,
++    SIG_COUNT
++};
++static guint fake_signals[SIG_COUNT];
++
++GType fake_radio_ext_get_type(void);
++G_DEFINE_TYPE(FakeRadioExt, fake_radio_ext, G_TYPE_OBJECT)
++
++static
++guint
++fake_next_id(void)
++{
++    static guint last;
++
++    return ++last;
++}
++
++static
++void
++fake_req_destroy(
++    gpointer data)
++{
++    FakeReq* req = data;
++
++    if (req->destroy) {
++        req->destroy(req->user_data);
++    }
++    g_free(req);
++}
++
++static
++void
++fake_radio_ext_finalize(
++    GObject* object)
++{
++    QtiRadioExt* self = (QtiRadioExt*) object;
++
++    g_hash_table_destroy(self->requests);
++    G_OBJECT_CLASS(fake_radio_ext_parent_class)->finalize(object);
++}
++
++static
++void
++fake_radio_ext_init(
++    QtiRadioExt* self)
++{
++    self->requests = g_hash_table_new_full(g_direct_hash, g_direct_equal,
++        NULL, fake_req_destroy);
++}
++
++static
++void
++fake_radio_ext_class_init(
++    FakeRadioExtClass* klass)
++{
++    GType t = G_OBJECT_CLASS_TYPE(klass);
++
++    klass->finalize = fake_radio_ext_finalize;
++    fake_signals[SIG_CALL_STATE] = g_signal_new("call-state", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
++        1, G_TYPE_POINTER);
++    fake_signals[SIG_RING] = g_signal_new("ring", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
++    fake_signals[SIG_RINGBACK] = g_signal_new("ringback", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
++        1, G_TYPE_BOOLEAN);
++    fake_signals[SIG_CONF_INFO] = g_signal_new("conf-info", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
++        1, G_TYPE_POINTER);
++    fake_signals[SIG_VOICE_DISABLED] = g_signal_new("voice-disabled", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
++    fake_signals[SIG_HANDOVER] = g_signal_new("handover", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
++        3, G_TYPE_INT, G_TYPE_INT, G_TYPE_INT);
++    fake_signals[SIG_INCOMING_SMS] = g_signal_new("incoming-sms", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
++        2, G_TYPE_POINTER, G_TYPE_UINT);
++    fake_signals[SIG_SMS_REPORT] = g_signal_new("sms-report", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
++        3, G_TYPE_POINTER, G_TYPE_UINT, G_TYPE_UINT);
++    fake_signals[SIG_REG_STATUS] = g_signal_new("reg-status", t,
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
++        1, G_TYPE_UINT);
++}
++
++QtiRadioExt*
++fake_radio_ext_new(void)
++{
++    return g_object_new(fake_radio_ext_get_type(), NULL);
++}
++
++QtiRadioExt*
++qti_radio_ext_ref(
++    QtiRadioExt* self)
++{
++    if (self) g_object_ref(self);
++    return self;
++}
++
++void
++qti_radio_ext_unref(
++    QtiRadioExt* self)
++{
++    if (self) g_object_unref(self);
++}
++
++guint
++fake_radio_ext_pending(
++    QtiRadioExt* self)
++{
++    return g_hash_table_size(self->requests);
++}
++
++guint
++fake_radio_ext_cancelled(
++    QtiRadioExt* self)
++{
++    return self->cancelled;
++}
++
++void
++fake_radio_ext_fail_next(
++    QtiRadioExt* self)
++{
++    self->fail_next++;
++}
++
++const FakeReq*
++fake_radio_ext_find(
++    QtiRadioExt* self,
++    FAKE_REQ_KIND kind)
++{
++    GHashTableIter it;
++    gpointer value;
++    const FakeReq* found = NULL;
++
++    /* The newest one of that kind */
++    g_hash_table_iter_init(&it, self->requests);
++    while (g_hash_table_iter_next(&it, NULL, &value)) {
++        const FakeReq* req = value;
++
++        if (req->kind == kind && (!found || req->id > found->id)) {
++            found = req;
++        }
++    }
++    return found;
++}
++
++static
++guint
++fake_submit(
++    QtiRadioExt* self,
++    FAKE_REQ_KIND kind,
++    guint arg,
++    QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    FakeReq* req;
++
++    if (!self || self->fail_next) {
++        if (self) self->fail_next--;
++        return 0; /* the caller keeps user_data */
++    }
++    req = g_new0(FakeReq, 1);
++    req->id = fake_next_id();
++    req->kind = kind;
++    req->arg = arg;
++    req->complete = complete;
++    req->destroy = destroy;
++    req->user_data = user_data;
++    g_hash_table_insert(self->requests, GUINT_TO_POINTER(req->id), req);
++    return req->id;
++}
++
++gboolean
++fake_radio_ext_complete(
++    QtiRadioExt* self,
++    guint id,
++    guint n,
++    const gint32* words)
++{
++    FakeReq* req = g_hash_table_lookup(self->requests, GUINT_TO_POINTER(id));
++
++    if (req) {
++        GBinderReader reader;
++        FakeReader* r = (FakeReader*) &reader;
++
++        memset(&reader, 0, sizeof(reader));
++        r->ptr = words;
++        r->end = words + n;
++        /* The request table keeps the entry until the callback is done */
++        g_hash_table_steal(self->requests, GUINT_TO_POINTER(id));
++        if (req->complete) {
++            req->complete(self, &reader, req->user_data);
++        }
++        fake_req_destroy(req);
++        return TRUE;
++    }
++    return FALSE;
++}
++
++void
++qti_radio_ext_cancel(
++    QtiRadioExt* self,
++    guint id)
++{
++    if (self && id && g_hash_table_remove(self->requests,
++        GUINT_TO_POINTER(id))) {
++        self->cancelled++;
++    }
++}
++
++gboolean
++qti_radio_ext_result_ok(
++    QtiRadioExt* self,
++    gint32 error_code)
++{
++    return error_code == 0; /* HIDL */
++}
++
++/* Same as in qti_radio_ext.c */
++BINDER_EXT_CALL_STATE
++qti_radio_ims_call_radio_state_to_state(
++    QTI_RADIO_CALL_STATE state)
++{
++    switch (state) {
++    case QTI_RADIO_CALL_STATE_INCOMING:
++        return BINDER_EXT_CALL_STATE_INCOMING;
++    case QTI_RADIO_CALL_STATE_ALERTING:
++        return BINDER_EXT_CALL_STATE_ALERTING;
++    case QTI_RADIO_CALL_STATE_HOLDING:
++        return BINDER_EXT_CALL_STATE_HOLDING;
++    case QTI_RADIO_CALL_STATE_WAITING:
++        return BINDER_EXT_CALL_STATE_WAITING;
++    case QTI_RADIO_CALL_STATE_ACTIVE:
++        return BINDER_EXT_CALL_STATE_ACTIVE;
++    case QTI_RADIO_CALL_STATE_END:
++        return BINDER_EXT_CALL_STATE_END;
++    case QTI_RADIO_CALL_STATE_DIALING:
++        return BINDER_EXT_CALL_STATE_DIALING;
++    default:
++        return BINDER_EXT_CALL_STATE_INVALID;
++    }
++}
++
++/* Fake wire formats: reg status response = (state), send = (ref, status) */
++QTI_RADIO_REG_STATE
++qti_radio_ext_read_ims_reg_status_info(
++    QtiRadioExt* self,
++    GBinderReader* reader)
++{
++    gint32 state;
++
++    return gbinder_reader_read_int32(reader, &state) ? state :
++        QTI_RADIO_REG_STATE_FAILED_TO_READ;
++}
++
++QTI_RADIO_IMS_SMS_SEND_STATUS_RESULT
++qti_radio_ext_read_sms_send_status(
++    QtiRadioExt* self,
++    GBinderReader* reader,
++    guint* msg_ref)
++{
++    gint32 ref, status;
++
++    if (gbinder_reader_read_int32(reader, &ref) &&
++        gbinder_reader_read_int32(reader, &status)) {
++        *msg_ref = (guint) ref;
++        return status;
++    }
++    return QTI_RADIO_SEND_STATUS_INVALID;
++}
++
++guint
++qti_radio_ext_start_dtmf(QtiRadioExt* self, char tone,
++    QtiRadioExtResultFunc complete, GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_START_DTMF, tone, complete, destroy,
++    user_data); }
++
++guint
++qti_radio_ext_stop_dtmf(QtiRadioExt* self,
++    QtiRadioExtResultFunc complete, GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_STOP_DTMF, 0, complete, destroy,
++    user_data); }
++
++guint
++qti_radio_ext_conference(QtiRadioExt* self,
++    QtiRadioExtResultFunc complete, GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_CONFERENCE, 0, complete, destroy,
++    user_data); }
++
++guint
++qti_radio_ext_set_reg_state(QtiRadioExt* self,
++    BINDER_EXT_IMS_REGISTRATION state, QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_SET_REG_STATE, state, complete,
++    destroy, user_data); }
++
++guint
++qti_radio_ext_dial(QtiRadioExt* self, const char* number, BINDER_EXT_TOA toa,
++    BINDER_EXT_CALL_CLIR clir, BINDER_EXT_CALL_DIAL_FLAGS flags,
++    QtiRadioExtResultFunc complete, GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_DIAL, 0, complete, destroy,
++    user_data); }
++
++guint
++qti_radio_ext_answer(QtiRadioExt* self, QTI_RADIO_CALL_TYPE call_type,
++    QTI_RADIO_IP_PRESENTATION presentation, QTI_RADIO_RTT_MODE mode,
++    QtiRadioExtResultFunc complete, GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_ANSWER, 0, complete, destroy,
++    user_data); }
++
++guint
++qti_radio_ext_hangup(QtiRadioExt* self, guint call_id,
++    BINDER_EXT_CALL_HANGUP_REASON reason, BINDER_EXT_CALL_HANGUP_FLAGS flags,
++    QtiRadioExtResultFunc complete, GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_HANGUP, call_id, complete, destroy,
++    user_data); }
++
++guint
++qti_radio_ext_hold(QtiRadioExt* self, guint call_id,
++    QtiRadioExtResultFunc complete, GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_HOLD, call_id, complete, destroy,
++    user_data); }
++
++guint
++qti_radio_ext_resume(QtiRadioExt* self, guint call_id,
++    QtiRadioExtResultFunc complete, GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_RESUME, call_id, complete, destroy,
++    user_data); }
++
++guint
++qti_radio_ext_send_ims_sms(QtiRadioExt* self, const char* smsc,
++    const void* pdu, gsize pdu_len, guint msg_ref,
++    BINDER_EXT_SMS_SEND_FLAGS flags, QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_SEND_SMS, msg_ref, complete, destroy,
++    user_data); }
++
++guint
++qti_radio_ext_get_ims_reg_state(QtiRadioExt* self,
++    QtiRadioExtResultFunc complete, GDestroyNotify destroy, void* user_data)
++{ return fake_submit(self, FAKE_REQ_GET_REG_STATE, 0, complete, destroy,
++    user_data); }
++
++/* No response on the wire: like the real one, nothing stays pending */
++guint
++qti_radio_ext_acknowledge_sms(QtiRadioExt* self, guint32 message_ref,
++    gboolean sms_result, QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy, void* user_data)
++{
++    if (self) {
++        self->acks++;
++    }
++    return 0;
++}
++
++guint
++qti_radio_ext_acknowledge_sms_report(QtiRadioExt* self, guint32 message_ref,
++    gboolean sms_report, QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy, void* user_data)
++{
++    if (self) {
++        self->report_acks++;
++    }
++    return 0;
++}
++
++guint
++fake_radio_ext_acks(
++    QtiRadioExt* self,
++    gboolean report)
++{
++    return report ? self->report_acks : self->acks;
++}
++
++#define FAKE_CONNECT(name, sig) \
++    return g_signal_connect(self, sig, G_CALLBACK(handler), user_data)
++
++gulong qti_radio_ext_add_ims_reg_status_handler(QtiRadioExt* self,
++    QtiRadioExtImsRegStatusFunc handler, void* user_data)
++{ FAKE_CONNECT(reg, "reg-status"); }
++gulong qti_radio_ext_add_call_state_handler(QtiRadioExt* self,
++    QtiRadioExtCallStateFunc handler, void* user_data)
++{ FAKE_CONNECT(call, "call-state"); }
++gulong qti_radio_ext_add_ring_handler(QtiRadioExt* self,
++    QtiRadioExtRingFunc handler, void* user_data)
++{ FAKE_CONNECT(ring, "ring"); }
++gulong qti_radio_ext_add_ringback_tone_handler(QtiRadioExt* self,
++    QtiRadioExtRingbackToneFunc handler, void* user_data)
++{ FAKE_CONNECT(ringback, "ringback"); }
++gulong qti_radio_ext_add_conf_info_handler(QtiRadioExt* self,
++    QtiRadioExtConfInfoFunc handler, void* user_data)
++{ FAKE_CONNECT(conf, "conf-info"); }
++gulong qti_radio_ext_add_incoming_sms_handler(QtiRadioExt* self,
++    QtiRadioExtIncomingSmsFunc handler, void* user_data)
++{ FAKE_CONNECT(sms, "incoming-sms"); }
++gulong qti_radio_ext_add_sms_report_handler(QtiRadioExt* self,
++    QtiRadioExtSmsReportFunc handler, void* user_data)
++{ FAKE_CONNECT(report, "sms-report"); }
++gulong qti_radio_ext_add_voice_disabled_handler(QtiRadioExt* self,
++    QtiRadioExtVoiceDisabledFunc handler, void* user_data)
++{ FAKE_CONNECT(voice, "voice-disabled"); }
++gulong qti_radio_ext_add_handover_handler(QtiRadioExt* self,
++    QtiRadioExtHandoverFunc handler, void* user_data)
++{ FAKE_CONNECT(handover, "handover"); }
++
++void
++fake_radio_ext_emit_call_state(
++    QtiRadioExt* self,
++    GPtrArray* calls)
++{
++    g_signal_emit(self, fake_signals[SIG_CALL_STATE], 0, calls);
++}
++
++void
++fake_radio_ext_emit_reg_status(
++    QtiRadioExt* self,
++    guint32 state)
++{
++    g_signal_emit(self, fake_signals[SIG_REG_STATUS], 0, state);
++}
++
++void
++fake_radio_ext_emit_incoming_sms(
++    QtiRadioExt* self,
++    const void* pdu,
++    guint len)
++{
++    g_signal_emit(self, fake_signals[SIG_INCOMING_SMS], 0, pdu, len);
++}
++
++void
++fake_radio_ext_emit_ringback(
++    QtiRadioExt* self,
++    gboolean on)
++{
++    g_signal_emit(self, fake_signals[SIG_RINGBACK], 0, on);
++}
+diff --git a/unit/fake_radio_ext.h b/unit/fake_radio_ext.h
+new file mode 100644
+index 0000000..83f305a
+--- /dev/null
++++ b/unit/fake_radio_ext.h
+@@ -0,0 +1,56 @@
++/*
++ * A stand-in for QtiRadioExt (and the few libgbinder, libgutil, oFono and
++ * binder-plugin-ext symbols the IMS objects use), so that qti_ims_call.c,
++ * qti_ims_sms.c and qti_ims.c can be tested on the host with GLib only.
++ */
++#ifndef FAKE_RADIO_EXT_H
++#define FAKE_RADIO_EXT_H
++
++#include "qti_radio_ext.h"
++
++typedef enum fake_req_kind {
++    FAKE_REQ_DIAL,
++    FAKE_REQ_ANSWER,
++    FAKE_REQ_HANGUP,
++    FAKE_REQ_HOLD,
++    FAKE_REQ_RESUME,
++    FAKE_REQ_CONFERENCE,
++    FAKE_REQ_START_DTMF,
++    FAKE_REQ_STOP_DTMF,
++    FAKE_REQ_SEND_SMS,
++    FAKE_REQ_ACK_SMS,
++    FAKE_REQ_ACK_SMS_REPORT,
++    FAKE_REQ_SET_REG_STATE,
++    FAKE_REQ_GET_REG_STATE
++} FAKE_REQ_KIND;
++
++typedef struct fake_req {
++    guint id;
++    FAKE_REQ_KIND kind;
++    guint arg; /* call id, message ref, ... */
++    QtiRadioExtResultFunc complete;
++    GDestroyNotify destroy;
++    void* user_data;
++} FakeReq;
++
++QtiRadioExt* fake_radio_ext_new(void);
++/* Requests in flight, and how many were cancelled */
++guint fake_radio_ext_pending(QtiRadioExt* radio);
++guint fake_radio_ext_cancelled(QtiRadioExt* radio);
++const FakeReq* fake_radio_ext_find(QtiRadioExt* radio, FAKE_REQ_KIND kind);
++/* acknowledgeSms (FALSE) or acknowledgeSmsReport (TRUE) calls */
++guint fake_radio_ext_acks(QtiRadioExt* radio, gboolean report);
++/* Fails the next submit (returns 0); calls add up */
++void fake_radio_ext_fail_next(QtiRadioExt* radio);
++/* Completes request id with these int32 words as the response, then
++ * destroys it, the way the request table does. */
++gboolean fake_radio_ext_complete(QtiRadioExt* radio, guint id,
++    guint n, const gint32* words);
++
++void fake_radio_ext_emit_call_state(QtiRadioExt* radio, GPtrArray* calls);
++void fake_radio_ext_emit_reg_status(QtiRadioExt* radio, guint32 state);
++void fake_radio_ext_emit_incoming_sms(QtiRadioExt* radio, const void* pdu,
++    guint len);
++void fake_radio_ext_emit_ringback(QtiRadioExt* radio, gboolean on);
++
++#endif
+diff --git a/unit/test_ims.c b/unit/test_ims.c
+new file mode 100644
+index 0000000..c889ce8
+--- /dev/null
++++ b/unit/test_ims.c
+@@ -0,0 +1,162 @@
++/*
++ * Host tests for qti_ims.c, against a fake QtiRadioExt.
++ */
++#include "../src/qti_ims.c"
++#include "fake_radio_ext.h"
++
++typedef struct test_result {
++    int completed;
++    int destroyed;
++    BINDER_EXT_IMS_RESULT result;
++} TestResult;
++
++static
++void
++test_complete(
++    BinderExtIms* ext,
++    BINDER_EXT_IMS_RESULT result,
++    void* user_data)
++{
++    TestResult* r = user_data;
++
++    r->completed++;
++    r->result = result;
++}
++
++static
++void
++test_destroy(
++    void* user_data)
++{
++    ((TestResult*)user_data)->destroyed++;
++}
++
++static
++guint
++test_register(
++    BinderExtIms* ext,
++    TestResult* r)
++{
++    return BINDER_EXT_IMS_GET_IFACE(ext)->set_registration(ext,
++        BINDER_EXT_IMS_REGISTRATION_ON, test_complete, test_destroy, r);
++}
++
++/* A cancelled request does not complete; the plugin frees what it had */
++static
++void
++test_cancel(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio);
++    TestResult r = { 0 };
++    guint id = test_register(ext, &r);
++    const gint32 ok[] = { 0 };
++
++    g_assert_cmpuint(id, != ,0);
++    BINDER_EXT_IMS_GET_IFACE(ext)->cancel(ext, id);
++    g_assert_cmpuint(fake_radio_ext_cancelled(radio), == ,1);
++    g_assert_false(fake_radio_ext_complete(radio, id, 1, ok));
++    g_assert_cmpint(r.completed, == ,0);
++    g_assert_cmpint(r.destroyed, == ,1);
++
++    binder_ext_ims_unref(ext);
++    g_object_unref(radio);
++}
++
++/* HIDL success is 0, anything else is an error */
++static
++void
++test_result(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio);
++    const gint32 ok[] = { 0 };
++    const gint32 fail[] = { 1 };
++    TestResult r = { 0 };
++
++    g_assert_true(fake_radio_ext_complete(radio, test_register(ext, &r),
++        1, ok));
++    g_assert_cmpint(r.result, == ,BINDER_EXT_IMS_RESULT_OK);
++    g_assert_true(fake_radio_ext_complete(radio, test_register(ext, &r),
++        1, fail));
++    g_assert_cmpint(r.result, == ,BINDER_EXT_IMS_RESULT_ERROR);
++    g_assert_true(fake_radio_ext_complete(radio, test_register(ext, &r),
++        0, NULL));
++    g_assert_cmpint(r.result, == ,BINDER_EXT_IMS_RESULT_ERROR);
++    g_assert_cmpint(r.completed, == ,3);
++    g_assert_cmpint(r.destroyed, == ,3);
++
++    /* Not submitted: the caller keeps its user_data. set_registration
++     * first asks for the state, that request fails too. */
++    fake_radio_ext_fail_next(radio);
++    fake_radio_ext_fail_next(radio);
++    g_assert_cmpuint(test_register(ext, &r), == ,0);
++    g_assert_cmpint(r.destroyed, == ,3);
++
++    binder_ext_ims_unref(ext);
++    g_object_unref(radio);
++}
++
++static
++void
++test_state_changed(
++    BinderExtIms* ext,
++    void* user_data)
++{
++    (*(int*)user_data)++;
++}
++
++static
++void
++test_state(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio);
++    const BinderExtImsInterface* iface = BINDER_EXT_IMS_GET_IFACE(ext);
++    int changes = 0;
++    gulong id = iface->add_state_handler(ext, test_state_changed, &changes);
++
++    g_assert_cmpint(iface->get_state(ext), == ,BINDER_EXT_IMS_STATE_UNKNOWN);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    g_assert_cmpint(iface->get_state(ext), == ,
++        BINDER_EXT_IMS_STATE_REGISTERED);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    g_assert_cmpint(changes, == ,1);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    g_assert_cmpint(iface->get_state(ext), == ,
++        BINDER_EXT_IMS_STATE_NOT_REGISTERED);
++    g_assert_cmpint(changes, == ,2);
++    g_signal_handler_disconnect(ext, id);
++
++    binder_ext_ims_unref(ext);
++    g_object_unref(radio);
++}
++
++/* radio_ext outlives the IMS object: no callbacks into freed memory */
++static
++void
++test_finalize_disconnects(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio);
++    const gpointer stale = ext;
++
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(g_signal_handler_find(radio, G_SIGNAL_MATCH_DATA, 0, 0,
++        NULL, NULL, stale), == ,0);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    g_object_unref(radio);
++}
++
++int
++main(
++    int argc,
++    char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/ims/cancel", test_cancel);
++    g_test_add_func("/ims/result", test_result);
++    g_test_add_func("/ims/state", test_state);
++    g_test_add_func("/ims/finalize_disconnects", test_finalize_disconnects);
++    return g_test_run();
++}
+diff --git a/unit/test_ims_call.c b/unit/test_ims_call.c
+new file mode 100644
+index 0000000..adef4fb
+--- /dev/null
++++ b/unit/test_ims_call.c
+@@ -0,0 +1,359 @@
++/*
++ * Host tests for qti_ims_call.c, against a fake QtiRadioExt.
++ * The source is included so that the tests can look at its state.
++ */
++#include "../src/qti_ims_call.c"
++#include "fake_radio_ext.h"
++
++typedef struct test_result {
++    int completed;
++    int destroyed;
++    BINDER_EXT_CALL_RESULT result;
++} TestResult;
++
++static const gint32 OK[] = { 0 };
++static const gint32 FAIL[] = { 2 };
++
++static
++void
++test_complete(
++    BinderExtCall* ext,
++    BINDER_EXT_CALL_RESULT result,
++    void* user_data)
++{
++    TestResult* r = user_data;
++
++    r->completed++;
++    r->result = result;
++}
++
++static
++void
++test_destroy(
++    void* user_data)
++{
++    ((TestResult*)user_data)->destroyed++;
++}
++
++static
++QtiRadioCallInfo*
++test_call(
++    gint32 index,
++    QTI_RADIO_CALL_STATE state,
++    gboolean mt)
++{
++    QtiRadioCallInfo* info = g_new0(QtiRadioCallInfo, 1);
++
++    info->index = index;
++    info->state = state;
++    info->isMT = mt;
++    g_strlcpy(info->number, "+31612345678", sizeof(info->number));
++    return info;
++}
++
++static
++void
++test_set_calls(
++    QtiRadioExt* radio,
++    QtiRadioCallInfo* first,
++    ...)
++{
++    GPtrArray* calls = g_ptr_array_new_with_free_func(g_free);
++    QtiRadioCallInfo* info = first;
++    va_list va;
++
++    va_start(va, first);
++    while (info) {
++        g_ptr_array_add(calls, info);
++        info = va_arg(va, QtiRadioCallInfo*);
++    }
++    va_end(va);
++    fake_radio_ext_emit_call_state(radio, calls);
++    g_ptr_array_unref(calls);
++}
++
++static
++const BinderExtCallInfo*
++test_find(
++    BinderExtCall* ext,
++    guint id)
++{
++    const BinderExtCallInfo* const* calls =
++        BINDER_EXT_CALL_GET_IFACE(ext)->get_calls(ext);
++
++    for (; *calls; calls++) {
++        if ((*calls)->call_id == id) {
++            return *calls;
++        }
++    }
++    return NULL;
++}
++
++/* A dialled call is not reported as incoming */
++static
++void
++test_direction(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_DIALING, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_INCOMING, TRUE),
++        test_call(3, QTI_RADIO_CALL_STATE_ACTIVE, TRUE),
++        test_call(4, QTI_RADIO_CALL_STATE_WAITING, FALSE),
++        test_call(5, QTI_RADIO_CALL_STATE_ALERTING, FALSE), NULL);
++
++    g_assert_false(test_find(ext, 1)->flags & BINDER_EXT_CALL_FLAG_INCOMING);
++    g_assert_true(test_find(ext, 2)->flags & BINDER_EXT_CALL_FLAG_INCOMING);
++    g_assert_true(test_find(ext, 3)->flags & BINDER_EXT_CALL_FLAG_INCOMING);
++    g_assert_true(test_find(ext, 4)->flags & BINDER_EXT_CALL_FLAG_INCOMING);
++    g_assert_false(test_find(ext, 5)->flags & BINDER_EXT_CALL_FLAG_INCOMING);
++    g_assert_true(test_find(ext, 1)->flags & BINDER_EXT_CALL_FLAG_IMS);
++
++    /* An update does not change the direction */
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_ACTIVE, FALSE), NULL);
++    g_assert_false(test_find(ext, 1)->flags & BINDER_EXT_CALL_FLAG_INCOMING);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++static
++BinderExtCall*
++test_two_calls(
++    QtiRadioExt* radio)
++{
++    BinderExtCall* ext = qti_ims_call_new(radio);
++
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_ACTIVE, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_HOLDING, FALSE), NULL);
++    return ext;
++}
++
++static
++guint
++test_swap(
++    BinderExtCall* ext,
++    TestResult* r)
++{
++    return BINDER_EXT_CALL_GET_IFACE(ext)->swap(ext,
++        BINDER_EXT_CALL_SWAP_NO_FLAGS, BINDER_EXT_CALL_ANSWER_NO_FLAGS,
++        test_complete, test_destroy, r);
++}
++
++/* Cancelling the swap while its second step (resume) is in flight */
++static
++void
++test_swap_cancel_step2(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_two_calls(radio);
++    TestResult r = { 0 };
++    const FakeReq* req;
++    guint id;
++
++    id = test_swap(ext, &r);
++    g_assert_cmpuint(id, != ,0);
++    req = fake_radio_ext_find(radio, FAKE_REQ_HOLD);
++    g_assert_nonnull(req);
++    g_assert_cmpuint(req->id, == ,id);
++    g_assert_cmpuint(req->arg, == ,1);
++
++    g_assert_true(fake_radio_ext_complete(radio, id, 1, OK));
++    req = fake_radio_ext_find(radio, FAKE_REQ_RESUME);
++    g_assert_nonnull(req);
++    g_assert_cmpuint(req->arg, == ,2);
++    g_assert_cmpint(r.completed, == ,0);
++    g_assert_cmpint(r.destroyed, == ,0);
++
++    /* The plugin knows the swap by the first id */
++    BINDER_EXT_CALL_GET_IFACE(ext)->cancel(ext, id);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_assert_cmpuint(fake_radio_ext_cancelled(radio), == ,1);
++    g_assert_cmpint(r.completed, == ,0);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++static
++void
++test_swap_ok(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_two_calls(radio);
++    TestResult r = { 0 };
++    guint id = test_swap(ext, &r);
++
++    g_assert_true(fake_radio_ext_complete(radio, id, 1, OK));
++    g_assert_true(fake_radio_ext_complete(radio,
++        fake_radio_ext_find(radio, FAKE_REQ_RESUME)->id, 1, OK));
++    g_assert_cmpint(r.completed, == ,1);
++    g_assert_cmpint(r.result, == ,BINDER_EXT_CALL_RESULT_OK);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++static
++void
++test_swap_step1_fails(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_two_calls(radio);
++    TestResult r = { 0 };
++    guint id = test_swap(ext, &r);
++
++    g_assert_true(fake_radio_ext_complete(radio, id, 1, FAIL));
++    g_assert_cmpint(r.completed, == ,1);
++    g_assert_cmpint(r.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++static
++void
++test_swap_cancel_step1(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_two_calls(radio);
++    TestResult r = { 0 };
++    guint id = test_swap(ext, &r);
++
++    BINDER_EXT_CALL_GET_IFACE(ext)->cancel(ext, id);
++    g_assert_cmpint(r.completed, == ,0);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* Step 2 can't be submitted: one error completion, user_data released */
++static
++void
++test_swap_step2_not_submitted(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_two_calls(radio);
++    TestResult r = { 0 };
++    guint id = test_swap(ext, &r);
++
++    fake_radio_ext_fail_next(radio);
++    g_assert_true(fake_radio_ext_complete(radio, id, 1, OK));
++    g_assert_cmpint(r.completed, == ,1);
++    g_assert_cmpint(r.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* Completed requests leave nothing behind in id_map */
++static
++void
++test_id_map(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++    const BinderExtCallInterface* iface = BINDER_EXT_CALL_GET_IFACE(ext);
++    TestResult r = { 0 };
++    int i;
++
++    for (i = 0; i < 10; i++) {
++        guint id = iface->dial(ext, "123", BINDER_EXT_TOA_UNKNOWN,
++            BINDER_EXT_CALL_CLIR_DEFAULT, 0, test_complete, test_destroy, &r);
++
++        g_assert_true(fake_radio_ext_complete(radio, id, 1, OK));
++    }
++    g_assert_cmpint(r.completed, == ,10);
++    g_assert_cmpint(r.destroyed, == ,10);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    /* Not submitted: the caller keeps its user_data */
++    fake_radio_ext_fail_next(radio);
++    g_assert_cmpuint(iface->hangup(ext, 1, 0, 0, test_complete,
++        test_destroy, &r), == ,0);
++    g_assert_cmpint(r.destroyed, == ,10);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* radio_ext outlives the call object: no callbacks into freed memory */
++static
++void
++test_finalize_disconnects(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++    const gpointer stale = ext;
++
++    binder_ext_call_unref(ext);
++    g_assert_cmpuint(g_signal_handler_find(radio, G_SIGNAL_MATCH_DATA, 0, 0,
++        NULL, NULL, stale), == ,0);
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_INCOMING, TRUE), NULL);
++    fake_radio_ext_emit_ringback(radio, TRUE);
++    g_object_unref(radio);
++}
++
++/* A cancelled tone stops, without a completion */
++static
++void
++test_dtmf_cancel(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_two_calls(radio);
++    const BinderExtCallInterface* iface = BINDER_EXT_CALL_GET_IFACE(ext);
++    TestResult r = { 0 };
++    guint id = iface->send_dtmf(ext, "5", test_complete, test_destroy, &r);
++
++    g_assert_cmpuint(id, != ,0);
++    /* One tone at a time */
++    g_assert_cmpuint(iface->send_dtmf(ext, "6", test_complete,
++        test_destroy, &r), == ,0);
++    iface->cancel(ext, id);
++    g_assert_cmpint(r.completed, == ,0);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_nonnull(fake_radio_ext_find(radio, FAKE_REQ_STOP_DTMF));
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_START_DTMF));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++int
++main(
++    int argc,
++    char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/ims_call/direction", test_direction);
++    g_test_add_func("/ims_call/swap/ok", test_swap_ok);
++    g_test_add_func("/ims_call/swap/cancel_step1", test_swap_cancel_step1);
++    g_test_add_func("/ims_call/swap/cancel_step2", test_swap_cancel_step2);
++    g_test_add_func("/ims_call/swap/step1_fails", test_swap_step1_fails);
++    g_test_add_func("/ims_call/swap/step2_not_submitted",
++        test_swap_step2_not_submitted);
++    g_test_add_func("/ims_call/id_map", test_id_map);
++    g_test_add_func("/ims_call/finalize_disconnects",
++        test_finalize_disconnects);
++    g_test_add_func("/ims_call/dtmf_cancel", test_dtmf_cancel);
++    return g_test_run();
++}
+diff --git a/unit/test_ims_sms.c b/unit/test_ims_sms.c
+new file mode 100644
+index 0000000..c3c4b60
+--- /dev/null
++++ b/unit/test_ims_sms.c
+@@ -0,0 +1,196 @@
++/*
++ * Host tests for qti_ims_sms.c, against a fake QtiRadioExt.
++ */
++#include "../src/qti_ims_sms.c"
++#include "fake_radio_ext.h"
++
++typedef struct test_send {
++    int completed;
++    int destroyed;
++    BINDER_EXT_SMS_SEND_RESULT result;
++    guint msg_ref;
++} TestSend;
++
++static const guchar PDU[] = { 0x01, 0x00, 0x0b, 0x91 };
++
++static
++void
++test_sent(
++    BinderExtSms* ext,
++    BINDER_EXT_SMS_SEND_RESULT result,
++    guint msg_ref,
++    void* user_data)
++{
++    TestSend* s = user_data;
++
++    s->completed++;
++    s->result = result;
++    s->msg_ref = msg_ref;
++}
++
++static
++void
++test_destroy(
++    void* user_data)
++{
++    ((TestSend*)user_data)->destroyed++;
++}
++
++static
++guint
++test_send(
++    BinderExtSms* ext,
++    TestSend* s)
++{
++    return BINDER_EXT_SMS_GET_IFACE(ext)->send(ext, NULL, PDU, sizeof(PDU),
++        0, BINDER_EXT_SMS_SEND_NO_FLAGS, test_sent, test_destroy, s);
++}
++
++/* The modem's TP-MR reaches the plugin; it matches status reports by it */
++static
++void
++test_send_msg_ref(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtSms* ext = qti_ims_sms_new(radio);
++    const gint32 resp[] = { 42, QTI_RADIO_SEND_STATUS_OK };
++    TestSend s = { 0 };
++    guint id = test_send(ext, &s);
++
++    g_assert_cmpuint(id, != ,0);
++    g_assert_true(fake_radio_ext_complete(radio, id, G_N_ELEMENTS(resp),
++        resp));
++    g_assert_cmpint(s.completed, == ,1);
++    g_assert_cmpint(s.result, == ,BINDER_EXT_SMS_SEND_RESULT_OK);
++    g_assert_cmpuint(s.msg_ref, == ,42);
++    g_assert_cmpint(s.destroyed, == ,1);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    binder_ext_sms_unref(ext);
++    g_object_unref(radio);
++}
++
++static
++void
++test_send_errors(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtSms* ext = qti_ims_sms_new(radio);
++    const gint32 error[] = { -1, QTI_RADIO_SEND_STATUS_ERROR };
++    const gint32 retry[] = { -1, QTI_RADIO_SEND_STATUS_ERROR_RETRY };
++    const gint32 junk[] = { 7 };
++    TestSend s = { 0 };
++
++    g_assert_true(fake_radio_ext_complete(radio, test_send(ext, &s),
++        G_N_ELEMENTS(error), error));
++    g_assert_cmpint(s.result, == ,BINDER_EXT_SMS_SEND_RESULT_ERROR);
++    g_assert_true(fake_radio_ext_complete(radio, test_send(ext, &s),
++        G_N_ELEMENTS(retry), retry));
++    g_assert_cmpint(s.result, == ,BINDER_EXT_SMS_SEND_RESULT_RETRY);
++    /* A short response is a retry (on GSM) */
++    s.msg_ref = 99;
++    g_assert_true(fake_radio_ext_complete(radio, test_send(ext, &s),
++        G_N_ELEMENTS(junk), junk));
++    g_assert_cmpint(s.result, == ,BINDER_EXT_SMS_SEND_RESULT_RETRY);
++    g_assert_cmpuint(s.msg_ref, == ,0);
++    g_assert_cmpint(s.completed, == ,3);
++    g_assert_cmpint(s.destroyed, == ,3);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    /* Not submitted: the caller keeps its user_data */
++    fake_radio_ext_fail_next(radio);
++    g_assert_cmpuint(test_send(ext, &s), == ,0);
++    g_assert_cmpint(s.destroyed, == ,3);
++
++    binder_ext_sms_unref(ext);
++    g_object_unref(radio);
++}
++
++/*
++ * Status reports are acked with acknowledgeSms: the Pixel 3a's qcrild has
++ * an empty qcril_sms_request_ims_ack_sms_report and waits for the ack of
++ * a status report on acknowledgeSms, as for an SMS.
++ */
++static
++void
++test_ack_report(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtSms* ext = qti_ims_sms_new(radio);
++
++    BINDER_EXT_SMS_GET_IFACE(ext)->ack_report(ext, 5, TRUE);
++    g_assert_cmpuint(fake_radio_ext_acks(radio, FALSE), == ,1);
++    g_assert_cmpuint(fake_radio_ext_acks(radio, TRUE), == ,0);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    binder_ext_sms_unref(ext);
++    g_object_unref(radio);
++}
++
++static
++void
++test_incoming(
++    BinderExtSms* ext,
++    const void* pdu,
++    guint pdu_len,
++    void* user_data)
++{
++    (*(int*)user_data)++;
++    g_assert_cmpuint(pdu_len, == ,sizeof(PDU));
++    g_assert_cmpmem(pdu, pdu_len, PDU, sizeof(PDU));
++}
++
++static
++void
++test_incoming_ack(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtSms* ext = qti_ims_sms_new(radio);
++    const BinderExtSmsInterface* iface = BINDER_EXT_SMS_GET_IFACE(ext);
++    int received = 0;
++    gulong id = iface->add_incoming_handler(ext, test_incoming, &received);
++
++    fake_radio_ext_emit_incoming_sms(radio, PDU, sizeof(PDU));
++    fake_radio_ext_emit_incoming_sms(radio, PDU, sizeof(PDU));
++    g_assert_cmpint(received, == ,2);
++    g_assert_cmpuint(g_queue_get_length(THIS(ext)->pending_ack_queue), == ,2);
++    iface->ack_incoming(ext, TRUE);
++    iface->ack_incoming(ext, TRUE);
++    g_assert_cmpuint(g_queue_get_length(THIS(ext)->pending_ack_queue), == ,0);
++    g_assert_cmpuint(fake_radio_ext_acks(radio, FALSE), == ,2);
++    iface->remove_handler(ext, id);
++
++    binder_ext_sms_unref(ext);
++    g_object_unref(radio);
++}
++
++/* radio_ext outlives the SMS object: no callbacks into freed memory */
++static
++void
++test_finalize_disconnects(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtSms* ext = qti_ims_sms_new(radio);
++    const gpointer stale = ext;
++
++    binder_ext_sms_unref(ext);
++    g_assert_cmpuint(g_signal_handler_find(radio, G_SIGNAL_MATCH_DATA, 0, 0,
++        NULL, NULL, stale), == ,0);
++    fake_radio_ext_emit_incoming_sms(radio, PDU, sizeof(PDU));
++    g_object_unref(radio);
++}
++
++int
++main(
++    int argc,
++    char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/ims_sms/send_msg_ref", test_send_msg_ref);
++    g_test_add_func("/ims_sms/send_errors", test_send_errors);
++    g_test_add_func("/ims_sms/ack_report", test_ack_report);
++    g_test_add_func("/ims_sms/incoming_ack", test_incoming_ack);
++    g_test_add_func("/ims_sms/finalize_disconnects",
++        test_finalize_disconnects);
++    return g_test_run();
++}
