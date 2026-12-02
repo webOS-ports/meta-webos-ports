@@ -8,8 +8,10 @@ LIC_FILES_CHKSUM = "file://COPYING;md5=2d5025d4aa3495befef8f17206a5b0a1"
 # configuration is in sensorfw-conf.
 
 PV = "0.15.2+git"
-PE = "1"
-# r1: the per-machine configuration moved to sensorfw-conf.
+# PE 2 (and r1): the per-machine configuration moved to sensorfw-conf. The
+# epoch is what sensorfw-conf's RREPLACES tells the packages before the split
+# by: their versions differ only in the git hash, which does not sort.
+PE = "2"
 PR = "r1"
 SRCREV = "a1af4b071b7f7de2c95233ad886c6652afbb1c6e"
 DEPENDS = "qtbase luna-sysmgr-common luna-service2 json-c glib-2.0"
