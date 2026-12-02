@@ -34,8 +34,6 @@ SRC_URI = " \
 
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
 
-# libgbinder is MACHINE_ARCH, so this must not be shared as a tune-only package.
-PACKAGE_ARCH = "${MACHINE_ARCH}"
 
 inherit pkgconfig systemd
 
