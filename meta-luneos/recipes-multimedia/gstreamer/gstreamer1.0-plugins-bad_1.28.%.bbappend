@@ -6,6 +6,11 @@ EXTENDPRAUTO:append = "webos7"
 # and Tofee's builder takes 2h+ to build it
 PACKAGECONFIG:remove = "rsvg"
 PACKAGECONFIG:append = " v4l2codecs"
+# meta-rockchip appends v4l2codecs as well when ENABLE_STATELESS_VPU_GST is set,
+# which its SoC includes default to "1". Enabled here for every machine
+# already, that only lists it twice on the Rockchip machines: the same build,
+# but a different task hash, so pinephonepro would build its own plugins-bad.
+ENABLE_STATELESS_VPU_GST = "0"
 
 # The zbar element decodes barcodes out of a video stream, which is how the
 # eSIM settings page reads an operator's QR activation code. Nothing else on
