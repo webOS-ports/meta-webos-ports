@@ -50,9 +50,11 @@ do_install:append() {
 
     # Legacy pages close script tags as <script src="..." />, which an HTML
     # parser does not: the rest of the page becomes script text and a Mojo app
-    # comes up empty. appinstalld runs this over every application it unpacks
-    # (from the commit "installer: close legacy apps' self-closing script tags"
-    # on), and it can be run by hand over apps installed before.
+    # comes up empty; and their CSS says -webkit-palm-mouse-target: ignore,
+    # which Chromium drops, so overlays swallow touches. This rewrites both.
+    # appinstalld runs it over every application it unpacks (from the commit
+    # "installer: close legacy apps' self-closing script tags" on), and it can
+    # be run by hand over apps installed before.
     install -m 0755 ${UNPACKDIR}/luneos-legacy-html ${D}${bindir}/luneos-legacy-html
 
     install -d ${D}${sysconfdir}/palm
