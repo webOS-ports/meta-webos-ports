@@ -9,8 +9,9 @@ LIC_FILES_CHKSUM = " \
 DEPENDS = "qtbase qtsensors sensorfw"
 RDEPENDS:${PN} = "sensorfw bash"
 
-# We're depending on sensorfw so need to be MACHINE_ARCH
-PACKAGE_ARCH = "${MACHINE_ARCH}"
+# Built against sensorfw, so it follows sensorfw's package arch: the tune's,
+# except on tenderloin-halium, whose sensorfw is a build of its own.
+PACKAGE_ARCH:tenderloin-halium = "${MACHINE_ARCH}"
 
 # Depends on libhybris which has this restriction
 # COMPATIBLE_MACHINE = "^halium$"
