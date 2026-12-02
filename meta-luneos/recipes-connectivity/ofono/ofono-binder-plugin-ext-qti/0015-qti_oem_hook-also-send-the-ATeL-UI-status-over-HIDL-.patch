@@ -1,0 +1,360 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qti_oem_hook: also send the ATeL UI status over HIDL
+ qcrilhook@1.0
+
+HIDL vendors (Pixel 3a, Mi A1) register
+vendor.qti.hardware.radio.qcrilhook@1.0::IQtiOemHook/oemhookN on
+hwbinder. Watch both and use whichever qcrild registers. The codes are
+the same as AIDL.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/qti_oem_hook.c | 223 ++++++++++++++++++++++++++++-----------------
+ 1 file changed, 141 insertions(+), 82 deletions(-)
+
+diff --git a/src/qti_oem_hook.c b/src/qti_oem_hook.c
+index 78f1271..1d9f01d 100644
+--- a/src/qti_oem_hook.c
++++ b/src/qti_oem_hook.c
+@@ -61,14 +61,12 @@
+     gutil_log(GLOG_MODULE_CURRENT, GLOG_LEVEL_ALWAYS, "oemhook:"fmt, ##__VA_ARGS__)
+ 
+ #define QTI_OEM_HOOK_AIDL_PREFIX "vendor.qti.hardware.radio.qcrilhook."
+-#define QTI_OEM_HOOK_AIDL QTI_OEM_HOOK_AIDL_PREFIX "IQtiOemHook"
+-#define QTI_OEM_HOOK_RESPONSE_AIDL QTI_OEM_HOOK_AIDL_PREFIX "IQtiOemHookResponse"
+-#define QTI_OEM_HOOK_INDICATION_AIDL QTI_OEM_HOOK_AIDL_PREFIX "IQtiOemHookIndication"
++#define QTI_OEM_HOOK_HIDL_PREFIX "vendor.qti.hardware.radio.qcrilhook@1.0::"
+ #define QTI_OEM_HOOK_INSTANCE "oemhook%d"
+ 
+-/* IQtiOemHook transaction codes (vendor.qti.hardware.radio.qcrilhook-V1) */
+-#define QTI_OEM_HOOK_AIDL_REQ_SET_CALLBACK          1
+-#define QTI_OEM_HOOK_AIDL_REQ_OEM_HOOK_RAW_REQUEST  2
++/* Same codes for AIDL and HIDL; oemHookRawRequest is oneway on HIDL */
++#define QTI_OEM_HOOK_REQ_SET_CALLBACK          1
++#define QTI_OEM_HOOK_REQ_OEM_HOOK_RAW_REQUEST  2
+ 
+ /* QcRilHook framing: "QOEMHOOK", int32 request id, int32 payload size */
+ #define QCRIL_HOOK_OEM_NAME                 "QOEMHOOK"
+@@ -78,8 +76,29 @@
+ 
+ #define QTI_OEM_HOOK_SERIAL                 1
+ 
+-struct qti_oem_hook {
++typedef struct qti_oem_hook_transport {
++    const char* dev;
++    const char* prefix;
++    gboolean hidl;
++} QtiOemHookTransport;
++
++static const QtiOemHookTransport qti_oem_hook_transports[] = {
++    { GBINDER_DEFAULT_BINDER, QTI_OEM_HOOK_AIDL_PREFIX, FALSE },
++    { GBINDER_DEFAULT_HWBINDER, QTI_OEM_HOOK_HIDL_PREFIX, TRUE }
++};
++
++#define QTI_OEM_HOOK_NUM_TRANSPORTS G_N_ELEMENTS(qti_oem_hook_transports)
++
++/*
++ * One per transport. Whichever service qcril registers is the one that
++ * gets the ATeL status; a vendor registers only one of the two.
++ */
++typedef struct qti_oem_hook_conn {
++    const QtiOemHookTransport* t;
+     char* fqname;
++    char* iface;
++    char* response_iface;
++    char* indication_iface;
+     GBinderServiceManager* sm;
+     GBinderRemoteObject* remote;
+     GBinderClient* client;
+@@ -87,10 +106,10 @@ struct qti_oem_hook {
+     GBinderLocalObject* indication;
+     gulong registration_id;
+     gulong death_id;
+-};
++} QtiOemHookConn;
+ 
+-static const GBinderClientIfaceInfo qti_oem_hook_aidl_iface_info[] = {
+-    {QTI_OEM_HOOK_AIDL, G_MAXUINT32}
++struct qti_oem_hook {
++    QtiOemHookConn conn[QTI_OEM_HOOK_NUM_TRANSPORTS];
+ };
+ 
+ static
+@@ -113,29 +132,29 @@ qti_oem_hook_callback(
+ static
+ void
+ qti_oem_hook_drop_remote(
+-    QtiOemHook* self)
++    QtiOemHookConn* c)
+ {
+-    if (self->remote) {
+-        gbinder_remote_object_remove_handler(self->remote, self->death_id);
+-        gbinder_remote_object_unref(self->remote);
+-        self->remote = NULL;
+-        self->death_id = 0;
++    if (c->remote) {
++        gbinder_remote_object_remove_handler(c->remote, c->death_id);
++        gbinder_remote_object_unref(c->remote);
++        c->remote = NULL;
++        c->death_id = 0;
+     }
+-    gbinder_client_unref(self->client);
+-    self->client = NULL;
++    gbinder_client_unref(c->client);
++    c->client = NULL;
+ }
+ 
+ static
+ void
+ qti_oem_hook_set_atel_ui_status(
+-    QtiOemHook* self,
++    QtiOemHookConn* c,
+     guint8 ready)
+ {
+     const guint8 hdr_len = QCRIL_HOOK_OEM_NAME_LEN + 2 * sizeof(guint32);
+     guint8 data[QCRIL_HOOK_OEM_NAME_LEN + 2 * sizeof(guint32) + 1];
+     const guint32 id = GUINT32_TO_LE(QCRIL_EVT_HOOK_SET_ATEL_UI_STATUS);
+     const guint32 size = GUINT32_TO_LE(1);
+-    const gint code = QTI_OEM_HOOK_AIDL_REQ_OEM_HOOK_RAW_REQUEST;
++    const gint code = QTI_OEM_HOOK_REQ_OEM_HOOK_RAW_REQUEST;
+     GBinderLocalRequest* req;
+     GBinderWriter writer;
+     int status;
+@@ -145,46 +164,54 @@ qti_oem_hook_set_atel_ui_status(
+     memcpy(data + QCRIL_HOOK_OEM_NAME_LEN + sizeof(id), &size, sizeof(size));
+     data[hdr_len] = ready;
+ 
+-    /* oemHookRawRequest(int serial, byte[] data) */
+-    req = gbinder_client_new_request2(self->client, code);
++    /* oemHookRawRequest(int32 serial, byte[] / vec<uint8_t> data) */
++    req = gbinder_client_new_request2(c->client, code);
+     gbinder_local_request_init_writer(req, &writer);
+     gbinder_writer_append_int32(&writer, QTI_OEM_HOOK_SERIAL);
+-    gbinder_writer_append_byte_array(&writer, data, sizeof(data));
+-    gbinder_remote_reply_unref(gbinder_client_transact_sync_reply(self->client,
+-        code, req, &status));
++    if (c->t->hidl) {
++        gbinder_writer_append_hidl_vec(&writer, data, sizeof(data), 1);
++        /* oneway in the HIDL interface */
++        status = gbinder_client_transact_sync_oneway(c->client, code, req);
++    } else {
++        gbinder_remote_reply_unref(gbinder_client_transact_sync_reply(
++            c->client, code, req, &status));
++    }
+     gbinder_local_request_unref(req);
+-    DBG("%s: ATeL UI status %u, status %d", self->fqname, ready, status);
++    DBG("%s: ATeL UI status %u, status %d", c->fqname, ready, status);
+ }
+ 
+ static
+ void
+ qti_oem_hook_set_callback(
+-    QtiOemHook* self)
++    QtiOemHookConn* c)
+ {
+-    const gint code = QTI_OEM_HOOK_AIDL_REQ_SET_CALLBACK;
++    const gint code = QTI_OEM_HOOK_REQ_SET_CALLBACK;
+     GBinderLocalRequest* req;
+     GBinderWriter writer;
+     int status;
+ 
+-    if (!self->response) {
+-        self->response = gbinder_servicemanager_new_local_object(self->sm,
+-            QTI_OEM_HOOK_RESPONSE_AIDL, qti_oem_hook_callback, self);
+-        self->indication = gbinder_servicemanager_new_local_object(self->sm,
+-            QTI_OEM_HOOK_INDICATION_AIDL, qti_oem_hook_callback, self);
+-        gbinder_local_object_set_stability(self->response,
+-            GBINDER_STABILITY_VINTF);
+-        gbinder_local_object_set_stability(self->indication,
+-            GBINDER_STABILITY_VINTF);
++    if (!c->response) {
++        c->response = gbinder_servicemanager_new_local_object(c->sm,
++            c->response_iface, qti_oem_hook_callback, c);
++        c->indication = gbinder_servicemanager_new_local_object(c->sm,
++            c->indication_iface, qti_oem_hook_callback, c);
++        if (!c->t->hidl) {
++            gbinder_local_object_set_stability(c->response,
++                GBINDER_STABILITY_VINTF);
++            gbinder_local_object_set_stability(c->indication,
++                GBINDER_STABILITY_VINTF);
++        }
+     }
+ 
+     /* setCallback(IQtiOemHookResponse, IQtiOemHookIndication) */
+-    req = gbinder_client_new_request2(self->client, code);
++    req = gbinder_client_new_request2(c->client, code);
+     gbinder_local_request_init_writer(req, &writer);
+-    gbinder_writer_append_local_object(&writer, self->response);
+-    gbinder_writer_append_local_object(&writer, self->indication);
+-    gbinder_remote_reply_unref(gbinder_client_transact_sync_reply(self->client,
++    gbinder_writer_append_local_object(&writer, c->response);
++    gbinder_writer_append_local_object(&writer, c->indication);
++    gbinder_remote_reply_unref(gbinder_client_transact_sync_reply(c->client,
+         code, req, &status));
+     gbinder_local_request_unref(req);
++    DBG("%s: setCallback status %d", c->fqname, status);
+ }
+ 
+ static
+@@ -193,40 +220,40 @@ qti_oem_hook_died(
+     GBinderRemoteObject* obj,
+     void* user_data)
+ {
+-    QtiOemHook* self = user_data;
++    QtiOemHookConn* c = user_data;
+ 
+-    DBG("%s died", self->fqname);
+-    qti_oem_hook_drop_remote(self);
++    DBG("%s died", c->fqname);
++    qti_oem_hook_drop_remote(c);
+ }
+ 
+ static
+ void
+ qti_oem_hook_connect(
+-    QtiOemHook* self)
++    QtiOemHookConn* c)
+ {
+     GBinderRemoteObject* obj;
++    GBinderClientIfaceInfo info;
+ 
+-    if (self->remote && !gbinder_remote_object_is_dead(self->remote)) {
++    if (c->remote && !gbinder_remote_object_is_dead(c->remote)) {
+         return;
+     }
+-    qti_oem_hook_drop_remote(self);
++    qti_oem_hook_drop_remote(c);
+ 
+-    obj = gbinder_servicemanager_get_service_sync(self->sm, self->fqname,
+-        NULL);
++    obj = gbinder_servicemanager_get_service_sync(c->sm, c->fqname, NULL);
+     if (!obj) {
+-        DBG("%s not available", self->fqname);
++        GDEBUG("oemhook:%s not available", c->fqname);
+         return;
+     }
+ 
+-    DBG("Connected to %s", self->fqname);
+-    self->remote = gbinder_remote_object_ref(obj);
+-    self->death_id = gbinder_remote_object_add_death_handler(self->remote,
+-        qti_oem_hook_died, self);
+-    self->client = gbinder_client_new2(self->remote,
+-        qti_oem_hook_aidl_iface_info,
+-        G_N_ELEMENTS(qti_oem_hook_aidl_iface_info));
+-    qti_oem_hook_set_callback(self);
+-    qti_oem_hook_set_atel_ui_status(self, TRUE);
++    DBG("Connected to %s", c->fqname);
++    c->remote = gbinder_remote_object_ref(obj);
++    c->death_id = gbinder_remote_object_add_death_handler(c->remote,
++        qti_oem_hook_died, c);
++    info.iface = c->iface;
++    info.last_code = G_MAXUINT32;
++    c->client = gbinder_client_new2(c->remote, &info, 1);
++    qti_oem_hook_set_callback(c);
++    qti_oem_hook_set_atel_ui_status(c, TRUE);
+ }
+ 
+ static
+@@ -239,6 +266,26 @@ qti_oem_hook_registered(
+     qti_oem_hook_connect(user_data);
+ }
+ 
++static
++void
++qti_oem_hook_conn_free(
++    QtiOemHookConn* c)
++{
++    qti_oem_hook_drop_remote(c);
++    if (c->sm) {
++        if (c->registration_id) {
++            gbinder_servicemanager_remove_handler(c->sm, c->registration_id);
++        }
++        gbinder_servicemanager_unref(c->sm);
++    }
++    gbinder_local_object_drop(c->response);
++    gbinder_local_object_drop(c->indication);
++    g_free(c->fqname);
++    g_free(c->iface);
++    g_free(c->response_iface);
++    g_free(c->indication_iface);
++}
++
+ /*==========================================================================*
+  * API
+  *==========================================================================*/
+@@ -247,25 +294,39 @@ QtiOemHook*
+ qti_oem_hook_new(
+     int slot_index)
+ {
+-    GBinderServiceManager* sm = gbinder_servicemanager_new(
+-        GBINDER_DEFAULT_BINDER);
+-    QtiOemHook* self;
+-    char* instance;
+-
+-    if (!sm) {
+-        return NULL;
++    QtiOemHook* self = g_new0(QtiOemHook, 1);
++    char* instance = g_strdup_printf(QTI_OEM_HOOK_INSTANCE, slot_index);
++    gboolean any = FALSE;
++    guint i;
++
++    for (i = 0; i < QTI_OEM_HOOK_NUM_TRANSPORTS; i++) {
++        QtiOemHookConn* c = self->conn + i;
++        const QtiOemHookTransport* t = qti_oem_hook_transports + i;
++
++        c->t = t;
++        c->sm = gbinder_servicemanager_new(t->dev);
++        if (!c->sm) {
++            continue;
++        }
++        any = TRUE;
++        c->iface = g_strconcat(t->prefix, "IQtiOemHook", NULL);
++        c->response_iface = g_strconcat(t->prefix, "IQtiOemHookResponse",
++            NULL);
++        c->indication_iface = g_strconcat(t->prefix, "IQtiOemHookIndication",
++            NULL);
++        c->fqname = g_strconcat(c->iface, "/", instance, NULL);
++
++        /* Re-send the UI status whenever qcril re-registers the service */
++        c->registration_id = gbinder_servicemanager_add_registration_handler(
++            c->sm, c->fqname, qti_oem_hook_registered, c);
++        qti_oem_hook_connect(c);
+     }
+-
+-    self = g_new0(QtiOemHook, 1);
+-    self->sm = sm;
+-    instance = g_strdup_printf(QTI_OEM_HOOK_INSTANCE, slot_index);
+-    self->fqname = g_strconcat(QTI_OEM_HOOK_AIDL, "/", instance, NULL);
+     g_free(instance);
+ 
+-    /* Re-send the UI status whenever qcril re-registers the service */
+-    self->registration_id = gbinder_servicemanager_add_registration_handler(
+-        sm, self->fqname, qti_oem_hook_registered, self);
+-    qti_oem_hook_connect(self);
++    if (!any) {
++        qti_oem_hook_free(self);
++        return NULL;
++    }
+     return self;
+ }
+ 
+@@ -274,13 +335,11 @@ qti_oem_hook_free(
+     QtiOemHook* self)
+ {
+     if (self) {
+-        qti_oem_hook_drop_remote(self);
+-        gbinder_servicemanager_remove_handler(self->sm,
+-            self->registration_id);
+-        gbinder_local_object_drop(self->response);
+-        gbinder_local_object_drop(self->indication);
+-        gbinder_servicemanager_unref(self->sm);
+-        g_free(self->fqname);
++        guint i;
++
++        for (i = 0; i < QTI_OEM_HOOK_NUM_TRANSPORTS; i++) {
++            qti_oem_hook_conn_free(self->conn + i);
++        }
+         g_free(self);
+     }
+ }

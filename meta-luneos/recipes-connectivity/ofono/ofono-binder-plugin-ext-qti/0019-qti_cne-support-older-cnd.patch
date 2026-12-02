@@ -1,0 +1,1811 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qti_cne: support older cnd
+
+CNE 4.9 (Mi A1) registers no IServer, only
+vendor.qti.data.factory@1.0::IFactory, which creates one per client.
+Its 2.0 sendWifiStatus is a stub, so send sendWifiStatus_2_2 when the
+IServer's chain has 2.2.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/qti_cne.c           |  197 +++++-
+ src/qti_cne_msg.c       |   31 +
+ src/qti_cne_msg.h       |   35 +-
+ unit/Makefile           |    8 +-
+ unit/test_cne.c         |   54 ++
+ unit/test_cne_connect.c | 1270 +++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 1573 insertions(+), 22 deletions(-)
+ create mode 100644 unit/test_cne_connect.c
+
+diff --git a/src/qti_cne.c b/src/qti_cne.c
+index f7b2ba2..2c8e8b8 100644
+--- a/src/qti_cne.c
++++ b/src/qti_cne.c
+@@ -31,10 +31,14 @@
+ 
+ struct qti_cne {
+     GBinderServiceManager* sm;
+-    gulong registration_id[2];
++    gulong registration_id[3];   /* qti_cne_fqnames, then the factory */
+     GBinderRemoteObject* remote;
+     gulong death_id;
+     GBinderClient* client;
++    /* The 2.2 methods, only when the IServer lists 2.2 in its chain */
++    GBinderClient* client_2_2;
++    /* Our IServerCallback, while an IServer from the factory is in use */
++    GBinderLocalObject* callback;
+     QtiCmWatch* cm;
+     /* What cnd was last told */
+     gboolean sent;
+@@ -52,11 +56,24 @@ struct qti_cne {
+     QtiCmWifi wifi;
+ };
+ 
++/* The IServer itself, tried first */
+ static const char* const qti_cne_fqnames[] = {
+     QTI_CNE_SERVER_IFACE "/" QTI_CNE_SERVER_SLOT,
+     QTI_CNE_SERVER_IFACE_2_1 "/" QTI_CNE_SERVER_SLOT
+ };
+ 
++#define QTI_CNE_FACTORY_FQNAME QTI_CNE_FACTORY_IFACE "/" QTI_CNE_FACTORY_SLOT
++
++G_STATIC_ASSERT(G_N_ELEMENTS(((QtiCne*) NULL)->registration_id) ==
++    G_N_ELEMENTS(qti_cne_fqnames) + 1);
++
++static const char* const qti_cne_callback_ifaces[] = {
++    QTI_CNE_CALLBACK_IFACE_2_2,
++    QTI_CNE_CALLBACK_IFACE_2_1,
++    QTI_CNE_CALLBACK_IFACE_2_0,
++    NULL
++};
++
+ static
+ int
+ qti_cne_rssi(
+@@ -89,34 +106,47 @@ qti_cne_send_default(
+     DBG("sendDefaultNwMsg(%s) %d", wlan ? "WLAN" : "WWAN", status);
+ }
+ 
++/* CNE 4.9 ignores the 2.0 sendWifiStatus, newer cnd only has that */
+ static
+ void
+ qti_cne_send_wifi(
+     QtiCne* self,
+     const QtiCneWlan* wlan)
+ {
+-    GBinderLocalRequest* req = gbinder_client_new_request2(self->client,
+-        QTI_CNE_SERVER_SEND_WIFI_STATUS);
++    GBinderClient* client = self->client_2_2 ? self->client_2_2 :
++        self->client;
++    const guint32 code = self->client_2_2 ?
++        QTI_CNE_SERVER_SEND_WIFI_STATUS_2_2 :
++        QTI_CNE_SERVER_SEND_WIFI_STATUS;
++    GBinderLocalRequest* req = gbinder_client_new_request2(client, code);
+     GBinderWriter writer;
+-    QtiCneWlanInfo* info;
+     GBinderHidlString* dns;
+     int status;
+ 
+     gbinder_local_request_init_writer(req, &writer);
+-    info = gbinder_writer_new0(&writer, QtiCneWlanInfo);
+     dns = gbinder_writer_malloc0(&writer, sizeof(*dns) * QTI_CNE_MAX_DNS);
+     /* Points into wlan, which outlives the transaction */
+-    qti_cne_wlan_info_fill(info, dns, wlan);
+-    gbinder_writer_append_struct(&writer, info, &qti_cne_wlan_info_type,
+-        NULL);
+-    status = gbinder_client_transact_sync_oneway(self->client,
+-        QTI_CNE_SERVER_SEND_WIFI_STATUS, req);
++    if (self->client_2_2) {
++        QtiCneWlanInfo2_2* info = gbinder_writer_new0(&writer,
++            QtiCneWlanInfo2_2);
++
++        qti_cne_wlan_info_2_2_fill(info, dns, wlan);
++        gbinder_writer_append_struct(&writer, info,
++            &qti_cne_wlan_info_2_2_type, NULL);
++    } else {
++        QtiCneWlanInfo* info = gbinder_writer_new0(&writer, QtiCneWlanInfo);
++
++        qti_cne_wlan_info_fill(info, dns, wlan);
++        gbinder_writer_append_struct(&writer, info, &qti_cne_wlan_info_type,
++            NULL);
++    }
++    status = gbinder_client_transact_sync_oneway(client, code, req);
+     gbinder_local_request_unref(req);
+-    ofono_info("CNE: Wi-Fi %s, %s%s %s %s rssi %d -> %d",
++    ofono_info("CNE: Wi-Fi %s, %s%s %s %s rssi %d -> %d (code %u)",
+         wlan->enabled ? "on" : "off",
+         wlan->connected ? "connected" : "disconnected",
+         wlan->validated ? " online" : "", wlan->bssid ? wlan->bssid : "",
+-        wlan->ipv4 ? wlan->ipv4 : "", wlan->rssi, status);
++        wlan->ipv4 ? wlan->ipv4 : "", wlan->rssi, status, code);
+ }
+ 
+ static
+@@ -237,12 +267,20 @@ qti_cne_drop_remote(
+         gbinder_client_unref(self->client);
+         self->client = NULL;
+     }
++    if (self->client_2_2) {
++        gbinder_client_unref(self->client_2_2);
++        self->client_2_2 = NULL;
++    }
+     if (self->remote) {
+         gbinder_remote_object_remove_handler(self->remote, self->death_id);
+         gbinder_remote_object_unref(self->remote);
+         self->remote = NULL;
+         self->death_id = 0;
+     }
++    if (self->callback) {
++        gbinder_local_object_drop(self->callback);
++        self->callback = NULL;
++    }
+     qti_cne_forget_sent(self);
+ }
+ 
+@@ -258,6 +296,115 @@ qti_cne_died(
+     qti_cne_drop_remote(self);
+ }
+ 
++/* cnd calls back with feature status, BQE and similar; all oneway */
++static
++GBinderLocalReply*
++qti_cne_callback_handler(
++    GBinderLocalObject* obj,
++    GBinderRemoteRequest* req,
++    guint code,
++    guint flags,
++    int* status,
++    void* user_data)
++{
++    DBG("IServerCallback %u", code);
++    *status = GBINDER_STATUS_OK;
++    return NULL;
++}
++
++/* Gets an IServer from the factory, its callback goes to self->callback */
++static
++GBinderRemoteObject*
++qti_cne_create_server(
++    QtiCne* self)
++{
++    GBinderRemoteObject* factory = gbinder_servicemanager_get_service_sync(
++        self->sm, QTI_CNE_FACTORY_FQNAME, NULL);
++    GBinderRemoteObject* server = NULL;
++    GBinderLocalObject* callback;
++    GBinderClient* client;
++    GBinderLocalRequest* req;
++    GBinderRemoteReply* reply;
++    GBinderWriter writer;
++    GBinderReader reader;
++    gint32 hidl_status = -1;
++    gint32 result = -1;
++    int status = GBINDER_STATUS_FAILED;
++
++    if (!factory) {
++        return NULL;
++    }
++    client = gbinder_client_new(factory, QTI_CNE_FACTORY_IFACE);
++    callback = gbinder_servicemanager_new_local_object2(self->sm,
++        qti_cne_callback_ifaces, qti_cne_callback_handler, self);
++    req = gbinder_client_new_request2(client,
++        QTI_CNE_FACTORY_CREATE_CNE_ISERVER);
++    gbinder_local_request_init_writer(req, &writer);
++    gbinder_writer_append_local_object(&writer, callback);
++    reply = gbinder_client_transact_sync_reply(client,
++        QTI_CNE_FACTORY_CREATE_CNE_ISERVER, req, &status);
++    gbinder_local_request_unref(req);
++    gbinder_client_unref(client);
++
++    /* The HIDL status, then StatusCode and the IServer */
++    gbinder_remote_reply_init_reader(reply, &reader);
++    if (status == GBINDER_STATUS_OK &&
++        gbinder_reader_read_int32(&reader, &hidl_status) &&
++        hidl_status == GBINDER_STATUS_OK &&
++        gbinder_reader_read_int32(&reader, &result) &&
++        result == QTI_CNE_FACTORY_STATUS_OK) {
++        server = gbinder_reader_read_object(&reader);
++    }
++    gbinder_remote_reply_unref(reply);
++
++    if (server) {
++        self->callback = callback;
++    } else {
++        ofono_warn("CNE: createCneIServer failed: tx %d, status %d, "
++            "result %d", status, hidl_status, result);
++        gbinder_local_object_drop(callback);
++    }
++    return server;
++}
++
++/* Whether the IServer says it is a 2.2 one; FALSE if it can't be asked */
++static
++gboolean
++qti_cne_is_2_2(
++    GBinderRemoteObject* remote)
++{
++    GBinderClient* client = gbinder_client_new(remote,
++        QTI_CNE_HIDL_BASE_IFACE);
++    GBinderRemoteReply* reply;
++    GBinderReader reader;
++    gint32 hidl_status = -1;
++    char** chain = NULL;
++    int status = GBINDER_STATUS_FAILED;
++    gboolean is_2_2 = FALSE;
++
++    reply = gbinder_client_transact_sync_reply(client,
++        QTI_CNE_HIDL_INTERFACE_CHAIN, NULL, &status);
++    gbinder_client_unref(client);
++    gbinder_remote_reply_init_reader(reply, &reader);
++    if (status == GBINDER_STATUS_OK &&
++        gbinder_reader_read_int32(&reader, &hidl_status) &&
++        hidl_status == GBINDER_STATUS_OK) {
++        chain = gbinder_reader_read_hidl_string_vec(&reader);
++    }
++    gbinder_remote_reply_unref(reply);
++
++    if (chain) {
++        is_2_2 = g_strv_contains((const char* const*) chain,
++            QTI_CNE_SERVER_IFACE_2_2);
++        DBG("IServer is %s", chain[0] ? chain[0] : "?");
++        g_strfreev(chain);
++    } else {
++        ofono_warn("CNE: interfaceChain failed: tx %d, status %d", status,
++            hidl_status);
++    }
++    return is_2_2;
++}
++
+ static
+ void
+ qti_cne_connect(
+@@ -275,19 +422,28 @@ qti_cne_connect(
+         obj = gbinder_servicemanager_get_service_sync(self->sm,
+             qti_cne_fqnames[i], NULL);
+     }
+-    if (!obj) {
+-        DBG("no cnd");
+-        return;
++    if (obj) {
++        ofono_info("CNE: connected to cnd");
++        self->remote = gbinder_remote_object_ref(obj);
++    } else {
++        self->remote = qti_cne_create_server(self);
++        if (!self->remote) {
++            DBG("no cnd");
++            return;
++        }
++        ofono_info("CNE: connected to cnd through its factory");
+     }
+-
+-    ofono_info("CNE: connected to cnd");
+-    self->remote = gbinder_remote_object_ref(obj);
+     self->death_id = gbinder_remote_object_add_death_handler(self->remote,
+         qti_cne_died, self);
+-    /* The 2.0 methods carry the 2.0 descriptor, also on a 2.1 server */
++    /* The 2.0 methods carry the 2.0 descriptor, also on a 2.1/2.2 server */
+     info.iface = QTI_CNE_SERVER_IFACE;
+     info.last_code = G_MAXUINT32;
+     self->client = gbinder_client_new2(self->remote, &info, 1);
++    if (qti_cne_is_2_2(self->remote)) {
++        ofono_info("CNE: cnd's IServer is 2.2, Wi-Fi status goes as 2.2");
++        self->client_2_2 = gbinder_client_new(self->remote,
++            QTI_CNE_SERVER_IFACE_2_2);
++    }
+     if (!self->cm) {
+         /* Its first report comes from the main loop */
+         self->cm = qti_cm_watch_new(QTI_CNE_WLAN_IFACE, qti_cne_wifi_changed,
+@@ -328,6 +484,9 @@ qti_cne_new(
+             gbinder_servicemanager_add_registration_handler(sm,
+                 qti_cne_fqnames[i], qti_cne_registered, self);
+     }
++    self->registration_id[i] =
++        gbinder_servicemanager_add_registration_handler(sm,
++            QTI_CNE_FACTORY_FQNAME, qti_cne_registered, self);
+     qti_cne_connect(self);
+     return self;
+ }
+diff --git a/src/qti_cne_msg.c b/src/qti_cne_msg.c
+index 54f1041..054559d 100644
+--- a/src/qti_cne_msg.c
++++ b/src/qti_cne_msg.c
+@@ -38,6 +38,8 @@ G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, ssid) == 0x88);
+ G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, bssid) == 0x98);
+ G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo, dns_info) == 0xa8);
+ G_STATIC_ASSERT(sizeof(QtiCneWlanInfo) == 0xb8);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(QtiCneWlanInfo2_2, country_code) == 0xb8);
++G_STATIC_ASSERT(sizeof(QtiCneWlanInfo2_2) == 0xc8);
+ G_STATIC_ASSERT(sizeof(QtiCneDefaultNetwork) == 4);
+ 
+ /* In declaration order, which is the order the buffers must come in */
+@@ -58,6 +60,24 @@ const GBinderWriterType qti_cne_wlan_info_type = {
+     qti_cne_wlan_info_f
+ };
+ 
++static const GBinderWriterField qti_cne_wlan_info_2_2_f[] = {
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo2_2, info.ip_addr),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo2_2, info.ip_addr_v6),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo2_2, info.iface),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo2_2, info.iface_v6),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo2_2, info.timestamp),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo2_2, info.ssid),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo2_2, info.bssid),
++    GBINDER_WRITER_FIELD_HIDL_VEC_STRING(QtiCneWlanInfo2_2, info.dns_info),
++    GBINDER_WRITER_FIELD_HIDL_STRING(QtiCneWlanInfo2_2, country_code),
++    GBINDER_WRITER_FIELD_END()
++};
++
++const GBinderWriterType qti_cne_wlan_info_2_2_type = {
++    GBINDER_WRITER_STRUCT_NAME_AND_SIZE(QtiCneWlanInfo2_2),
++    qti_cne_wlan_info_2_2_f
++};
++
+ const GBinderWriterType qti_cne_default_network_type = {
+     GBINDER_WRITER_STRUCT_NAME_AND_SIZE(QtiCneDefaultNetwork), NULL
+ };
+@@ -139,6 +159,17 @@ qti_cne_wlan_info_fill(
+     info->dns_info.owns_buffer = TRUE;
+ }
+ 
++void
++qti_cne_wlan_info_2_2_fill(
++    QtiCneWlanInfo2_2* info,
++    GBinderHidlString* dns,
++    const QtiCneWlan* wlan)
++{
++    qti_cne_wlan_info_fill(&info->info, dns, wlan);
++    /* Left empty: cnd copies it as it is, and we have no country to give */
++    qti_cne_hidl_string(&info->country_code, NULL, 0);
++}
++
+ /*
+  * Local Variables:
+  * mode: C
+diff --git a/src/qti_cne_msg.h b/src/qti_cne_msg.h
+index 2a74021..a4b4913 100644
+--- a/src/qti_cne_msg.h
++++ b/src/qti_cne_msg.h
+@@ -22,12 +22,31 @@
+ /* com.quicinc.cne.server@2.0::IServer/cnd, from the Pixel 3a vendor */
+ #define QTI_CNE_SERVER_IFACE "com.quicinc.cne.server@2.0::IServer"
+ #define QTI_CNE_SERVER_IFACE_2_1 "com.quicinc.cne.server@2.1::IServer"
++#define QTI_CNE_SERVER_IFACE_2_2 "com.quicinc.cne.server@2.2::IServer"
+ #define QTI_CNE_SERVER_SLOT "cnd"
+ 
++/* android.hidl.base@1.0::IBase::interfaceChain, which every HIDL object has */
++#define QTI_CNE_HIDL_BASE_IFACE "android.hidl.base@1.0::IBase"
++#define QTI_CNE_HIDL_INTERFACE_CHAIN GBINDER_FOURCC(0x0f,'C','H','N')
++
++/*
++ * Older cnd (CNE 4.9) registers no IServer, its data factory creates one
++ * per client: createCneIServer(IServerCallback@2.2) -> (StatusCode,
++ * IServer@2.2). Its 2.0 sendWifiStatus is a stub, use sendWifiStatus_2_2.
++ */
++#define QTI_CNE_FACTORY_IFACE "vendor.qti.data.factory@1.0::IFactory"
++#define QTI_CNE_FACTORY_SLOT "default"
++#define QTI_CNE_FACTORY_CREATE_CNE_ISERVER 2
++#define QTI_CNE_FACTORY_STATUS_OK 0
++#define QTI_CNE_CALLBACK_IFACE_2_0 "com.quicinc.cne.server@2.0::IServerCallback"
++#define QTI_CNE_CALLBACK_IFACE_2_1 "com.quicinc.cne.server@2.1::IServerCallback"
++#define QTI_CNE_CALLBACK_IFACE_2_2 "com.quicinc.cne.server@2.2::IServerCallback"
++
+ typedef enum qti_cne_server_code {
+     QTI_CNE_SERVER_PROVIDE_DUMP = 3,
+     QTI_CNE_SERVER_SEND_WIFI_STATUS = 8,        /* oneway */
+-    QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG = 14     /* oneway */
++    QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG = 14,    /* oneway */
++    QTI_CNE_SERVER_SEND_WIFI_STATUS_2_2 = 31    /* oneway, 2.2 */
+ } QTI_CNE_SERVER_CODE;
+ 
+ /* com.quicinc.cne.constants@2.0::RatType */
+@@ -74,6 +93,12 @@ typedef struct qti_cne_wlan_info {
+     GBinderHidlVec dns_info;        /* 0xa8 vec<string> */
+ } QtiCneWlanInfo;
+ 
++/* V2_2::WlanInfo: the 2.0 one, then countryCode; 200 bytes */
++typedef struct qti_cne_wlan_info_2_2 {
++    QtiCneWlanInfo info;            /* 0x00 */
++    GBinderHidlString country_code; /* 0xb8, cnd keeps 2 characters */
++} QtiCneWlanInfo2_2;
++
+ /* DefaultNetwork */
+ typedef struct qti_cne_default_network {
+     gint32 type;                    /* RatType */
+@@ -95,6 +120,7 @@ typedef struct qti_cne_wlan {
+ } QtiCneWlan;
+ 
+ extern const GBinderWriterType qti_cne_wlan_info_type G_GNUC_INTERNAL;
++extern const GBinderWriterType qti_cne_wlan_info_2_2_type G_GNUC_INTERNAL;
+ extern const GBinderWriterType qti_cne_default_network_type G_GNUC_INTERNAL;
+ 
+ /*
+@@ -107,6 +133,13 @@ qti_cne_wlan_info_fill(
+     GBinderHidlString* dns,
+     const QtiCneWlan* wlan) G_GNUC_INTERNAL;
+ 
++/* The same for the 2.2 WlanInfo, with no country code */
++void
++qti_cne_wlan_info_2_2_fill(
++    QtiCneWlanInfo2_2* info,
++    GBinderHidlString* dns,
++    const QtiCneWlan* wlan) G_GNUC_INTERNAL;
++
+ #endif /* QTI_CNE_MSG_H */
+ 
+ /*
+diff --git a/unit/Makefile b/unit/Makefile
+index 3c6533c..4a608c2 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -21,7 +21,7 @@ FAKE = fake_radio_ext.c fake_radio_ext.h
+ 
+ TESTS = test_conf_info
+ ifneq ($(SYSROOT),)
+-TESTS += test_ims_call test_ims_sms test_ims test_cne
++TESTS += test_ims_call test_ims_sms test_ims test_cne test_cne_connect
+ endif
+ 
+ all: $(TESTS)
+@@ -42,9 +42,13 @@ test_ims: test_ims.c ../src/qti_ims.c $(FAKE)
+ test_cne: test_cne.c ../src/qti_cne_msg.c ../src/qti_cne_msg.h ../src/qti_cm.c ../src/qti_cm.h
+ 	$(CC) $(CFLAGS) $(EXT_CFLAGS) -DQTI_CM_NO_OFONO $(shell pkg-config --cflags gio-2.0) -o $@ test_cne.c ../src/qti_cne_msg.c ../src/qti_cm.c $(LIBS) $(shell pkg-config --libs gio-2.0)
+ 
++# How qti_cne.c finds cnd, against a fake libgbinder
++test_cne_connect: test_cne_connect.c ../src/qti_cne.c ../src/qti_cne.h ../src/qti_cne_msg.c ../src/qti_cne_msg.h ../src/qti_cm.h
++	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_cne_connect.c ../src/qti_cne.c ../src/qti_cne_msg.c $(LIBS)
++
+ check: $(TESTS)
+ 	for t in $(TESTS); do ./$$t || exit 1; done
+ 
+ clean:
+-	rm -f test_conf_info test_ims_call test_ims_sms test_ims test_cne
++	rm -f test_conf_info test_ims_call test_ims_sms test_ims test_cne test_cne_connect
+ .PHONY: all check clean
+diff --git a/unit/test_cne.c b/unit/test_cne.c
+index 94e2981..a2c806d 100644
+--- a/unit/test_cne.c
++++ b/unit/test_cne.c
+@@ -206,6 +206,59 @@ test_wlan_connected(
+         "192.168.1.1|2001:db8::1|8.8.8.8|9.9.9.9");
+ }
+ 
++/* The 2.2 WlanInfo: the 2.0 one as it is, then an empty countryCode */
++static
++void
++test_wlan_2_2(
++    void)
++{
++    QtiCneWlanInfo2_2 info;
++    QtiCneWlanInfo ref;
++    GBinderHidlString dns[QTI_CNE_MAX_DNS];
++    GBinderHidlString ref_dns[QTI_CNE_MAX_DNS];
++    QtiCneWlan wlan;
++
++    memset(&wlan, 0, sizeof(wlan));
++    wlan.enabled = TRUE;
++    wlan.connected = TRUE;
++    wlan.validated = TRUE;
++    wlan.rssi = -60;
++    wlan.iface = "wlan0";
++    wlan.ssid = "Home";
++    wlan.bssid = "aa:bb:cc:dd:ee:ff";
++    wlan.ipv4 = "192.168.1.60";
++    wlan.dns = test_dns;
++    /* Poisoned, so a field left unset shows */
++    memset(&info, 0xa5, sizeof(info));
++    qti_cne_wlan_info_2_2_fill(&info, dns, &wlan);
++    qti_cne_wlan_info_fill(&ref, ref_dns, &wlan);
++
++    g_assert_cmpuint(qti_cne_wlan_info_2_2_type.size, == ,0xc8);
++    /* The scalars where the 2.2 transpose() reads them, as in 2.0 */
++    g_assert_cmpint(test_i32(&info, 0x00), == ,1);
++    g_assert_cmpint(test_i32(&info, 0x08), == ,1);
++    g_assert_cmpint(((const guint8*) &info)[0x60], == ,1);
++    g_assert_cmpint(test_i32(&info, 0x7c), == ,3);
++    g_assert_cmpint(test_i32(&info, 0x80), == ,-60);
++    g_assert_cmpmem((const guint8*) &info + 0x60, 0x28,
++        (const guint8*) &ref + 0x60, 0x28);
++
++    test_write(&info, &qti_cne_wlan_info_2_2_type);
++    g_assert_cmpuint(test_bufs->len, == ,9);
++    g_assert_cmpstr(test_buf_at(0, 0x10), == ,"192.168.1.60");
++    g_assert_cmpstr(test_buf_at(1, 0x20), == ,"");
++    g_assert_cmpstr(test_buf_at(2, 0x30), == ,"wlan0");
++    g_assert_cmpstr(test_buf_at(3, 0x40), == ,"");
++    g_assert_cmpstr(test_buf_at(4, 0x50), == ,"");
++    g_assert_cmpstr(test_buf_at(5, 0x88), == ,"Home");
++    g_assert_cmpstr(test_buf_at(6, 0x98), == ,"aa:bb:cc:dd:ee:ff");
++    g_assert_cmpstr(test_buf_at(7, 0xa8), == ,
++        "192.168.1.1|2001:db8::1|8.8.8.8|9.9.9.9");
++    /* Last, after the DNS servers, as writeEmbeddedToParcel has it */
++    g_assert_cmpstr(test_buf_at(8, 0xb8), == ,"");
++    g_assert_cmpuint(info.country_code.len, == ,0);
++}
++
+ static
+ void
+ test_wlan_v4_only(
+@@ -457,6 +510,7 @@ int main(int argc, char* argv[])
+ 
+     g_test_init(&argc, &argv, NULL);
+     g_test_add_func("/cne/wlan_connected", test_wlan_connected);
++    g_test_add_func("/cne/wlan_2_2", test_wlan_2_2);
+     g_test_add_func("/cne/wlan_v4_only", test_wlan_v4_only);
+     g_test_add_func("/cne/wlan_disconnected", test_wlan_disconnected);
+     g_test_add_func("/cne/wlan_limits", test_wlan_limits);
+diff --git a/unit/test_cne_connect.c b/unit/test_cne_connect.c
+new file mode 100644
+index 0000000..0963c93
+--- /dev/null
++++ b/unit/test_cne_connect.c
+@@ -0,0 +1,1270 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation QTI plugin
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++/*
++ * How qti_cne finds cnd: the IServer registered as cnd (sargo), or one
++ * handed out by the data HAL factory (Mi A1). qti_cne.c runs against a
++ * fake libgbinder and a fake ConnMan watch; the fake service manager
++ * records every transaction.
++ */
++
++#include "qti_cne.h"
++#include "qti_cne_msg.h"
++#include "qti_cm.h"
++
++#include <gbinder.h>
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++
++#define SERVER_2_0 QTI_CNE_SERVER_IFACE "/" QTI_CNE_SERVER_SLOT
++#define SERVER_2_1 QTI_CNE_SERVER_IFACE_2_1 "/" QTI_CNE_SERVER_SLOT
++#define FACTORY QTI_CNE_FACTORY_IFACE "/" QTI_CNE_FACTORY_SLOT
++
++/*==========================================================================*
++ * Fake libgbinder
++ *==========================================================================*/
++
++struct gbinder_remote_object {
++    int refs;
++    char* name;             /* what the test calls it */
++    gboolean dead;
++    GBinderRemoteObjectNotifyFunc death_fn;
++    void* death_data;
++    gulong death_id;
++    const char* const* chain;   /* its interfaceChain, NULL if it fails */
++};
++
++struct gbinder_servicemanager {
++    int refs;
++};
++
++struct gbinder_client {
++    GBinderRemoteObject* remote;
++    char* iface;
++};
++
++struct gbinder_local_object {
++    char** ifaces;
++    GBinderLocalTransactFunc handler;
++    void* user_data;
++    gboolean dropped;
++};
++
++struct gbinder_local_request {
++    GBinderClient* client;
++    guint32 code;
++    GBinderLocalObject* object;     /* the one appended, not a ref */
++    const GBinderWriterType* type;  /* the struct appended */
++};
++
++struct gbinder_remote_reply {
++    gint32 values[2];
++    guint nvalues;
++    GBinderRemoteObject* object;    /* a ref */
++    const char* const* strv;        /* an interfaceChain reply */
++};
++
++typedef struct test_registration {
++    gulong id;
++    char* name;
++    GBinderServiceManagerRegistrationFunc fn;
++    void* data;
++} TestRegistration;
++
++typedef struct test_tx {
++    char* target;           /* the remote object's name */
++    char* iface;            /* the client's interface */
++    guint32 code;
++    gboolean oneway;
++    const GBinderWriterType* type;
++} TestTx;
++
++static struct test_state {
++    GHashTable* services;           /* name -> GBinderRemoteObject* */
++    GSList* registrations;
++    gulong last_id;
++    GPtrArray* txs;
++    GPtrArray* locals;              /* every local object created */
++    int live_remotes;
++    int live_clients;
++    int live_requests;
++    int live_replies;
++    /* What the factory answers */
++    int factory_tx_status;
++    gint32 factory_hidl_status;
++    gint32 factory_result;
++    gboolean factory_gives_object;
++    guint server_count;
++    GBinderRemoteObject* last_server;       /* not a ref */
++    GBinderLocalObject* factory_callback;   /* sent with the last create */
++    const char* const* factory_chain;       /* of the IServers it gives */
++    /* interfaceChain calls, kept apart from txs */
++    GPtrArray* chain_queries;               /* the targets' names */
++    /* The fake ConnMan watch */
++    QtiCmWatchFunc cm_fn;
++    void* cm_data;
++    int live_watches;
++} test;
++
++/* The interfaceChains, most derived first */
++static const char* const test_chain_2_0[] = {
++    QTI_CNE_SERVER_IFACE, QTI_CNE_HIDL_BASE_IFACE, NULL
++};
++static const char* const test_chain_2_1[] = {
++    QTI_CNE_SERVER_IFACE_2_1, QTI_CNE_SERVER_IFACE,
++    QTI_CNE_HIDL_BASE_IFACE, NULL
++};
++static const char* const test_chain_2_2[] = {
++    QTI_CNE_SERVER_IFACE_2_2, QTI_CNE_SERVER_IFACE_2_1, QTI_CNE_SERVER_IFACE,
++    QTI_CNE_HIDL_BASE_IFACE, NULL
++};
++
++static
++GBinderRemoteObject*
++test_remote_new(
++    const char* name)
++{
++    GBinderRemoteObject* obj = g_new0(GBinderRemoteObject, 1);
++
++    obj->refs = 1;
++    obj->chain = test_chain_2_0;
++    obj->name = g_strdup(name);
++    test.live_remotes++;
++    return obj;
++}
++
++GBinderRemoteObject*
++gbinder_remote_object_ref(
++    GBinderRemoteObject* obj)
++{
++    if (obj) {
++        obj->refs++;
++    }
++    return obj;
++}
++
++void
++gbinder_remote_object_unref(
++    GBinderRemoteObject* obj)
++{
++    if (obj && !--obj->refs) {
++        g_free(obj->name);
++        g_free(obj);
++        test.live_remotes--;
++    }
++}
++
++gboolean
++gbinder_remote_object_is_dead(
++    GBinderRemoteObject* obj)
++{
++    return !obj || obj->dead;
++}
++
++gulong
++gbinder_remote_object_add_death_handler(
++    GBinderRemoteObject* obj,
++    GBinderRemoteObjectNotifyFunc fn,
++    void* data)
++{
++    g_assert(!obj->death_fn);
++    obj->death_fn = fn;
++    obj->death_data = data;
++    obj->death_id = ++test.last_id;
++    return obj->death_id;
++}
++
++void
++gbinder_remote_object_remove_handler(
++    GBinderRemoteObject* obj,
++    gulong id)
++{
++    if (obj && id && id == obj->death_id) {
++        obj->death_fn = NULL;
++        obj->death_data = NULL;
++        obj->death_id = 0;
++    }
++}
++
++GBinderServiceManager*
++gbinder_servicemanager_new(
++    const char* dev)
++{
++    GBinderServiceManager* sm = g_new0(GBinderServiceManager, 1);
++
++    g_assert_cmpstr(dev, == ,"/dev/hwbinder");
++    sm->refs = 1;
++    return sm;
++}
++
++void
++gbinder_servicemanager_unref(
++    GBinderServiceManager* sm)
++{
++    if (sm && !--sm->refs) {
++        g_free(sm);
++    }
++}
++
++gulong
++gbinder_servicemanager_add_registration_handler(
++    GBinderServiceManager* sm,
++    const char* name,
++    GBinderServiceManagerRegistrationFunc fn,
++    void* data)
++{
++    TestRegistration* r = g_new0(TestRegistration, 1);
++
++    r->id = ++test.last_id;
++    r->name = g_strdup(name);
++    r->fn = fn;
++    r->data = data;
++    test.registrations = g_slist_append(test.registrations, r);
++    return r->id;
++}
++
++void
++gbinder_servicemanager_remove_handler(
++    GBinderServiceManager* sm,
++    gulong id)
++{
++    GSList* l;
++
++    for (l = test.registrations; l; l = l->next) {
++        TestRegistration* r = l->data;
++
++        if (r->id == id) {
++            test.registrations = g_slist_delete_link(test.registrations, l);
++            g_free(r->name);
++            g_free(r);
++            return;
++        }
++    }
++    g_assert_not_reached();
++}
++
++/* Autoreleased in libgbinder: the table keeps the reference */
++GBinderRemoteObject*
++gbinder_servicemanager_get_service_sync(
++    GBinderServiceManager* sm,
++    const char* name,
++    int* status)
++{
++    return g_hash_table_lookup(test.services, name);
++}
++
++GBinderLocalObject*
++gbinder_servicemanager_new_local_object2(
++    GBinderServiceManager* sm,
++    const char* const* ifaces,
++    GBinderLocalTransactFunc handler,
++    void* user_data)
++{
++    GBinderLocalObject* obj = g_new0(GBinderLocalObject, 1);
++
++    obj->ifaces = g_strdupv((char**) ifaces);
++    obj->handler = handler;
++    obj->user_data = user_data;
++    g_ptr_array_add(test.locals, obj);
++    return obj;
++}
++
++void
++gbinder_local_object_drop(
++    GBinderLocalObject* obj)
++{
++    if (obj) {
++        g_assert(!obj->dropped);
++        obj->dropped = TRUE;
++    }
++}
++
++GBinderClient*
++gbinder_client_new(
++    GBinderRemoteObject* remote,
++    const char* iface)
++{
++    GBinderClient* client = g_new0(GBinderClient, 1);
++
++    client->remote = gbinder_remote_object_ref(remote);
++    client->iface = g_strdup(iface);
++    test.live_clients++;
++    return client;
++}
++
++GBinderClient*
++gbinder_client_new2(
++    GBinderRemoteObject* remote,
++    const GBinderClientIfaceInfo* ifaces,
++    gsize count)
++{
++    g_assert_cmpuint(count, == ,1);
++    return gbinder_client_new(remote, ifaces[0].iface);
++}
++
++void
++gbinder_client_unref(
++    GBinderClient* client)
++{
++    if (client) {
++        gbinder_remote_object_unref(client->remote);
++        g_free(client->iface);
++        g_free(client);
++        test.live_clients--;
++    }
++}
++
++GBinderLocalRequest*
++gbinder_client_new_request2(
++    GBinderClient* client,
++    guint32 code)
++{
++    GBinderLocalRequest* req = g_new0(GBinderLocalRequest, 1);
++
++    req->client = client;
++    req->code = code;
++    test.live_requests++;
++    return req;
++}
++
++void
++gbinder_local_request_unref(
++    GBinderLocalRequest* req)
++{
++    if (req) {
++        g_free(req);
++        test.live_requests--;
++    }
++}
++
++void
++gbinder_local_request_init_writer(
++    GBinderLocalRequest* req,
++    GBinderWriter* writer)
++{
++    memset(writer, 0, sizeof(*writer));
++    writer->d[0] = req;
++}
++
++void
++gbinder_writer_append_local_object(
++    GBinderWriter* writer,
++    GBinderLocalObject* obj)
++{
++    GBinderLocalRequest* req = (GBinderLocalRequest*) writer->d[0];
++
++    g_assert(!req->object);
++    req->object = obj;
++}
++
++/* The fake writer owns nothing: blocks live until the test ends */
++static GPtrArray* test_blocks;
++
++void*
++gbinder_writer_malloc0(
++    GBinderWriter* writer,
++    gsize size)
++{
++    void* p = g_malloc0(size);
++
++    g_ptr_array_add(test_blocks, p);
++    return p;
++}
++
++void
++gbinder_writer_append_struct(
++    GBinderWriter* writer,
++    const void* ptr,
++    const GBinderWriterType* type,
++    const GBinderParent* parent)
++{
++    GBinderLocalRequest* req = (GBinderLocalRequest*) writer->d[0];
++
++    g_assert(!req->type);
++    req->type = type;
++}
++
++const GBinderWriterType gbinder_writer_type_byte = { "byte", 1, NULL };
++const GBinderWriterType gbinder_writer_type_int32 = { "int32", 4, NULL };
++const GBinderWriterType gbinder_writer_type_hidl_string = {
++    "hidl_string", sizeof(GBinderHidlString), NULL
++};
++
++void
++gbinder_writer_field_hidl_string_write_buf(
++    GBinderWriter* writer,
++    const void* ptr,
++    const GBinderWriterField* field,
++    const GBinderParent* parent)
++{
++}
++
++void
++gbinder_writer_field_hidl_vec_write_buf(
++    GBinderWriter* writer,
++    const void* ptr,
++    const GBinderWriterField* field,
++    const GBinderParent* parent)
++{
++}
++
++static
++void
++test_tx_add(
++    GBinderClient* client,
++    guint32 code,
++    gboolean oneway,
++    const GBinderWriterType* type)
++{
++    TestTx* tx = g_new0(TestTx, 1);
++
++    tx->type = type;
++    tx->target = g_strdup(client->remote->name);
++    tx->iface = g_strdup(client->iface);
++    tx->code = code;
++    tx->oneway = oneway;
++    g_ptr_array_add(test.txs, tx);
++}
++
++int
++gbinder_client_transact_sync_oneway(
++    GBinderClient* client,
++    guint32 code,
++    GBinderLocalRequest* req)
++{
++    g_assert(req->client == client);
++    g_assert_cmpuint(req->code, == ,code);
++    g_assert(!client->remote->dead);
++    test_tx_add(client, code, TRUE, req->type);
++    return GBINDER_STATUS_OK;
++}
++
++/* interfaceChain, with libgbinder's empty request */
++static
++GBinderRemoteReply*
++test_chain_reply(
++    GBinderClient* client,
++    GBinderLocalRequest* req,
++    int* status)
++{
++    GBinderRemoteReply* reply;
++
++    g_assert_null(req);
++    g_assert_cmpstr(client->iface, == ,QTI_CNE_HIDL_BASE_IFACE);
++    g_assert(!client->remote->dead);
++    g_ptr_array_add(test.chain_queries, g_strdup(client->remote->name));
++    if (!client->remote->chain) {
++        *status = GBINDER_STATUS_FAILED;
++        return NULL;
++    }
++    *status = GBINDER_STATUS_OK;
++    reply = g_new0(GBinderRemoteReply, 1);
++    test.live_replies++;
++    reply->values[reply->nvalues++] = GBINDER_STATUS_OK;
++    reply->strv = client->remote->chain;
++    return reply;
++}
++
++/* The factory, and interfaceChain */
++GBinderRemoteReply*
++gbinder_client_transact_sync_reply(
++    GBinderClient* client,
++    guint32 code,
++    GBinderLocalRequest* req,
++    int* status)
++{
++    GBinderRemoteReply* reply;
++
++    if (code == QTI_CNE_HIDL_INTERFACE_CHAIN) {
++        return test_chain_reply(client, req, status);
++    }
++    g_assert(req->client == client);
++    g_assert_cmpuint(req->code, == ,code);
++    test_tx_add(client, code, FALSE, req->type);
++    test.factory_callback = req->object;
++    *status = test.factory_tx_status;
++    if (test.factory_tx_status != GBINDER_STATUS_OK) {
++        return NULL;
++    }
++    reply = g_new0(GBinderRemoteReply, 1);
++    test.live_replies++;
++    reply->values[reply->nvalues++] = test.factory_hidl_status;
++    if (test.factory_hidl_status == GBINDER_STATUS_OK) {
++        reply->values[reply->nvalues++] = test.factory_result;
++        if (test.factory_gives_object) {
++            char* name = g_strdup_printf("server-%u", ++test.server_count);
++
++            reply->object = test_remote_new(name);
++            reply->object->chain = test.factory_chain;
++            test.last_server = reply->object;
++            g_free(name);
++        }
++    }
++    return reply;
++}
++
++void
++gbinder_remote_reply_unref(
++    GBinderRemoteReply* reply)
++{
++    if (reply) {
++        gbinder_remote_object_unref(reply->object);
++        g_free(reply);
++        test.live_replies--;
++    }
++}
++
++/* d[0] the reply, d[1] how many int32s were read, d[2] the object read */
++void
++gbinder_remote_reply_init_reader(
++    GBinderRemoteReply* reply,
++    GBinderReader* reader)
++{
++    memset(reader, 0, sizeof(*reader));
++    reader->d[0] = reply;
++}
++
++gboolean
++gbinder_reader_read_int32(
++    GBinderReader* reader,
++    gint32* value)
++{
++    const GBinderRemoteReply* reply = reader->d[0];
++    const guint i = GPOINTER_TO_UINT(reader->d[1]);
++
++    if (reply && i < reply->nvalues) {
++        *value = reply->values[i];
++        reader->d[1] = GUINT_TO_POINTER(i + 1);
++        return TRUE;
++    }
++    return FALSE;
++}
++
++char**
++gbinder_reader_read_hidl_string_vec(
++    GBinderReader* reader)
++{
++    const GBinderRemoteReply* reply = reader->d[0];
++
++    /* After the status, once */
++    g_assert_cmpuint(GPOINTER_TO_UINT(reader->d[1]), == ,1);
++    g_assert(reply->strv);
++    g_assert(!reader->d[2]);
++    reader->d[2] = (gpointer) reply;
++    return g_strdupv((char**) reply->strv);
++}
++
++GBinderRemoteObject*
++gbinder_reader_read_object(
++    GBinderReader* reader)
++{
++    const GBinderRemoteReply* reply = reader->d[0];
++
++    /* After the status and the result, once */
++    g_assert_cmpuint(GPOINTER_TO_UINT(reader->d[1]), == ,2);
++    g_assert(!reader->d[2]);
++    reader->d[2] = reply;
++    return gbinder_remote_object_ref(reply->object);
++}
++
++/*==========================================================================*
++ * Fake oFono log and ConnMan watch
++ *==========================================================================*/
++
++void
++ofono_debug(
++    const char* format,
++    ...)
++{
++}
++
++void
++ofono_info(
++    const char* format,
++    ...)
++{
++}
++
++void
++ofono_warn(
++    const char* format,
++    ...)
++{
++}
++
++struct qti_cm_watch {
++    int dummy;
++};
++
++QtiCmWatch*
++qti_cm_watch_new(
++    const char* ifname,
++    QtiCmWatchFunc func,
++    void* user_data)
++{
++    g_assert_cmpstr(ifname, == ,"wlan0");
++    g_assert(!test.cm_fn);
++    test.cm_fn = func;
++    test.cm_data = user_data;
++    test.live_watches++;
++    return g_new0(QtiCmWatch, 1);
++}
++
++void
++qti_cm_watch_free(
++    QtiCmWatch* watch)
++{
++    if (watch) {
++        g_free(watch);
++        test.cm_fn = NULL;
++        test.cm_data = NULL;
++        test.live_watches--;
++    }
++}
++
++void
++qti_cm_wifi_clear(
++    QtiCmWifi* wifi)
++{
++    static const char* const empty[] = { NULL };
++
++    g_free(wifi->ssid);
++    g_free(wifi->bssid);
++    g_free(wifi->ipv4);
++    g_free(wifi->ipv6);
++    g_strfreev(wifi->dns);
++    memset(wifi, 0, sizeof(*wifi));
++    wifi->dns = g_strdupv((char**) empty);
++}
++
++/*==========================================================================*
++ * Helpers
++ *==========================================================================*/
++
++static
++void
++test_tx_free(
++    gpointer data)
++{
++    TestTx* tx = data;
++
++    g_free(tx->target);
++    g_free(tx->iface);
++    g_free(tx);
++}
++
++static
++void
++test_local_free(
++    gpointer data)
++{
++    GBinderLocalObject* obj = data;
++
++    g_strfreev(obj->ifaces);
++    g_free(obj);
++}
++
++static
++void
++test_init(
++    void)
++{
++    memset(&test, 0, sizeof(test));
++    test.services = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
++        (GDestroyNotify) gbinder_remote_object_unref);
++    test.txs = g_ptr_array_new_with_free_func(test_tx_free);
++    test.locals = g_ptr_array_new_with_free_func(test_local_free);
++    test_blocks = g_ptr_array_new_with_free_func(g_free);
++    test.factory_tx_status = GBINDER_STATUS_OK;
++    test.factory_hidl_status = GBINDER_STATUS_OK;
++    test.factory_result = QTI_CNE_FACTORY_STATUS_OK;
++    test.factory_gives_object = TRUE;
++    test.factory_chain = test_chain_2_2;
++    test.chain_queries = g_ptr_array_new_with_free_func(g_free);
++}
++
++/* Everything qti_cne took was given back */
++static
++void
++test_deinit(
++    void)
++{
++    guint i;
++
++    g_assert_null(test.registrations);
++    g_assert_cmpint(test.live_watches, == ,0);
++    g_hash_table_destroy(test.services);
++    g_assert_cmpint(test.live_remotes, == ,0);
++    g_assert_cmpint(test.live_clients, == ,0);
++    g_assert_cmpint(test.live_requests, == ,0);
++    g_assert_cmpint(test.live_replies, == ,0);
++    for (i = 0; i < test.locals->len; i++) {
++        g_assert(((GBinderLocalObject*) test.locals->pdata[i])->dropped);
++    }
++    g_ptr_array_free(test.txs, TRUE);
++    g_ptr_array_free(test.chain_queries, TRUE);
++    g_ptr_array_free(test.locals, TRUE);
++    g_ptr_array_free(test_blocks, TRUE);
++}
++
++static
++GBinderRemoteObject*
++test_add_service(
++    const char* fqname,
++    const char* name)
++{
++    GBinderRemoteObject* obj = test_remote_new(name);
++
++    g_hash_table_replace(test.services, g_strdup(fqname), obj);
++    return obj;
++}
++
++/* Registers the service and tells the registration handlers */
++static
++GBinderRemoteObject*
++test_register(
++    const char* fqname,
++    const char* name)
++{
++    GBinderRemoteObject* obj = test_add_service(fqname, name);
++    GSList* l;
++
++    for (l = test.registrations; l; l = l->next) {
++        TestRegistration* r = l->data;
++
++        if (!strcmp(r->name, fqname)) {
++            r->fn(NULL, fqname, r->data);
++        }
++    }
++    return obj;
++}
++
++static
++void
++test_kill(
++    GBinderRemoteObject* obj)
++{
++    obj->dead = TRUE;
++    if (obj->death_fn) {
++        obj->death_fn(obj, obj->death_data);
++    }
++}
++
++static
++gboolean
++test_handler_for(
++    const char* name)
++{
++    GSList* l;
++
++    for (l = test.registrations; l; l = l->next) {
++        if (!strcmp(((TestRegistration*) l->data)->name, name)) {
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++/* ConnMan reports Wi-Fi connected and default */
++static
++void
++test_wifi_up(
++    void)
++{
++    static char* dns[] = { "192.168.1.1", NULL };
++    QtiCmWifi wifi;
++
++    g_assert(test.cm_fn);
++    memset(&wifi, 0, sizeof(wifi));
++    wifi.enabled = wifi.connected = wifi.online = wifi.is_default = TRUE;
++    wifi.strength = 60;
++    wifi.ssid = "home";
++    wifi.bssid = "00:11:22:33:44:55";
++    wifi.ipv4 = "192.168.1.20";
++    wifi.dns = dns;
++    test.cm_fn(&wifi, test.cm_data);
++}
++
++/* ConnMan reports Wi-Fi disconnected */
++static
++void
++test_wifi_down(
++    void)
++{
++    static char* dns[] = { NULL };
++    QtiCmWifi wifi;
++
++    g_assert(test.cm_fn);
++    memset(&wifi, 0, sizeof(wifi));
++    wifi.enabled = TRUE;
++    wifi.dns = dns;
++    test.cm_fn(&wifi, test.cm_data);
++}
++
++static
++const TestTx*
++test_tx(
++    guint i)
++{
++    g_assert_cmpuint(i, < ,test.txs->len);
++    return test.txs->pdata[i];
++}
++
++/* Transaction i went oneway to target with the IServer 2.0 descriptor */
++static
++void
++test_assert_server_tx(
++    guint i,
++    const char* target,
++    guint32 code)
++{
++    const TestTx* tx = test_tx(i);
++
++    g_assert_cmpstr(tx->target, == ,target);
++    g_assert_cmpstr(tx->iface, == ,QTI_CNE_SERVER_IFACE);
++    g_assert_cmpuint(tx->code, == ,code);
++    g_assert(tx->oneway);
++}
++
++static
++void
++test_assert_create_tx_to(
++    guint i,
++    const char* factory)
++{
++    const TestTx* tx = test_tx(i);
++
++    g_assert_cmpstr(tx->target, == ,factory);
++    g_assert_cmpstr(tx->iface, == ,QTI_CNE_FACTORY_IFACE);
++    g_assert_cmpuint(tx->code, == ,2);
++    g_assert(!tx->oneway);
++}
++
++#define test_assert_create_tx(i) test_assert_create_tx_to(i, "factory")
++
++/* Transaction i was the Wi-Fi status, as a 2.0 or a 2.2 call */
++static
++void
++test_assert_wifi_tx(
++    guint i,
++    const char* target,
++    gboolean v2_2)
++{
++    const TestTx* tx = test_tx(i);
++
++    g_assert_cmpstr(tx->target, == ,target);
++    g_assert(tx->oneway);
++    if (v2_2) {
++        g_assert_cmpstr(tx->iface, == ,QTI_CNE_SERVER_IFACE_2_2);
++        g_assert_cmpuint(tx->code, == ,31);
++        g_assert(tx->type == &qti_cne_wlan_info_2_2_type);
++    } else {
++        g_assert_cmpstr(tx->iface, == ,QTI_CNE_SERVER_IFACE);
++        g_assert_cmpuint(tx->code, == ,8);
++        g_assert(tx->type == &qti_cne_wlan_info_type);
++    }
++}
++
++/* qti_cne asked target for its interfaceChain, and that only */
++static
++void
++test_assert_chain_queries(
++    guint n,
++    const char* last)
++{
++    g_assert_cmpuint(test.chain_queries->len, == ,n);
++    if (n) {
++        g_assert_cmpstr(test.chain_queries->pdata[n - 1], == ,last);
++    }
++}
++
++/*==========================================================================*
++ * Tests
++ *==========================================================================*/
++
++/* sargo: the IServer is registered; the factory is never asked */
++static
++void
++test_direct(
++    void)
++{
++    QtiCne* cne;
++
++    test_init();
++    test_add_service(SERVER_2_0, "direct");
++    test_add_service(FACTORY, "factory");
++    cne = qti_cne_new();
++    g_assert(cne);
++    g_assert(test_handler_for(SERVER_2_0));
++    g_assert(test_handler_for(SERVER_2_1));
++    g_assert(test_handler_for(FACTORY));
++    g_assert_cmpuint(test.locals->len, == ,0);
++    /* sargo's 2.1 cnd says it isn't 2.2: the 2.0 call it takes */
++    test_assert_chain_queries(1, "direct");
++    test_wifi_up();
++    g_assert_cmpuint(test.txs->len, == ,2);
++    test_assert_wifi_tx(0, "direct", FALSE);
++    test_assert_server_tx(1, "direct", QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG);
++    qti_cne_free(cne);
++    test_deinit();
++}
++
++/* A 2.1 IServer alone is used the same way */
++static
++void
++test_direct_2_1(
++    void)
++{
++    QtiCne* cne;
++
++    test_init();
++    test_add_service(SERVER_2_1, "direct21")->chain = test_chain_2_1;
++    cne = qti_cne_new();
++    test_assert_chain_queries(1, "direct21");
++    test_wifi_up();
++    g_assert_cmpuint(test.txs->len, == ,2);
++    test_assert_wifi_tx(0, "direct21", FALSE);
++    g_assert_cmpuint(test.locals->len, == ,0);
++    qti_cne_free(cne);
++    test_deinit();
++}
++
++/* Mi A1: only the factory; its IServer gets the same messages */
++static
++void
++test_factory(
++    void)
++{
++    GBinderLocalObject* cb;
++    QtiCne* cne;
++    int status = -1;
++
++    test_init();
++    test_add_service(FACTORY, "factory");
++    cne = qti_cne_new();
++    g_assert_cmpuint(test.txs->len, == ,1);
++    test_assert_create_tx(0);
++
++    /* The callback goes with the request, as a 2.2 IServerCallback */
++    g_assert_cmpuint(test.locals->len, == ,1);
++    cb = test.locals->pdata[0];
++    g_assert(test.factory_callback == cb);
++    g_assert_cmpuint(g_strv_length(cb->ifaces), == ,3);
++    g_assert_cmpstr(cb->ifaces[0], == ,QTI_CNE_CALLBACK_IFACE_2_2);
++    g_assert_cmpstr(cb->ifaces[1], == ,QTI_CNE_CALLBACK_IFACE_2_1);
++    g_assert_cmpstr(cb->ifaces[2], == ,QTI_CNE_CALLBACK_IFACE_2_0);
++    g_assert(!cb->dropped);
++
++    /* cnd's callbacks are oneway and get nothing back */
++    g_assert_null(cb->handler(cb, NULL, 1, GBINDER_TX_FLAG_ONEWAY, &status,
++        cb->user_data));
++    g_assert_cmpint(status, == ,GBINDER_STATUS_OK);
++
++    /* The IServer it gave is a 2.2 one: sendWifiStatus_2_2 */
++    test_assert_chain_queries(1, "server-1");
++    test_wifi_up();
++    g_assert_cmpuint(test.txs->len, == ,3);
++    test_assert_wifi_tx(1, "server-1", TRUE);
++    test_assert_server_tx(2, "server-1", QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG);
++
++    /* Our own object is let go with the IServer */
++    qti_cne_free(cne);
++    g_assert(cb->dropped);
++    test_deinit();
++}
++
++/* The factory registers after us */
++static
++void
++test_factory_late(
++    void)
++{
++    QtiCne* cne;
++
++    test_init();
++    cne = qti_cne_new();
++    g_assert_cmpuint(test.txs->len, == ,0);
++    g_assert_cmpuint(test.locals->len, == ,0);
++    /* ConnMan isn't even watched until there's a cnd */
++    g_assert_null(test.cm_fn);
++    test_register(FACTORY, "factory");
++    g_assert_cmpuint(test.txs->len, == ,1);
++    test_assert_create_tx(0);
++    test_wifi_up();
++    g_assert_cmpuint(test.txs->len, == ,3);
++    test_assert_create_tx(0);
++    test_assert_wifi_tx(1, "server-1", TRUE);
++    test_assert_server_tx(2, "server-1", QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG);
++    qti_cne_free(cne);
++    test_deinit();
++}
++
++/* Each way the factory can refuse: no IServer, nothing sent, no leak */
++static
++void
++test_factory_refused_with(
++    int tx_status,
++    gint32 hidl_status,
++    gint32 result,
++    gboolean object)
++{
++    QtiCne* cne;
++    char* server;
++
++    test_init();
++    test.factory_tx_status = tx_status;
++    test.factory_hidl_status = hidl_status;
++    test.factory_result = result;
++    test.factory_gives_object = object;
++    test_add_service(FACTORY, "factory");
++    cne = qti_cne_new();
++    g_assert_cmpuint(test.txs->len, == ,1);
++    test_assert_create_tx(0);
++    g_assert_cmpuint(test.locals->len, == ,1);
++    g_assert(((GBinderLocalObject*) test.locals->pdata[0])->dropped);
++    /* The refused server isn't kept */
++    g_assert_cmpint(test.live_remotes, == ,1);
++    g_assert_null(test.cm_fn);
++
++    /* A later registration tries again, and this time it works */
++    test.factory_tx_status = GBINDER_STATUS_OK;
++    test.factory_hidl_status = GBINDER_STATUS_OK;
++    test.factory_result = QTI_CNE_FACTORY_STATUS_OK;
++    test.factory_gives_object = TRUE;
++    test_register(FACTORY, "factory");
++    g_assert_cmpuint(test.txs->len, == ,2);
++    test_assert_create_tx(1);
++    test_wifi_up();
++    g_assert_cmpuint(test.txs->len, == ,4);
++    /* The refused object, if any, was server-1 */
++    server = g_strdup_printf("server-%u", test.server_count);
++    test_assert_wifi_tx(2, server, TRUE);
++    test_assert_server_tx(3, server, QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG);
++    g_free(server);
++    qti_cne_free(cne);
++    test_deinit();
++}
++
++static
++void
++test_factory_refused(
++    void)
++{
++    /* NOT_SUPPORTED, with or without an object */
++    test_factory_refused_with(GBINDER_STATUS_OK, GBINDER_STATUS_OK, 1, TRUE);
++    test_factory_refused_with(GBINDER_STATUS_OK, GBINDER_STATUS_OK, 1, FALSE);
++    /* OK but no object */
++    test_factory_refused_with(GBINDER_STATUS_OK, GBINDER_STATUS_OK,
++        QTI_CNE_FACTORY_STATUS_OK, FALSE);
++    /* A HIDL error status, and a failed transaction */
++    test_factory_refused_with(GBINDER_STATUS_OK, -1, 0, TRUE);
++    test_factory_refused_with(GBINDER_STATUS_FAILED, 0, 0, TRUE);
++}
++
++/* cnd restarts: the old IServer dies, the new factory hands out another */
++static
++void
++test_factory_restart(
++    void)
++{
++    GBinderLocalObject* cb1;
++    GBinderLocalObject* cb2;
++    QtiCne* cne;
++
++    test_init();
++    test_add_service(FACTORY, "factory");
++    cne = qti_cne_new();
++    test_wifi_up();
++    g_assert_cmpuint(test.txs->len, == ,3);
++    cb1 = test.locals->pdata[0];
++
++    /* cnd dies: its IServer and the factory go */
++    g_hash_table_remove(test.services, FACTORY);
++    test_kill(test.last_server);
++    g_assert(cb1->dropped);
++    g_assert_cmpint(test.live_remotes, == ,0);
++
++    /* The new cnd's factory: a new IServer, told everything again */
++    test_register(FACTORY, "factory2");
++    /* The new IServer is asked again */
++    test_assert_chain_queries(2, "server-2");
++    g_assert_cmpuint(test.txs->len, == ,6);
++    test_assert_create_tx_to(3, "factory2");
++    g_assert_cmpuint(test.locals->len, == ,2);
++    cb2 = test.locals->pdata[1];
++    g_assert(test.factory_callback == cb2);
++    g_assert(!cb2->dropped);
++    test_assert_wifi_tx(4, "server-2", TRUE);
++    test_assert_server_tx(5, "server-2", QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG);
++    qti_cne_free(cne);
++    g_assert(cb2->dropped);
++    test_deinit();
++}
++
++/* The direct path across a cnd restart, as before the factory */
++static
++void
++test_direct_restart(
++    void)
++{
++    QtiCne* cne;
++    GBinderRemoteObject* direct;
++
++    test_init();
++    direct = test_add_service(SERVER_2_0, "direct");
++    cne = qti_cne_new();
++    test_wifi_up();
++    g_assert_cmpuint(test.txs->len, == ,2);
++    test_kill(direct);
++    g_hash_table_remove(test.services, SERVER_2_0);
++    test_register(SERVER_2_0, "direct2");
++    g_assert_cmpuint(test.txs->len, == ,4);
++    test_assert_wifi_tx(2, "direct2", FALSE);
++    test_assert_server_tx(3, "direct2", QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG);
++    g_assert_cmpuint(test.locals->len, == ,0);
++    qti_cne_free(cne);
++    test_deinit();
++}
++
++/* A registered IServer that is 2.2 gets the 2.2 call: the chain decides */
++static
++void
++test_direct_2_2(
++    void)
++{
++    QtiCne* cne;
++
++    test_init();
++    test_add_service(SERVER_2_0, "direct22")->chain = test_chain_2_2;
++    cne = qti_cne_new();
++    test_wifi_up();
++    g_assert_cmpuint(test.txs->len, == ,2);
++    test_assert_wifi_tx(0, "direct22", TRUE);
++    test_assert_server_tx(1, "direct22", QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG);
++    /* And again on its 2.2 client while it stays */
++    test_wifi_down();
++    g_assert_cmpuint(test.txs->len, == ,4);
++    test_assert_wifi_tx(2, "direct22", TRUE);
++    qti_cne_free(cne);
++    test_deinit();
++}
++
++/* An IServer from the factory that isn't 2.2, or won't say: the 2.0 call */
++static
++void
++test_factory_not_2_2_with(
++    const char* const* chain)
++{
++    QtiCne* cne;
++
++    test_init();
++    test.factory_chain = chain;
++    test_add_service(FACTORY, "factory");
++    cne = qti_cne_new();
++    test_assert_chain_queries(1, "server-1");
++    test_wifi_up();
++    g_assert_cmpuint(test.txs->len, == ,3);
++    test_assert_create_tx(0);
++    test_assert_wifi_tx(1, "server-1", FALSE);
++    test_assert_server_tx(2, "server-1", QTI_CNE_SERVER_SEND_DEFAULT_NW_MSG);
++    qti_cne_free(cne);
++    test_deinit();
++}
++
++static
++void
++test_factory_not_2_2(
++    void)
++{
++    test_factory_not_2_2_with(test_chain_2_1);
++    test_factory_not_2_2_with(test_chain_2_0);
++    /* interfaceChain fails */
++    test_factory_not_2_2_with(NULL);
++}
++
++/* A 2.2 cnd replaced by a 2.0 one: the 2.2 client goes with the old one */
++static
++void
++test_2_2_then_2_0(
++    void)
++{
++    QtiCne* cne;
++    GBinderRemoteObject* direct;
++
++    test_init();
++    direct = test_add_service(SERVER_2_0, "direct22");
++    direct->chain = test_chain_2_2;
++    cne = qti_cne_new();
++    test_wifi_up();
++    test_assert_wifi_tx(0, "direct22", TRUE);
++    test_kill(direct);
++    g_hash_table_remove(test.services, SERVER_2_0);
++    test_register(SERVER_2_0, "direct20");
++    test_assert_chain_queries(2, "direct20");
++    g_assert_cmpuint(test.txs->len, == ,4);
++    test_assert_wifi_tx(2, "direct20", FALSE);
++    qti_cne_free(cne);
++    test_deinit();
++}
++
++/* A factory registering while the direct IServer is in use changes nothing */
++static
++void
++test_direct_then_factory(
++    void)
++{
++    QtiCne* cne;
++
++    test_init();
++    test_add_service(SERVER_2_0, "direct");
++    cne = qti_cne_new();
++    test_wifi_up();
++    test_register(FACTORY, "factory");
++    g_assert_cmpuint(test.txs->len, == ,2);
++    g_assert_cmpuint(test.locals->len, == ,0);
++    qti_cne_free(cne);
++    test_deinit();
++}
++
++int
++main(
++    int argc,
++    char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/cne_connect/direct", test_direct);
++    g_test_add_func("/cne_connect/direct_2_1", test_direct_2_1);
++    g_test_add_func("/cne_connect/factory", test_factory);
++    g_test_add_func("/cne_connect/factory_late", test_factory_late);
++    g_test_add_func("/cne_connect/factory_refused", test_factory_refused);
++    g_test_add_func("/cne_connect/factory_restart", test_factory_restart);
++    g_test_add_func("/cne_connect/direct_restart", test_direct_restart);
++    g_test_add_func("/cne_connect/direct_then_factory",
++        test_direct_then_factory);
++    g_test_add_func("/cne_connect/direct_2_2", test_direct_2_2);
++    g_test_add_func("/cne_connect/factory_not_2_2", test_factory_not_2_2);
++    g_test_add_func("/cne_connect/2_2_then_2_0", test_2_2_then_2_0);
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */

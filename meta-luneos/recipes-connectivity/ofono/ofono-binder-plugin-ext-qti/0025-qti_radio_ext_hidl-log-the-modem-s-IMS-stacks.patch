@@ -1,0 +1,254 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qti_radio_ext_hidl: log the modem's IMS stacks
+
+Ask getImsSubConfig at start and read onImsSubConfigChanged: how many
+IMS stacks the modem runs at once and which slots have IMS enabled.
+HIDL only.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/qti_radio_ext.c            | 38 ++++++++++++++++++++
+ src/qti_radio_ext_hidl.c       | 63 ++++++++++++++++++++++++++++++++++
+ src/qti_radio_ext_hidl_types.h | 11 +++++-
+ src/qti_radio_ext_iface.h      |  8 +++++
+ src/qti_radio_ext_priv.h       |  6 ++++
+ 5 files changed, 125 insertions(+), 1 deletion(-)
+
+diff --git a/src/qti_radio_ext.c b/src/qti_radio_ext.c
+index 30f170c..f07220b 100644
+--- a/src/qti_radio_ext.c
++++ b/src/qti_radio_ext.c
+@@ -806,6 +806,40 @@ qti_radio_ext_result_request_submit(
+     return 0;
+ }
+ 
++void
++qti_radio_ext_ims_sub_config(
++    QtiRadioExt* self,
++    guint stacks,
++    guint32 slots)
++{
++    GString* buf = g_string_new(NULL);
++    guint i;
++
++    for (i = 0; i < 32; i++) {
++        if (slots & (1u << i)) {
++            g_string_append_printf(buf, "%s%u", buf->len ? "," : "", i + 1);
++        }
++    }
++    ofono_info("%s: modem runs %u IMS stack(s) at once, IMS on slot(s) %s",
++        self->slot, stacks, buf->len ? buf->str : "none");
++    g_string_free(buf, TRUE);
++}
++
++static
++void
++qti_radio_ext_ims_sub_config_response(
++    QtiRadioExt* self,
++    GBinderReader* reader,
++    void* user_data)
++{
++    guint stacks;
++    guint32 slots;
++
++    if (self->iface->read_ims_sub_config(self, reader, &stacks, &slots)) {
++        qti_radio_ext_ims_sub_config(self, stacks, slots);
++    }
++}
++
+ /*==========================================================================*
+  * API
+  *==========================================================================*/
+@@ -833,6 +867,10 @@ qti_radio_ext_new(
+             if (!iface->connect(self, sm)) {
+                 g_object_unref(self);
+                 self = NULL;
++            } else if (iface->read_ims_sub_config) {
++                qti_radio_ext_result_request_submit(self,
++                    QTI_RADIO_EXT_REQ_GET_IMS_SUB_CONFIG, NULL,
++                    qti_radio_ext_ims_sub_config_response, NULL, NULL);
+             }
+             gbinder_servicemanager_unref(sm);
+         }
+diff --git a/src/qti_radio_ext_hidl.c b/src/qti_radio_ext_hidl.c
+index 80cb487..53aa3e1 100644
+--- a/src/qti_radio_ext_hidl.c
++++ b/src/qti_radio_ext_hidl.c
+@@ -258,6 +258,54 @@ qti_radio_ext_hidl_read_ims_reg_status_info(
+     return qti_radio_ext_hidl_parse_reg_info(self, reader);
+ }
+ 
++static
++gboolean
++qti_radio_ext_hidl_parse_ims_sub_config(
++    QtiRadioExt* self,
++    GBinderReader* reader,
++    guint* stacks,
++    guint32* slots)
++{
++    const QtiRadioImsSubConfigInfo* info =
++        gbinder_reader_read_hidl_struct(reader, QtiRadioImsSubConfigInfo);
++    const guint8* enabled;
++    guint i;
++
++    if (!info) {
++        DBG("%s: failed to parse ImsSubConfigInfo", self->slot);
++        return FALSE;
++    }
++    enabled = info->ims_stack_enabled.data.ptr;
++    *stacks = info->simult_stack_count;
++    *slots = 0;
++    for (i = 0; enabled && i < info->ims_stack_enabled.count && i < 32; i++) {
++        if (enabled[i]) {
++            *slots |= 1u << i;
++        }
++    }
++    return TRUE;
++}
++
++static
++gboolean
++qti_radio_ext_hidl_read_ims_sub_config(
++    QtiRadioExt* self,
++    GBinderReader* reader,
++    guint* stacks,
++    guint32* slots)
++{
++    gint32 error_code;
++
++    /* getImsSubConfigResponse(token, errorCode, ImsSubConfigInfo) */
++    if (!gbinder_reader_read_int32(reader, &error_code) ||
++        !qti_radio_ext_result_ok(self, error_code)) {
++        DBG("%s: getImsSubConfig failed", self->slot);
++        return FALSE;
++    }
++    return qti_radio_ext_hidl_parse_ims_sub_config(self, reader, stacks,
++        slots);
++}
++
+ static
+ QTI_RADIO_IMS_SMS_SEND_STATUS_RESULT
+ qti_radio_ext_hidl_read_sms_send_status(
+@@ -592,6 +640,18 @@ qti_radio_ext_hidl_handle_indication(
+         case QTI_RADIO_IND_SUPP_SVC_NOTIFICATION:
+             qti_radio_ext_hidl_handle_supp_svc_indication(self, args);
+             return TRUE;
++        case QTI_RADIO_IND_IMS_SUB_CONFIG_CHANGED: {
++            GBinderReader reader;
++            guint stacks;
++            guint32 slots;
++
++            gbinder_reader_copy(&reader, args);
++            if (qti_radio_ext_hidl_parse_ims_sub_config(self, &reader,
++                &stacks, &slots)) {
++                qti_radio_ext_ims_sub_config(self, stacks, slots);
++            }
++            return TRUE;
++        }
+         }
+     } else if (g_str_equal(iface, QTI_RADIO_INDICATION_1_1)) {
+         switch(code) {
+@@ -1125,6 +1185,7 @@ const QtiRadioExtIface qti_radio_ext_iface_hidl = {
+         [QTI_RADIO_EXT_REQ_CONFERENCE] = QTI_RADIO_REQ_CONFERENCE,
+         [QTI_RADIO_EXT_REQ_SET_CONFIG] = QTI_RADIO_REQ_SET_CONFIG,
+         [QTI_RADIO_EXT_REQ_GET_CONFIG] = QTI_RADIO_REQ_GET_CONFIG,
++        [QTI_RADIO_EXT_REQ_GET_IMS_SUB_CONFIG] = QTI_RADIO_REQ_GET_IMS_SUB_CONFIG,
+     },
+     .resp_codes = {
+         [QTI_RADIO_EXT_REQ_DIAL] = QTI_RADIO_RESP_DIAL,
+@@ -1142,6 +1203,7 @@ const QtiRadioExtIface qti_radio_ext_iface_hidl = {
+         [QTI_RADIO_EXT_REQ_CONFERENCE] = QTI_RADIO_RESP_CONFERENCE,
+         [QTI_RADIO_EXT_REQ_SET_CONFIG] = QTI_RADIO_RESP_SET_CONFIG,
+         [QTI_RADIO_EXT_REQ_GET_CONFIG] = QTI_RADIO_RESP_GET_CONFIG,
++        [QTI_RADIO_EXT_REQ_GET_IMS_SUB_CONFIG] = QTI_RADIO_RESP_GET_IMS_SUB_CONFIG,
+     },
+ 
+     .req_name = qti_radio_ext_hidl_req_name,
+@@ -1159,6 +1221,7 @@ const QtiRadioExtIface qti_radio_ext_iface_hidl = {
+     .config_args = qti_radio_ext_hidl_config_args,
+ 
+     .read_ims_reg_status_info = qti_radio_ext_hidl_read_ims_reg_status_info,
++    .read_ims_sub_config = qti_radio_ext_hidl_read_ims_sub_config,
+     .read_config = qti_radio_ext_hidl_read_config,
+     .read_sms_send_status = qti_radio_ext_hidl_read_sms_send_status,
+     .handle_indication = qti_radio_ext_hidl_handle_indication,
+diff --git a/src/qti_radio_ext_hidl_types.h b/src/qti_radio_ext_hidl_types.h
+index a189f8e..a8e3580 100644
+--- a/src/qti_radio_ext_hidl_types.h
++++ b/src/qti_radio_ext_hidl_types.h
+@@ -662,6 +662,7 @@ typedef struct qti_radio_hangup_request_info {
+     c(23, 21, stopDtmf, STOP_DTMF) \
+     c(12, 9, setConfig, SET_CONFIG) \
+     c(13, 10, getConfig, GET_CONFIG) \
++    c(38, 34, getImsSubConfig, GET_IMS_SUB_CONFIG) \
+     c(31, 28, setSuppServiceNotification, SET_SUPP_SVC_NOTIFICATION) \
+     c(40, 36, cancelModifyCall, CANCEL_MODIFY_CALL) \
+ 
+@@ -704,7 +705,8 @@ typedef enum ims_radio_resp {
+     e(6, onServiceStatusChanged, SVC_STATUS_INDICATION) \
+     e(7, radioStateChanged, RADIO_STATE_CHANGED_INDICATION) \
+     e(11, onRefreshConferenceInfo, REFRESH_CONF_INFO_INDICATION) \
+-    e(14, onSuppServiceNotification, SUPP_SVC_NOTIFICATION)
++    e(14, onSuppServiceNotification, SUPP_SVC_NOTIFICATION) \
++    e(17, onImsSubConfigChanged, IMS_SUB_CONFIG_CHANGED)
+ 
+ #define QTI_RADIO_IND_1_1(e) \
+     e(23, callStateChanged_1_1, CALL_STATE_INDICATION_1_1)
+@@ -715,6 +717,13 @@ typedef enum ims_radio_resp {
+     e(26, onIncomingImsSms, INCOMING_SMS_INDICATION) \
+     e(27, onVopsChanged, VOPS_CHANGED_INDICATION)
+ 
++/* vendor.qti.hardware.radio.ims@1.0::ImsSubConfigInfo */
++typedef struct qti_radio_ims_sub_config_info {
++    guint32 simult_stack_count;
++    GBinderHidlVec ims_stack_enabled RADIO_ALIGNED(8); /* vec<bool> */
++} RADIO_ALIGNED(8) QtiRadioImsSubConfigInfo;
++G_STATIC_ASSERT(sizeof(QtiRadioImsSubConfigInfo) == 24);
++
+ typedef enum ims_radio_ind {
+     /* vendor.mediatek.hardware.qtiradioex@3.0::IImsRadioIndication */
+ #define QTI_RADIO_IND_(code, name, NAME) QTI_RADIO_IND_##NAME = code,
+diff --git a/src/qti_radio_ext_iface.h b/src/qti_radio_ext_iface.h
+index ce39695..24ee2a9 100644
+--- a/src/qti_radio_ext_iface.h
++++ b/src/qti_radio_ext_iface.h
+@@ -49,6 +49,7 @@ typedef enum qti_radio_ext_req_id {
+     QTI_RADIO_EXT_REQ_CONFERENCE,
+     QTI_RADIO_EXT_REQ_SET_CONFIG,
+     QTI_RADIO_EXT_REQ_GET_CONFIG,
++    QTI_RADIO_EXT_REQ_GET_IMS_SUB_CONFIG,
+     QTI_RADIO_EXT_REQ_COUNT
+ } QTI_RADIO_EXT_REQ;
+ 
+@@ -93,6 +94,13 @@ struct qti_radio_ext_iface {
+         GBinderReader* reader,
+         gint32* error_code,
+         QtiRadioConfig* config);
++    /* getImsSubConfigResponse: IMS stacks the modem runs at once and a
++     * mask of the slots IMS is enabled on. NULL: not supported */
++    gboolean (*read_ims_sub_config)(
++        QtiRadioExt* self,
++        GBinderReader* reader,
++        guint* stacks,
++        guint32* slots);
+     QTI_RADIO_IMS_SMS_SEND_STATUS_RESULT (*read_sms_send_status)(
+         QtiRadioExt* self,
+         GBinderReader* reader,
+diff --git a/src/qti_radio_ext_priv.h b/src/qti_radio_ext_priv.h
+index 9e09662..c0b36b5 100644
+--- a/src/qti_radio_ext_priv.h
++++ b/src/qti_radio_ext_priv.h
+@@ -104,6 +104,12 @@ qti_radio_ext_emit_handover(
+     gint32 src_tech,
+     gint32 target_tech) G_GNUC_INTERNAL;
+ 
++void
++qti_radio_ext_ims_sub_config(
++    QtiRadioExt* self,
++    guint stacks,
++    guint32 slots) G_GNUC_INTERNAL;
++
+ void
+ qti_radio_ext_emit_ring(
+     QtiRadioExt* self) G_GNUC_INTERNAL;

@@ -1,0 +1,752 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qti_ims: send the IMS settings again when the modem loses
+ them
+
+A carrier config (MBN) switch resets VoWiFi and the Wi-Fi preference
+without a new registration request. Read them back when IMS registers
+or moves to cellular and send them again once per loss.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/qti_ims.c   | 162 ++++++++++++++++--
+ unit/test_ims.c | 441 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 589 insertions(+), 14 deletions(-)
+
+diff --git a/src/qti_ims.c b/src/qti_ims.c
+index 509712c..697a589 100644
+--- a/src/qti_ims.c
++++ b/src/qti_ims.c
+@@ -61,6 +61,12 @@ typedef struct qti_ims {
+     BINDER_EXT_IMS_STATE ims_state;
+     QTI_IMS_WFC_PREFERENCE wfc_preference;
+     GSList* config_reqs; /* QtiImsConfigRequest, in flight */
++    gboolean wanted; /* registration last asked on */
++    gboolean settings_seen; /* the modem had our settings since configure */
++    guint check_round; /* the read-back in progress, see qti_ims_check */
++    guint check_left; /* its answers still to come */
++    gboolean check_wrong; /* one of them differs from what we set */
++    gboolean check_failed; /* one of them could not be read */
+ } QtiIms;
+ 
+ /* A setConfig or getConfig in flight. Not a reference to the QtiIms:
+@@ -69,6 +75,9 @@ typedef struct qti_ims_config_request {
+     QtiIms* ims;
+     guint id;
+     gboolean set;
++    gboolean arm; /* set: acknowledged, the settings count as seen */
++    gboolean check; /* get: read back after a registration */
++    guint round; /* check: which read-back */
+ } QtiImsConfigRequest;
+ 
+ static
+@@ -165,6 +174,10 @@ qti_ims_result_request_destroy(
+     qti_ims_result_request_free(req);
+ }
+ 
++static void qti_ims_configure(QtiIms* self, gboolean arm);
++static void qti_ims_check(QtiIms* self);
++static gint32 qti_ims_wifi_mode(QTI_IMS_WFC_PREFERENCE preference);
++
+ static
+ void
+ qti_ims_reg_status_changed(
+@@ -190,7 +203,13 @@ qti_ims_reg_status_changed(
+     }
+ 
+     if (ims_state != self->ims_state) {
++        const gboolean registered =
++            (ims_state == BINDER_EXT_IMS_STATE_REGISTERED);
++
+         self->ims_state = ims_state;
++        if (registered && self->wanted) {
++            qti_ims_check(self);
++        }
+         g_signal_emit(self, qti_ims_signals[SIGNAL_STATE_CHANGED], 0);
+     }
+ }
+@@ -257,6 +276,62 @@ qti_ims_config_request_destroy(
+     g_free(req);
+ }
+ 
++/* One read-back answer: still what we set? */
++static
++void
++qti_ims_check_answer(
++    QtiIms* self,
++    const QtiImsConfigRequest* req,
++    gboolean ok,
++    const QtiRadioConfig* config)
++{
++    if (req->round != self->check_round || !self->check_left) {
++        return; /* an older read-back */
++    }
++    if (!ok || !(config->has_int || config->has_bool)) {
++        self->check_failed = TRUE;
++    } else {
++        const gint32 value = config->has_int ? config->int_value :
++            (config->bool_value ? 1 : 0);
++
++        switch (config->item) {
++        case QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI:
++            if (!value) {
++                self->check_wrong = TRUE;
++            }
++            break;
++        case QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE:
++            if (value != qti_ims_wifi_mode(self->wfc_preference)) {
++                self->check_wrong = TRUE;
++            }
++            break;
++        default:
++            self->check_failed = TRUE;
++            break;
++        }
++    }
++    if (--self->check_left) {
++        return;
++    }
++    if (self->check_failed) {
++        return;
++    }
++    if (!self->check_wrong) {
++        self->settings_seen = TRUE;
++    } else if (self->settings_seen && self->wanted) {
++        /*
++         * Lost without a SIM change (modem reset, carrier config switch).
++         * Sent once per loss, again only after they were seen right.
++         */
++        ofono_info("%s: the modem lost the IMS settings, sending them "
++            "again", self->slot);
++        self->settings_seen = FALSE;
++        qti_ims_configure(self, FALSE);
++        /* Kept, they count as seen again */
++        qti_ims_check(self);
++    }
++}
++
+ static
+ void
+ qti_ims_config_response(
+@@ -268,8 +343,19 @@ qti_ims_config_response(
+     QtiIms* self = req->ims;
+     QtiRadioConfig config = { 0 };
+     gint32 error = -1;
++    const gboolean parsed = qti_radio_ext_read_config(radio_ext, reader,
++        &error, &config);
++
++    if (req->check) {
++        qti_ims_check_answer(self, req, parsed &&
++            qti_radio_ext_result_ok(radio_ext, error), &config);
++    } else if (req->arm && parsed &&
++        qti_radio_ext_result_ok(radio_ext, error)) {
++        /* Our VoWiFi setting went in */
++        self->settings_seen = TRUE;
++    }
+ 
+-    if (!qti_radio_ext_read_config(radio_ext, reader, &error, &config)) {
++    if (!parsed) {
+         ofono_warn("%s: failed to parse %sConfig response", self->slot,
+             req->set ? "set" : "get");
+     } else if (!qti_radio_ext_result_ok(radio_ext, error)) {
+@@ -296,12 +382,14 @@ void
+ qti_ims_config_submit(
+     QtiIms* self,
+     const QtiRadioConfig* set,
+-    gint32 get_item)
++    gint32 get_item,
++    gboolean arm)
+ {
+     QtiImsConfigRequest* req = g_new0(QtiImsConfigRequest, 1);
+ 
+     req->ims = self;
+     req->set = (set != NULL);
++    req->arm = arm;
+     req->id = set ?
+         qti_radio_ext_set_config(self->radio_ext, set,
+             qti_ims_config_response, qti_ims_config_request_destroy, req) :
+@@ -315,12 +403,49 @@ qti_ims_config_submit(
+     }
+ }
+ 
++static
++void
++qti_ims_check_item(
++    QtiIms* self,
++    gint32 item)
++{
++    QtiImsConfigRequest* req = g_new0(QtiImsConfigRequest, 1);
++
++    req->ims = self;
++    req->check = TRUE;
++    req->round = self->check_round;
++    req->id = qti_radio_ext_get_config(self->radio_ext, item,
++        qti_ims_config_response, qti_ims_config_request_destroy, req);
++    if (req->id) {
++        self->config_reqs = g_slist_prepend(self->config_reqs, req);
++        self->check_left++;
++    } else {
++        g_free(req);
++        self->check_failed = TRUE;
++    }
++}
++
++/* Read back VoWiFi and the Wi-Fi calling preference */
++static
++void
++qti_ims_check(
++    QtiIms* self)
++{
++    self->check_round++;
++    self->check_left = 0;
++    self->check_wrong = FALSE;
++    self->check_failed = FALSE;
++    qti_ims_check_item(self, QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI);
++    qti_ims_check_item(self, QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE);
++}
++
+ static
+ void
+ qti_ims_config_set_int(
+     QtiIms* self,
+     gint32 item,
+-    gint32 value)
++    gint32 value,
++    gboolean arm)
+ {
+     const QtiRadioConfig config = {
+         .item = item,
+@@ -328,7 +453,7 @@ qti_ims_config_set_int(
+         .int_value = value
+     };
+ 
+-    qti_ims_config_submit(self, &config, 0);
++    qti_ims_config_submit(self, &config, 0, arm);
+ }
+ 
+ static
+@@ -351,7 +476,8 @@ qti_ims_wifi_mode(
+ static
+ void
+ qti_ims_configure(
+-    QtiIms* self)
++    QtiIms* self,
++    gboolean arm)
+ {
+     /* Every time: the modem forgets these with the SIM */
+     if (self->radio_ext) {
+@@ -359,21 +485,21 @@ qti_ims_configure(
+             self->slot, qti_ims_wifi_mode(self->wfc_preference));
+         /* What the modem had, for the log */
+         qti_ims_config_submit(self, NULL,
+-            QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI);
++            QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, FALSE);
+         qti_ims_config_submit(self, NULL,
+-            QTI_RADIO_CONFIG_ITEM_WIFI_CALL);
++            QTI_RADIO_CONFIG_ITEM_WIFI_CALL, FALSE);
+         qti_ims_config_submit(self, NULL,
+-            QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE);
++            QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, FALSE);
+         qti_ims_config_submit(self, NULL,
+-            QTI_RADIO_CONFIG_ITEM_SMS_OVER_IP);
++            QTI_RADIO_CONFIG_ITEM_SMS_OVER_IP, FALSE);
+         /* Booleans go in intValue, qcril ignores boolValue there */
+         qti_ims_config_set_int(self,
+-            QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 1);
++            QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 1, arm);
+         qti_ims_config_set_int(self,
+             QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE,
+-            qti_ims_wifi_mode(self->wfc_preference));
++            qti_ims_wifi_mode(self->wfc_preference), FALSE);
+         qti_ims_config_set_int(self,
+-            QTI_RADIO_CONFIG_ITEM_SMS_OVER_IP, 1);
++            QTI_RADIO_CONFIG_ITEM_SMS_OVER_IP, 1, FALSE);
+     }
+ }
+ 
+@@ -424,8 +550,9 @@ qti_ims_set_registration(
+     QtiIms* self = THIS(ext);
+     const gboolean enabled = (registration != BINDER_EXT_IMS_REGISTRATION_OFF);
+ 
++    self->wanted = enabled;
+     if (enabled) {
+-        qti_ims_configure(self);
++        qti_ims_configure(self, TRUE);
+     }
+ 
+     // update the state
+@@ -493,7 +620,14 @@ qti_ims_regtech_changed(
+     QtiRadioExt* radio,
+     void* user_data)
+ {
+-    g_signal_emit(THIS(user_data), qti_ims_signals[SIGNAL_STATE_CHANGED], 0);
++    QtiIms* self = THIS(user_data);
++
++    /* A changed Wi-Fi calling preference moves IMS without registering */
++    if (self->wanted && self->ims_state == BINDER_EXT_IMS_STATE_REGISTERED &&
++        qti_radio_ext_get_ims_regtech(radio) == QTI_REGTECH_CELLULAR) {
++        qti_ims_check(self);
++    }
++    g_signal_emit(self, qti_ims_signals[SIGNAL_STATE_CHANGED], 0);
+ }
+ 
+ #if BINDER_EXT_IMS_INTERFACE_VERSION >= 2
+diff --git a/unit/test_ims.c b/unit/test_ims.c
+index aeddfce..aab3b81 100644
+--- a/unit/test_ims.c
++++ b/unit/test_ims.c
+@@ -455,6 +455,440 @@ test_config_sim_change(void)
+     g_object_unref(radio);
+ }
+ 
++/* A config answer: error, item, has_bool, bool, has_int, int */
++static
++void
++test_answer_config(
++    QtiRadioExt* radio,
++    FAKE_REQ_KIND kind,
++    gint32 item,
++    gint32 error,
++    gboolean as_bool,
++    gint32 value)
++{
++    const FakeReq* req = fake_radio_ext_find_config(radio, kind, item);
++    const gint32 w[] = { error, item, as_bool, as_bool ? value : 0,
++        !as_bool, as_bool ? 0 : value };
++
++    g_assert_nonnull(req);
++    g_assert_true(fake_radio_ext_complete(radio, req->id,
++        G_N_ELEMENTS(w), w));
++}
++
++/* The read-back after a registration: VoWiFi and the Wi-Fi preference */
++static
++void
++test_answer_check(
++    QtiRadioExt* radio,
++    gint32 vowifi,
++    gint32 mode)
++{
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,2);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, FALSE, vowifi);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, 0, FALSE, mode);
++}
++
++static
++void
++test_reregister(
++    QtiRadioExt* radio)
++{
++    fake_radio_ext_emit_reg_status(radio,
++        QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++}
++
++static
++void
++test_assert_resent(
++    QtiRadioExt* radio,
++    gint32 mode)
++{
++    g_assert_cmpuint(test_config_count(radio), == ,7);
++    test_assert_set_int(radio, QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 1);
++    test_assert_set_int(radio, QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE,
++        mode);
++    test_assert_set_int(radio, QTI_RADIO_CONFIG_ITEM_SMS_OVER_IP, 1);
++    /* Settings only: registration was not asked for again */
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_SET_REG_STATE));
++    /* Taken this time too, but only a read-back counts after a loss */
++    test_answer_config(radio, FAKE_REQ_SET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, FALSE, 0);
++    test_complete_all(radio);
++}
++
++/*
++ * The sargo at 22:16 on 2026-11-30: switching the modem's carrier config
++ * reset the modem. IMS came back on LTE with VoWiFi off and the card never
++ * went away, so no new IMS atom, no registration request and no settings.
++ * Each registration reads VoWiFi and the Wi-Fi preference back; lost
++ * after they were seen right, the settings go out again, once per loss.
++ */
++static
++void
++test_config_modem_reset(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio,
++        QTI_IMS_WFC_PREFERENCE_NONE);
++    const gint32 wifi = QTI_RADIO_CONFIG_WIFI_MODE_WIFI_PREFERRED;
++    const gint32 cell = QTI_RADIO_CONFIG_WIFI_MODE_CELLULAR_PREFERRED;
++    TestResult r = { 0 };
++
++    /* Registered before anyone asked: nothing read */
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    fake_radio_ext_emit_reg_status(radio,
++        QTI_RADIO_REG_STATE_NOT_REGISTERED);
++
++    /* Settings sent, answers unreadable: not taken as in */
++    test_register(ext, &r);
++    test_complete_all(radio);
++
++    /* Registered: both read back, wrong, but never seen right: no resend */
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    test_answer_check(radio, 0, cell);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* Right this time */
++    test_reregister(radio);
++    test_answer_check(radio, 1, wifi);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* The same state again is no change: not read again */
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* A failed read with a wrong one beside it changes nothing */
++    fake_radio_ext_emit_reg_status(radio,
++        QTI_RADIO_REG_STATE_REGISTERING);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 2, FALSE, 1);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, 0, FALSE, cell);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* So does an answer with no value */
++    test_reregister(radio);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, FALSE, 0);
++    {
++        const FakeReq* req = fake_radio_ext_find_config(radio,
++            FAKE_REQ_GET_CONFIG, QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE);
++        const gint32 none[] = { 0,
++            QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, 0, 0, 0, 0 };
++
++        g_assert_nonnull(req);
++        g_assert_true(fake_radio_ext_complete(radio, req->id,
++            G_N_ELEMENTS(none), none));
++    }
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* And an answer about some other item */
++    test_reregister(radio);
++    {
++        const FakeReq* req = fake_radio_ext_find_config(radio,
++            FAKE_REQ_GET_CONFIG, QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI);
++        const gint32 other[] = { 0, QTI_RADIO_CONFIG_ITEM_WIFI_CALL,
++            0, 0, 1, 1 };
++
++        g_assert_nonnull(req);
++        g_assert_true(fake_radio_ext_complete(radio, req->id,
++            G_N_ELEMENTS(other), other));
++    }
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, 0, FALSE, cell);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* So does a read that could not be sent */
++    fake_radio_ext_emit_reg_status(radio,
++        QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    fake_radio_ext_fail_next(radio);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,1);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, 0, FALSE, cell);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* Modem reset: registered again with VoWiFi off, all of it again */
++    test_reregister(radio);
++    test_answer_check(radio, 0, wifi);
++    test_assert_resent(radio, wifi);
++
++    /* Still off next time (a boolean this time): no second try */
++    test_reregister(radio);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, TRUE, 0);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, 0, FALSE, wifi);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* Seen right again (a boolean on), then the preference lost alone */
++    test_reregister(radio);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, TRUE, 1);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, 0, FALSE, wifi);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    test_reregister(radio);
++    test_answer_check(radio, 1, cell);
++    test_assert_resent(radio, wifi);
++
++    /* Switched off while a read is out: its answer starts nothing */
++    test_reregister(radio);
++    test_answer_check(radio, 1, wifi);
++    test_reregister(radio);
++    g_assert_cmpuint(BINDER_EXT_IMS_GET_IFACE(ext)->set_registration(ext,
++        BINDER_EXT_IMS_REGISTRATION_OFF, test_complete, test_destroy, &r),
++        != ,0);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, FALSE, 0);
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, 0, FALSE, cell);
++    g_assert_cmpuint(test_config_count(radio), == ,0);
++    test_complete_all(radio);
++
++    /* IMS switched off: registrations are not checked */
++    test_reregister(radio);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* Reads still in flight are cancelled with the object */
++    test_register(ext, &r);
++    test_complete_all(radio);
++    test_reregister(radio);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,2);
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/*
++ * The sargo on 2026-12-01: IMS was registered before oFono asked, so no
++ * registration followed the settings and nothing was read back. At 14:50
++ * the DT NL carrier config came in, IMS registered again with VoWiFi off
++ * and cellular preferred; "VoWiFi (68) is 0" was logged and nothing sent.
++ * An acknowledged setConfig of VoWiFi counts as seen.
++ */
++static
++void
++test_config_already_registered(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio,
++        QTI_IMS_WFC_PREFERENCE_NONE);
++    const gint32 wifi = QTI_RADIO_CONFIG_WIFI_MODE_WIFI_PREFERRED;
++    const gint32 cell = QTI_RADIO_CONFIG_WIFI_MODE_CELLULAR_PREFERRED;
++    TestResult r = { 0 };
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    test_register(ext, &r);
++    /* A failed VoWiFi set does not count */
++    test_answer_config(radio, FAKE_REQ_SET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 1, FALSE, 0);
++    /* Nor do the other settings going in */
++    test_answer_config(radio, FAKE_REQ_SET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE, 0, FALSE, 0);
++    test_answer_config(radio, FAKE_REQ_SET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_SMS_OVER_IP, 0, FALSE, 0);
++    /* Nor reads of what was there */
++    test_answer_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, FALSE, 1);
++    test_complete_all(radio);
++    test_reregister(radio);
++    test_answer_check(radio, 0, cell);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* oFono asks again, the VoWiFi set is acknowledged: armed */
++    test_register(ext, &r);
++    test_answer_config(radio, FAKE_REQ_SET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, FALSE, 0);
++    test_complete_all(radio);
++
++    /* Carrier config switch: both lost, all of it again */
++    test_reregister(radio);
++    test_answer_check(radio, 0, cell);
++    test_assert_resent(radio, wifi);
++
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/*
++ * The sargo at 05:13 on 2026-12-02: the Wi-Fi calling preference set to
++ * cellular preferred under us moved IMS to LTE with no new registration.
++ * A move to cellular reads the settings back; a move to Wi-Fi doesn't.
++ */
++static
++void
++test_config_regtech(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio,
++        QTI_IMS_WFC_PREFERENCE_NONE);
++    const gint32 wifi = QTI_RADIO_CONFIG_WIFI_MODE_WIFI_PREFERRED;
++    const gint32 cell = QTI_RADIO_CONFIG_WIFI_MODE_CELLULAR_PREFERRED;
++    TestResult r = { 0 };
++
++    /* Not asked for: nothing read */
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    fake_radio_ext_set_regtech(radio, QTI_REGTECH_CELLULAR);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    test_register(ext, &r);
++    test_answer_config(radio, FAKE_REQ_SET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, FALSE, 0);
++    test_complete_all(radio);
++    test_reregister(radio);
++    test_answer_check(radio, 1, wifi);
++
++    /* Onto Wi-Fi, or nowhere: nothing read */
++    fake_radio_ext_set_regtech(radio, QTI_REGTECH_WLAN);
++    fake_radio_ext_set_regtech(radio, QTI_REGTECH_UNKNOWN);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* Onto cellular, settings right: read, nothing sent */
++    fake_radio_ext_set_regtech(radio, QTI_REGTECH_CELLULAR);
++    test_answer_check(radio, 1, wifi);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* Onto cellular with the preference changed: sent again */
++    fake_radio_ext_set_regtech(radio, QTI_REGTECH_WLAN);
++    fake_radio_ext_set_regtech(radio, QTI_REGTECH_CELLULAR);
++    test_answer_check(radio, 1, cell);
++    test_assert_resent(radio, wifi);
++
++    /* Not registered: nothing read */
++    fake_radio_ext_emit_reg_status(radio,
++        QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    fake_radio_ext_set_regtech(radio, QTI_REGTECH_WLAN);
++    fake_radio_ext_set_regtech(radio, QTI_REGTECH_CELLULAR);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* Answers every config request in flight in full: reads with these values */
++static
++void
++test_answer_all(
++    QtiRadioExt* radio,
++    gint32 vowifi,
++    gint32 mode)
++{
++    const FakeReq* req;
++
++    while ((req = fake_radio_ext_find(radio, FAKE_REQ_SET_CONFIG)) ||
++        (req = fake_radio_ext_find(radio, FAKE_REQ_GET_CONFIG))) {
++        const gint32 item = (gint32) req->arg;
++        const gint32 value = (item == QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI) ?
++            vowifi : (item == QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE) ?
++            mode : 1;
++        const gint32 w[] = { 0, item, 0, 0, 1, value };
++
++        g_assert_true(fake_radio_ext_complete(radio, req->id,
++            G_N_ELEMENTS(w), w));
++    }
++}
++
++/*
++ * After a resend the settings are read back at once: kept, the next loss
++ * is acted on too. The sargo at 05:31 on 2026-12-02 lost them a second
++ * time with no registration in between to see them right, and nothing was
++ * sent.
++ */
++static
++void
++test_config_resend_verified(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio,
++        QTI_IMS_WFC_PREFERENCE_NONE);
++    const gint32 wifi = QTI_RADIO_CONFIG_WIFI_MODE_WIFI_PREFERRED;
++    const gint32 cell = QTI_RADIO_CONFIG_WIFI_MODE_CELLULAR_PREFERRED;
++    TestResult r = { 0 };
++
++    test_register(ext, &r);
++    test_answer_all(radio, 1, wifi);
++    test_complete_all(radio);
++
++    /* Lost: sent again, and read back behind them, kept */
++    test_reregister(radio);
++    test_answer_check(radio, 0, cell);
++    g_assert_cmpuint(test_config_count(radio), == ,7);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,9);
++    test_answer_all(radio, 1, wifi);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* Lost again: sent again; this time not kept */
++    test_reregister(radio);
++    test_answer_check(radio, 0, cell);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,9);
++    test_answer_all(radio, 0, cell);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    /* So no third try */
++    test_reregister(radio);
++    test_answer_check(radio, 0, cell);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++
++    binder_ext_ims_unref(ext);
++    g_object_unref(radio);
++}
++
++/* An older read-back answered late is not mixed into the new one */
++static
++void
++test_config_check_rounds(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio,
++        QTI_IMS_WFC_PREFERENCE_WIFI_ONLY);
++    const gint32 only = QTI_RADIO_CONFIG_WIFI_MODE_WIFI_ONLY;
++    const gint32 wifi = QTI_RADIO_CONFIG_WIFI_MODE_WIFI_PREFERRED;
++    TestResult r = { 0 };
++    guint old_vowifi, old_mode;
++
++    test_register(ext, &r);
++    test_answer_config(radio, FAKE_REQ_SET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 0, FALSE, 0);
++    test_complete_all(radio);
++
++    /* Round 1 out, round 2 started before it is answered */
++    test_reregister(radio);
++    old_vowifi = fake_radio_ext_find_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI)->id;
++    old_mode = fake_radio_ext_find_config(radio, FAKE_REQ_GET_CONFIG,
++        QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE)->id;
++    test_reregister(radio);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,4);
++    {
++        const gint32 off[] = { 0, QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI,
++            0, 0, 1, 0 };
++        const gint32 mode[] = { 0, QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE,
++            0, 0, 1, only };
++
++        g_assert_true(fake_radio_ext_complete(radio, old_vowifi,
++            G_N_ELEMENTS(off), off));
++        g_assert_true(fake_radio_ext_complete(radio, old_mode,
++            G_N_ELEMENTS(mode), mode));
++    }
++    /* The old answers neither resent nor counted for round 2 */
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,2);
++    /* Wi-Fi only is what we set: Wi-Fi preferred is wrong here */
++    test_answer_check(radio, 1, wifi);
++    test_assert_resent(radio, only);
++
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
+ /* Two starts with nothing answered yet: finalize cancels both rounds */
+ static
+ void
+@@ -520,6 +954,13 @@ main(
+     g_test_add_func("/ims/wfc_preference", test_wfc_preference);
+     g_test_add_func("/ims/config_finalize", test_config_finalize);
+     g_test_add_func("/ims/config_sim_change", test_config_sim_change);
++    g_test_add_func("/ims/config_modem_reset", test_config_modem_reset);
++    g_test_add_func("/ims/config_already_registered",
++        test_config_already_registered);
++    g_test_add_func("/ims/config_check_rounds", test_config_check_rounds);
++    g_test_add_func("/ims/config_regtech", test_config_regtech);
++    g_test_add_func("/ims/config_resend_verified",
++        test_config_resend_verified);
+     g_test_add_func("/ims/config_twice_in_flight",
+         test_config_twice_in_flight);
+     g_test_add_func("/ims/config_unsupported", test_config_unsupported);
