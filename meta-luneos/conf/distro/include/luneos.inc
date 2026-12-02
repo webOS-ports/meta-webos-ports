@@ -160,12 +160,21 @@ OVERRIDES[vardepsexclude] += "WEBOS_EXTRA_MACHINEOVERRIDES"
 
 INHERIT_DISTRO ?= "debian devshell sstate license remove-libtool create-spdx uninative buildstats buildstats-summary image-buildinfo"
 
-# Every fetch tries the source tarballs luneos-ci publishes before upstream
-# (own-mirrors prepends SOURCE_MIRROR_URL to PREMIRRORS). Weak, so that
-# site.conf or local.conf can point elsewhere; to fetch from upstream only,
-# set INHERIT:remove = "own-mirrors" in local.conf.
+# The source tarballs luneos-ci publishes. Weak, so that site.conf or
+# local.conf can point elsewhere; SOURCE_MIRROR_URL = "" fetches from upstream
+# only.
 SOURCE_MIRROR_URL ?= "https://s3.osuosl.org/luneos-sstate/downloads/"
-INHERIT += "own-mirrors"
+# Release tarballs and other single files come from the mirror first: upstream
+# moves and deletes them, and the mirror keeps them. Git repositories come
+# from upstream first and from the mirror only when upstream fails. On
+# 2026-12-02, from a home line in Europe, one download from the bucket ran at
+# about 0.45 MiB/s, while git.yoctoproject.org gave 19 MiB/s and GitHub
+# 11 MiB/s, and the linux-yocto mirror tarball alone is 4.2 GB. This used to
+# be INHERIT += "own-mirrors", which also tries the mirror first for git.
+LUNEOS_MIRROR_FIRST = "https?://.*/.* ftp://.*/.* npm://.*/?.* crate://.*/.* s3://.*/.* gs://.*/.* svn://.*/.* hg://.*/.* p4://.*/.*"
+LUNEOS_MIRROR_LAST = "git://.*/.* gitsm://.*/.*"
+PREMIRRORS:prepend = "${@' '.join('%s %s' % (p, d.getVar('SOURCE_MIRROR_URL')) for p in d.getVar('LUNEOS_MIRROR_FIRST').split()) if d.getVar('SOURCE_MIRROR_URL') else ''} "
+MIRRORS:prepend = "${@' '.join('%s %s' % (p, d.getVar('SOURCE_MIRROR_URL')) for p in d.getVar('LUNEOS_MIRROR_LAST').split()) if d.getVar('SOURCE_MIRROR_URL') else ''} "
 
 WARN_QA:append = " version-going-backwards"
 WEBOS_ERROR_QA_AUTOREV ?= "webos-enh-sub-autorev-error"
