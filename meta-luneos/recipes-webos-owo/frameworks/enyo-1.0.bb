@@ -13,6 +13,10 @@ inherit webos_ports_fork_repo
 inherit webos_filesystem_paths
 inherit allarch
 
+# enyo.js loads WebSQL (openDatabase) from websql-framework for apps that
+# keep their data in it.
+RDEPENDS:${PN} += "websql-framework"
+
 DEPENDS += " nodejs-native "
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"

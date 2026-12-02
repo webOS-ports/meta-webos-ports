@@ -32,6 +32,9 @@ SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 # reached through mojoloader. Mojo 2's builtin blob additionally requires the
 # underscore and foundations loadable frameworks at initialisation.
 RDEPENDS:${PN} += "mojoloader underscore foundation-frameworks"
+# mojo-compat.js loads WebSQL (openDatabase) from websql-framework, for
+# Mojo.Depot and the apps that call it directly.
+RDEPENDS:${PN} += "websql-framework"
 
 do_install() {
     install -d ${D}${webos_frameworksdir}
