@@ -40,5 +40,3 @@ inherit webos_systemd
 
 LUNEOS_SYSTEMD_SERVICE = "${PN}.service"
 
-# Its runtime dependency biomd is per-machine (libgbinder).
-PACKAGE_ARCH = "${MACHINE_ARCH}"

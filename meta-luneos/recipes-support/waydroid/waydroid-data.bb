@@ -71,12 +71,15 @@ SHA256SUM_VENDOR:aarch64 = "e67f0d92907bd74083f1f83da701609c94c4cdbd8ba7c662c27d
 SHA256SUM_SYSTEM:halium = "2700a68255c234f04453da15bfdaed0b0d30343f3af968cf39a096657d88a625"
 SHA256SUM_VENDOR:halium = "923482aacbe37962055491b3974fa318e479da9a8c85a5e95a03d44893b4a54f"
 
-# Content varies by machine (the vendor image above), so this cannot share a
-# package with the other machines on this tune. tissot-halium, mido-halium and
-# halium-arm64 all resolve TUNE_PKGARCH to aarch64-halium; without this they
-# would publish different vendor images under one package arch and race for it
-# in sstate and in the feed.
-PACKAGE_ARCH = "${MACHINE_ARCH}"
+# On Halium the content varies by machine (the vendor image above, picked by
+# WAYDROID_HALIUM_LEVEL), so it cannot share a package with the other machines
+# on its tune: tissot-halium, mido-halium and halium-arm64 all resolve
+# TUNE_PKGARCH to aarch64-halium and would publish different vendor images
+# under one package arch and race for it in sstate and in the feed. Every other
+# machine gets the same two images for its arch, so it shares one package (of
+# about a gigabyte) with the rest of its tune instead of carrying its own.
+PACKAGE_ARCH = "${TUNE_PKGARCH}"
+PACKAGE_ARCH:halium = "${MACHINE_ARCH}"
 
 # The two zips unpack their .img files straight into ${UNPACKDIR}, so the
 # default S = "${UNPACKDIR}/${BP}" never comes into existence.

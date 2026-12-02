@@ -10,7 +10,11 @@ LIC_FILES_CHKSUM = " \
     file://oss-pkg-info.yaml;md5=2bdfe040dcf81b4038370ae96036c519 \
 "
 
-DEPENDS = "luna-service2 db8 boost libpbnjson glib-2.0 pmloglib ${VIRTUAL-RUNTIME_init_manager}"
+# systemd, not ${VIRTUAL-RUNTIME_init_manager}: that is a runtime choice, and in
+# LuneOS it also names systemd-machine-units, which is MACHINE_ARCH and would
+# give activitymanager a task hash per machine although it only builds against
+# systemd.
+DEPENDS = "luna-service2 db8 boost libpbnjson glib-2.0 pmloglib systemd"
 
 SRCREV = "ed9b8b6885ac64085387edf18374a743a90324f8"
 PV = "3.0.0-45"
