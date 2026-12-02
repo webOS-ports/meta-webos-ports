@@ -1,6 +1,7 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 
-# Devices specific configuration and options for sensorfw go here
+# Halium build options for sensorfw. Per-machine configuration is in
+# sensorfw-conf.bb.
 
 ### Halium devices related configuration ###
 DEPENDS:append:halium = " libhybris virtual/android-headers libgbinder libglibutil "
@@ -18,44 +19,8 @@ EXTRA_QMAKEVARS_PRE:append:halium = "CONFIG+=binder "
 
 # Tenderloin here is an exception: sensorfw doesn't need to use Halium for the sensor
 EXTRA_QMAKEVARS_PRE:remove:tenderloin-halium = "CONFIG+=autohybris "
-SRC_URI:append:tenderloin-halium = " \
-    file://sensord-tenderloin-halium.conf \
-    file://90-tenderloin-halium-sensors.rules \
-"
 
-do_install:append:tenderloin-halium() {
-    install -d ${D}${sysconfdir}/udev/rules.d
-    install -m 0644 ${UNPACKDIR}/90-tenderloin-halium-sensors.rules ${D}${sysconfdir}/udev/rules.d/
-}
-
-### Mainline devices related configuration ###
-SRC_URI:append:tenderloin = " \
-    file://sensord-tenderloin.conf \
-"
-
-# tenderloin71 is the upstream-kernel build variant of the same board (same
-# sensor layout). Stage the same config so the iiosensorsadaptor path
-# actually gets installed there too — without this append the
-# sensord-tenderloin71.conf in the layer was never picked up by the build.
-# The ISL29023 cover-glass calibration lives in the kernel device tree
-# (isil,cover-comp-gain) rather than a udev rule, so this recipe carries
-# nothing user-side for it.
-SRC_URI:append:tenderloin71 = " \
-    file://sensord-tenderloin71.conf \
-"
-
-SRC_URI:append:hammerhead = " \
-    file://sensord-hammerhead.conf \
-"
-
-SRC_URI:append:rosy = " \
-    file://sensord-rosy.conf \
-"
-
-SRC_URI:append:tissot = " \
-    file://sensord-tissot.conf \
-"
-
-SRC_URI:append:a3-2015 = " \
-    file://sensord-a3-2015.conf \
-"
+# That makes tenderloin-halium's sensorfw a different build from the one the
+# other machines on its tune share, so it gets its own package arch. Its
+# configuration and udev rule are in sensorfw-conf.
+PACKAGE_ARCH:tenderloin-halium = "${MACHINE_ARCH}"

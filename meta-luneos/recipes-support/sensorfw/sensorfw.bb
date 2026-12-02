@@ -3,11 +3,14 @@ SECTION = "base"
 LICENSE = "LGPL-2.1-or-later"
 LIC_FILES_CHKSUM = "file://COPYING;md5=2d5025d4aa3495befef8f17206a5b0a1"
 
-# We're potentially depending on libhybris so need to be MACHINE_ARCH
-PACKAGE_ARCH = "${MACHINE_ARCH}"
+# Built once per tune. Halium machines have their own tune (the "-halium"
+# TUNE_PKGARCH), which is where the libhybris build differs; the per-machine
+# configuration is in sensorfw-conf.
 
 PV = "0.15.2+git"
 PE = "1"
+# r1: the per-machine configuration moved to sensorfw-conf.
+PR = "r1"
 SRCREV = "a1af4b071b7f7de2c95233ad886c6652afbb1c6e"
 DEPENDS = "qtbase luna-sysmgr-common luna-service2 json-c glib-2.0"
 
@@ -41,13 +44,6 @@ SYSTEMD_PACKAGES = "${PN}"
 SYSTEMD_SERVICE:${PN} = "sensorfwd.service"
 
 do_install:append() {
-    # by default, point to sensord-${MACHINE}
-    install -d ${D}${sysconfdir}/sensorfw/
-    ln -s sensord-${MACHINE}.conf ${D}${sysconfdir}/sensorfw/primaryuse.conf
-    # .. and if the file is already in WORKDIR, copy it
-    if [ -f ${UNPACKDIR}/sensord-${MACHINE}.conf ] ; then
-      install -m 0644 ${UNPACKDIR}/sensord-${MACHINE}.conf ${D}${sysconfdir}/sensorfw/
-    fi
     # setup script which will fix the configuration symlink if needed
     install -d ${D}${bindir}
     install -m 0755 ${S}/config/sensord-daemon-conf-setup ${D}${bindir}
@@ -66,7 +62,7 @@ do_install:append() {
     rm -rf ${D}${datadir}/sensorfw-tests
 }
 
-RDEPENDS:${PN} = "bash"
+RDEPENDS:${PN} = "bash sensorfw-conf"
 
 FILES:${PN} = " \
     ${datadir} \
