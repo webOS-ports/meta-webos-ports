@@ -33,7 +33,11 @@ WEBOS_DISTRO_RELEASE_CODENAME ?= "${WEBOS_DISTRO_PLATFORM_CODENAME}${@oe.utils.c
 # This is the codename for the series of builds that are made from a branch.
 # It appears in the image filenames. It is expected that other distros will
 # override this based on their codename schemes.
-WEBOS_DISTRO_BUILD_CODENAME ?= "${WEBOS_DISTRO_TOPDIR_BRANCH}"
+# A "/" would become a directory in every image path: a webos-ports-setup topic
+# branch such as herrie/bucket-cache failed do_rootfs writing
+# ...rootfs-herrie/bucket-cache-testing-0-38.testdata.json (luneos-ci job
+# 18515307790). Other branch names are unchanged.
+WEBOS_DISTRO_BUILD_CODENAME ?= "${@(d.getVar('WEBOS_DISTRO_TOPDIR_BRANCH') or '').replace('/', '-')}"
 
 # "devel" builds luna-service2, pmloglib and nyx-modules with their development
 # options (for luna-service2: asserts, and validation of replies and of its
@@ -58,6 +62,12 @@ WEBOS_DISTRO_BUILD_ID ?= "unofficial"
 # use WEBOS_DISTRO_BUILD_ID.
 IMAGE_VERSION_SUFFIX = "${@oe.utils.conditional( 'WEBOS_DISTRO_BUILD_CODENAME', '', '', '-${WEBOS_DISTRO_BUILD_CODENAME}', d) }"
 IMAGE_VERSION_SUFFIX .= "${@oe.utils.conditional( 'WEBOS_DISTRO_BUILD_ID', 'unofficial', '-${DATETIME}', '-${WEBOS_DISTRO_BUILD_ID}', d) }"
+# Only a name: keep it out of task signatures, as oe-core does with DATETIME.
+# The kernel's (and u-boot's) do_deploy names its files with this suffix, so
+# with the build ID in the signature every CI pipeline, which sets its own
+# WEBOS_DISTRO_BUILD_ID, missed their deploy sstate and recompiled the kernel
+# of every machine, and so did every local build against the CI cache.
+IMAGE_VERSION_SUFFIX[vardepsexclude] += "WEBOS_DISTRO_BUILD_CODENAME WEBOS_DISTRO_BUILD_ID DATETIME"
 
 # Add WEBOS_DISTRO_RELEASE_CODENAME and WEBOS_DISTRO_BUILD_ID to what's displayed
 # as the "build configuration".
@@ -156,7 +166,21 @@ OVERRIDES[vardepsexclude] += "WEBOS_EXTRA_MACHINEOVERRIDES"
 
 INHERIT_DISTRO ?= "debian devshell sstate license remove-libtool create-spdx uninative buildstats buildstats-summary image-buildinfo"
 
-SOURCE_MIRROR_URL = "http://sources.webos-ports.org/"
+# The source tarballs luneos-ci publishes. Weak, so that site.conf or
+# local.conf can point elsewhere; SOURCE_MIRROR_URL = "" fetches from upstream
+# only.
+SOURCE_MIRROR_URL ?= "https://s3.osuosl.org/luneos-sstate/downloads/"
+# Release tarballs and other single files come from the mirror first: upstream
+# moves and deletes them, and the mirror keeps them. Git repositories come
+# from upstream first and from the mirror only when upstream fails. On
+# 2026-12-02, from a home line in Europe, one download from the bucket ran at
+# about 0.45 MiB/s, while git.yoctoproject.org gave 19 MiB/s and GitHub
+# 11 MiB/s, and the linux-yocto mirror tarball alone is 4.2 GB. This used to
+# be INHERIT += "own-mirrors", which also tries the mirror first for git.
+LUNEOS_MIRROR_FIRST = "https?://.*/.* ftp://.*/.* npm://.*/?.* crate://.*/.* s3://.*/.* gs://.*/.* svn://.*/.* hg://.*/.* p4://.*/.*"
+LUNEOS_MIRROR_LAST = "git://.*/.* gitsm://.*/.*"
+PREMIRRORS:prepend = "${@' '.join('%s %s' % (p, d.getVar('SOURCE_MIRROR_URL')) for p in d.getVar('LUNEOS_MIRROR_FIRST').split()) if d.getVar('SOURCE_MIRROR_URL') else ''} "
+MIRRORS:prepend = "${@' '.join('%s %s' % (p, d.getVar('SOURCE_MIRROR_URL')) for p in d.getVar('LUNEOS_MIRROR_LAST').split()) if d.getVar('SOURCE_MIRROR_URL') else ''} "
 
 WARN_QA:append = " version-going-backwards"
 WEBOS_ERROR_QA_AUTOREV ?= "webos-enh-sub-autorev-error"
