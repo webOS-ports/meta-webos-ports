@@ -80,7 +80,7 @@ WEBRUNTIME_REPO_VERSION = "151"
 # in WEBOS_VERSION", "Revision ... defined in WEBOS_VERSION", "Unable to update
 # checkout"), which are non-fatal per task but still make bitbake exit non-zero.
 # With the name present it emits a single webos-enh-sub-warning instead, which
-# ERROR_QA:remove below drops - same approach as mksnapshot-cross_151.bb.
+# ERROR_QA:remove below drops.
 # main, which has pull requests #20 (browser-shell video state), #21 (the
 # Widevine bridge's media changes), #26 (a finger in a field's padding means
 # the line of text beside it), #27 (hold to place the caret and carry it,
