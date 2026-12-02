@@ -56,6 +56,8 @@ class Harness(unittest.TestCase):
         patches = [
             mock.patch.object(vw, "HOLD", os.path.join(self.tmp.name, "hold")),
             mock.patch.object(vw, "PENDING", os.path.join(self.tmp.name, "pending")),
+            mock.patch.object(vw, "RESTART", os.path.join(self.tmp.name, "restart")),
+            mock.patch.object(vw, "ENV", os.path.join(self.tmp.name, "ims.env")),
             mock.patch.object(vw, "PROC_COMM", os.path.join(self.tmp.name, "proc-%d-comm")),
             mock.patch.object(vw.time, "monotonic", lambda: self.now),
             mock.patch.object(vw, "sim_state", lambda: self.sim),
@@ -180,7 +182,7 @@ class Hold(Harness):
         self.assertTrue(self.terminated())
         self.assertIn(("forget_env",), self.cmds)
         self.assertIsNone(self.v.up_key)
-        self.assertIn("taking the ePDG tunnel down: IMS is registered over LTE", self.logs)
+        self.assertIn("taking the ePDG tunnel down: IMS goes over LTE", self.logs)
         self.cmds.clear()
         self.now += 3600
         self.v.tick()
@@ -264,6 +266,102 @@ class Hold(Harness):
 
     def test_no_file_is_no_hold(self):
         self.assertFalse(vw.held())
+
+
+class Restart(Harness):
+    """luneos-imsd got no answer over the tunnel: set up again, at once."""
+
+    VIP = "10.11.252.8"
+
+    def write(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def ask(self, pid=4242, comm="luneos-imsd\n", vip=VIP, env_vip=VIP):
+        self.write(vw.RESTART, "%d\n%s\n" % (pid, vip))
+        if comm is not None:
+            self.write(vw.PROC_COMM % pid, comm)
+        self.write(vw.ENV, "VOWIFI_REQID=1\nVOWIFI_VIP6_1=2001:db8::1\nVOWIFI_VIP4_1=%s\n" % env_vip)
+
+    def test_restart_takes_it_down_then_up_after_the_wait(self):
+        self.ask()
+        self.now += 5          # well inside MIN_INTERVAL of the last initiate
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertFalse(self.initiated())
+        self.assertIsNone(self.v.up_key)
+        self.assertIn("taking the ePDG tunnel down: IMS gets no answer over it", self.logs)
+        self.assertFalse(os.path.exists(vw.RESTART))
+        self.assertEqual(self.wakes, [vw.RESTART_WAIT])
+        # not before the wait
+        self.cmds.clear()
+        self.now += vw.RESTART_WAIT - 1
+        self.v.tick()
+        self.assertFalse(self.initiated())
+        # then, though MIN_INTERVAL has not passed since the last initiate
+        self.assertLess(vw.RESTART_WAIT + 5, vw.MIN_INTERVAL)
+        self.now += 1
+        self.v.tick()
+        self.assertTrue(self.initiated())
+        self.assertIsNotNone(self.v.up_key)
+        # done once: the next tick leaves the new tunnel be
+        self.cmds.clear()
+        self.now += 5
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertFalse(self.initiated())
+
+    def restart_cycle(self):
+        """Ask, tick down, return the wait; then up again after it."""
+        self.wakes.clear()
+        self.ask()
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        wait = self.wakes[-1]
+        self.cmds.clear()
+        self.now += wait
+        self.v.tick()
+        self.assertTrue(self.initiated())
+        self.cmds.clear()
+        return wait
+
+    def test_restarts_in_a_row_back_off(self):
+        waits = [self.restart_cycle() for _ in range(5)]
+        self.assertEqual(waits, [30, 120, 480, 480, 480])
+        # a while without: from the start again
+        self.now += vw.RESTART_STREAK
+        self.assertEqual(self.restart_cycle(), vw.RESTART_WAIT)
+
+    def test_for_an_older_tunnel_is_dropped(self):
+        self.ask(vip="10.11.252.7")
+        self.v.tick()
+        self.assertFalse(self.terminated())
+        self.assertFalse(os.path.exists(vw.RESTART))
+
+    def test_not_from_imsd_is_dropped(self):
+        for comm in (None, "sh\n"):
+            self.ask(comm=comm)       # None first: no such process yet
+            self.v.tick()
+            self.assertFalse(self.terminated(), comm)
+            self.assertFalse(os.path.exists(vw.RESTART))
+
+    def test_garbage_is_dropped(self):
+        for text in ("", "\n", "4242\n", "x 10.11.252.8\n"):
+            self.write(vw.RESTART, text)
+            self.assertFalse(vw.restart_asked(), repr(text))
+            self.assertFalse(os.path.exists(vw.RESTART))
+
+    def test_no_env_no_restart(self):
+        self.ask()
+        os.remove(vw.ENV)
+        self.assertFalse(vw.restart_asked())
+
+    def test_held_wins(self):
+        self.ask()
+        self.write(vw.HOLD, "4242\n")
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertFalse(self.initiated())
 
 
 class SimState(unittest.TestCase):

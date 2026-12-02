@@ -42,6 +42,7 @@ UPDOWN = "/usr/libexec/luneos-vowifi/updown"
 ENV = RUN + "/ims.env"
 HOLD = RUN + "/hold"
 PENDING = RUN + "/pending"
+RESTART = RUN + "/restart"
 PROC_COMM = "/proc/%d/comm"
 CONN = "vowifi"
 CHILD = "ims"
@@ -56,6 +57,14 @@ MIN_INTERVAL = 60
 # unread for a few seconds; tearing the tunnel down then also ended the
 # calls and the IMS registration luneos-imsd still had over it.
 SIM_GRACE = 60
+# luneos-imsd got no answer over a fresh tunnel: down this long, then again,
+# four times as long for a restart within RESTART_STREAK of the last (30 s,
+# 120 s; luneos-imsd goes for LTE after two). Odido now
+# and then gives a new S2b session no ESP downlink while IKE works; one set
+# up again 3 s later was dead too, the next minutes later was fine.
+RESTART_WAIT = 30
+RESTART_WAIT_MAX = 480
+RESTART_STREAK = 600
 
 bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
 
@@ -112,18 +121,55 @@ def wifi_state():
     return None
 
 
-def held():
-    """luneos-imsd holds the tunnel down: IMS is registered over LTE."""
-    try:
-        with open(HOLD) as f:
-            pid = int(f.read().split()[0])
-    except (OSError, ValueError, IndexError):
-        return False
+def by_imsd(pid):
+    """pid is a running luneos-imsd."""
     try:
         with open(PROC_COMM % pid) as f:
             return f.read().strip() == "luneos-imsd"
     except OSError:
         return False
+
+
+def held():
+    """luneos-imsd holds the tunnel down: IMS goes over LTE."""
+    try:
+        with open(HOLD) as f:
+            pid = int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    return by_imsd(pid)
+
+
+def env_vip():
+    """The tunnel's inner address luneos-imsd uses: the first IPv4 one."""
+    try:
+        with open(ENV) as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k == "VOWIFI_VIP4_1":
+                    return v
+    except OSError:
+        pass
+    return None
+
+
+def restart_asked():
+    """luneos-imsd got no answer at all over this tunnel: set it up again.
+
+    The file goes once read. It names the inner address of the tunnel it
+    gave up on, so one meant for an older tunnel is dropped.
+    """
+    try:
+        with open(RESTART) as f:
+            words = f.read().split()
+        os.remove(RESTART)
+    except OSError:
+        return False
+    try:
+        pid, vip = int(words[0]), words[1]
+    except (ValueError, IndexError):
+        return False
+    return by_imsd(pid) and vip == env_vip()
 
 
 def resolve(name):
@@ -216,6 +262,8 @@ class VoWiFi:
         self.sim_lost_at = None     # when the SIM went missing under a tunnel that is up
         self.wake_in = None         # wake_in(seconds): have tick() run again then
         self.pending = None         # PENDING as last written; None: not yet
+        self.restart_wait = RESTART_WAIT
+        self.restarted_at = None    # the last restart luneos-imsd asked for
 
     def set_pending(self, on):
         """Tell luneos-imsd that the tunnel would come up but for its hold."""
@@ -295,7 +343,7 @@ class VoWiFi:
             return
         if held():
             self.sim_lost_at = None
-            self.down("IMS is registered over LTE")
+            self.down("IMS goes over LTE")
             self.set_pending(sim is not None and time.monotonic() >= self.next_try)
             return
         self.set_pending(False)
@@ -314,6 +362,11 @@ class VoWiFi:
         if self.up_key is not None:
             if key != self.up_key:
                 self.down("SIM or Wi-Fi changed")
+            elif restart_asked():
+                # the ePDG side answers IKE but no ESP comes back (Odido,
+                # right after the IMS PDN left LTE): again, after a while
+                self.down("IMS gets no answer over it")
+                self.restart_later()
             elif self.tunnel_established():
                 return
             else:
@@ -355,6 +408,20 @@ class VoWiFi:
         run("swanctl", "--terminate", "--ike", CONN, "--timeout", "5", quiet=True)
         self.drop_routes()
         self.fail(backoff_from_log(out))
+
+    def restart_later(self):
+        """Down for a restart: up again after restart_wait, whatever MIN_INTERVAL says."""
+        now = time.monotonic()
+        if self.restarted_at is None or now - self.restarted_at >= RESTART_STREAK:
+            self.restart_wait = RESTART_WAIT
+        wait = self.restart_wait
+        self.restarted_at = now
+        self.restart_wait = min(wait * 4, RESTART_WAIT_MAX)
+        log("the tunnel again in %d s" % wait)
+        self.last_try = -MIN_INTERVAL
+        self.next_try = now + wait
+        if self.wake_in:
+            self.wake_in(wait)
 
     def fail(self, network_backoff):
         wait = max(self.backoff, network_backoff)
@@ -405,6 +472,8 @@ def main():
     os.makedirs(RUN, mode=0o700, exist_ok=True)
     hold_monitor = Gio.File.new_for_path(HOLD).monitor_file(Gio.FileMonitorFlags.NONE, None)
     hold_monitor.connect("changed", kick)
+    restart_monitor = Gio.File.new_for_path(RESTART).monitor_file(Gio.FileMonitorFlags.NONE, None)
+    restart_monitor.connect("changed", kick)
     kick()
 
     def stop(*_args):

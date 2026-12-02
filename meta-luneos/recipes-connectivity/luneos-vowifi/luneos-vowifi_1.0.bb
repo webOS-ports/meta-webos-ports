@@ -21,7 +21,7 @@ S = "${UNPACKDIR}"
 
 inherit systemd allarch
 
-PR = "r5"
+PR = "r6"
 
 RDEPENDS:${PN} = " \
     python3-core python3-io python3-pygobject iproute2 \
