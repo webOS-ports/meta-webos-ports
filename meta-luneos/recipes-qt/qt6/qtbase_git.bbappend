@@ -33,15 +33,14 @@ PACKAGECONFIG_GRAPHICS = "gles2 eglfs \
     ${@bb.utils.filter('DISTRO_FEATURES', 'vulkan', d)} \
     ${@bb.utils.filter('DISTRO_FEATURES', 'wayland', d)} \
 "
-PACKAGECONFIG_GRAPHICS:append:qemuall = " kms gbm"
-PACKAGECONFIG_GRAPHICS:append:hammerhead = " kms gbm"
-PACKAGECONFIG_GRAPHICS:append:pinephone = " kms gbm"
-PACKAGECONFIG_GRAPHICS:append:pinephonepro = " kms gbm"
-PACKAGECONFIG_GRAPHICS:append:pinetab2 = " kms gbm"
-PACKAGECONFIG_GRAPHICS:append:tenderloin = " kms gbm"
-PACKAGECONFIG_GRAPHICS:append:rosy = " kms gbm"
-PACKAGECONFIG_GRAPHICS:append:tissot = " kms gbm"
-PACKAGECONFIG_GRAPHICS:append:a3-2015 = " kms gbm"
+# KMS and GBM on every machine that drives its display through DRM, which is
+# every machine but the Halium ones (hwcomposer through libhybris). This used to
+# be a list of machines, and the ones left off it (mido, comet-imx8mp) got a Qt
+# without KMS/GBM - and, as a second mesa would, a Qt and everything built on it
+# of their own instead of the one their tune shares.
+LUNEOS_QT_KMS_GBM = " kms gbm"
+LUNEOS_QT_KMS_GBM:halium = ""
+PACKAGECONFIG_GRAPHICS:append = "${LUNEOS_QT_KMS_GBM}"
 # "examples" dropped: meta-qt6 6.12 has no PACKAGECONFIG[examples] any more -
 # examples moved out to qt6-examples.inc - and an unknown entry is fatal:
 #   ERROR: QA Issue: qtbase: invalid PACKAGECONFIG(s): examples
