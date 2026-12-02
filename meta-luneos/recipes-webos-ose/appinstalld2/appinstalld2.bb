@@ -25,7 +25,7 @@ RDEPENDS:${PN} = " \
 SRCREV = "abf32a07753e1650f36ae1d7c24a3d8a31825bf2"
 
 PV = "1.0.0-49"
-PR = "r12"
+PR = "r13"
 
 inherit webos_component
 inherit webos_cmake
