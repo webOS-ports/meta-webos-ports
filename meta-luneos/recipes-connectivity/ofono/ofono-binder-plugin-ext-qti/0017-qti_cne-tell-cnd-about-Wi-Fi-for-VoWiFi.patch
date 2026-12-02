@@ -1,48 +1,12 @@
 From: Herman van Hazendonk <github.com@herrie.org>
-Subject: [PATCH] qti_cne: tell Qualcomm's cnd about Wi-Fi, for VoWiFi
+Subject: [PATCH] qti_cne: tell cnd about Wi-Fi, for VoWiFi
 
-The modem only tries IMS over ePDG once its DSD has been told that
-WLAN is available, and on Qualcomm that comes from cnd, which in turn
-waits for Android's CNE service to send it the Wi-Fi state. Nothing did
-that on our side, so cnd never sent WLAN_AVAILABLE.
+The modem tries IMS over ePDG only after cnd reports WLAN available,
+and cnd waits for the Wi-Fi state from Android's CNE service. Follow
+wlan0 in ConnMan and send sendWifiStatus and sendDefaultNwMsg to
+com.quicinc.cne.server@2.0::IServer/cnd.
 
-Follow ConnMan for wlan0 over D-Bus and send cnd what Android would,
-on com.quicinc.cne.server@2.0::IServer/cnd (oneway):
-
-- sendWifiStatus (8) with a WlanInfo: RatType WLAN, NetworkState
-  CONNECTED (1) or DISCONNECTED (4), WifiState ENABLED (3) or
-  DISABLED (1), the RSSI, SSID, BSSID, IPv4/IPv6 addresses with wlan0
-  and up to four DNS servers. RSSI changes under 5 dB are not sent.
-- sendDefaultNwMsg (14), WLAN when the Wi-Fi service is ConnMan's best
-  connected one, else WWAN, only when that changes: cnd re-sends
-  WLAN_AVAILABLE from its cache on every one.
-
-Two things cnd needs that differ from what Android seems to send,
-found by tracing cnd's QMI on sargo:
-
-- A disconnect carries no SSID or BSSID. cnd ignores a DISCONNECTED
-  that still names the BSSID it has, so the modem kept WLAN connected.
-- isAndroidValidated is never set. A validated WlanInfo makes cnd tell
-  the modem Wi-Fi is off (NOTIFY_DATA_SETTINGS wifi 0, WLAN_AVAILABLE
-  status 2), even though Wi-Fi is up.
-
-With that, on sargo without a SIM: connected gives DSD WLAN_AVAILABLE
-(0x20) with our BSSID, address, DNS and SSID, connection status 1,
-disconnected status 0, and is_default_route following the default
-network; the modem answered every request with success.
-
-The layouts, codes and value ranges come from the sargo vendor image:
-the IServer proxy (oneway transactions 8 and 14, WlanInfo 184 bytes,
-DefaultNetwork 4) and libcne's CneServerTransposer::transpose,
-CneSrm::processCommand and CneCdeCas::sendDefaultNetworkChangeEvent.
-No callback has to be registered first: regServerCallback is a no-op
-in cnd.
-
-Nothing happens until a cnd registers; it reconnects and resends when
-cnd restarts. One instance per plugin, not per slot.
-
-The WlanInfo layout and buffer order and the ConnMan parsing have host
-unit tests in unit/test_cne.c.
+A disconnect carries no SSID or BSSID, else cnd ignores it.
 
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
 Upstream-Status: Pending
@@ -50,14 +14,14 @@ Upstream-Status: Pending
  Makefile          |   5 +-
  src/qti_cm.c      | 450 +++++++++++++++++++++++++++++++++++++++++++
  src/qti_cm.h      |  78 ++++++++
- src/qti_cne.c     | 364 +++++++++++++++++++++++++++++++++++
- src/qti_cne.h     |  45 +++++
- src/qti_cne_msg.c | 156 +++++++++++++++
- src/qti_cne_msg.h | 124 ++++++++++++
+ src/qti_cne.c     | 361 +++++++++++++++++++++++++++++++++++
+ src/qti_cne.h     |  43 +++++
+ src/qti_cne_msg.c | 148 +++++++++++++++
+ src/qti_cne_msg.h | 118 ++++++++++++
  src/qti_ext.c     |  15 ++
  unit/Makefile     |   8 +-
  unit/test_cne.c   | 473 ++++++++++++++++++++++++++++++++++++++++++++++
- 10 files changed, 1715 insertions(+), 3 deletions(-)
+ 10 files changed, 1696 insertions(+), 3 deletions(-)
  create mode 100644 src/qti_cm.c
  create mode 100644 src/qti_cm.h
  create mode 100644 src/qti_cne.c
@@ -631,10 +595,10 @@ index 0000000..3f944c1
 + */
 diff --git a/src/qti_cne.c b/src/qti_cne.c
 new file mode 100644
-index 0000000..2b4cdb9
+index 0000000..f7b2ba2
 --- /dev/null
 +++ b/src/qti_cne.c
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,361 @@
 +/*
 + *  oFono - Open Source Telephony - binder based adaptation QTI plugin
 + *
@@ -832,10 +796,7 @@ index 0000000..2b4cdb9
 +    }
 +    g_free(dns);
 +
-+    /*
-+     * The default network after the Wi-Fi state, and only when it
-+     * changes: cnd re-sends WLAN_AVAILABLE from its own cache on each one.
-+     */
++    /* Only on change: cnd re-sends WLAN_AVAILABLE on each one */
 +    if (!self->sent_default_valid ||
 +        self->sent_default != (wifi->connected && wifi->is_default)) {
 +        self->sent_default_valid = TRUE;
@@ -1001,10 +962,10 @@ index 0000000..2b4cdb9
 + */
 diff --git a/src/qti_cne.h b/src/qti_cne.h
 new file mode 100644
-index 0000000..54cabdc
+index 0000000..076c1a5
 --- /dev/null
 +++ b/src/qti_cne.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,43 @@
 +/*
 + *  oFono - Open Source Telephony - binder based adaptation QTI plugin
 + *
@@ -1026,10 +987,8 @@ index 0000000..54cabdc
 +#include <glib.h>
 +
 +/*
-+ * Tells Qualcomm's connectivity engine (cnd) about Wi-Fi, as Android's
-+ * CNE service does, so that it reports WLAN_AVAILABLE to the modem's DSD
-+ * and the modem can bring up IMS over ePDG (VoWiFi). Does nothing
-+ * until a cnd registers com.quicinc.cne.server@2.0::IServer/cnd.
++ * Tells cnd about Wi-Fi, as Android's CNE service does, so the modem
++ * can bring up IMS over ePDG.
 + */
 +typedef struct qti_cne QtiCne;
 +
@@ -1052,10 +1011,10 @@ index 0000000..54cabdc
 + */
 diff --git a/src/qti_cne_msg.c b/src/qti_cne_msg.c
 new file mode 100644
-index 0000000..3500938
+index 0000000..54f1041
 --- /dev/null
 +++ b/src/qti_cne_msg.c
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,148 @@
 +/*
 + *  oFono - Open Source Telephony - binder based adaptation QTI plugin
 + *
@@ -1171,22 +1130,14 @@ index 0000000..3500938
 +    qti_cne_hidl_string(&info->iface_v6, v6 ? wlan->iface : NULL,
 +        QTI_CNE_MAX_IFACE);
 +    qti_cne_hidl_string(&info->timestamp, NULL, 0);
-+    /*
-+     * Never "validated": on sargo cnd answers a validated WlanInfo by
-+     * telling the modem Wi-Fi is off (DSD NOTIFY_DATA_SETTINGS wifi 0,
-+     * WLAN_AVAILABLE status 2), which would stop VoWiFi.
-+     */
-+    info->is_android_validated = FALSE;
++    /* ConnMan's "online"; without it the modem won't use WLAN for IMS */
++    info->is_android_validated = (wlan->connected && wlan->validated);
 +    info->freq_band = wlan->band_5ghz ? QTI_CNE_FREQ_BAND_5GHZ :
 +        QTI_CNE_FREQ_BAND_2_4GHZ;
 +    info->wifi_state = wlan->enabled ? QTI_CNE_WIFI_STATE_ENABLED :
 +        QTI_CNE_WIFI_STATE_DISABLED;
 +    info->rssi = wlan->rssi;
-+    /*
-+     * No access point when disconnected: cnd ignores a DISCONNECTED that
-+     * still names the BSSID it has (tested on sargo), and takes an empty
-+     * or all-zero one as the end of the connection.
-+     */
++    /* cnd ignores a DISCONNECTED that still names the BSSID */
 +    qti_cne_hidl_string(&info->ssid, wlan->connected ? wlan->ssid : NULL,
 +        QTI_CNE_MAX_SSID);
 +    qti_cne_hidl_string(&info->bssid, wlan->connected ? wlan->bssid : NULL,
@@ -1214,10 +1165,10 @@ index 0000000..3500938
 + */
 diff --git a/src/qti_cne_msg.h b/src/qti_cne_msg.h
 new file mode 100644
-index 0000000..31126af
+index 0000000..2a74021
 --- /dev/null
 +++ b/src/qti_cne_msg.h
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,118 @@
 +/*
 + *  oFono - Open Source Telephony - binder based adaptation QTI plugin
 + *
@@ -1239,13 +1190,7 @@ index 0000000..31126af
 +#include <gbinder_types.h>
 +#include <gbinder_writer.h>
 +
-+/*
-+ * com.quicinc.cne.server@2.0::IServer, served by Qualcomm's cnd as
-+ * "cnd". Decoded from the sargo vendor image (SP2A.220505.008):
-+ * the transaction codes from the proxy, the layouts from
-+ * WlanInfo::writeEmbeddedToParcel and the value ranges from
-+ * CneServerTransposer::transpose in libcne.so.
-+ */
++/* com.quicinc.cne.server@2.0::IServer/cnd, from the Pixel 3a vendor */
 +#define QTI_CNE_SERVER_IFACE "com.quicinc.cne.server@2.0::IServer"
 +#define QTI_CNE_SERVER_IFACE_2_1 "com.quicinc.cne.server@2.1::IServer"
 +#define QTI_CNE_SERVER_SLOT "cnd"
@@ -1309,7 +1254,7 @@ index 0000000..31126af
 +typedef struct qti_cne_wlan {
 +    gboolean enabled;       /* Wi-Fi is on */
 +    gboolean connected;
-+    gboolean validated;     /* ConnMan's "online", not sent to cnd */
++    gboolean validated;     /* ConnMan's "online" */
 +    gboolean band_5ghz;
 +    int rssi;               /* dBm */
 +    const char* iface;
@@ -1417,7 +1362,7 @@ index 74f3baa..3c6533c 100644
  .PHONY: all check clean
 diff --git a/unit/test_cne.c b/unit/test_cne.c
 new file mode 100644
-index 0000000..f65f94c
+index 0000000..94e2981
 --- /dev/null
 +++ b/unit/test_cne.c
 @@ -0,0 +1,473 @@
@@ -1607,8 +1552,8 @@ index 0000000..f65f94c
 +    g_assert_cmpint(test_i32(&info, 0x00), == ,1);     /* RatType WLAN */
 +    g_assert_cmpint(test_i32(&info, 0x04), == ,0);
 +    g_assert_cmpint(test_i32(&info, 0x08), == ,1);     /* CONNECTED */
-+    /* Never validated: cnd turns Wi-Fi off for the modem on that */
-+    g_assert_cmpint(((const guint8*) &info)[0x60], == ,0);
++    /* Online: validated, so cnd reports Wi-Fi quality met */
++    g_assert_cmpint(((const guint8*) &info)[0x60], == ,1);
 +    g_assert_cmpint(test_i32(&info, 0x70), == ,0);
 +    g_assert_cmpint(test_i32(&info, 0x78), == ,1);     /* 5 GHz */
 +    g_assert_cmpint(test_i32(&info, 0x7c), == ,3);     /* ENABLED */

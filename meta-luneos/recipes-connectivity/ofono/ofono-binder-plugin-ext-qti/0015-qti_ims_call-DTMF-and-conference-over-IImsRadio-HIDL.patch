@@ -1,39 +1,30 @@
 From: Herman van Hazendonk <github.com@herrie.org>
-Subject: [PATCH] qti_ims_call: drop conference parties that leave, from the
- conference info
+Subject: [PATCH] qti_ims_call: DTMF and conference over IImsRadio HIDL
 
-After a merge the parties' own calls are gone (the modem ended them), so
-nothing tells oFono when one of them hangs up: it stayed listed until the
-whole conference ended.
+DTMF is startDtmf, 300 ms, stopDtmf. A conference is a new call the
+modem dials; as in ext-mtk it is hidden and the merged calls are kept
+as its parties. Parties that leave are dropped using the RFC 4575 info
+of onRefreshConferenceInfo (HIDL only for now).
 
-Read IImsRadioIndication.onRefreshConferenceInfo (HIDL 1.0 code 11,
-ConferenceInfo { vec<uint8> confInfoUri; int32 state }, 24 bytes) and
-parse the RFC 4575 conference-info document in it. A party whose user is
-deleted or whose endpoints are all disconnected is dropped, matched by
-the last nine digits of its number. When no party is left the hidden
-conference call is hung up.
-
-The parser (qti_conf_info.c) has host unit tests in unit/
-(make -C unit SAN=1 && unit/test_conf_info).
-
-Not yet done for the AIDL interface (onRefreshConferenceInfo 0xa).
+Also emit the call end reason as the int the signal declares.
 
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
 Upstream-Status: Pending
 ---
  Makefile                       |   1 +
- src/qti_conf_info.c            | 261 +++++++++++++++++++++++++++++++++
- src/qti_conf_info.h            |  50 +++++++
- src/qti_ims_call.c             |  49 +++++++
- src/qti_radio_ext.c            |  25 ++++
- src/qti_radio_ext.h            |  12 ++
- src/qti_radio_ext_hidl.c       |  32 ++++
- src/qti_radio_ext_hidl_types.h |  14 +-
+ src/qti_conf_info.c            | 261 ++++++++++++++++++++
+ src/qti_conf_info.h            |  50 ++++
+ src/qti_ims_call.c             | 436 +++++++++++++++++++++++++++++----
+ src/qti_radio_ext.c            |  82 +++++++
+ src/qti_radio_ext.h            |  34 +++
+ src/qti_radio_ext_hidl.c       |  64 +++++
+ src/qti_radio_ext_hidl_types.h |  19 +-
+ src/qti_radio_ext_iface.h      |   4 +
  src/qti_radio_ext_priv.h       |   5 +
  unit/.gitignore                |   2 +
- unit/Makefile                  |  12 ++
- unit/test_conf_info.c          | 221 ++++++++++++++++++++++++++++
- 12 files changed, 683 insertions(+), 1 deletion(-)
+ unit/Makefile                  |  12 +
+ unit/test_conf_info.c          | 221 +++++++++++++++++
+ 13 files changed, 1142 insertions(+), 49 deletions(-)
  create mode 100644 src/qti_conf_info.c
  create mode 100644 src/qti_conf_info.h
  create mode 100644 unit/.gitignore
@@ -376,7 +367,7 @@ index 0000000..552c7dd
 +
 +#endif /* QTI_CONF_INFO_H */
 diff --git a/src/qti_ims_call.c b/src/qti_ims_call.c
-index 834d64f..433d615 100644
+index 7674206..39c18d6 100644
 --- a/src/qti_ims_call.c
 +++ b/src/qti_ims_call.c
 @@ -21,6 +21,7 @@
@@ -387,14 +378,102 @@ index 834d64f..433d615 100644
  
  #include <binder_ext_call_impl.h>
  #include <gbinder.h>
-@@ -333,6 +334,52 @@ qti_ims_call_merge_timeout(
-     return G_SOURCE_REMOVE;
+@@ -43,8 +44,32 @@ typedef struct qti_ims_call {
+     QtiRadioExt* radio_ext;
+     GPtrArray* calls;
+     GHashTable* id_map;
++    guint conf_host; /* the modem's conference call, hidden as MPTY */
++    guint32 joined; /* ids of the calls kept as the conference's parties */
++    gint64 merge_until; /* a merge was asked for, it settles by then */
++    guint merge_timer;
++    struct qti_ims_call_dtmf* dtmf; /* the tone being played */
+ } QtiImsCall;
+ 
++/* startDtmf, a pause, stopDtmf: sendDtmf tones are too short */
++typedef struct qti_ims_call_dtmf {
++    QtiImsCall* self; /* not a reference, it owns this structure */
++    guint id; /* what the plugin knows it by: the startDtmf serial */
++    guint req; /* the request in flight */
++    guint timer;
++    BinderExtCallResultFunc complete;
++    GDestroyNotify destroy;
++    void* user_data;
++} QtiImsCallDtmf;
++
++#define DTMF_TONE_MS 300
++
++/* Call ids are small, a mask is enough */
++#define CALL_BIT(id) ((id) < 32 ? (1u << (id)) : 0)
++
++/* How long after a merge request the modem may still rearrange calls */
++#define MERGE_WINDOW_MS 10000
++
+ static
+ void
+ qti_ims_call_iface_init(
+@@ -259,6 +284,122 @@ qti_ims_call_id_find_by_state(
+     return 0;
  }
  
-+/*
-+ * The conference server says who is in. The modem doesn't end a party's
-+ * call (it ended at the merge), so a party that left is dropped here.
-+ */
++/* Drops a call from the list, telling the plugin it ended */
++static
++void
++qti_ims_call_drop(
++    QtiImsCall* self,
++    BinderExtCallInfo* call)
++{
++    const guint call_id = call->call_id;
++
++    self->joined &= ~CALL_BIT(call_id);
++    g_ptr_array_remove(self->calls, call);
++    g_signal_emit(self, qti_ims_call_signals[SIGNAL_CALL_END], 0,
++        (gint)call_id, (gint)BINDER_EXT_CALL_DISCONNECT_UNKNOWN);
++}
++
++/* Parties follow their conference, and end with it */
++static
++void
++qti_ims_call_update_joined(
++    QtiImsCall* self,
++    BINDER_EXT_CALL_STATE state)
++{
++    for (guint i = self->calls->len; i > 0; i--) {
++        BinderExtCallInfo* call = g_ptr_array_index(self->calls, i - 1);
++
++        if (self->joined & CALL_BIT(call->call_id)) {
++            if (state == BINDER_EXT_CALL_STATE_END) {
++                qti_ims_call_drop(self, call);
++            } else {
++                call->state = state;
++            }
++        }
++    }
++    if (state == BINDER_EXT_CALL_STATE_END) {
++        self->conf_host = 0;
++        self->joined = 0;
++    }
++}
++
++/* Calls kept back with no conference to join have ended */
++static
++gboolean
++qti_ims_call_merge_timeout(
++    gpointer user_data)
++{
++    QtiImsCall* self = THIS(user_data);
++
++    self->merge_timer = 0;
++    self->merge_until = 0;
++    if (self->joined && !self->conf_host) {
++        DBG("merge ended without a conference");
++        qti_ims_call_update_joined(self, BINDER_EXT_CALL_STATE_END);
++        g_signal_emit(self, qti_ims_call_signals[SIGNAL_CALL_STATE_CHANGED],
++            0);
++    }
++    return G_SOURCE_REMOVE;
++}
++
++/* Drops the parties that left the conference */
 +static
 +void
 +qti_ims_call_handle_conf_info(
@@ -437,10 +516,374 @@ index 834d64f..433d615 100644
 +    }
 +}
 +
- /* The modem's id for a call: a party is reached through its conference */
++/* The modem's id for a call: a party is reached through its conference */
++static
++guint
++qti_ims_call_modem_id(
++    QtiImsCall* self,
++    guint call_id)
++{
++    return ((self->joined & CALL_BIT(call_id)) && self->conf_host) ?
++        self->conf_host : call_id;
++}
++
++/*
++ * A merge is a new call to the conference factory; the merged calls end.
++ * The new call is hidden (MPTY) and the merged calls are kept as parties.
++ */
  static
- guint
-@@ -1183,6 +1230,8 @@ qti_ims_call_new(
+ void
+ qti_ims_call_handle_call_info(
+@@ -267,28 +408,61 @@ qti_ims_call_handle_call_info(
+     void* user_data)
+ {
+     QtiImsCall* self = THIS(user_data);
++    const gboolean merging = g_get_monotonic_time() < self->merge_until;
+ 
+-    // loop over the updated calls
+-    for (int i = 0; i < updated_calls->len; i++) {
+-        QtiRadioCallInfo*  info = g_ptr_array_index(updated_calls, i);
+-        gint32 call_id = info->index;
+-        BINDER_EXT_CALL_STATE state =
++    for (guint i = 0; i < updated_calls->len; i++) {
++        QtiRadioCallInfo* info = g_ptr_array_index(updated_calls, i);
++        const guint call_id = info->index;
++        const guint32 bit = CALL_BIT(call_id);
++        const BINDER_EXT_CALL_STATE state =
+             qti_radio_ims_call_radio_state_to_state(info->state);
+-
+         BinderExtCallInfo* call = qti_ims_call_info_find(self, call_id);
+ 
+-        if (state == BINDER_EXT_CALL_STATE_END) {
+-          g_signal_emit(THIS(user_data), qti_ims_call_signals[SIGNAL_CALL_END],
+-                        0, call_id, "");
++        DBG("call %u state %d mpty %d mt %d", call_id, info->state,
++            info->isMpty, info->isMT);
+ 
+-          if (call)
+-            g_ptr_array_remove(self->calls, call);
+-        } else if (call) {
+-            call->state = state;
++        if (state == BINDER_EXT_CALL_STATE_END) {
++            if (!call) {
++                continue;
++            } else if (self->joined & bit) {
++                /* A party, it ends with the conference */
++                continue;
++            } else if (call_id == self->conf_host) {
++                qti_ims_call_update_joined(self, state);
++            } else if (merging && bit &&
++                !(call->flags & BINDER_EXT_CALL_FLAG_MPTY)) {
++                /* Merged into the conference, keep it as a party */
++                const BinderExtCallInfo* host = self->conf_host ?
++                    qti_ims_call_info_find(self, self->conf_host) : NULL;
++
++                DBG("call %u joins the conference", call_id);
++                self->joined |= bit;
++                call->state = host ? host->state :
++                    BINDER_EXT_CALL_STATE_ACTIVE;
++                continue;
++            }
++            qti_ims_call_drop(self, call);
+         } else {
+-            // add a new call
+-            call = qti_ims_call_info_new(info);
+-            g_ptr_array_add(self->calls, call);
++            if (call && (self->joined & bit)) {
++                /* The modem gave a party's id to a new call */
++                qti_ims_call_drop(self, call);
++                call = NULL;
++            }
++            if (call) {
++                call->state = state;
++            } else {
++                call = qti_ims_call_info_new(info);
++                g_ptr_array_add(self->calls, call);
++                if (merging && !info->isMT && !self->conf_host) {
++                    /* The conference itself, its parties stand for it */
++                    DBG("call %u is the conference", call_id);
++                    call->flags |= BINDER_EXT_CALL_FLAG_MPTY;
++                    self->conf_host = call_id;
++                }
++            }
++            if (call_id == self->conf_host) {
++                qti_ims_call_update_joined(self, state);
++            }
+         }
+     }
+ 
+@@ -308,6 +482,8 @@ qti_ims_call_handle_voice_disabled(
+     if (self->calls) {
+         g_ptr_array_remove_range(self->calls, 0, self->calls->len);
+     }
++    self->conf_host = 0;
++    self->joined = 0;
+ }
+ 
+ static
+@@ -493,7 +669,7 @@ qti_ims_call_hold(
+     QtiImsCallResultRequest* req = qti_ims_call_result_request_new(ext,
+         complete, destroy, user_data);
+ 
+-    guint id = qti_radio_ext_hold(self->radio_ext, call_id,
++    guint id = qti_radio_ext_hold(self->radio_ext, qti_ims_call_modem_id(self, call_id),
+         qti_ims_call_result_response, qti_ims_call_result_request_destroy, req);
+ 
+     if (id) {
+@@ -524,7 +700,7 @@ qti_ims_call_resume(
+     QtiImsCallResultRequest* req = qti_ims_call_result_request_new(ext,
+         complete, destroy, user_data);
+ 
+-    guint id = qti_radio_ext_resume(self->radio_ext, call_id,
++    guint id = qti_radio_ext_resume(self->radio_ext, qti_ims_call_modem_id(self, call_id),
+         qti_ims_call_result_response, qti_ims_call_result_request_destroy, req);
+ 
+     if (id) {
+@@ -555,7 +731,7 @@ qti_ims_call_hangup(
+     QtiImsCallResultRequest* req = qti_ims_call_result_request_new(ext,
+         complete, destroy, user_data);
+ 
+-    guint id = qti_radio_ext_hangup(self->radio_ext, call_id, reason, flags,
++    guint id = qti_radio_ext_hangup(self->radio_ext, qti_ims_call_modem_id(self, call_id), reason, flags,
+         qti_ims_call_result_response, qti_ims_call_result_request_destroy, req);
+ 
+     if (id) {
+@@ -757,33 +933,181 @@ qti_ims_call_swap(
+     return id;
+ }
+ 
+-// static
+-// guint
+-// qti_ims_call_conference(
+-//     BinderExtCall* ext,
+-//     BINDER_EXT_CALL_CONFERENCE_FLAGS flags,
+-//     BinderExtCallResultFunc complete,
+-//     GDestroyNotify destroy,
+-//     void* user_data)
+-// {
+-//     // when implemented, enable in qti_ims_call_iface_init
+-//     DBG("conference is not implemented yet");
+-//     return 0;
+-// }
+-
+-// static
+-// guint
+-// qti_ims_call_send_dtmf(
+-//     BinderExtCall* ext,
+-//     const char* tones,
+-//     BinderExtCallResultFunc complete,
+-//     GDestroyNotify destroy,
+-//     void* user_data)
+-// {
+-//     // when implemented, enable in qti_ims_call_iface_init
+-//     DBG("send_dtmf is not implemented yet");
+-//     return 0;
+-// }
++static
++guint
++qti_ims_call_submitted(
++    QtiImsCall* self,
++    QtiImsCallResultRequest* req,
++    guint id)
++{
++    if (id) {
++        req->id = id;
++        g_hash_table_insert(self->id_map, ID_KEY(id), ID_VALUE(id));
++    } else {
++        /* Not submitted, our caller keeps ownership of user_data */
++        req->destroy = NULL;
++        qti_ims_call_result_request_free(req);
++    }
++    return id;
++}
++
++static
++guint
++qti_ims_call_conference(
++    BinderExtCall* ext,
++    BINDER_EXT_CALL_CONFERENCE_FLAGS flags,
++    BinderExtCallResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    QtiImsCall* self = THIS(ext);
++    QtiImsCallResultRequest* req = qti_ims_call_result_request_new(ext,
++        complete, destroy, user_data);
++    const guint id = qti_ims_call_submitted(self, req,
++        qti_radio_ext_conference(self->radio_ext,
++            qti_ims_call_result_response,
++            qti_ims_call_result_request_destroy, req));
++
++    if (id) {
++        /* conference(int32 token) */
++        self->merge_until = g_get_monotonic_time() +
++            (gint64)MERGE_WINDOW_MS * 1000;
++        if (self->merge_timer) {
++            g_source_remove(self->merge_timer);
++        }
++        self->merge_timer = g_timeout_add(MERGE_WINDOW_MS,
++            qti_ims_call_merge_timeout, self);
++    }
++    return id;
++}
++
++/* Ends the tone; complete is only called when it wasn't cancelled */
++static
++void
++qti_ims_call_dtmf_free(
++    QtiImsCallDtmf* dtmf,
++    gboolean ok,
++    gboolean notify)
++{
++    QtiImsCall* self = dtmf->self;
++
++    if (self->dtmf == dtmf) {
++        self->dtmf = NULL;
++    }
++    if (dtmf->timer) {
++        g_source_remove(dtmf->timer);
++    }
++    if (dtmf->req) {
++        qti_radio_ext_cancel(self->radio_ext, dtmf->req);
++    }
++    if (notify && dtmf->complete) {
++        dtmf->complete(BINDER_EXT_CALL(self), ok ?
++            BINDER_EXT_CALL_RESULT_OK : BINDER_EXT_CALL_RESULT_ERROR,
++            dtmf->user_data);
++    }
++    if (dtmf->destroy) {
++        dtmf->destroy(dtmf->user_data);
++    }
++    g_free(dtmf);
++}
++
++static
++gboolean
++qti_ims_call_dtmf_read_ok(
++    QtiRadioExt* radio,
++    GBinderReader* reader)
++{
++    gint32 result;
++
++    return gbinder_reader_read_int32(reader, &result) &&
++        qti_radio_ext_result_ok(radio, result);
++}
++
++static
++void
++qti_ims_call_dtmf_stopped(
++    QtiRadioExt* radio,
++    GBinderReader* reader,
++    void* user_data)
++{
++    QtiImsCallDtmf* dtmf = user_data;
++    const gboolean ok = qti_ims_call_dtmf_read_ok(radio, reader);
++
++    DBG("dtmf stopped: %s", ok ? "ok" : "error");
++    dtmf->req = 0; /* this request is done */
++    qti_ims_call_dtmf_free(dtmf, ok, TRUE);
++}
++
++static
++gboolean
++qti_ims_call_dtmf_timeout(
++    gpointer user_data)
++{
++    QtiImsCallDtmf* dtmf = user_data;
++
++    dtmf->timer = 0;
++    dtmf->req = qti_radio_ext_stop_dtmf(dtmf->self->radio_ext,
++        qti_ims_call_dtmf_stopped, NULL, dtmf);
++    if (!dtmf->req) {
++        qti_ims_call_dtmf_free(dtmf, FALSE, TRUE);
++    }
++    return G_SOURCE_REMOVE;
++}
++
++static
++void
++qti_ims_call_dtmf_started(
++    QtiRadioExt* radio,
++    GBinderReader* reader,
++    void* user_data)
++{
++    QtiImsCallDtmf* dtmf = user_data;
++
++    dtmf->req = 0; /* this request is done */
++    if (qti_ims_call_dtmf_read_ok(radio, reader)) {
++        dtmf->timer = g_timeout_add(DTMF_TONE_MS, qti_ims_call_dtmf_timeout,
++            dtmf);
++    } else {
++        DBG("dtmf start failed");
++        qti_ims_call_dtmf_free(dtmf, FALSE, TRUE);
++    }
++}
++
++static
++guint
++qti_ims_call_send_dtmf(
++    BinderExtCall* ext,
++    const char* tones,
++    BinderExtCallResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    QtiImsCall* self = THIS(ext);
++    QtiImsCallDtmf* dtmf;
++
++    if (!self->calls->len || !tones || !tones[0] || self->dtmf) {
++        /* No IMS call (the IRadio one takes the tones) or one at a time */
++        return 0;
++    }
++
++    /* The plugin sends one tone at a time */
++    dtmf = g_new0(QtiImsCallDtmf, 1);
++    dtmf->self = self;
++    dtmf->req = qti_radio_ext_start_dtmf(self->radio_ext, tones[0],
++        qti_ims_call_dtmf_started, NULL, dtmf);
++    if (!dtmf->req) {
++        /* Not submitted, our caller keeps ownership of user_data */
++        g_free(dtmf);
++        return 0;
++    }
++    DBG("dtmf '%c'", tones[0]);
++    dtmf->id = dtmf->req;
++    dtmf->complete = complete;
++    dtmf->destroy = destroy;
++    dtmf->user_data = user_data;
++    self->dtmf = dtmf;
++    return dtmf->id;
++}
+ 
+ static
+ void
+@@ -795,6 +1119,14 @@ qti_ims_call_cancel(
+     const guint mapped = GPOINTER_TO_UINT(g_hash_table_lookup(self->id_map,
+         ID_KEY(id)));
+ 
++    if (self->dtmf && self->dtmf->id == id) {
++        /* The tone may have started, an extra stopDtmf does no harm */
++        QtiImsCallDtmf* dtmf = self->dtmf;
++
++        qti_ims_call_dtmf_free(dtmf, FALSE, FALSE);
++        qti_radio_ext_stop_dtmf(self->radio_ext, NULL, NULL, NULL);
++        return;
++    }
+     qti_radio_ext_cancel(self->radio_ext, mapped ? mapped : id);
+ }
+ 
+@@ -908,8 +1240,8 @@ qti_ims_call_iface_init(
+     iface->dial = qti_ims_call_dial;
+     iface->answer = qti_ims_call_answer;
+     iface->swap = qti_ims_call_swap;
+-    iface->conference = NULL; // not implemented - qti_ims_call_conference;
+-    iface->send_dtmf = NULL; // not implemented - qti_ims_call_send_dtmf;
++    iface->conference = qti_ims_call_conference;
++    iface->send_dtmf = qti_ims_call_send_dtmf;
+     iface->hangup = qti_ims_call_hangup;
+     iface->cancel = qti_ims_call_cancel;
+     iface->add_calls_changed_handler =
+@@ -940,6 +1272,8 @@ qti_ims_call_new(
              qti_ims_call_handle_ring, self);
          qti_radio_ext_add_ringback_tone_handler(radio_ext,
              qti_ims_call_handle_ringback_tone, self);
@@ -449,8 +892,21 @@ index 834d64f..433d615 100644
          qti_radio_ext_add_voice_disabled_handler(radio_ext,
              qti_ims_call_handle_voice_disabled, self);
          qti_radio_ext_add_handover_handler(radio_ext,
+@@ -961,6 +1295,12 @@ qti_ims_call_finalize(
+ {
+     QtiImsCall* self = THIS(object);
+ 
++    if (self->merge_timer) {
++        g_source_remove(self->merge_timer);
++    }
++    if (self->dtmf) {
++        qti_ims_call_dtmf_free(self->dtmf, FALSE, FALSE);
++    }
+     /* radio_ext may outlive us, it must not call back into freed memory */
+     g_signal_handlers_disconnect_by_data(self->radio_ext, self);
+     qti_radio_ext_unref(self->radio_ext);
 diff --git a/src/qti_radio_ext.c b/src/qti_radio_ext.c
-index 3e9f6e4..e80fa43 100644
+index 4ba243c..484cef0 100644
 --- a/src/qti_radio_ext.c
 +++ b/src/qti_radio_ext.c
 @@ -82,6 +82,7 @@ enum qti_radio_ext_signal {
@@ -469,7 +925,7 @@ index 3e9f6e4..e80fa43 100644
  #define SIGNAL_EXT_ON_VOICE_DISABLED_NAME           "qti-radio-ext-on-voice-disabled"
  #define SIGNAL_EXT_HANDOVER_NAME                    "qti-radio-ext-handover"
  
-@@ -361,6 +363,15 @@ qti_radio_ext_emit_ringback_tone(
+@@ -357,6 +359,15 @@ qti_radio_ext_emit_ringback_tone(
          0, status);
  }
  
@@ -485,7 +941,7 @@ index 3e9f6e4..e80fa43 100644
  void
  qti_radio_ext_emit_incoming_sms(
      QtiRadioExt* self,
-@@ -444,6 +455,16 @@ qti_radio_ext_add_ringback_tone_handler(
+@@ -440,6 +451,16 @@ qti_radio_ext_add_ringback_tone_handler(
          SIGNAL_EXT_ON_RINGBACK_TONE_NAME, G_CALLBACK(handler), user_data) : 0;
  }
  
@@ -502,7 +958,71 @@ index 3e9f6e4..e80fa43 100644
  gulong
  qti_radio_ext_add_incoming_sms_handler(
      QtiRadioExt* self,
-@@ -1083,6 +1104,10 @@ qti_radio_ext_class_init(
+@@ -902,6 +923,63 @@ qti_radio_ext_resume(
+         call_id);
+ }
+ 
++/* 0 where the transport has no such request: the plugin then uses IRadio */
++guint
++qti_radio_ext_start_dtmf(
++    QtiRadioExt* self,
++    char tone,
++    QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    const char tones[2] = { tone, 0 };
++
++    if (!self || !self->iface->start_dtmf_args ||
++        !self->iface->req_codes[QTI_RADIO_EXT_REQ_START_DTMF] ||
++        !self->iface->req_codes[QTI_RADIO_EXT_REQ_STOP_DTMF]) {
++        return 0;
++    }
++    return qti_radio_ext_result_request_submit(self,
++        QTI_RADIO_EXT_REQ_START_DTMF,
++        self->iface->start_dtmf_args,
++        complete, destroy, user_data,
++        tones);
++}
++
++guint
++qti_radio_ext_stop_dtmf(
++    QtiRadioExt* self,
++    QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    if (!self || !self->iface->req_codes[QTI_RADIO_EXT_REQ_STOP_DTMF]) {
++        return 0;
++    }
++    /* stopDtmf(int32 token) */
++    return qti_radio_ext_result_request_submit(self,
++        QTI_RADIO_EXT_REQ_STOP_DTMF, NULL,
++        complete, destroy, user_data);
++}
++
++guint
++qti_radio_ext_conference(
++    QtiRadioExt* self,
++    QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    if (!self || !self->iface->req_codes[QTI_RADIO_EXT_REQ_CONFERENCE] ||
++        self->iface->type != QTI_RADIO_IFACE_TYPE_HIDL) {
++        /* The AIDL conference has only been seen on HIDL so far */
++        return 0;
++    }
++    /* conference(int32 token) */
++    return qti_radio_ext_result_request_submit(self,
++        QTI_RADIO_EXT_REQ_CONFERENCE, NULL,
++        complete, destroy, user_data);
++}
++
+ guint
+ qti_radio_ext_send_ims_sms(
+     QtiRadioExt* self,
+@@ -1023,6 +1101,10 @@ qti_radio_ext_class_init(
          g_signal_new(SIGNAL_EXT_ON_RINGBACK_TONE_NAME, G_OBJECT_CLASS_TYPE(klass),
              G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
              1, G_TYPE_BOOLEAN);
@@ -514,7 +1034,7 @@ index 3e9f6e4..e80fa43 100644
          g_signal_new(SIGNAL_EXT_ON_INCOMING_SMS_NAME, G_OBJECT_CLASS_TYPE(klass),
              G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
 diff --git a/src/qti_radio_ext.h b/src/qti_radio_ext.h
-index a2b52da..71805a4 100644
+index 26264ad..82b08dd 100644
 --- a/src/qti_radio_ext.h
 +++ b/src/qti_radio_ext.h
 @@ -57,6 +57,12 @@ typedef void (*QtiRadioExtRingbackToneFunc)(
@@ -530,7 +1050,36 @@ index a2b52da..71805a4 100644
  
  typedef void (*QtiRadioExtIncomingSmsFunc)(
      QtiRadioExt* radio,
-@@ -238,6 +244,12 @@ qti_radio_ext_add_ringback_tone_handler(
+@@ -110,6 +116,28 @@ qti_radio_ext_read_sms_send_status(
+     GBinderReader* reader,
+     guint* msg_ref);
+ 
++guint
++qti_radio_ext_start_dtmf(
++    QtiRadioExt* self,
++    char tone,
++    QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data);
++
++guint
++qti_radio_ext_stop_dtmf(
++    QtiRadioExt* self,
++    QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data);
++
++guint
++qti_radio_ext_conference(
++    QtiRadioExt* self,
++    QtiRadioExtResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data);
++
+ gboolean
+ qti_radio_ext_result_ok(
+     QtiRadioExt* self,
+@@ -217,6 +245,12 @@ qti_radio_ext_add_ringback_tone_handler(
      QtiRadioExtRingbackToneFunc handler,
      void* user_data);
  
@@ -544,7 +1093,7 @@ index a2b52da..71805a4 100644
  qti_radio_ext_add_incoming_sms_handler(
      QtiRadioExt* self,
 diff --git a/src/qti_radio_ext_hidl.c b/src/qti_radio_ext_hidl.c
-index 6d97b33..e9d2fef 100644
+index 1ce4c88..05d791c 100644
 --- a/src/qti_radio_ext_hidl.c
 +++ b/src/qti_radio_ext_hidl.c
 @@ -19,6 +19,7 @@
@@ -555,7 +1104,7 @@ index 6d97b33..e9d2fef 100644
  
  #include <radio_types.h>
  #include <binder_ext_call_impl.h>
-@@ -378,6 +379,34 @@ typedef struct qti_radio_incoming_ims_sms {
+@@ -388,6 +389,34 @@ typedef struct qti_radio_incoming_ims_sms {
  } RADIO_ALIGNED(8) QtiRadioIncomingImsSms;
  */
  
@@ -590,7 +1139,7 @@ index 6d97b33..e9d2fef 100644
  static
  void
  qti_radio_ext_hidl_handle_incoming_sms_indication(
-@@ -489,6 +518,9 @@ qti_radio_ext_hidl_handle_indication(
+@@ -499,6 +528,9 @@ qti_radio_ext_hidl_handle_indication(
          case QTI_RADIO_IND_RINGBACK_TONE_INDICATION:
              qti_radio_ext_hidl_handle_ringback_tone_indication(self, args);
              return TRUE;
@@ -600,19 +1149,81 @@ index 6d97b33..e9d2fef 100644
          }
      } else if (g_str_equal(iface, QTI_RADIO_INDICATION_1_1)) {
          switch(code) {
+@@ -651,6 +683,31 @@ qti_radio_ext_hidl_dial_args(
+     DBG("Dialing (ext) %s", number);
+ }
+ 
++static
++void
++qti_radio_ext_hidl_start_dtmf_args(
++    GBinderWriter* args,
++    va_list va)
++{
++    /* startDtmf(int32 token, DtmfInfo dtmfInfo) */
++    static const GBinderWriterField qti_radio_dtmf_info_f[] = {
++        GBINDER_WRITER_FIELD_HIDL_STRING(QtiRadioHidlDtmfInfo, dtmf),
++        GBINDER_WRITER_FIELD_END()
++    };
++    static const GBinderWriterType qti_radio_dtmf_info_t = {
++        GBINDER_WRITER_STRUCT_NAME_AND_SIZE(QtiRadioHidlDtmfInfo),
++        qti_radio_dtmf_info_f
++    };
++    const char* tones = va_arg(va, const char*);
++    QtiRadioHidlDtmfInfo* info = gbinder_writer_new0(args,
++        QtiRadioHidlDtmfInfo);
++
++    info->dtmf.data.str = gbinder_writer_strdup(args, tones);
++    info->dtmf.len = strlen(tones);
++    info->dtmf.owns_buffer = TRUE;
++    gbinder_writer_append_struct(args, info, &qti_radio_dtmf_info_t, NULL);
++}
++
+ static
+ void
+ qti_radio_ext_hidl_answer_args(
+@@ -942,6 +999,9 @@ const QtiRadioExtIface qti_radio_ext_iface_hidl = {
+         [QTI_RADIO_EXT_REQ_SEND_IMS_SMS] = QTI_RADIO_REQ_SEND_IMS_SMS,
+         [QTI_RADIO_EXT_REQ_ACK_SMS] = QTI_RADIO_REQ_ACK_SMS,
+         [QTI_RADIO_EXT_REQ_ACK_SMS_REPORT] = QTI_RADIO_REQ_ACK_SMS_REPORT,
++        [QTI_RADIO_EXT_REQ_START_DTMF] = QTI_RADIO_REQ_START_DTMF,
++        [QTI_RADIO_EXT_REQ_STOP_DTMF] = QTI_RADIO_REQ_STOP_DTMF,
++        [QTI_RADIO_EXT_REQ_CONFERENCE] = QTI_RADIO_REQ_CONFERENCE,
+     },
+     .resp_codes = {
+         [QTI_RADIO_EXT_REQ_DIAL] = QTI_RADIO_RESP_DIAL,
+@@ -954,6 +1014,9 @@ const QtiRadioExtIface qti_radio_ext_iface_hidl = {
+         [QTI_RADIO_EXT_REQ_SEND_IMS_SMS] = QTI_RADIO_RESP_SEND_IMS_SMS,
+         [QTI_RADIO_EXT_REQ_ACK_SMS] = QTI_RADIO_RESP_ACK_SMS,
+         [QTI_RADIO_EXT_REQ_ACK_SMS_REPORT] = QTI_RADIO_RESP_ACK_SMS_REPORT,
++        [QTI_RADIO_EXT_REQ_START_DTMF] = QTI_RADIO_RESP_START_DTMF,
++        [QTI_RADIO_EXT_REQ_STOP_DTMF] = QTI_RADIO_RESP_STOP_DTMF,
++        [QTI_RADIO_EXT_REQ_CONFERENCE] = QTI_RADIO_RESP_CONFERENCE,
+     },
+ 
+     .req_name = qti_radio_ext_hidl_req_name,
+@@ -967,6 +1030,7 @@ const QtiRadioExtIface qti_radio_ext_iface_hidl = {
+     .send_ims_sms_args = qti_radio_ext_hidl_send_ims_sms_args,
+     .acknowledge_sms_args = qti_radio_ext_hidl_acknowledge_sms_args,
+     .acknowledge_sms_report_args = qti_radio_ext_hidl_acknowledge_sms_report_args,
++    .start_dtmf_args = qti_radio_ext_hidl_start_dtmf_args,
+ 
+     .read_ims_reg_status_info = qti_radio_ext_hidl_read_ims_reg_status_info,
+     .read_sms_send_status = qti_radio_ext_hidl_read_sms_send_status,
 diff --git a/src/qti_radio_ext_hidl_types.h b/src/qti_radio_ext_hidl_types.h
-index 30a4193..fcd0e3d 100644
+index bef5698..2555d77 100644
 --- a/src/qti_radio_ext_hidl_types.h
 +++ b/src/qti_radio_ext_hidl_types.h
-@@ -70,6 +70,17 @@ typedef struct qti_radio_hidl_dtmf_info {
- } RADIO_ALIGNED(8) QtiRadioHidlDtmfInfo;
- G_STATIC_ASSERT(sizeof(QtiRadioHidlDtmfInfo) == 16);
- 
-+/*
-+ * ConferenceInfo { vec<uint8_t> confInfoUri; ConferenceCallState
-+ * conferenceCallState; }, 24 bytes (BpHwImsRadioIndication::
-+ * _hidl_onRefreshConferenceInfo). confInfoUri is the RFC 4575 document.
-+ */
+@@ -60,6 +60,19 @@ typedef enum qti_radio_interface {
+  * Pixel qcrild casts the indication callback to this and calls
+  * onCallQualityChanged (28) without checking, so it must be in our chain.
+  */
++/* DtmfInfo { string dtmf; }, 16 bytes (BpHwImsRadio::_hidl_startDtmf) */
++typedef struct qti_radio_hidl_dtmf_info {
++    GBinderHidlString dtmf RADIO_ALIGNED(8);
++} RADIO_ALIGNED(8) QtiRadioHidlDtmfInfo;
++G_STATIC_ASSERT(sizeof(QtiRadioHidlDtmfInfo) == 16);
++
++/* ConferenceInfo { vec<uint8_t> confInfoUri (RFC 4575); int32 state; } */
 +typedef struct qti_radio_hidl_conference_info {
 +    GBinderHidlVec conf_info_uri RADIO_ALIGNED(8);
 +    gint32 conference_call_state RADIO_ALIGNED(4);
@@ -622,7 +1233,17 @@ index 30a4193..fcd0e3d 100644
  #define QTI_RADIO_GOOGLEEXT_INDICATION  "vendor.qti.googleext.imsext@1.0::IRadioExtIndication"
  #define QTI_RADIO_GOOGLEEXT_IND_CALL_QUALITY_CHANGED 28
  
-@@ -673,7 +684,8 @@ typedef enum ims_radio_resp {
+@@ -620,6 +633,9 @@ typedef struct qti_radio_hangup_request_info {
+     c(7, 4, requestRegistrationChange, REQ_REG_CHANGE) \
+     c(10, 7, hold, HOLD) \
+     c(11, 8, resume, RESUME) \
++    c(14, 13, conference, CONFERENCE) \
++    c(22, 20, startDtmf, START_DTMF) \
++    c(23, 21, stopDtmf, STOP_DTMF) \
+     c(31, 28, setSuppServiceNotification, SET_SUPP_SVC_NOTIFICATION) \
+     c(40, 36, cancelModifyCall, CANCEL_MODIFY_CALL) \
+ 
+@@ -660,7 +676,8 @@ typedef enum ims_radio_resp {
      e(4, onRegistrationChanged, REG_STATE_INDICATION) \
      e(5, onHandover, HANDOVER_INDICATION) \
      e(6, onServiceStatusChanged, SVC_STATUS_INDICATION) \
@@ -632,6 +1253,28 @@ index 30a4193..fcd0e3d 100644
  
  #define QTI_RADIO_IND_1_1(e) \
      e(23, callStateChanged_1_1, CALL_STATE_INDICATION_1_1)
+diff --git a/src/qti_radio_ext_iface.h b/src/qti_radio_ext_iface.h
+index af42a18..7634740 100644
+--- a/src/qti_radio_ext_iface.h
++++ b/src/qti_radio_ext_iface.h
+@@ -44,6 +44,9 @@ typedef enum qti_radio_ext_req_id {
+     QTI_RADIO_EXT_REQ_SEND_IMS_SMS,
+     QTI_RADIO_EXT_REQ_ACK_SMS,
+     QTI_RADIO_EXT_REQ_ACK_SMS_REPORT,
++    QTI_RADIO_EXT_REQ_START_DTMF,
++    QTI_RADIO_EXT_REQ_STOP_DTMF,
++    QTI_RADIO_EXT_REQ_CONFERENCE,
+     QTI_RADIO_EXT_REQ_COUNT
+ } QTI_RADIO_EXT_REQ;
+ 
+@@ -74,6 +77,7 @@ struct qti_radio_ext_iface {
+     QtiRadioExtArgWriteFunc send_ims_sms_args;
+     QtiRadioExtArgWriteFunc acknowledge_sms_args;
+     QtiRadioExtArgWriteFunc acknowledge_sms_report_args;
++    QtiRadioExtArgWriteFunc start_dtmf_args; /* NULL: not supported */
+ 
+     /* Response payload parsing */
+     QTI_RADIO_REG_STATE (*read_ims_reg_status_info)(
 diff --git a/src/qti_radio_ext_priv.h b/src/qti_radio_ext_priv.h
 index 6c0576d..b585c68 100644
 --- a/src/qti_radio_ext_priv.h

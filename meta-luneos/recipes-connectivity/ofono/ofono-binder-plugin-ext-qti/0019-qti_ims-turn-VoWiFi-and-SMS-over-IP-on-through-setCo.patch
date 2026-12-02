@@ -1,51 +1,37 @@
 From: Herman van Hazendonk <github.com@herrie.org>
-Subject: [PATCH] qti_ims: switch VoWiFi and SMS over IP on through
- IImsRadio setConfig
+Subject: [PATCH] qti_ims: turn VoWiFi and SMS over IP on through setConfig
 
-The modem keeps VoWiFi off unless told otherwise, and on the Pixel 3a
-answers every sendImsSms with FALLBACK. Add IImsRadio@1.0 setConfig
-(12, response 9) and getConfig (13, response 10). When IMS registration
-is first turned on, read ENABLE_VOWIFI, WIFI_CALL, WIFI_CALL_PREFERENCE
-and SMS_OVER_IP into the log, then set ENABLE_VOWIFI = 1,
-SMS_OVER_IP = 1 and WIFI_CALL_PREFERENCE from
-extPlugin = qti:wfcPreference=wifi|cellular|wifi-only (the names
-ext-mtk takes; Wi-Fi preferred by default).
+The modem keeps VoWiFi off and the Pixel 3a answers sendImsSms with
+FALLBACK. On each registration request set ENABLE_VOWIFI, SMS_OVER_IP
+and WIFI_CALL_PREFERENCE (extPlugin = qti:wfcPreference=
+wifi|cellular|wifi-only, default wifi). HIDL only.
 
-In qcrild's libril-qc-hal-qmi.so: ConfigInfo is 40 bytes (item,
-hasBoolValue, boolValue, intValue, string, errorCause; "no int" is
-0x7fffffff), the item numbers are the HIDL ConfigItem values that
-map_ims_config_to_radio_config_item takes, booleans are read from
-intValue, never boolValue, and the Wi-Fi mode is 0 Wi-Fi only,
-1 cellular preferred, 2 Wi-Fi preferred. AIDL is left out.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
 Upstream-Status: Pending
 ---
- src/qti_ims.c                  | 208 +++++++++++++++++++++++++++++-
- src/qti_ims.h                  |  23 +++-
- src/qti_radio_ext.c            |  58 +++++++++
- src/qti_radio_ext.h            |  28 ++++
- src/qti_radio_ext_hidl.c       |  66 ++++++++++
- src/qti_radio_ext_hidl_types.h |  32 +++++
- src/qti_radio_ext_iface.h      |   9 ++
- src/qti_radio_ext_types.h      |  44 +++++++
+ src/qti_ims.c                  | 203 +++++++++++++++++++-
+ src/qti_ims.h                  |  21 +-
+ src/qti_radio_ext.c            |  58 ++++++
+ src/qti_radio_ext.h            |  28 +++
+ src/qti_radio_ext_hidl.c       |  66 +++++++
+ src/qti_radio_ext_hidl_types.h |  26 +++
+ src/qti_radio_ext_iface.h      |   9 +
+ src/qti_radio_ext_types.h      |  28 +++
  src/qti_slot.c                 |  13 +-
- unit/fake_radio_ext.c          |  91 +++++++++++++
+ unit/fake_radio_ext.c          |  91 +++++++++
  unit/fake_radio_ext.h          |  12 +-
- unit/test_ims.c                | 227 ++++++++++++++++++++++++++++++++-
- 12 files changed, 802 insertions(+), 9 deletions(-)
+ unit/test_ims.c                | 337 ++++++++++++++++++++++++++++++++-
+ 12 files changed, 880 insertions(+), 12 deletions(-)
 
 diff --git a/src/qti_ims.c b/src/qti_ims.c
-index 29e38df..d9e4337 100644
+index b111b24..41e0701 100644
 --- a/src/qti_ims.c
 +++ b/src/qti_ims.c
-@@ -59,8 +59,19 @@ typedef struct qti_ims {
+@@ -59,8 +59,18 @@ typedef struct qti_ims {
      char* slot;
      QtiRadioExt* radio_ext;
      BINDER_EXT_IMS_STATE ims_state;
 +    QTI_IMS_WFC_PREFERENCE wfc_preference;
-+    gboolean configured;
 +    GSList* config_reqs; /* QtiImsConfigRequest, in flight */
  } QtiIms;
  
@@ -60,7 +46,7 @@ index 29e38df..d9e4337 100644
  static
  void
  qti_ims_iface_init(
-@@ -212,6 +223,161 @@ qti_ims_reg_status_response(
+@@ -212,6 +222,161 @@ qti_ims_reg_status_response(
      qti_ims_reg_status_changed(radio_ext, state, req->user_data);
  }
  
@@ -195,8 +181,8 @@ index 29e38df..d9e4337 100644
 +qti_ims_configure(
 +    QtiIms* self)
 +{
-+    if (!self->configured && self->radio_ext) {
-+        self->configured = TRUE;
++    /* Every time: the modem forgets these with the SIM */
++    if (self->radio_ext) {
 +        DBG("%s: VoWiFi on, Wi-Fi calling mode %d, SMS over IP on",
 +            self->slot, qti_ims_wifi_mode(self->wfc_preference));
 +        /* What the modem had, for the log */
@@ -222,7 +208,7 @@ index 29e38df..d9e4337 100644
  /*==========================================================================*
   * BinderExtImsInterface
   *==========================================================================*/
-@@ -259,6 +425,10 @@ qti_ims_set_registration(
+@@ -259,6 +424,10 @@ qti_ims_set_registration(
      QtiIms* self = THIS(ext);
      const gboolean enabled = (registration != BINDER_EXT_IMS_REGISTRATION_OFF);
  
@@ -233,7 +219,7 @@ index 29e38df..d9e4337 100644
      // update the state
      g_signal_emit(self, qti_ims_signals[SIGNAL_GET_STATE], 0);
  
-@@ -338,10 +508,25 @@ qti_ims_iface_init(
+@@ -334,10 +503,25 @@ qti_ims_iface_init(
   * API
   *==========================================================================*/
  
@@ -260,7 +246,7 @@ index 29e38df..d9e4337 100644
  {
      QtiIms* self = g_object_new(THIS_TYPE, NULL);
  
-@@ -352,6 +537,8 @@ qti_ims_new(
+@@ -348,6 +532,8 @@ qti_ims_new(
      self->slot = g_strdup(slot);
      self->radio_ext = qti_radio_ext_ref(radio_ext);
      self->ims_state = BINDER_EXT_IMS_STATE_UNKNOWN;
@@ -269,15 +255,11 @@ index 29e38df..d9e4337 100644
  
      if (self->radio_ext) {
          qti_radio_ext_add_ims_reg_status_handler(self->radio_ext,
-@@ -375,6 +562,25 @@ qti_ims_finalize(
+@@ -371,6 +557,21 @@ qti_ims_finalize(
      QtiIms* self = THIS(object);
  
      g_free(self->slot);
-+    /*
-+     * Their completions must not run on freed memory. Every one of them
-+     * is in radio_ext's request table (a completed one is taken out of
-+     * the table and our list together), so cancelling frees them all.
-+     */
++    /* Cancelling frees them, they are all in radio_ext's table */
 +    if (self->config_reqs) {
 +        GSList* reqs = self->config_reqs;
 +        GSList* l;
@@ -296,10 +278,10 @@ index 29e38df..d9e4337 100644
          /* radio_ext may outlive us, it must not call back into freed memory */
          g_signal_handlers_disconnect_by_data(self->radio_ext, self);
 diff --git a/src/qti_ims.h b/src/qti_ims.h
-index 943577a..4a86fba 100644
+index 943577a..ee6ae5c 100644
 --- a/src/qti_ims.h
 +++ b/src/qti_ims.h
-@@ -46,10 +46,31 @@ typedef struct qti_radio_ext QtiRadioExt;
+@@ -46,10 +46,29 @@ typedef struct qti_radio_ext QtiRadioExt;
  typedef void (*QtiImsGetRegStatusFunc)(
      BinderExtIms* ext, void* user_data);
  
@@ -318,10 +300,8 @@ index 943577a..4a86fba 100644
 +    G_GNUC_INTERNAL;
 +
 +/*
-+ * When IMS registration is first turned on, the modem's VoWiFi, Wi-Fi
-+ * calling and SMS over IP settings are read (logged), then VoWiFi and
-+ * SMS over IP are switched on and the Wi-Fi calling mode set from
-+ * preference, Wi-Fi preferred for QTI_IMS_WFC_PREFERENCE_NONE.
++ * Registration turns VoWiFi and SMS over IP on and sets the Wi-Fi
++ * calling mode from preference (NONE: Wi-Fi preferred).
 + */
  BinderExtIms*
  qti_ims_new(
@@ -333,10 +313,10 @@ index 943577a..4a86fba 100644
  
  #endif /* QTI_IMS_H */
 diff --git a/src/qti_radio_ext.c b/src/qti_radio_ext.c
-index 7c595ac..5cc321e 100644
+index 484cef0..43de698 100644
 --- a/src/qti_radio_ext.c
 +++ b/src/qti_radio_ext.c
-@@ -928,6 +928,64 @@ qti_radio_ext_resume(
+@@ -923,6 +923,64 @@ qti_radio_ext_resume(
          call_id);
  }
  
@@ -541,23 +521,17 @@ index 05d791c..7f75273 100644
      .handle_indication = qti_radio_ext_hidl_handle_indication,
      .connect = qti_radio_ext_hidl_connect
 diff --git a/src/qti_radio_ext_hidl_types.h b/src/qti_radio_ext_hidl_types.h
-index fcd0e3d..18448ea 100644
+index 2555d77..f37e427 100644
 --- a/src/qti_radio_ext_hidl_types.h
 +++ b/src/qti_radio_ext_hidl_types.h
-@@ -81,6 +81,36 @@ typedef struct qti_radio_hidl_conference_info {
+@@ -73,6 +73,30 @@ typedef struct qti_radio_hidl_conference_info {
  } RADIO_ALIGNED(8) QtiRadioHidlConferenceInfo;
  G_STATIC_ASSERT(sizeof(QtiRadioHidlConferenceInfo) == 24);
  
 +/*
 + * ConfigInfo { ConfigItem item; bool hasBoolValue; bool boolValue;
-+ * uint32_t intValue; string stringValue; ConfigFailureCause errorCause; },
-+ * 40 bytes: BpHwImsRadio::_hidl_setConfig writes a 0x28 byte buffer and
-+ * writeEmbeddedToParcel(ConfigInfo) puts the string at 0x10. qcrild's
-+ * utils::convertHidlToProtoConfig reads item at 0, hasBoolValue at 4,
-+ * boolValue at 5 (only with hasBoolValue), intValue at 8 (0x7fffffff
-+ * means none), stringValue at 0x10 and errorCause at 0x20; the reverse
-+ * conversion fills a response the same way, with item 0x49 when there is
-+ * none and errorCause 6 (none).
++ * uint32_t intValue; string stringValue; ConfigFailureCause errorCause; }
++ * intValue 0x7fffffff means none.
 + */
 +typedef struct qti_radio_hidl_config_info {
 +    gint32 item RADIO_ALIGNED(4);
@@ -581,7 +555,7 @@ index fcd0e3d..18448ea 100644
  #define QTI_RADIO_GOOGLEEXT_INDICATION  "vendor.qti.googleext.imsext@1.0::IRadioExtIndication"
  #define QTI_RADIO_GOOGLEEXT_IND_CALL_QUALITY_CHANGED 28
  
-@@ -644,6 +674,8 @@ typedef struct qti_radio_hangup_request_info {
+@@ -636,6 +660,8 @@ typedef struct qti_radio_hangup_request_info {
      c(14, 13, conference, CONFERENCE) \
      c(22, 20, startDtmf, START_DTMF) \
      c(23, 21, stopDtmf, STOP_DTMF) \
@@ -624,21 +598,14 @@ index 7634740..ce39695 100644
          QtiRadioExt* self,
          GBinderReader* reader,
 diff --git a/src/qti_radio_ext_types.h b/src/qti_radio_ext_types.h
-index d4a14ca..96c2cda 100644
+index d4a14ca..c87fa09 100644
 --- a/src/qti_radio_ext_types.h
 +++ b/src/qti_radio_ext_types.h
-@@ -181,6 +181,50 @@ typedef enum qti_radio_ims_sms_send_status_result {
+@@ -181,6 +181,34 @@ typedef enum qti_radio_ims_sms_send_status_result {
      QTI_RADIO_SEND_STATUS_INVALID = 0,
  } QTI_RADIO_IMS_SMS_SEND_STATUS_RESULT;
  
-+/*
-+ * IImsRadio setConfig/getConfig items, HIDL @1.0 ConfigItem values.
-+ * qcrild passes the HIDL value to its own IMS item unchanged
-+ * (utils::convertHidlToProtoConfigItem maps 0..0x48 onto themselves)
-+ * and qcril_qmi_ims_map_ims_config_to_radio_config_item maps that to
-+ * the QCRIL_QMI_RADIO_CONFIG_* item named here; the reverse mapping
-+ * gives the same pairs. Only the HIDL transport sends these.
-+ */
++/* IImsRadio@1.0 ConfigItem values (HIDL only) */
 +typedef enum qti_radio_config_item {
 +    QTI_RADIO_CONFIG_ITEM_ENABLE_VOLTE = 0x0b, /* CLIENT_PROVISIONING_ENABLE_VOLTE */
 +    QTI_RADIO_CONFIG_ITEM_SMS_FORMAT = 0x0e,
@@ -650,17 +617,8 @@ index d4a14ca..96c2cda 100644
 +} QTI_RADIO_CONFIG_ITEM;
 +
 +/*
-+ * Values. qcril carries the boolean items (ENABLE_VOWIFI, SMS_OVER_IP:
-+ * value type 0 in its config table) in intValue too ("Config item
-+ * received is of boolean type in intValue") and never looks at
-+ * boolValue in a setConfig. ENABLE_VOWIFI is then value & 1.
-+ *
-+ * WIFI_CALL_PREFERENCE is an int, 0..2 and nothing else:
-+ * qcril_qmi_radio_config_imss_map_radio_config_wifi_mode_to_ims_wifi_mode
-+ * gives QMI ims_settings_wfc_preference 2, 3 and 1 for them, and the
-+ * reverse map agrees. The names are AOSP's ImsConfig VOICE_OVER_WIFI_MODE
-+ * values, whose items qcril's numbering follows (26..28 are
-+ * VOICE_OVER_WIFI_SETTING_ENABLED, _ROAMING and _MODE there too).
++ * qcril reads booleans from intValue, never boolValue.
++ * WIFI_CALL_PREFERENCE, as AOSP's VOICE_OVER_WIFI_MODE:
 + */
 +#define QTI_RADIO_CONFIG_WIFI_MODE_WIFI_ONLY            0
 +#define QTI_RADIO_CONFIG_WIFI_MODE_CELLULAR_PREFERRED   1
@@ -869,7 +827,7 @@ index 83f305a..81f1f8c 100644
  guint fake_radio_ext_acks(QtiRadioExt* radio, gboolean report);
  /* Fails the next submit (returns 0); calls add up */
 diff --git a/unit/test_ims.c b/unit/test_ims.c
-index c889ce8..7ac0980 100644
+index c889ce8..dc4e82b 100644
 --- a/unit/test_ims.c
 +++ b/unit/test_ims.c
 @@ -47,7 +47,7 @@ void
@@ -881,7 +839,7 @@ index c889ce8..7ac0980 100644
      TestResult r = { 0 };
      guint id = test_register(ext, &r);
      const gint32 ok[] = { 0 };
-@@ -69,7 +69,7 @@ void
+@@ -69,10 +69,11 @@ void
  test_result(void)
  {
      QtiRadioExt* radio = fake_radio_ext_new();
@@ -890,7 +848,25 @@ index c889ce8..7ac0980 100644
      const gint32 ok[] = { 0 };
      const gint32 fail[] = { 1 };
      TestResult r = { 0 };
-@@ -111,7 +111,7 @@ void
++    int i;
+ 
+     g_assert_true(fake_radio_ext_complete(radio, test_register(ext, &r),
+         1, ok));
+@@ -87,9 +88,10 @@ test_result(void)
+     g_assert_cmpint(r.destroyed, == ,3);
+ 
+     /* Not submitted: the caller keeps its user_data. set_registration
+-     * first asks for the state, that request fails too. */
+-    fake_radio_ext_fail_next(radio);
+-    fake_radio_ext_fail_next(radio);
++     * first sends the 7 settings and asks for the state, those fail too. */
++    for (i = 0; i < 9; i++) {
++        fake_radio_ext_fail_next(radio);
++    }
+     g_assert_cmpuint(test_register(ext, &r), == ,0);
+     g_assert_cmpint(r.destroyed, == ,3);
+ 
+@@ -111,7 +113,7 @@ void
  test_state(void)
  {
      QtiRadioExt* radio = fake_radio_ext_new();
@@ -899,7 +875,7 @@ index c889ce8..7ac0980 100644
      const BinderExtImsInterface* iface = BINDER_EXT_IMS_GET_IFACE(ext);
      int changes = 0;
      gulong id = iface->add_state_handler(ext, test_state_changed, &changes);
-@@ -138,7 +138,7 @@ void
+@@ -138,7 +140,7 @@ void
  test_finalize_disconnects(void)
  {
      QtiRadioExt* radio = fake_radio_ext_new();
@@ -908,7 +884,7 @@ index c889ce8..7ac0980 100644
      const gpointer stale = ext;
  
      binder_ext_ims_unref(ext);
-@@ -148,6 +148,220 @@ test_finalize_disconnects(void)
+@@ -148,6 +150,319 @@ test_finalize_disconnects(void)
      g_object_unref(radio);
  }
  
@@ -979,7 +955,7 @@ index c889ce8..7ac0980 100644
 +        0, 0, 0, 0 };
 +    const gint32 short_reply[] = { 0 };
 +    const guint pending0 = fake_radio_ext_pending(radio);
-+    guint pending, cancelled;
++    guint cancelled;
 +
 +    g_assert_cmpuint(pending0, == ,0);
 +    g_assert_cmpuint(test_config_count(radio), == ,0);
@@ -993,12 +969,6 @@ index c889ce8..7ac0980 100644
 +    /* Wi-Fi preferred unless told otherwise */
 +    test_assert_set_int(radio, QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE,
 +        QTI_RADIO_CONFIG_WIFI_MODE_WIFI_PREFERRED);
-+    g_assert_cmpuint(test_config_count(radio), == ,7);
-+
-+    /* Only once: the second time only asks for and sets the state */
-+    pending = fake_radio_ext_pending(radio);
-+    test_register(ext, &r);
-+    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,pending + 2);
 +    g_assert_cmpuint(test_config_count(radio), == ,7);
 +
 +    /* Answers, good, failed and broken: logged, then gone */
@@ -1108,6 +1078,111 @@ index c889ce8..7ac0980 100644
 +    g_object_unref(radio);
 +}
 +
++/* Answers everything in flight, as the modem would */
++static
++void
++test_complete_all(
++    QtiRadioExt* radio)
++{
++    static const gint32 ok[] = { 0 };
++    static const FAKE_REQ_KIND kinds[] = {
++        FAKE_REQ_GET_CONFIG, FAKE_REQ_SET_CONFIG,
++        FAKE_REQ_SET_REG_STATE, FAKE_REQ_GET_REG_STATE
++    };
++    guint i;
++
++    for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
++        const FakeReq* req;
++
++        while ((req = fake_radio_ext_find(radio, kinds[i])) != NULL) {
++            g_assert_true(fake_radio_ext_complete(radio, req->id,
++                G_N_ELEMENTS(ok), ok));
++        }
++    }
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++}
++
++/*
++ * The sargo at 18:43 on 2026-11-30: the card was switched away and back.
++ * oFono removed the IMS atom with the SIM and made a new one when the SIM
++ * was ready, whose start asked for registration again. The modem had
++ * dropped VoWiFi with the card ("VoWiFi (68) is 0" after the next oFono
++ * restart), so the settings must go out again, not only the first time.
++ */
++static
++void
++test_config_sim_change(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio,
++        QTI_IMS_WFC_PREFERENCE_CELLULAR);
++    TestResult r = { 0 };
++
++    /* oFono start, settings applied and answered */
++    test_register(ext, &r);
++    g_assert_cmpuint(test_config_count(radio), == ,7);
++    test_complete_all(radio);
++    g_assert_cmpuint(test_config_count(radio), == ,0);
++
++    /* New IMS atom after the card change: all of it again */
++    test_register(ext, &r);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,9);
++    g_assert_cmpuint(test_config_count(radio), == ,7);
++    test_assert_get(radio, QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI);
++    test_assert_get(radio, QTI_RADIO_CONFIG_ITEM_WIFI_CALL);
++    test_assert_get(radio, QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE);
++    test_assert_get(radio, QTI_RADIO_CONFIG_ITEM_SMS_OVER_IP);
++    test_assert_set_int(radio, QTI_RADIO_CONFIG_ITEM_ENABLE_VOWIFI, 1);
++    test_assert_set_int(radio, QTI_RADIO_CONFIG_ITEM_SMS_OVER_IP, 1);
++    /* With the preference it was made with */
++    test_assert_set_int(radio, QTI_RADIO_CONFIG_ITEM_WIFI_CALL_PREFERENCE,
++        QTI_RADIO_CONFIG_WIFI_MODE_CELLULAR_PREFERRED);
++    g_assert_nonnull(fake_radio_ext_find(radio, FAKE_REQ_SET_REG_STATE));
++    test_complete_all(radio);
++
++    /* Switching IMS off doesn't touch the settings */
++    g_assert_cmpuint(BINDER_EXT_IMS_GET_IFACE(ext)->set_registration(ext,
++        BINDER_EXT_IMS_REGISTRATION_OFF, test_complete, test_destroy, &r),
++        != ,0);
++    g_assert_cmpuint(test_config_count(radio), == ,0);
++    test_complete_all(radio);
++
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* Two starts with nothing answered yet: finalize cancels both rounds */
++static
++void
++test_config_twice_in_flight(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = qti_ims_new("slot1", radio,
++        QTI_IMS_WFC_PREFERENCE_NONE);
++    static const gint32 ok[] = { 0 };
++    TestResult r = { 0 };
++    const FakeReq* req;
++    guint cancelled;
++
++    test_register(ext, &r);
++    test_register(ext, &r);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,18);
++
++    /* The registration requests hold the object, they finish first */
++    while ((req = fake_radio_ext_find(radio, FAKE_REQ_SET_REG_STATE)) ||
++        (req = fake_radio_ext_find(radio, FAKE_REQ_GET_REG_STATE))) {
++        g_assert_true(fake_radio_ext_complete(radio, req->id,
++            G_N_ELEMENTS(ok), ok));
++    }
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,14);
++    cancelled = fake_radio_ext_cancelled(radio);
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(fake_radio_ext_cancelled(radio), == ,cancelled + 14);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
 +/* No setConfig (AIDL) or a failed submit: registration goes on */
 +static
 +void
@@ -1129,7 +1204,7 @@ index c889ce8..7ac0980 100644
  int
  main(
      int argc,
-@@ -158,5 +372,10 @@ main(
+@@ -158,5 +473,13 @@ main(
      g_test_add_func("/ims/result", test_result);
      g_test_add_func("/ims/state", test_state);
      g_test_add_func("/ims/finalize_disconnects", test_finalize_disconnects);
@@ -1137,6 +1212,9 @@ index c889ce8..7ac0980 100644
 +    g_test_add_func("/ims/config_preference", test_config_preference);
 +    g_test_add_func("/ims/wfc_preference", test_wfc_preference);
 +    g_test_add_func("/ims/config_finalize", test_config_finalize);
++    g_test_add_func("/ims/config_sim_change", test_config_sim_change);
++    g_test_add_func("/ims/config_twice_in_flight",
++        test_config_twice_in_flight);
 +    g_test_add_func("/ims/config_unsupported", test_config_unsupported);
      return g_test_run();
  }
