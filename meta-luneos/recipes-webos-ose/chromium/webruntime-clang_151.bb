@@ -46,8 +46,7 @@ DEPENDS:append = " compiler-rt compiler-rt-native libcxx-native"
 # recipe from whichever LLVM version the distro happens to ship, which is the
 # whole point of meta-browser doing it this way.
 
-# do_add_clang_latest and the clang_* GN args live in chromium-host-llvm.inc,
-# shared with mksnapshot-cross_151.bb.
+# do_add_clang_latest and the clang_* GN args live in chromium-host-llvm.inc.
 
 # Rust
 # ----

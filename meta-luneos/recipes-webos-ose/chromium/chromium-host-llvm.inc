@@ -9,9 +9,9 @@
 #     //third_party/llvm-build/Release+Asserts/cr_build_revision
 # to identify the bundled toolchain and gn gen stops with "Could not read file".
 #
-# Required by both webruntime-clang_151.bb and mksnapshot-cross_151.bb. It used
-# to live only in the former, which is why mksnapshot broke as soon as it was
-# actually built from the git repo rather than the tarball.
+# Required by the webruntime-clang recipes. It was split out of
+# webruntime-clang_151.bb for mksnapshot-cross_151.bb, which has since been
+# removed.
 
 # compiler-rt-native supplies libclang_rt.builtins*, which Chromium links
 # explicitly and do_add_clang_latest below republishes under the per-triple
