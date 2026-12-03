@@ -27,7 +27,14 @@ rule, "selector > * { pointer-events: auto }": pointer-events inherits and
 webOS's property did not, so the element's children (a menu's buttons) still
 take touches. Only "ignore" is translated; it is the only value in use.
 
-Nothing else is changed. Files without either are not written to. Running it
+Chromium has no WebSQL. The system's Mojo and Enyo bring it back
+(/usr/palm/frameworks/websql), but an app that ships its own framework, as
+Enyo 2 apps do (Papyrus eReader), or none at all, gets nothing and its first
+openDatabase throws. Such an app's main page, appinfo.json's "main", gets
+<script src="/usr/palm/frameworks/websql/websql.js"></script> first in its
+<head>. Only that page: the other HTML of a Mojo app is view templates.
+
+Nothing else is changed. Files without any of these are not written to. Running it
 twice changes nothing the second time.
 
     luneos-legacy-html <app-dir>...
@@ -37,6 +44,7 @@ Exit status: 0 when every directory could be handled, 1 otherwise.
 """
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -53,6 +61,19 @@ MOUSE_TARGET_IGNORE = re.compile(rb"-webkit-palm-mouse-target\s*:\s*ignore", re.
 POINTER_EVENTS = re.compile(rb"(?<![-\w])pointer-events\s*:", re.IGNORECASE)
 CSS_COMMENT = re.compile(rb"/\*.*?\*/", re.DOTALL)
 STYLE_BLOCK = re.compile(rb"(<style\b[^>]*>)(.*?)(</style\s*>)", re.IGNORECASE | re.DOTALL)
+
+# Pages that load the system's Mojo or Enyo get WebSQL from it; one that
+# already names websql.js has it.
+HAS_WEBSQL = re.compile(rb"frameworks/(?:mojo|enyo|websql)\b|mojoloader\.js|websql\.js", re.IGNORECASE)
+WEBSQL_TAG = b'<script src="/usr/palm/frameworks/websql/websql.js"></script>'
+# Where the tag goes: just inside <head>, else <html>, else before the first
+# script, else at the very start.
+HEAD_OPEN = re.compile(rb"<head\b[^>]*>", re.IGNORECASE)
+HTML_OPEN = re.compile(rb"<html\b[^>]*>", re.IGNORECASE)
+SCRIPT_OPEN = re.compile(rb"<script\b", re.IGNORECASE)
+# appinfo.json as legacy apps wrote it is not always strict JSON (comments,
+# trailing commas): fall back to reading the two keys.
+APPINFO_KEY = r'"%s"\s*:\s*"([^"]*)"'
 
 HTML_SUFFIXES = (".html", ".htm")
 CSS_SUFFIXES = (".css",)
@@ -106,6 +127,50 @@ def fix_html(data):
     return data, tags + rules
 
 
+def add_websql(data):
+    """Return (data with the WebSQL script first in its <head>, 1), or
+    (data, 0) when the page has WebSQL already."""
+    if HAS_WEBSQL.search(data):
+        return data, 0
+    for pattern in (HEAD_OPEN, HTML_OPEN):
+        m = pattern.search(data)
+        if m:
+            return data[:m.end()] + b"\n" + WEBSQL_TAG + data[m.end():], 1
+    m = SCRIPT_OPEN.search(data)
+    at = m.start() if m else 0
+    return data[:at] + WEBSQL_TAG + b"\n" + data[at:], 1
+
+
+def fix_main_page(data):
+    """fix_html, then add_websql."""
+    data, count = fix_html(data)
+    data, added = add_websql(data)
+    return data, count + added
+
+
+def main_page(app_dir):
+    """The web app's main page as a real path, or None."""
+    try:
+        with open(os.path.join(app_dir, "appinfo.json"), "rb") as f:
+            raw = f.read(1024 * 1024).decode("utf-8", "replace")
+    except OSError:
+        return None
+    try:
+        info = json.loads(raw)
+        app_type, page = info.get("type"), info.get("main")
+    except (ValueError, AttributeError):
+        found = [re.search(APPINFO_KEY % key, raw) for key in ("type", "main")]
+        app_type, page = [m.group(1) if m else None for m in found]
+    if app_type != "web" or not isinstance(page, str) or not page:
+        return None
+    page = page.split("?", 1)[0].split("#", 1)[0]
+    if not page.lower().endswith(HTML_SUFFIXES):
+        return None
+    # compared with the real path of each page fix_app finds by walking
+    # app_dir, so a main elsewhere (absolute, "..", a link out) matches none
+    return os.path.realpath(os.path.join(app_dir, page))
+
+
 def rewrite_file(path, dry_run=False, fixer=fix_html):
     """Fix one file in place with fixer. Returns the number of changes."""
     st = os.lstat(path)
@@ -136,17 +201,19 @@ def rewrite_file(path, dry_run=False, fixer=fix_html):
 def fix_app(app_dir, dry_run=False, log=print):
     """Fix every HTML and CSS file under app_dir. Returns (files, changes)."""
     files = changes = 0
+    entry = main_page(app_dir)
     for root, dirs, names in os.walk(app_dir, followlinks=False):
         dirs.sort()
         for name in sorted(names):
             lower = name.lower()
+            path = os.path.join(root, name)
             if lower.endswith(HTML_SUFFIXES):
-                fixer = fix_html
+                same = entry is not None and os.path.realpath(path) == entry
+                fixer = fix_main_page if same else fix_html
             elif lower.endswith(CSS_SUFFIXES):
                 fixer = fix_css
             else:
                 continue
-            path = os.path.join(root, name)
             n = rewrite_file(path, dry_run, fixer)
             if n:
                 files += 1
