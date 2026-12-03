@@ -35,4 +35,11 @@ do_install() {
     # vendor tree is mounted and before the container's init starts.
     install -d ${D}${localstatedir}/lib/lxc/android/pre-start.d
     install -m 0755 ${UNPACKDIR}/35-container-ueventd ${D}${localstatedir}/lib/lxc/android/pre-start.d/
+
+    # The generated rules live in /var (see the script); udev finds them
+    # through this link, so the rootfs is not written at boot. Until the first
+    # run the link points nowhere, which udev skips.
+    install -d ${D}${sysconfdir}/udev/rules.d
+    ln -sf ${localstatedir}/lib/halium-udev-rules/70-android.rules \
+        ${D}${sysconfdir}/udev/rules.d/70-android.rules
 }
