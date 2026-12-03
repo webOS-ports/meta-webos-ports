@@ -35,6 +35,23 @@ PDK_PALM_OVERLAY_SHA256 ?= "c29a8d66e45182eba92d1fea725cec493a3a57432d316eb61c17
 PDK_PALM_OVERLAY_SIZE ?= "24704268"
 
 PDK_PREFIX = "/opt/pdk"
+
+# Palm's fonts that legacy titles open by name in /usr/share/fonts (NFS Hot
+# Pursuit wants verdana.ttf, KSMPlayer HeiS_nb.ttf), as on webOS: those of
+# palm-overlay-1 the image has no font of its own for. They are linked from
+# there into the downloaded sysroot and dangle until the owner installs;
+# 90-pdk-palm-fonts.conf keeps them out of fontconfig, so the rest of the
+# system's fonts stay as they are.
+PDK_PALM_FONTS = " \
+    Dotum_nb.ttf HeiS_nb.ttf HeiT_nb.ttf Heisei_Kaku_Gothic_nb.ttf \
+    arial.ttf arialbd.ttf arialbi.ttf ariali.ttf \
+    cour.ttf courbd.ttf courbi.ttf couri.ttf \
+    georgia.ttf georgiab.ttf georgiai.ttf georgiaz.ttf \
+    lucon.ttf times.ttf timesbd.ttf timesbi.ttf \
+    timesi.ttf verdana.ttf verdanab.ttf verdanabi.ttf \
+    verdanai.ttf \
+"
+
 PDK_DEST = "${localstatedir}/lib/pdk"
 
 do_configure[noexec] = "1"
@@ -83,6 +100,20 @@ EOF
     install -d ${D}${base_libdir}
     ln -sf ${PDK_PREFIX}/sysroot/lib/ld-linux.so.3 ${D}${base_libdir}/ld-linux.so.3
 
+    install -d ${D}${datadir}/fonts ${D}${sysconfdir}/fonts/conf.d
+    conf=${D}${sysconfdir}/fonts/conf.d/90-pdk-palm-fonts.conf
+    printf '%s\n' '<?xml version="1.0"?>' \
+        '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">' \
+        "<!-- Written by the pdk-installer recipe. Palm's fonts are linked into" \
+        '     ${datadir}/fonts for the PDK titles that open them there by name;' \
+        '     keep them out of everything else. -->' \
+        '<fontconfig>' '  <selectfont>' '    <rejectfont>' > $conf
+    for f in ${PDK_PALM_FONTS}; do
+        ln -sf ${PDK_PREFIX}/sysroot/usr/share/fonts/$f ${D}${datadir}/fonts/$f
+        printf '      <glob>%s</glob>\n' "${datadir}/fonts/$f" >> $conf
+    done
+    printf '%s\n' '    </rejectfont>' '  </selectfont>' '</fontconfig>' >> $conf
+
     install -d ${D}${sysconfdir}/profile.d
     cat > ${D}${sysconfdir}/profile.d/pdk.sh <<EOF
 export PATH="\$PATH:${PDK_PREFIX}"
@@ -94,6 +125,8 @@ FILES:${PN} = " \
     ${systemd_system_unitdir}/pdk-install.service ${systemd_system_unitdir}/pdk-install.path \
     ${libexecdir}/pdk ${datadir}/pdk ${sysconfdir}/pdk ${sysconfdir}/profile.d/pdk.sh \
     ${PDK_PREFIX} ${base_libdir}/ld-linux.so.3 \
+    ${sysconfdir}/fonts/conf.d/90-pdk-palm-fonts.conf \
+    ${@' '.join('${datadir}/fonts/' + f for f in d.getVar('PDK_PALM_FONTS').split())} \
 "
 CONFFILES:${PN} = "${sysconfdir}/pdk/sources.conf"
 
