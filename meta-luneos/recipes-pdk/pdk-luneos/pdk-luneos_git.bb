@@ -13,7 +13,7 @@ PV = "1.0.0+git"
 
 # Pin this to a release commit before shipping. AUTOREV is only appropriate while
 # the shims are still moving.
-SRCREV = "37682a67a408c6f4913138e5e8105b3443ad5f8a"
+SRCREV = "ca3604cfe4e19ad9df9cc62bb38c184f72b22a27"
 
 # Plain git fetch rather than meta-luneos's webos_ports_repo class, so this layer
 # parses standalone without meta-webos-ports present.
@@ -46,15 +46,17 @@ do_compile() {
     # symbols transitively through it. Dropping them breaks 7+ titles at load with
     # "undefined symbol: curl_easy_init".
     ${CC} ${CFLAGS} ${LDFLAGS} -fPIC -shared -Wl,-soname,libpdl.so \
-        -o ${B}/out/libpdl.so ${S}/src/libpdl.c -ldl \
+        -o ${B}/out/libpdl.so ${S}/src/libpdl.c ${S}/src/present_geom.c -ldl \
         -Wl,--no-as-needed -lcurl -lssl -lcrypto -lsqlite3
 
     # The webOS SDL extensions, chained to the renamed sdl12-compat.
     ${CC} ${CFLAGS} ${LDFLAGS} -fPIC -shared -Wl,-soname,libSDL-1.2.so.0 \
-        -o ${B}/out/libSDL-1.2.so.0 ${S}/src/sdl_webos_shim.c \
+        -o ${B}/out/libSDL-1.2.so.0 ${S}/src/sdl_webos_shim.c ${S}/src/present_geom.c \
         -l:libSDL12compat.so.0 -ldl
 
-    # GLES1 extension entry points that Mesa only exposes via eglGetProcAddress.
+    # GLES1 extension entry points that Mesa only exposes via eglGetProcAddress,
+    # the ATC/PVRTC texture decoder (texdecode.c) and the title's own
+    # framebuffer, drawn onto the card with present_geom.c's geometry.
     #
     # --no-as-needed on libGLESv1_CM is load-bearing. This shim resolves every
     # symbol it forwards through eglGetProcAddress/dlsym, so it never references
@@ -64,7 +66,8 @@ do_compile() {
     # chain has to be recorded even though this object does not use it:
     #   ./giddy3: symbol lookup error: undefined symbol: glMatrixMode
     ${CC} ${CFLAGS} ${LDFLAGS} -fPIC -shared -Wl,-soname,libGLES_CM.so \
-        -o ${B}/out/libGLES_CM.so ${S}/src/gles_oes_shim.c \
+        -o ${B}/out/libGLES_CM.so ${S}/src/gles_oes_shim.c ${S}/src/texdecode.c \
+        ${S}/src/present_geom.c \
         -Wl,--no-as-needed -lGLESv1_CM -lEGL -Wl,--as-needed -ldl
 
     # Stub for Palm's media-service video library. NB: CIN_Init returns non-zero
