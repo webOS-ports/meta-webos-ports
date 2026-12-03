@@ -1,0 +1,1229 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] phonebook: add a generic driver for the SIM's own phonebook
+
+ofono-binder-plugin creates its phonebook with the "generic" driver,
+which oFono does not have, so no Halium modem gets org.ofono.Phonebook.
+drivers/rilmodem/phonebook.c reads the SIM's phonebook through the SIM
+atom alone, but is not built.
+
+Add one from it, built for every modem, that reads the phonebook EF_PBR
+describes, or EF_ADN in DF_TELECOM on a card without one. It reports each
+ADN record with its index across the phonebook's files, follows EXT1
+records for long numbers, and reads SNE, ANR and EMAIL records of type 1
+and, through EF_IAP, of type 2.
+
+It writes a record's name and number, up to the 20 digits an ADN record
+holds alone. Writing frees the EXT1 records of the old number; emptying a
+record also empties the records that extend it. Neither happens unless
+the ADN write succeeded.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am                    |    3 +
+ drivers/common/sim-phonebook.c | 1182 ++++++++++++++++++++++++++++++++
+ 2 files changed, 1185 insertions(+)
+ create mode 100644 drivers/common/sim-phonebook.c
+
+diff --git a/Makefile.am b/Makefile.am
+index 60f4294..0eb67cf 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -224,6 +224,9 @@ builtin_sources =
+ builtin_libadd =
+ builtin_cflags =
+ 
++# The SIM's own phonebook, for any modem whose SIM driver reads and writes
++builtin_sources += drivers/common/sim-phonebook.c
++
+ noinst_LTLIBRARIES += gdbus/libgdbus-internal.la
+ 
+ gdbus_libgdbus_internal_la_SOURCES = gdbus/gdbus.h \
+diff --git a/drivers/common/sim-phonebook.c b/drivers/common/sim-phonebook.c
+new file mode 100644
+index 0000000..78f9e8e
+--- /dev/null
++++ b/drivers/common/sim-phonebook.c
+@@ -0,0 +1,1182 @@
++/*
++ * oFono - Open Source Telephony
++ * Copyright (C) 2009 Nokia Corporation and/or its subsidiary(-ies)
++ * Copyright (C) ST-Ericsson SA 2010
++ * Copyright (C) 2008-2011  Intel Corporation
++ * Copyright (C) 2013 Jolla Ltd
++ * Copyright (C) 2014  Canonical Ltd
++ * Copyright (C) 2026  Herman van Hazendonk <github.com@herrie.org>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * The "generic" phonebook driver: the SIM's own phonebook, read and written
++ * through the SIM atom's file system, so it works for any modem whose SIM
++ * driver reads and writes records.
++ *
++ * On a USIM the phonebook is the one EF_PBR describes, in DF_PHONEBOOK under
++ * DF_TELECOM: one or more sets of an EF_ADN and the files that extend it
++ * (TS 31.102, 4.4.2). Type 1 files (SNE, ANR, EMAIL) have one record per
++ * ADN record, type 2 files are reached through the set's EF_IAP and type 3
++ * files (EXT1) through a record number in the record that uses them. A
++ * card with no EF_PBR is read as a SIM: EF_ADN and EF_EXT1 in DF_TELECOM.
++ *
++ * Each ADN record has an index across the whole phonebook: the records of
++ * the first set are 1..n, those of the second follow, and so on. Entries
++ * are reported with it, and write_entry() takes it.
++ *
++ * Writing changes the name and the number of an ADN record. A number takes
++ * up to 20 digits, what an ADN record holds without an EXT1 record. Writing
++ * frees the EXT1 records the number used before; emptying a record also
++ * empties its SNE, ANR and EMAIL records. The phonebook must have been read
++ * first, which the core sees to.
++ *
++ * Derived from drivers/rilmodem/phonebook.c, which never used the RIL.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <errno.h>
++
++#include <ell/ell.h>
++
++#include <ofono/log.h>
++#include <ofono/modem.h>
++#include <ofono/phonebook.h>
++#include <ofono/sim.h>
++
++#include "ofono.h"
++#include "common.h"
++#include "util.h"
++#include "simfs.h"
++#include "simutil.h"
++
++#define UNUSED			0xFF
++
++#define EXT1_ADDITIONAL_DATA	2
++#define EXT1_RECORD_LENGTH	13
++
++/* An ADN record is the name, then these 14 bytes (TS 51.011, 10.5.1) */
++#define ADN_FOOTER		14
++#define ADN_NUMBER_BYTES	10
++#define ADN_MAX_DIGITS		20	/* two in each of the 10 bytes */
++
++/* TON (Type Of Number) See TS 24.008 */
++#define TON_MASK		0x70
++#define TON_INTERNATIONAL	0x10
++
++#define TYPE_UNKNOWN_NUMBER	129
++#define TYPE_INTERNATIONAL	145
++
++#define EFPBR_FILEID		0x4F30
++
++enum pbr_tag {
++	TYPE_1_TAG = 0xA8,
++	TYPE_2_TAG = 0xA9,
++	TYPE_3_TAG = 0xAA
++};
++
++enum file_tag {
++	TAG_ADN = 0xC0,
++	TAG_IAP = 0xC1,
++	TAG_EXT1 = 0xC2,
++	TAG_SNE = 0xC3,
++	TAG_ANR = 0xC4,
++	TAG_EMAIL = 0xCA,
++};
++
++static const unsigned char sim_path[] = { 0x3F, 0x00, 0x7F, 0x10 };
++static const unsigned char usim_path[] = { 0x3F, 0x00, 0x7F, 0x10, 0x5F, 0x3A };
++
++/*
++ * Table for BCD to utf8 conversion. See table 4.4 in TS 31.102.
++ * BCD 0x0C indicates pause before sending following digits as DTMF tones.
++ * BCD 0x0D is a wildcard that means "any digit". These values are mapped to
++ * ',' and '?', following the Android/iPhone convention for the first and Nokia
++ * convention for the second (only OEM that I have seen that supports this
++ * feature). BCD 0x0E is reserved, we convert it to 'r'.
++ */
++static const char digit_to_utf8[] = "0123456789*#,?r";
++
++/* A file of a set, as EF_PBR lists it */
++struct pb_file {
++	enum pbr_tag pbr_type;
++	enum file_tag tag;
++	int file_id;
++	int record_length;	/* 0 until read */
++	int records;		/* 0 until read */
++	unsigned char *data;	/* its records while needed, unread ones empty */
++};
++
++/* What one ADN record holds */
++struct pb_entry {
++	int record;
++	char *name;
++	char *number;		/* '+' for an international one */
++	bool international;
++	char *anr;
++	char *sne;
++	char *email;
++	struct l_queue *ext;	/* the EXT1 records of the number, in order */
++	struct l_queue *anr_ext;	/* and of the ANR */
++};
++
++/* One EF_PBR record: an EF_ADN and the files that go with it */
++struct pb_set {
++	struct l_queue *files;	/* struct pb_file, in EF_PBR order */
++	struct pb_file *adn;
++	struct pb_file *ext1;
++	struct pb_file *iap;
++	int first_index;	/* the index of the ADN's first record */
++	int records;		/* of the arrays, the ADN's once decoded */
++	struct pb_entry **entries;	/* by record - 1, NULL when empty */
++	struct l_queue **companions;	/* by record - 1, of struct pb_link */
++};
++
++/* A record of another file that belongs to an ADN record */
++struct pb_link {
++	struct pb_file *file;
++	int record;
++};
++
++struct pb_data {
++	struct ofono_phonebook *pb;
++	struct ofono_sim *sim;
++	struct ofono_sim_context *context;
++	const unsigned char *path;
++	unsigned int path_len;
++	struct l_queue *sets;	/* struct pb_set */
++	struct l_idle *register_idle;
++	/* the read in progress */
++	const struct l_queue_entry *next_set;
++	const struct l_queue_entry *next_file;
++	ofono_phonebook_cb_t cb;
++	void *cb_data;
++	/* the write in progress */
++	ofono_phonebook_cb_t write_cb;
++	void *write_data;
++	struct pb_set *write_set;
++	int write_record;
++	bool write_empty;
++	int companions_left;	/* writes queued after the ADN's */
++};
++
++static void read_next_file(struct pb_data *pbd);
++
++static void callback_with_failure(ofono_phonebook_cb_t cb, void *data)
++{
++	struct ofono_error error = { .type = OFONO_ERROR_TYPE_FAILURE };
++
++	cb(&error, data);
++}
++
++static int min_int(int a, int b)
++{
++	return a < b ? a : b;
++}
++
++static void pb_file_free(void *data)
++{
++	struct pb_file *f = data;
++
++	l_free(f->data);
++	l_free(f);
++}
++
++/* Record record of f, or NULL when f has no such record or is not read */
++static const unsigned char *file_record(const struct pb_file *f, int record)
++{
++	if (f->data == NULL || record < 1 || record > f->records)
++		return NULL;
++
++	return f->data + (size_t) (record - 1) * f->record_length;
++}
++
++static void pb_entry_free(void *data)
++{
++	struct pb_entry *e = data;
++
++	l_free(e->name);
++	l_free(e->number);
++	l_free(e->anr);
++	l_free(e->sne);
++	l_free(e->email);
++	l_queue_destroy(e->ext, NULL);
++	l_queue_destroy(e->anr_ext, NULL);
++	l_free(e);
++}
++
++
++static void pb_set_free(void *data)
++{
++	struct pb_set *set = data;
++	int i;
++
++	l_queue_destroy(set->files, pb_file_free);
++
++	for (i = 0; i < set->records; i++) {
++		if (set->entries[i])
++			pb_entry_free(set->entries[i]);
++
++		l_queue_destroy(set->companions[i], l_free);
++	}
++
++	l_free(set->entries);
++	l_free(set->companions);
++	l_free(set);
++}
++
++
++static struct pb_set *pb_set_new(void)
++{
++	struct pb_set *set = l_new(struct pb_set, 1);
++
++	set->files = l_queue_new();
++	return set;
++}
++
++static struct pb_file *pb_set_add_file(struct pb_set *set,
++					enum pbr_tag pbr_type,
++					enum file_tag tag, int file_id)
++{
++	struct pb_file *f = l_new(struct pb_file, 1);
++
++	f->pbr_type = pbr_type;
++	f->tag = tag;
++	f->file_id = file_id;
++	l_queue_push_tail(set->files, f);
++
++	if (tag == TAG_ADN && pbr_type == TYPE_1_TAG && set->adn == NULL)
++		set->adn = f;
++	else if (tag == TAG_EXT1 && set->ext1 == NULL)
++		set->ext1 = f;
++	else if (tag == TAG_IAP && set->iap == NULL)
++		set->iap = f;
++
++	return f;
++}
++
++/* ---- decoding ----------------------------------------------------------- */
++
++/* The digits of a BCD number, n bytes of it: -> a string of up to 2n */
++static char *bcd_to_string(const unsigned char *bcd, int n, bool plus)
++{
++	char *out = l_new(char, 2 * n + 2);
++	char *p = out;
++	int i;
++
++	if (plus)
++		*p++ = '+';
++
++	for (i = 0; i < n; i++) {
++		unsigned char lo = bcd[i] & 0x0f;
++		unsigned char hi = bcd[i] >> 4;
++
++		if (lo == 0x0f)
++			break;
++
++		*p++ = digit_to_utf8[lo];
++
++		if (hi == 0x0f)
++			break;
++
++		*p++ = digit_to_utf8[hi];
++	}
++
++	*p = '\0';
++	return out;
++}
++
++static bool record_empty(const unsigned char *data, int len)
++{
++	int i;
++
++	for (i = 0; i < len; i++)
++		if (data[i] != UNUSED)
++			return false;
++
++	return true;
++}
++
++/* The name and number of an ADN record; NULL for an empty one */
++static struct pb_entry *decode_adn(const unsigned char *data, int len,
++					int record)
++{
++	int alpha_length = len - ADN_FOOTER;
++	const unsigned char *footer = data + alpha_length;
++	struct pb_entry *e;
++	char *name = NULL;
++	char *number = NULL;
++	bool international = false;
++	int bcd_len = footer[0];
++
++	if (alpha_length < 0)
++		return NULL;
++
++	if (alpha_length > 0 && data[0] != UNUSED)
++		name = sim_string_to_utf8(data, alpha_length);
++
++	/* The length counts the TON/NPI byte too */
++	if (bcd_len != UNUSED && bcd_len >= 2) {
++		bcd_len = min_int(bcd_len - 1, ADN_NUMBER_BYTES);
++		international = (footer[1] & TON_MASK) == TON_INTERNATIONAL;
++		number = bcd_to_string(footer + 2, bcd_len, international);
++	}
++
++	if ((name == NULL || *name == '\0') &&
++			(number == NULL || *number == '\0' ||
++			!strcmp(number, "+"))) {
++		l_free(name);
++		l_free(number);
++		return NULL;
++	}
++
++	e = l_new(struct pb_entry, 1);
++	e->record = record;
++	e->name = name;
++	e->number = number;
++	e->international = international;
++
++	return e;
++}
++
++static int ext1_record(const unsigned char *data, int len)
++{
++	return len > 0 ? data[len - 1] : UNUSED;
++}
++
++/* Follows an EXT1 chain from record, appending its digits to *number */
++static void follow_ext1(struct pb_set *set, int record, char **number,
++				struct l_queue **chain)
++{
++	int hops = 0;
++
++	if (set->ext1 == NULL || set->ext1->record_length < EXT1_RECORD_LENGTH)
++		return;
++
++	while (record != UNUSED && record > 0 && hops++ < 255) {
++		const unsigned char *ext = file_record(set->ext1, record);
++		char *digits, *joined;
++
++		if (ext == NULL)
++			return;
++
++		if (*chain == NULL)
++			*chain = l_queue_new();
++
++		l_queue_push_tail(*chain, L_INT_TO_PTR(record));
++
++		if (ext[0] == EXT1_ADDITIONAL_DATA) {
++			digits = bcd_to_string(ext + 2, min_int(ext[1], 10),
++						false);
++			joined = l_strdup_printf("%s%s", *number ? *number : "",
++							digits);
++			l_free(*number);
++			l_free(digits);
++			*number = joined;
++		}
++
++		record = ext[12];
++	}
++}
++
++static void link_companion(struct pb_set *set, int adn_record,
++				struct pb_file *file, int record)
++{
++	struct pb_link *link = l_new(struct pb_link, 1);
++	struct l_queue **links = &set->companions[adn_record - 1];
++
++	link->file = file;
++	link->record = record;
++
++	if (*links == NULL)
++		*links = l_queue_new();
++
++	l_queue_push_tail(*links, link);
++}
++
++/* What a record of a type 1 or type 2 file adds to an entry */
++static void decode_companion(struct pb_set *set, struct pb_entry *e,
++				struct pb_file *f, int record,
++				const unsigned char *data)
++{
++	int len = f->record_length;
++	char *text;
++
++	if (record_empty(data, len))
++		return;
++
++	link_companion(set, e->record, f, record);
++
++	/* A type 2 record ends in the ADN's SFI and record number */
++	if (f->pbr_type == TYPE_2_TAG && f->tag != TAG_ANR)
++		len -= 2;
++
++	switch (f->tag) {
++	case TAG_SNE:
++		text = sim_string_to_utf8(data, len);
++		if (text && *text && e->sne == NULL) {
++			e->sne = text;
++			text = NULL;
++		}
++		l_free(text);
++		break;
++	case TAG_EMAIL:
++		text = sim_string_to_utf8(data, len);
++		if (text && *text && e->email == NULL) {
++			e->email = text;
++			text = NULL;
++		}
++		l_free(text);
++		break;
++	case TAG_ANR:
++		/* AAS record, then the ADN layout's 14 byte footer, less CCP */
++		if (len < 15 || data[0] == UNUSED || data[1] < 2 ||
++				data[1] == UNUSED || e->anr != NULL)
++			break;
++
++		e->anr = bcd_to_string(data + 3, min_int(data[1] - 1,
++						ADN_NUMBER_BYTES),
++				(data[2] & TON_MASK) == TON_INTERNATIONAL);
++		follow_ext1(set, data[14], &e->anr, &e->anr_ext);
++		break;
++	default:
++		break;
++	}
++}
++
++/* All of a set's files are in: -> its entries */
++static void decode_set(struct pb_set *set)
++{
++	struct pb_file *adn = set->adn;
++	int record;
++
++	set->records = adn->records;
++	set->entries = l_new(struct pb_entry *, set->records);
++	set->companions = l_new(struct l_queue *, set->records);
++
++	for (record = 1; record <= set->records; record++) {
++		const unsigned char *data = file_record(adn, record);
++		const unsigned char *iap = NULL;
++		const struct l_queue_entry *l;
++		struct pb_entry *e;
++		int iap_slot = 0;
++
++		if (data == NULL)
++			continue;
++
++		e = decode_adn(data, adn->record_length, record);
++		if (e == NULL)
++			continue;
++
++		set->entries[record - 1] = e;
++
++		follow_ext1(set, ext1_record(data, adn->record_length),
++				&e->number, &e->ext);
++
++		if (set->iap)
++			iap = file_record(set->iap, record);
++
++		for (l = l_queue_get_entries(set->files); l; l = l->next) {
++			struct pb_file *f = l->data;
++			const unsigned char *rec;
++			int r;
++
++			if (f == adn || f->tag == TAG_IAP ||
++					f->tag == TAG_EXT1 || f->data == NULL)
++				continue;
++
++			if (f->pbr_type == TYPE_1_TAG) {
++				r = record;
++			} else if (f->pbr_type == TYPE_2_TAG) {
++				int slot = iap_slot++;
++
++				if (iap == NULL ||
++					slot >= set->iap->record_length ||
++						iap[slot] == UNUSED)
++					continue;
++
++				r = iap[slot];
++			} else {
++				continue;
++			}
++
++			rec = file_record(f, r);
++			if (rec)
++				decode_companion(set, e, f, r, rec);
++		}
++
++		if (iap && !record_empty(iap, set->iap->record_length))
++			link_companion(set, record, set->iap, record);
++	}
++}
++
++/* ---- reading ------------------------------------------------------------ */
++
++static void read_done(struct pb_data *pbd, bool ok)
++{
++	ofono_phonebook_cb_t cb = pbd->cb;
++	void *cb_data = pbd->cb_data;
++	struct ofono_error error;
++	int capacity = 0;
++	int name_length = -1;
++	const struct l_queue_entry *l;
++
++	pbd->cb = NULL;
++	pbd->cb_data = NULL;
++
++	for (l = l_queue_get_entries(pbd->sets); ok && l; l = l->next) {
++		struct pb_set *set = l->data;
++		const struct l_queue_entry *f;
++		int record;
++
++		set->first_index = capacity + 1;
++		capacity += set->adn->records;
++
++		if (name_length < 0 ||
++				set->adn->record_length - ADN_FOOTER <
++								name_length)
++			name_length = set->adn->record_length - ADN_FOOTER;
++
++		decode_set(set);
++
++		for (record = 1; record <= set->records; record++) {
++			struct pb_entry *e = set->entries[record - 1];
++
++			if (e == NULL)
++				continue;
++
++			ofono_phonebook_entry(pbd->pb,
++				set->first_index + e->record - 1,
++				e->number,
++				e->international ? TYPE_INTERNATIONAL :
++							TYPE_UNKNOWN_NUMBER,
++				e->name, -1, NULL,
++				e->anr, e->anr ? TYPE_UNKNOWN_NUMBER : -1,
++				e->sne, e->email, NULL, NULL);
++		}
++
++		/* Only the ADN's and the EXT1's records are needed now */
++		for (f = l_queue_get_entries(set->files); f; f = f->next) {
++			struct pb_file *file = f->data;
++
++			if (file == set->adn || file == set->ext1)
++				continue;
++
++			l_free(file->data);
++			file->data = NULL;
++		}
++	}
++
++	if (ok && capacity > 0)
++		ofono_phonebook_set_capacity(pbd->pb, capacity,
++						name_length, ADN_MAX_DIGITS);
++
++	if (!ok)
++		l_queue_clear(pbd->sets, pb_set_free);
++
++	memset(&error, 0, sizeof(error));
++	error.type = ok ? OFONO_ERROR_TYPE_NO_ERROR : OFONO_ERROR_TYPE_FAILURE;
++	cb(&error, cb_data);
++}
++
++static void file_read_cb(int ok, int total_length, int record,
++				const unsigned char *data,
++				int record_length, void *userdata)
++{
++	struct pb_data *pbd = userdata;
++	struct pb_set *set = pbd->next_set->data;
++	struct pb_file *f = pbd->next_file->data;
++
++	if (!ok) {
++		if (f == set->adn) {
++			ofono_warn("No EF_ADN %04x in the SIM phonebook",
++					f->file_id);
++			/* A set without its ADN has nothing to give */
++			pbd->next_file = NULL;
++		} else {
++			DBG("no file %04x", f->file_id);
++			pbd->next_file = pbd->next_file->next;
++		}
++
++		read_next_file(pbd);
++		return;
++	}
++
++	if (record_length <= 0 || total_length < record_length) {
++		pbd->next_file = pbd->next_file->next;
++		read_next_file(pbd);
++		return;
++	}
++
++	if (f->data == NULL) {
++		f->record_length = record_length;
++		f->records = total_length / record_length;
++		f->data = l_malloc((size_t) f->records * record_length);
++		memset(f->data, UNUSED, (size_t) f->records * record_length);
++	}
++
++	if (record >= 1 && record <= f->records &&
++			record_length == f->record_length)
++		memcpy(f->data + (size_t) (record - 1) * record_length,
++			data, record_length);
++
++	if (record < f->records)
++		return;
++
++	pbd->next_file = pbd->next_file->next;
++	read_next_file(pbd);
++}
++
++/* Reads the next file of the set, or the next set's first */
++static void read_next_file(struct pb_data *pbd)
++{
++	for (;;) {
++		struct pb_set *set;
++		struct pb_file *f;
++
++		if (pbd->next_file == NULL) {
++			struct pb_set *done = pbd->next_set->data;
++			const struct l_queue_entry *next = pbd->next_set->next;
++
++			/* A set whose ADN could not be read is dropped */
++			if (done->adn == NULL || done->adn->records == 0) {
++				l_queue_remove(pbd->sets, done);
++				pb_set_free(done);
++			}
++
++			pbd->next_set = next;
++
++			if (pbd->next_set == NULL) {
++				read_done(pbd, !l_queue_isempty(pbd->sets));
++				return;
++			}
++
++			set = pbd->next_set->data;
++			pbd->next_file = l_queue_get_entries(set->files);
++			continue;
++		}
++
++		set = pbd->next_set->data;
++		f = pbd->next_file->data;
++
++		/* The ADN first: the set is nothing without it */
++		if (pbd->next_file == l_queue_get_entries(set->files) &&
++				set->adn && f != set->adn) {
++			l_queue_remove(set->files, set->adn);
++			l_queue_push_head(set->files, set->adn);
++			pbd->next_file = l_queue_get_entries(set->files);
++			f = set->adn;
++		}
++
++		/* Files the decoder does not use are not read */
++		if (f->tag != TAG_ADN && f->tag != TAG_EXT1 &&
++				f->tag != TAG_IAP && f->tag != TAG_SNE &&
++				f->tag != TAG_ANR && f->tag != TAG_EMAIL) {
++			pbd->next_file = pbd->next_file->next;
++			continue;
++		}
++
++		if (sim_fs_read(pbd->context, f->file_id,
++				OFONO_SIM_FILE_STRUCTURE_FIXED, 0, 0,
++				pbd->path, pbd->path_len,
++				file_read_cb, pbd) < 0) {
++			pbd->next_file = pbd->next_file->next;
++			continue;
++		}
++
++		return;
++	}
++}
++
++static void start_reading_sets(struct pb_data *pbd)
++{
++	struct pb_set *set;
++
++	if (l_queue_isempty(pbd->sets)) {
++		read_done(pbd, false);
++		return;
++	}
++
++	pbd->next_set = l_queue_get_entries(pbd->sets);
++	set = pbd->next_set->data;
++	pbd->next_file = l_queue_get_entries(set->files);
++	read_next_file(pbd);
++}
++
++/* A SIM, or a USIM without EF_PBR: EF_ADN and EF_EXT1 in DF_TELECOM */
++static void start_sim_read(struct pb_data *pbd)
++{
++	struct pb_set *set = pb_set_new();
++
++	DBG("reading the SIM phonebook of DF_TELECOM");
++
++	pbd->path = sim_path;
++	pbd->path_len = sizeof(sim_path);
++
++	pb_set_add_file(set, TYPE_1_TAG, TAG_ADN, SIM_EFADN_FILEID);
++	pb_set_add_file(set, TYPE_3_TAG, TAG_EXT1, SIM_EFEXT1_FILEID);
++	l_queue_push_tail(pbd->sets, set);
++
++	start_reading_sets(pbd);
++}
++
++/* One EF_PBR record: its constructed tags, each a list of files */
++static struct pb_set *parse_pbr(const unsigned char *data, int len)
++{
++	struct pb_set *set = pb_set_new();
++	const unsigned char *end = data + len;
++	const unsigned char *ptr = data;
++
++	while (ptr + 2 <= end) {
++		enum pbr_tag pbr_type = ptr[0];
++		const unsigned char *tlv, *tlv_end;
++		int tlv_len = ptr[1];
++
++		if (pbr_type != TYPE_1_TAG && pbr_type != TYPE_2_TAG &&
++				pbr_type != TYPE_3_TAG)
++			break;
++
++		tlv = ptr + 2;
++		tlv_end = tlv + tlv_len;
++
++		if (tlv_end > end)
++			break;
++
++		while (tlv + 2 <= tlv_end) {
++			int file_len = tlv[1];
++
++			/* File id, then an optional SFI */
++			if (file_len >= 2 && tlv + 2 + file_len <= tlv_end)
++				pb_set_add_file(set, pbr_type, tlv[0],
++						(tlv[2] << 8) | tlv[3]);
++
++			tlv += 2 + file_len;
++		}
++
++		ptr = tlv_end;
++	}
++
++	if (set->adn == NULL) {
++		pb_set_free(set);
++		return NULL;
++	}
++
++	return set;
++}
++
++static void pbr_read_cb(int ok, int total_length, int record,
++			const unsigned char *data, int record_length,
++			void *userdata)
++{
++	struct pb_data *pbd = userdata;
++	struct pb_set *set;
++
++	if (!ok) {
++		/* The records read before the error still count */
++		if (!l_queue_isempty(pbd->sets)) {
++			start_reading_sets(pbd);
++			return;
++		}
++
++		DBG("no EF_PBR, trying the SIM files");
++		start_sim_read(pbd);
++		return;
++	}
++
++	set = parse_pbr(data, record_length);
++	if (set)
++		l_queue_push_tail(pbd->sets, set);
++
++	if (record_length <= 0 || record * record_length < total_length)
++		return;
++
++	DBG("EF_PBR: %u sets", l_queue_length(pbd->sets));
++
++	if (l_queue_isempty(pbd->sets)) {
++		start_sim_read(pbd);
++		return;
++	}
++
++	start_reading_sets(pbd);
++}
++
++static void generic_export_entries(struct ofono_phonebook *pb,
++					const char *storage,
++					ofono_phonebook_cb_t cb, void *data)
++{
++	struct pb_data *pbd = ofono_phonebook_get_data(pb);
++
++	DBG("storage %s", storage);
++
++	/* Only the SIM's memory, and one read at a time */
++	if (strcmp(storage, "SM") != 0 || pbd->cb != NULL) {
++		callback_with_failure(cb, data);
++		return;
++	}
++
++	l_queue_clear(pbd->sets, pb_set_free);
++	pbd->cb = cb;
++	pbd->cb_data = data;
++	pbd->path = usim_path;
++	pbd->path_len = sizeof(usim_path);
++
++	if (sim_fs_read(pbd->context, EFPBR_FILEID,
++			OFONO_SIM_FILE_STRUCTURE_FIXED, 0, 0,
++			usim_path, sizeof(usim_path),
++			pbr_read_cb, pbd) < 0) {
++		pbd->cb = NULL;
++		pbd->cb_data = NULL;
++		callback_with_failure(cb, data);
++	}
++}
++
++/* ---- writing ------------------------------------------------------------ */
++
++static int utf8_to_bcd_digit(char c)
++{
++	const char *p;
++
++	if (c == '\0')
++		return -1;
++
++	p = strchr(digit_to_utf8, c);
++	if (p == NULL || *p == 'r')
++		return -1;
++
++	return (int) (p - digit_to_utf8);
++}
++
++/*
++ * Builds an ADN record of len bytes: -> false when the name or the number
++ * does not fit, or the number has something no ADN record can hold.
++ */
++static bool build_adn(unsigned char *out, int len, const char *name,
++				const char *number)
++{
++	int alpha_length = len - ADN_FOOTER;
++	unsigned char *footer;
++	unsigned char *alpha = NULL;
++	int alpha_written = 0;
++	bool international = false;
++	size_t digits = 0;
++	size_t i;
++
++	if (alpha_length < 0)
++		return false;
++
++	memset(out, UNUSED, len);
++	footer = out + alpha_length;
++
++	if (name && *name) {
++		/* Asked for more than fits, to see whether it all does */
++		alpha = utf8_to_sim_string(name, 255, &alpha_written);
++		if (alpha == NULL)
++			return false;
++
++		if (alpha_written > alpha_length) {
++			l_free(alpha);
++			return false;
++		}
++
++		memcpy(out, alpha, alpha_written);
++		l_free(alpha);
++	}
++
++	if (number && *number) {
++		if (number[0] == '+') {
++			international = true;
++			number++;
++		}
++
++		digits = strlen(number);
++		if (digits == 0 || digits > ADN_MAX_DIGITS)
++			return false;
++
++		for (i = 0; i < digits; i++) {
++			int d = utf8_to_bcd_digit(number[i]);
++
++			if (d < 0)
++				return false;
++
++			if (i % 2 == 0)
++				footer[2 + i / 2] = 0xF0 | d;
++			else
++				footer[2 + i / 2] = (footer[2 + i / 2] & 0x0F) |
++								(d << 4);
++		}
++
++		footer[0] = (digits + 1) / 2 + 1;
++		footer[1] = international ? 0x91 : 0x81;
++	} else if (name == NULL || *name == '\0') {
++		/* An empty record */
++		return true;
++	} else {
++		/* A name alone: no number, but a valid TON/NPI */
++		footer[0] = 1;
++		footer[1] = 0x81;
++	}
++
++	return true;
++}
++
++static struct pb_set *find_set(struct pb_data *pbd, int index, int *record)
++{
++	const struct l_queue_entry *l;
++
++	for (l = l_queue_get_entries(pbd->sets); l; l = l->next) {
++		struct pb_set *set = l->data;
++
++		if (index >= set->first_index &&
++				index < set->first_index + set->adn->records) {
++			*record = index - set->first_index + 1;
++			return set;
++		}
++	}
++
++	return NULL;
++}
++
++/* The write is done: the ADN record's and what came after it */
++static void write_done(struct pb_data *pbd, bool ok)
++{
++	ofono_phonebook_cb_t cb = pbd->write_cb;
++	void *data = pbd->write_data;
++	struct ofono_error error;
++
++	pbd->write_cb = NULL;
++	pbd->write_data = NULL;
++	pbd->write_set = NULL;
++
++	memset(&error, 0, sizeof(error));
++	error.type = ok ? OFONO_ERROR_TYPE_NO_ERROR : OFONO_ERROR_TYPE_FAILURE;
++	cb(&error, data);
++}
++
++/* A record that extended the entry: emptied or not, the entry is written */
++static void companion_write_cb(int ok, void *userdata)
++{
++	struct pb_data *pbd = userdata;
++
++	if (!ok)
++		ofono_warn("Could not empty a record of the SIM phonebook");
++
++	if (--pbd->companions_left == 0)
++		write_done(pbd, true);
++}
++
++/* Empties a record of file, after what was queued before it */
++static void empty_record(struct pb_data *pbd, struct pb_file *f, int record)
++{
++	unsigned char *buf;
++
++	if (f->record_length <= 0)
++		return;
++
++	buf = l_malloc(f->record_length);
++	memset(buf, UNUSED, f->record_length);
++
++	if (sim_fs_write_path(pbd->context, f->file_id, companion_write_cb,
++				OFONO_SIM_FILE_STRUCTURE_FIXED, record,
++				buf, f->record_length,
++				pbd->path, pbd->path_len, pbd) == 0)
++		pbd->companions_left++;
++
++	l_free(buf);
++}
++
++static void empty_ext1(struct pb_data *pbd, struct pb_set *set,
++			struct l_queue *chain)
++{
++	const struct l_queue_entry *l;
++
++	if (set->ext1 == NULL)
++		return;
++
++	for (l = l_queue_get_entries(chain); l; l = l->next)
++		empty_record(pbd, set->ext1, L_PTR_TO_INT(l->data));
++}
++
++/*
++ * The ADN record is written: what it no longer uses is emptied, the EXT1
++ * records of its old number and, when it was emptied, the records of the
++ * files that extend it.
++ */
++static void adn_written(struct pb_data *pbd, struct pb_set *set, int record,
++				bool empty)
++{
++	struct pb_entry *old = set->entries[record - 1];
++	const struct l_queue_entry *l;
++
++	if (old) {
++		empty_ext1(pbd, set, old->ext);
++		l_queue_destroy(old->ext, NULL);
++		old->ext = NULL;
++	}
++
++	if (!empty) {
++		if (old == NULL) {
++			old = l_new(struct pb_entry, 1);
++			old->record = record;
++			set->entries[record - 1] = old;
++		}
++
++		return;
++	}
++
++	for (l = l_queue_get_entries(set->companions[record - 1]); l;
++			l = l->next) {
++		struct pb_link *link = l->data;
++
++		empty_record(pbd, link->file, link->record);
++	}
++
++	l_queue_destroy(set->companions[record - 1], l_free);
++	set->companions[record - 1] = NULL;
++
++	if (old) {
++		empty_ext1(pbd, set, old->anr_ext);
++		pb_entry_free(old);
++		set->entries[record - 1] = NULL;
++	}
++}
++
++static void adn_write_cb(int ok, void *userdata)
++{
++	struct pb_data *pbd = userdata;
++
++	if (!ok) {
++		write_done(pbd, false);
++		return;
++	}
++
++	pbd->companions_left = 0;
++	adn_written(pbd, pbd->write_set, pbd->write_record, pbd->write_empty);
++
++	/* Answered once the records it no longer uses are emptied too */
++	if (pbd->companions_left == 0)
++		write_done(pbd, true);
++}
++
++static void generic_write_entry(struct ofono_phonebook *pb, int index,
++				const char *name, const char *number,
++				ofono_phonebook_cb_t cb, void *data)
++{
++	struct pb_data *pbd = ofono_phonebook_get_data(pb);
++	struct pb_set *set;
++	unsigned char *buf;
++	int record = 0;
++	int err;
++
++	DBG("index %d", index);
++
++	if (pbd->write_cb != NULL || pbd->cb != NULL) {
++		callback_with_failure(cb, data);
++		return;
++	}
++
++	set = find_set(pbd, index, &record);
++	if (set == NULL) {
++		callback_with_failure(cb, data);
++		return;
++	}
++
++	buf = l_malloc(set->adn->record_length);
++
++	if (!build_adn(buf, set->adn->record_length, name, number)) {
++		l_free(buf);
++		callback_with_failure(cb, data);
++		return;
++	}
++
++	pbd->write_cb = cb;
++	pbd->write_data = data;
++	pbd->write_set = set;
++	pbd->write_record = record;
++	pbd->write_empty = (name == NULL || *name == '\0') &&
++				(number == NULL || *number == '\0');
++
++	err = sim_fs_write_path(pbd->context, set->adn->file_id, adn_write_cb,
++				OFONO_SIM_FILE_STRUCTURE_FIXED, record,
++				buf, set->adn->record_length,
++				pbd->path, pbd->path_len, pbd);
++	l_free(buf);
++
++	if (err < 0) {
++		pbd->write_cb = NULL;
++		pbd->write_data = NULL;
++		pbd->write_set = NULL;
++		callback_with_failure(cb, data);
++	}
++}
++
++/* ---- the atom ----------------------------------------------------------- */
++
++static void delayed_register(struct l_idle *idle, void *user_data)
++{
++	struct ofono_phonebook *pb = user_data;
++	struct pb_data *pbd = ofono_phonebook_get_data(pb);
++
++	l_idle_remove(pbd->register_idle);
++	pbd->register_idle = NULL;
++	ofono_phonebook_register(pb);
++}
++
++static int generic_phonebook_probe(struct ofono_phonebook *pb,
++					unsigned int vendor, void *user)
++{
++	struct ofono_modem *modem = user;
++	struct pb_data *pbd;
++	struct ofono_sim *sim;
++
++	sim = __ofono_atom_find(OFONO_ATOM_TYPE_SIM, modem);
++	if (sim == NULL)
++		return -ENOENT;
++
++	pbd = l_new(struct pb_data, 1);
++	pbd->pb = pb;
++	pbd->sim = sim;
++	pbd->context = ofono_sim_context_create(sim);
++
++	if (pbd->context == NULL) {
++		l_free(pbd);
++		return -ENOENT;
++	}
++
++	pbd->sets = l_queue_new();
++	ofono_phonebook_set_data(pb, pbd);
++	pbd->register_idle = l_idle_create(delayed_register, pb, NULL);
++
++	return 0;
++}
++
++static void generic_phonebook_remove(struct ofono_phonebook *pb)
++{
++	struct pb_data *pbd = ofono_phonebook_get_data(pb);
++
++	if (pbd == NULL)
++		return;
++
++	ofono_phonebook_set_data(pb, NULL);
++	l_idle_remove(pbd->register_idle);
++
++	/* No callback comes for what was queued on it */
++	ofono_sim_context_free(pbd->context);
++	l_queue_destroy(pbd->sets, pb_set_free);
++	l_free(pbd);
++}
++
++static const struct ofono_phonebook_driver driver = {
++	.probe		= generic_phonebook_probe,
++	.remove		= generic_phonebook_remove,
++	.export_entries	= generic_export_entries,
++	.write_entry	= generic_write_entry,
++};
++
++OFONO_ATOM_DRIVER_BUILTIN(phonebook, generic, &driver)
