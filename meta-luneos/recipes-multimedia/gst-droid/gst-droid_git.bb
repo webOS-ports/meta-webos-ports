@@ -26,7 +26,10 @@ RDEPENDS:${PN} += "libhybris"
 
 # Depends on droidmedia/libhybris which have this restriction.
 COMPATIBLE_MACHINE = "^halium$"
-PACKAGE_ARCH = "${MACHINE_ARCH}"
+# Not MACHINE_ARCH: per-device tuning is read at runtime from
+# ${sysconfdir}/gst-droid/, which luneos-device-config ships, so the machines
+# of a tune share one build. A machine whose bbappend installs files of its own
+# (meta-google's sargo) sets PACKAGE_ARCH:<machine> = "${MACHINE_ARCH}" there.
 
 PV = "0.20260508+git"
 PR = "r7"
