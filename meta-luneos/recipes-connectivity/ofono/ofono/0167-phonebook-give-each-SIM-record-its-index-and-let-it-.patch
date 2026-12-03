@@ -1,0 +1,919 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] phonebook: give each SIM record its index, and let it be
+ written
+
+Import() returns the phonebook as vCards, merged per person, with no
+way to tell which record of the SIM an entry is. A phonebook kept in
+step with the SIM, and one that can change it, needs that.
+
+Add GetEntries(), every record of the "SM" storage with the index the
+driver gave it, and GetProperties(), how many records there are and how
+long a name and a number can be, from ofono_phonebook_set_capacity(). Add
+AddEntry(), UpdateEntry() and DeleteEntry(), for drivers that implement
+the new write_entry(). AddEntry() takes the lowest free record.
+
+The reads share one read of the SIM: calls that come in while it is under
+way wait for it, Import() included, which no longer fails with
+InProgress. A write changes the records kept; the vCards are read again
+the next time Import() is called. A read of "SM" that fails fails
+GetEntries(), not a list with nothing in it. Calls still waiting when the
+atom goes are answered.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ doc/phonebook-api.txt |  96 ++++++-
+ include/phonebook.h   |  18 ++
+ src/phonebook.c       | 639 ++++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 730 insertions(+), 23 deletions(-)
+
+diff --git a/doc/phonebook-api.txt b/doc/phonebook-api.txt
+index 92c0e0b..923e5da 100644
+--- a/doc/phonebook-api.txt
++++ b/doc/phonebook-api.txt
+@@ -15,4 +15,98 @@ Methods		string Import()
+ 			The phonebook is returned as a single UTF8 encoded
+ 			string with zero or more VCard entries.
+ 
+-			Possible Errors: [service].Error.InProgress
++		dict GetProperties()
++
++			Returns the properties of the SIM phonebook, read
++			from the SIM first when it was not read yet.
++
++			Possible Errors: [service].Error.Failed
++
++		array{dict} GetEntries()
++
++			Returns the entries of the SIM phonebook, one
++			dictionary per record that holds a name or a number,
++			in the order of their index. Unlike Import(), every
++			record is an entry of its own. Each has:
++
++			uint32 Index
++
++				The record's index, from 1. A phonebook of
++				several files is numbered across them.
++
++			string Name
++
++			string Number
++
++				With a leading '+' for an international
++				number. Either Name or Number can be empty.
++
++			string AdditionalNumber [optional]
++
++			string SecondName [optional]
++
++			string Email [optional]
++
++			Possible Errors: [service].Error.Failed
++
++		uint32 AddEntry(string name, string number)
++
++			Writes name and number to the free record with the
++			lowest index, and returns that index. Either can be
++			empty, not both. A number is digits, '*', '#', ','
++			(a pause) and '?', after a '+' for an international
++			one.
++
++			Possible Errors: [service].Error.InvalidArguments
++					 [service].Error.InvalidFormat
++					 [service].Error.NotAvailable
++					 [service].Error.NotImplemented
++					 [service].Error.NotSupported
++					 [service].Error.InProgress
++					 [service].Error.Failed
++
++			NotAvailable means that no record is free.
++			InvalidFormat that the name or the number does not
++			fit a record, or the number has other characters.
++
++		void UpdateEntry(uint32 index, string name, string number)
++
++			Sets the name and the number of the entry at index,
++			as AddEntry() does. What else the record has, such
++			as an e-mail address, stays.
++
++			Possible Errors: [service].Error.InvalidArguments
++					 [service].Error.InvalidFormat
++					 [service].Error.NotFound
++					 [service].Error.NotImplemented
++					 [service].Error.InProgress
++					 [service].Error.Failed
++
++		void DeleteEntry(uint32 index)
++
++			Empties the record at index, and what else belongs
++			to the entry.
++
++			Possible Errors: [service].Error.InvalidArguments
++					 [service].Error.NotFound
++					 [service].Error.NotImplemented
++					 [service].Error.InProgress
++					 [service].Error.Failed
++
++Properties	uint32 Used [readonly]
++
++			The number of entries.
++
++		uint32 Capacity [readonly, optional]
++
++			The number of records the SIM phonebook has.
++
++		uint32 NameLength [readonly, optional]
++
++			The most bytes a name takes in the SIM's alphabet: as
++			many characters of the GSM alphabet, about half as
++			many of others.
++
++		uint32 NumberLength [readonly, optional]
++
++			The most digits a number takes.
+diff --git a/include/phonebook.h b/include/phonebook.h
+index dbc7c0b..7f2c2d0 100644
+--- a/include/phonebook.h
++++ b/include/phonebook.h
+@@ -51,6 +51,16 @@ struct ofono_phonebook_driver {
+ 	void (*remove)(struct ofono_phonebook *pb);
+ 	void (*export_entries)(struct ofono_phonebook *pb, const char *storage,
+ 				ofono_phonebook_cb_t cb, void *data);
++	/*
++	 * Optional: sets the record of the "SM" storage at index, as given to
++	 * ofono_phonebook_entry(), to name and number, or empties it when
++	 * both are NULL. A number is digits, '*', '#', ',' and '?', after a
++	 * '+' for an international one. Called only once export_entries()
++	 * has read "SM", and never while it reads.
++	 */
++	void (*write_entry)(struct ofono_phonebook *pb, int index,
++				const char *name, const char *number,
++				ofono_phonebook_cb_t cb, void *data);
+ };
+ 
+ int ofono_phonebook_driver_register(const struct ofono_phonebook_driver *d);
+@@ -64,6 +74,14 @@ void ofono_phonebook_entry(struct ofono_phonebook *pb, int index,
+ 				const char *secondtext, const char *email,
+ 				const char *sip_uri, const char *tel_uri);
+ 
++/*
++ * The size of the "SM" storage, for a driver to report while it exports it:
++ * its records, the most bytes a name takes in the SIM's alphabet, and the
++ * most digits a number takes.
++ */
++void ofono_phonebook_set_capacity(struct ofono_phonebook *pb, int records,
++					int name_length, int number_length);
++
+ struct ofono_phonebook *ofono_phonebook_create(struct ofono_modem *modem,
+ 							unsigned int vendor,
+ 							const char *driver,
+diff --git a/src/phonebook.c b/src/phonebook.c
+index aff735e..ec15d89 100644
+--- a/src/phonebook.c
++++ b/src/phonebook.c
+@@ -21,11 +21,13 @@
+ #include "ofono.h"
+ 
+ #include "common.h"
++#include "util.h"
+ 
+ #define LEN_MAX 128
+ #define TYPE_INTERNATIONAL 145
+ 
+-#define PHONEBOOK_FLAG_CACHED 0x1
++#define PHONEBOOK_FLAG_CACHED 0x1	/* cached_vcards is current */
++#define PHONEBOOK_FLAG_ENTRIES 0x2	/* entries is current */
+ 
+ enum phonebook_number_type {
+ 	TEL_TYPE_HOME,
+@@ -36,17 +38,38 @@ enum phonebook_number_type {
+ };
+ 
+ struct ofono_phonebook {
+-	DBusMessage *pending;
++	struct l_queue *pending; /* the calls waiting for the export */
++	bool exporting;
+ 	int storage_index; /* go through all supported storage */
+ 	int flags;
+ 	struct l_string *vcards_builder; /* entries with vcard 3.0 format */
+ 	char *cached_vcards;
+ 	GSList *merge_list; /* cache the entries that may need a merge */
++	struct l_queue *entries; /* the records of "SM", by index */
++	struct l_queue *new_entries; /* those the export in progress reports */
++	bool sm_failed; /* the export in progress could not read "SM" */
++	int capacity; /* of "SM", -1 when the driver has not said */
++	int name_length;
++	int number_length;
++	DBusMessage *write; /* the AddEntry, UpdateEntry or DeleteEntry */
++	int write_index;
++	char *write_name;
++	char *write_number;
+ 	const struct ofono_phonebook_driver *driver;
+ 	void *driver_data;
+ 	struct ofono_atom *atom;
+ };
+ 
++/* A record of "SM" as the driver reported it */
++struct phonebook_record {
++	int index;
++	char *name;
++	char *number;
++	char *adnumber;
++	char *secondtext;
++	char *email;
++};
++
+ struct phonebook_number {
+ 	char *number;
+ 	int type;
+@@ -337,6 +360,82 @@ static void merge_field_number(GSList **l, const char *number, int type, char c)
+ 	*l = g_slist_append(*l, pn);
+ }
+ 
++static void record_free(void *data)
++{
++	struct phonebook_record *r = data;
++
++	l_free(r->name);
++	l_free(r->number);
++	l_free(r->adnumber);
++	l_free(r->secondtext);
++	l_free(r->email);
++	l_free(r);
++}
++
++static int record_compare(const void *a, const void *b, void *user_data)
++{
++	const struct phonebook_record *ra = a;
++	const struct phonebook_record *rb = b;
++
++	return ra->index - rb->index;
++}
++
++static bool record_has_index(const void *data, const void *user_data)
++{
++	const struct phonebook_record *r = data;
++
++	return r->index == L_PTR_TO_INT(user_data);
++}
++
++static struct phonebook_record *find_record(struct ofono_phonebook *pb,
++						int index)
++{
++	return l_queue_find(pb->entries, record_has_index,
++				L_INT_TO_PTR(index));
++}
++
++/* A number as a string, with its '+' when it is international */
++static char *number_string(const char *number, int type)
++{
++	if (number == NULL || number[0] == '\0')
++		return NULL;
++
++	if (type == TYPE_INTERNATIONAL && number[0] != '+')
++		return l_strdup_printf("+%s", number);
++
++	return l_strdup(number);
++}
++
++static char *nonempty(const char *s)
++{
++	return s && s[0] ? l_strdup(s) : NULL;
++}
++
++static void collect_record(struct ofono_phonebook *pb, int index,
++				const char *number, int type, const char *text,
++				const char *adnumber, int adtype,
++				const char *secondtext, const char *email)
++{
++	struct phonebook_record *r = l_new(struct phonebook_record, 1);
++
++	r->index = index;
++	r->name = nonempty(text);
++	r->number = number_string(number, type);
++	r->adnumber = number_string(adnumber, adtype);
++	r->secondtext = nonempty(secondtext);
++	r->email = nonempty(email);
++
++	l_queue_insert(pb->new_entries, r, record_compare, NULL);
++}
++
++void ofono_phonebook_set_capacity(struct ofono_phonebook *pb, int records,
++					int name_length, int number_length)
++{
++	pb->capacity = records;
++	pb->name_length = name_length;
++	pb->number_length = number_length;
++}
++
+ void ofono_phonebook_entry(struct ofono_phonebook *phonebook, int index,
+ 				const char *number, int type,
+ 				const char *text, int hidden,
+@@ -350,6 +449,11 @@ void ofono_phonebook_entry(struct ofono_phonebook *phonebook, int index,
+ 			(text == NULL || text[0] == '\0'))
+ 		return;
+ 
++	if (index > 0 && phonebook->exporting &&
++			!strcmp(storage_support[phonebook->storage_index], "SM"))
++		collect_record(phonebook, index, number, type, text, adnumber,
++				adtype, secondtext, email);
++
+ 	/*
+ 	 * We need to collect all the entries that belong to one person,
+ 	 * so that only one vCard will be generated at last.
+@@ -408,10 +512,14 @@ static void export_phonebook_cb(const struct ofono_error *error, void *data)
+ {
+ 	struct ofono_phonebook *phonebook = data;
+ 
+-	if (error->type != OFONO_ERROR_TYPE_NO_ERROR)
++	if (error->type != OFONO_ERROR_TYPE_NO_ERROR) {
+ 		ofono_error("export_entries_one_storage_cb with %s failed",
+ 				storage_support[phonebook->storage_index]);
+ 
++		if (!strcmp(storage_support[phonebook->storage_index], "SM"))
++			phonebook->sm_failed = true;
++	}
++
+ 	/* convert the collected entries that are already merged to vcard */
+ 	phonebook->merge_list = g_slist_reverse(phonebook->merge_list);
+ 	g_slist_foreach(phonebook->merge_list, print_merged_entry,
+@@ -423,9 +531,167 @@ static void export_phonebook_cb(const struct ofono_error *error, void *data)
+ 	export_phonebook(phonebook);
+ }
+ 
+-static void export_phonebook(struct ofono_phonebook *phonebook)
++static DBusMessage *import_reply(struct ofono_phonebook *pb, DBusMessage *msg)
++{
++	return generate_export_entries_reply(pb, msg);
++}
++
++static void append_string(DBusMessageIter *dict, const char *key,
++				const char *value)
++{
++	if (value)
++		ofono_dbus_dict_append(dict, key, DBUS_TYPE_STRING, &value);
++}
++
++static DBusMessage *entries_reply(struct ofono_phonebook *pb, DBusMessage *msg)
++{
++	DBusMessage *reply;
++	DBusMessageIter iter, array;
++	const struct l_queue_entry *l;
++
++	if (!(pb->flags & PHONEBOOK_FLAG_ENTRIES))
++		return __ofono_error_failed(msg);
++
++	reply = dbus_message_new_method_return(msg);
++	if (reply == NULL)
++		return NULL;
++
++	dbus_message_iter_init_append(reply, &iter);
++	dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY,
++					DBUS_TYPE_ARRAY_AS_STRING
++					OFONO_PROPERTIES_ARRAY_SIGNATURE,
++					&array);
++
++	for (l = l_queue_get_entries(pb->entries); l; l = l->next) {
++		struct phonebook_record *r = l->data;
++		DBusMessageIter dict;
++		dbus_uint32_t index = r->index;
++		const char *name = r->name ? r->name : "";
++		const char *number = r->number ? r->number : "";
++
++		dbus_message_iter_open_container(&array, DBUS_TYPE_ARRAY,
++					OFONO_PROPERTIES_ARRAY_SIGNATURE,
++					&dict);
++		ofono_dbus_dict_append(&dict, "Index", DBUS_TYPE_UINT32,
++					&index);
++		ofono_dbus_dict_append(&dict, "Name", DBUS_TYPE_STRING, &name);
++		ofono_dbus_dict_append(&dict, "Number", DBUS_TYPE_STRING,
++					&number);
++		append_string(&dict, "AdditionalNumber", r->adnumber);
++		append_string(&dict, "SecondName", r->secondtext);
++		append_string(&dict, "Email", r->email);
++		dbus_message_iter_close_container(&array, &dict);
++	}
++
++	dbus_message_iter_close_container(&iter, &array);
++	return reply;
++}
++
++static DBusMessage *properties_reply(struct ofono_phonebook *pb,
++					DBusMessage *msg)
+ {
+ 	DBusMessage *reply;
++	DBusMessageIter iter, dict;
++	dbus_uint32_t used;
++
++	if (!(pb->flags & PHONEBOOK_FLAG_ENTRIES))
++		return __ofono_error_failed(msg);
++
++	reply = dbus_message_new_method_return(msg);
++	if (reply == NULL)
++		return NULL;
++
++	dbus_message_iter_init_append(reply, &iter);
++	dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY,
++					OFONO_PROPERTIES_ARRAY_SIGNATURE,
++					&dict);
++
++	used = l_queue_length(pb->entries);
++	ofono_dbus_dict_append(&dict, "Used", DBUS_TYPE_UINT32, &used);
++
++	if (pb->capacity > 0) {
++		dbus_uint32_t capacity = pb->capacity;
++
++		ofono_dbus_dict_append(&dict, "Capacity", DBUS_TYPE_UINT32,
++					&capacity);
++	}
++
++	if (pb->name_length >= 0) {
++		dbus_uint32_t name_length = pb->name_length;
++
++		ofono_dbus_dict_append(&dict, "NameLength", DBUS_TYPE_UINT32,
++					&name_length);
++	}
++
++	if (pb->number_length >= 0) {
++		dbus_uint32_t number_length = pb->number_length;
++
++		ofono_dbus_dict_append(&dict, "NumberLength",
++					DBUS_TYPE_UINT32, &number_length);
++	}
++
++	dbus_message_iter_close_container(&iter, &dict);
++	return reply;
++}
++
++/* The answer to a call that waited for an export */
++static DBusMessage *read_reply(struct ofono_phonebook *pb, DBusMessage *msg)
++{
++	const char *member = dbus_message_get_member(msg);
++
++	if (l_streq0(member, "GetEntries"))
++		return entries_reply(pb, msg);
++
++	if (l_streq0(member, "GetProperties"))
++		return properties_reply(pb, msg);
++
++	return import_reply(pb, msg);
++}
++
++static void continue_write(struct ofono_phonebook *pb);
++
++static void export_done(struct ofono_phonebook *phonebook)
++{
++	struct l_queue *pending = phonebook->pending;
++	DBusMessage *msg;
++
++	phonebook->exporting = false;
++	phonebook->pending = l_queue_new();
++
++	phonebook->cached_vcards = l_string_unwrap(phonebook->vcards_builder);
++	phonebook->vcards_builder = NULL;
++	phonebook->flags |= PHONEBOOK_FLAG_CACHED;
++
++	l_queue_destroy(phonebook->entries, record_free);
++	phonebook->entries = phonebook->new_entries;
++	phonebook->new_entries = l_queue_new();
++
++	if (phonebook->sm_failed) {
++		l_queue_clear(phonebook->entries, record_free);
++		phonebook->flags &= ~PHONEBOOK_FLAG_ENTRIES;
++	} else {
++		phonebook->flags |= PHONEBOOK_FLAG_ENTRIES;
++	}
++
++	while ((msg = l_queue_pop_head(pending))) {
++		DBusMessage *reply = read_reply(phonebook, msg);
++
++		if (reply == NULL) {
++			dbus_message_unref(msg);
++			continue;
++		}
++
++		__ofono_dbus_pending_reply(&msg, reply);
++	}
++
++	l_queue_destroy(pending, NULL);
++
++	if (phonebook->write)
++		continue_write(phonebook);
++}
++
++static void export_phonebook(struct ofono_phonebook *phonebook)
++{
+ 	const char *pb = storage_support[phonebook->storage_index];
+ 
+ 	if (pb) {
+@@ -434,43 +700,348 @@ static void export_phonebook(struct ofono_phonebook *phonebook)
+ 		return;
+ 	}
+ 
+-	phonebook->cached_vcards = l_string_unwrap(phonebook->vcards_builder);
+-	phonebook->vcards_builder = NULL;
+-	phonebook->flags |= PHONEBOOK_FLAG_CACHED;
++	export_done(phonebook);
++}
+ 
+-	reply = generate_export_entries_reply(phonebook, phonebook->pending);
+-	if (reply == NULL) {
+-		dbus_message_unref(phonebook->pending);
++/* Reads the phonebook again, unless that is under way or a write is */
++static void start_export(struct ofono_phonebook *phonebook)
++{
++	if (phonebook->exporting)
+ 		return;
+-	}
+ 
+-	__ofono_dbus_pending_reply(&phonebook->pending, reply);
++	l_free(phonebook->cached_vcards);
++	phonebook->cached_vcards = NULL;
++	phonebook->flags &= ~PHONEBOOK_FLAG_CACHED;
++
++	phonebook->exporting = true;
++	phonebook->sm_failed = false;
++	phonebook->vcards_builder = l_string_new(0);
++	phonebook->storage_index = 0;
++	export_phonebook(phonebook);
++}
++
++/* Answers msg now when the phonebook is read, or after reading it */
++static DBusMessage *read_or_wait(struct ofono_phonebook *phonebook,
++					DBusMessage *msg, int flag)
++{
++	if ((phonebook->flags & flag) && !phonebook->exporting)
++		return read_reply(phonebook, msg);
++
++	l_queue_push_tail(phonebook->pending, dbus_message_ref(msg));
++
++	/* A write in progress starts it once it is done */
++	if (phonebook->write == NULL)
++		start_export(phonebook);
++
++	return NULL;
+ }
+ 
+ static DBusMessage *import_entries(DBusConnection *conn, DBusMessage *msg,
+ 					void *data)
+ {
+-	struct ofono_phonebook *phonebook = data;
++	return read_or_wait(data, msg, PHONEBOOK_FLAG_CACHED);
++}
+ 
+-	if (phonebook->pending)
+-		return  __ofono_error_busy(phonebook->pending);
++static DBusMessage *get_entries(DBusConnection *conn, DBusMessage *msg,
++					void *data)
++{
++	return read_or_wait(data, msg, PHONEBOOK_FLAG_ENTRIES);
++}
+ 
+-	if (phonebook->flags & PHONEBOOK_FLAG_CACHED)
+-		return generate_export_entries_reply(phonebook, msg);
++static DBusMessage *get_properties(DBusConnection *conn, DBusMessage *msg,
++					void *data)
++{
++	return read_or_wait(data, msg, PHONEBOOK_FLAG_ENTRIES);
++}
+ 
+-	phonebook->pending = dbus_message_ref(msg);
++/* ---- writing ------------------------------------------------------------ */
+ 
+-	phonebook->vcards_builder = l_string_new(0);
+-	phonebook->storage_index = 0;
+-	export_phonebook(phonebook);
++static void write_finish(struct ofono_phonebook *pb, DBusMessage *reply)
++{
++	DBusMessage *msg = pb->write;
++
++	pb->write = NULL;
++	l_free(pb->write_name);
++	l_free(pb->write_number);
++	pb->write_name = NULL;
++	pb->write_number = NULL;
++
++	if (reply == NULL)
++		dbus_message_unref(msg);
++	else
++		__ofono_dbus_pending_reply(&msg, reply);
++
++	/* Reads that came in during the write */
++	if (!l_queue_isempty(pb->pending))
++		start_export(pb);
++}
++
++/* Digits, '*', '#', ',' and '?' after an optional '+': -> how many */
++static int count_digits(const char *number)
++{
++	const char *p = number;
++	int n = 0;
++
++	if (*p == '+')
++		p++;
++
++	for (; *p; p++, n++)
++		if (!strchr("0123456789*#,?", *p))
++			return -1;
++
++	return n;
++}
++
++static bool name_fits(struct ofono_phonebook *pb, const char *name)
++{
++	unsigned char *alpha;
++	int written = 0;
++
++	if (name[0] == '\0' || pb->name_length < 0)
++		return true;
++
++	/* Asked for more than fits, to see whether it all does */
++	alpha = utf8_to_sim_string(name, 255, &written);
++	if (alpha == NULL)
++		return false;
++
++	l_free(alpha);
++	return written <= pb->name_length;
++}
++
++static bool number_fits(struct ofono_phonebook *pb, const char *number)
++{
++	int digits;
++
++	if (number[0] == '\0')
++		return true;
++
++	digits = count_digits(number);
++	if (digits <= 0)
++		return false;
++
++	return pb->number_length < 0 || digits <= pb->number_length;
++}
++
++static void write_entry_cb(const struct ofono_error *error, void *data)
++{
++	struct ofono_phonebook *pb = data;
++	const char *member = dbus_message_get_member(pb->write);
++	struct phonebook_record *r;
++	DBusMessage *reply;
++
++	if (error->type != OFONO_ERROR_TYPE_NO_ERROR) {
++		write_finish(pb, __ofono_error_failed(pb->write));
++		return;
++	}
++
++	/* The vCards are read again when asked for; the records are known */
++	l_free(pb->cached_vcards);
++	pb->cached_vcards = NULL;
++	pb->flags &= ~PHONEBOOK_FLAG_CACHED;
++
++	r = find_record(pb, pb->write_index);
++
++	if (l_streq0(member, "DeleteEntry")) {
++		l_queue_remove(pb->entries, r);
++		record_free(r);
++		write_finish(pb, dbus_message_new_method_return(pb->write));
++		return;
++	}
++
++	if (r == NULL) {
++		r = l_new(struct phonebook_record, 1);
++		r->index = pb->write_index;
++		l_queue_insert(pb->entries, r, record_compare, NULL);
++	}
++
++	l_free(r->name);
++	l_free(r->number);
++	r->name = nonempty(pb->write_name);
++	r->number = nonempty(pb->write_number);
++
++	reply = dbus_message_new_method_return(pb->write);
++
++	if (reply && l_streq0(member, "AddEntry")) {
++		dbus_uint32_t index = pb->write_index;
++
++		dbus_message_append_args(reply, DBUS_TYPE_UINT32, &index,
++						DBUS_TYPE_INVALID);
++	}
++
++	write_finish(pb, reply);
++}
++
++/* The lowest index no record uses, or 0 when all are used */
++static int free_index(struct ofono_phonebook *pb)
++{
++	int index = 1;
++	const struct l_queue_entry *l;
++
++	for (l = l_queue_get_entries(pb->entries); l; l = l->next) {
++		struct phonebook_record *r = l->data;
++
++		if (r->index > index)
++			break;
++
++		if (r->index == index)
++			index++;
++	}
++
++	return index <= pb->capacity ? index : 0;
++}
++
++/* The phonebook is read: make the write the call asks for */
++static void continue_write(struct ofono_phonebook *pb)
++{
++	const char *member = dbus_message_get_member(pb->write);
++	const char *name = pb->write_name ? pb->write_name : "";
++	const char *number = pb->write_number ? pb->write_number : "";
++
++	if (!(pb->flags & PHONEBOOK_FLAG_ENTRIES)) {
++		write_finish(pb, __ofono_error_failed(pb->write));
++		return;
++	}
++
++	if (l_streq0(member, "AddEntry")) {
++		if (pb->capacity <= 0) {
++			write_finish(pb,
++				__ofono_error_not_supported(pb->write));
++			return;
++		}
++
++		pb->write_index = free_index(pb);
++
++		if (pb->write_index == 0) {
++			write_finish(pb,
++				__ofono_error_not_available(pb->write));
++			return;
++		}
++	} else if (find_record(pb, pb->write_index) == NULL) {
++		write_finish(pb, __ofono_error_not_found(pb->write));
++		return;
++	}
++
++	if (!name_fits(pb, name) || !number_fits(pb, number)) {
++		write_finish(pb, __ofono_error_invalid_format(pb->write));
++		return;
++	}
++
++	if (l_streq0(member, "DeleteEntry"))
++		pb->driver->write_entry(pb, pb->write_index, NULL, NULL,
++					write_entry_cb, pb);
++	else
++		pb->driver->write_entry(pb, pb->write_index,
++					name[0] ? name : NULL,
++					number[0] ? number : NULL,
++					write_entry_cb, pb);
++}
++
++static DBusMessage *start_write(struct ofono_phonebook *pb, DBusMessage *msg,
++				int index, const char *name,
++				const char *number)
++{
++	if (pb->driver->write_entry == NULL)
++		return __ofono_error_not_implemented(msg);
++
++	if (pb->write)
++		return __ofono_error_busy(msg);
++
++	if (name && number && name[0] == '\0' && number[0] == '\0')
++		return __ofono_error_invalid_args(msg);
++
++	if (number && number[0] && count_digits(number) <= 0)
++		return __ofono_error_invalid_format(msg);
++
++	pb->write = dbus_message_ref(msg);
++	pb->write_index = index;
++	pb->write_name = name ? l_strdup(name) : NULL;
++	pb->write_number = number ? l_strdup(number) : NULL;
++
++	/* Free records and indexes are those of a phonebook read */
++	if ((pb->flags & PHONEBOOK_FLAG_ENTRIES) && !pb->exporting)
++		continue_write(pb);
++	else
++		start_export(pb);
+ 
+ 	return NULL;
+ }
+ 
++/* An index from D-Bus: from 1 */
++static bool valid_index(dbus_uint32_t value, int *index)
++{
++	if (value == 0 || value > G_MAXINT)
++		return false;
++
++	*index = value;
++	return true;
++}
++
++static DBusMessage *add_entry(DBusConnection *conn, DBusMessage *msg,
++				void *data)
++{
++	const char *name, *number;
++
++	if (!dbus_message_get_args(msg, NULL, DBUS_TYPE_STRING, &name,
++					DBUS_TYPE_STRING, &number,
++					DBUS_TYPE_INVALID))
++		return __ofono_error_invalid_args(msg);
++
++	return start_write(data, msg, 0, name, number);
++}
++
++static DBusMessage *update_entry(DBusConnection *conn, DBusMessage *msg,
++					void *data)
++{
++	const char *name, *number;
++	dbus_uint32_t value;
++	int index;
++
++	if (!dbus_message_get_args(msg, NULL, DBUS_TYPE_UINT32, &value,
++					DBUS_TYPE_STRING, &name,
++					DBUS_TYPE_STRING, &number,
++					DBUS_TYPE_INVALID) ||
++			!valid_index(value, &index))
++		return __ofono_error_invalid_args(msg);
++
++	return start_write(data, msg, index, name, number);
++}
++
++static DBusMessage *delete_entry(DBusConnection *conn, DBusMessage *msg,
++					void *data)
++{
++	dbus_uint32_t value;
++	int index;
++
++	if (!dbus_message_get_args(msg, NULL, DBUS_TYPE_UINT32, &value,
++					DBUS_TYPE_INVALID) ||
++			!valid_index(value, &index))
++		return __ofono_error_invalid_args(msg);
++
++	return start_write(data, msg, index, NULL, NULL);
++}
++
+ static const GDBusMethodTable phonebook_methods[] = {
+ 	{ GDBUS_ASYNC_METHOD("Import",
+ 			NULL, GDBUS_ARGS({ "entries", "s" }),
+ 			import_entries) },
++	{ GDBUS_ASYNC_METHOD("GetProperties",
++			NULL, GDBUS_ARGS({ "properties", "a{sv}" }),
++			get_properties) },
++	{ GDBUS_ASYNC_METHOD("GetEntries",
++			NULL, GDBUS_ARGS({ "entries", "aa{sv}" }),
++			get_entries) },
++	{ GDBUS_ASYNC_METHOD("AddEntry",
++			GDBUS_ARGS({ "name", "s" }, { "number", "s" }),
++			GDBUS_ARGS({ "index", "u" }),
++			add_entry) },
++	{ GDBUS_ASYNC_METHOD("UpdateEntry",
++			GDBUS_ARGS({ "index", "u" }, { "name", "s" },
++					{ "number", "s" }),
++			NULL, update_entry) },
++	{ GDBUS_ASYNC_METHOD("DeleteEntry",
++			GDBUS_ARGS({ "index", "u" }), NULL,
++			delete_entry) },
+ 	{ }
+ };
+ 
+@@ -492,6 +1063,7 @@ static void phonebook_unregister(struct ofono_atom *atom)
+ static void phonebook_remove(struct ofono_atom *atom)
+ {
+ 	struct ofono_phonebook *pb = __ofono_atom_get_data(atom);
++	DBusMessage *msg;
+ 
+ 	DBG("atom: %p", atom);
+ 
+@@ -501,12 +1073,35 @@ static void phonebook_remove(struct ofono_atom *atom)
+ 	if (pb->driver && pb->driver->remove)
+ 		pb->driver->remove(pb);
+ 
++	/* No driver callback comes now: answer what waited for one */
++	while ((msg = l_queue_pop_head(pb->pending)))
++		__ofono_dbus_pending_reply(&msg, __ofono_error_canceled(msg));
++
++	if (pb->write) {
++		msg = pb->write;
++		pb->write = NULL;
++		__ofono_dbus_pending_reply(&msg, __ofono_error_canceled(msg));
++	}
++
++	l_free(pb->write_name);
++	l_free(pb->write_number);
++	g_slist_free_full(pb->merge_list, destroy_merged_entry);
++	l_queue_destroy(pb->pending, NULL);
++	l_queue_destroy(pb->entries, record_free);
++	l_queue_destroy(pb->new_entries, record_free);
+ 	l_string_free(pb->vcards_builder);
+ 	l_free(pb->cached_vcards);
+ 	g_free(pb);
+ }
+ 
+-OFONO_DEFINE_ATOM_CREATE(phonebook, OFONO_ATOM_TYPE_PHONEBOOK)
++OFONO_DEFINE_ATOM_CREATE(phonebook, OFONO_ATOM_TYPE_PHONEBOOK, {
++	atom->pending = l_queue_new();
++	atom->entries = l_queue_new();
++	atom->new_entries = l_queue_new();
++	atom->capacity = -1;
++	atom->name_length = -1;
++	atom->number_length = -1;
++})
+ 
+ void ofono_phonebook_register(struct ofono_phonebook *pb)
+ {

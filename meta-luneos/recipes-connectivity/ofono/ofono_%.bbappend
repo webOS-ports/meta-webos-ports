@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # oe-core's ofono_2.19.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r13"
+PR = "r14"
 
 DEPENDS += "dbus-glib libmce-glib"
 # The modem stack differs per machine class. The default is the mainline
@@ -109,6 +109,10 @@ SRC_URI:append = " \
   file://0163-unit-test-sending-an-SMS-over-IMS-while-the-modem-is.patch \
   file://0164-ims-say-which-Wi-Fi-calling-preference-the-modem-has.patch \
   file://0165-unit-test-the-IMS-Wi-Fi-calling-preference.patch \
+  file://0166-simfs-keep-the-path-of-a-file-for-its-records-and-it.patch \
+  file://0167-phonebook-give-each-SIM-record-its-index-and-let-it-.patch \
+  file://0168-phonebook-add-a-generic-driver-for-the-SIM-s-own-pho.patch \
+  file://0169-unit-test-the-SIM-phonebook.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
