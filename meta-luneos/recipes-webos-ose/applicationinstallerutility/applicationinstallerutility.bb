@@ -23,4 +23,5 @@ inherit webos_public_repo
 
 SRC_URI = "${WEBOSOSE_GIT_REPO_COMPLETE} \
 file://0001-Provide-default-opkg-conf-path.patch \
+file://0002-Ignore-an-empty-install-location.patch \
 "
