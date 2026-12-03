@@ -16,6 +16,9 @@ inherit allarch
 # enyo.js loads WebSQL (openDatabase) from websql-framework for apps that
 # keep their data in it.
 RDEPENDS:${PN} += "websql-framework"
+# and the webOS media extensions (Media, AudioTag, an element's .palm)
+# from legacy-media-framework
+RDEPENDS:${PN} += "legacy-media-framework"
 
 DEPENDS += " nodejs-native "
 
