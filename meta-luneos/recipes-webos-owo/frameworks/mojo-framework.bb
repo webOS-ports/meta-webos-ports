@@ -36,6 +36,11 @@ RDEPENDS:${PN} += "mojoloader underscore foundation-frameworks"
 # Mojo.Depot and the apps that call it directly.
 RDEPENDS:${PN} += "websql-framework"
 
+# mojo-compat.js loads the webOS media extensions (Media, AudioTag, an
+# element's .palm) from legacy-media-framework, which also carries the
+# mediaextension library MojoLoader gives apps.
+RDEPENDS:${PN} += "legacy-media-framework"
+
 do_install() {
     install -d ${D}${webos_frameworksdir}
 
