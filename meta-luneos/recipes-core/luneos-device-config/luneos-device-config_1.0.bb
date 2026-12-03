@@ -102,3 +102,33 @@ do_install() {
 FILES:${PN} += "${systemd_unitdir}/system/pulseaudio.service.d ${datadir}/luneos/adaptations ${libdir}/luneos-device-config ${sysconfdir}/configd/layers/overlay ${sysconfdir}/default/pulseaudio.conf ${localstatedir}/lib/environment/bluebinder/luneos-device.conf ${sysconfdir}/luneos/hardware-keys.json ${sysconfdir}/luneos/sim-hotplug.json ${sysconfdir}/gbinder.d/10-luneos-device.conf"
 
 SYSTEMD_SERVICE:${PN} = "luneos-device-config.service"
+
+# Empty targets for the Tier 2 (sparse/) binds. luneos-device-config binds each
+# file of an adaptation's sparse/etc and sparse/usr/lib/luneos/device over the
+# same path in the rootfs, and a bind needs something to mount onto. It used to
+# create an empty file there at the first boot, which a read-only rootfs
+# refuses: on q25 /etc/libncicore.conf was made that way. Shipping the empty
+# files instead keeps the rootfs unwritten.
+#
+# Generated after the whole do_install, bbappends included (meta-zinwa adds
+# Q25's libncicore.conf there), from the sparse files actually installed. An
+# empty file has to read the same as no file to everyone else: libncicore
+# applies each key only if present, and camera-droid-heal (gst-droid) gates on
+# its file being non-empty. A path another package ships is left out here:
+# the bind then mounts onto that package's file, as it always did.
+do_install[postfuncs] += "luneos_sparse_placeholders"
+luneos_sparse_placeholders() {
+    for sparse in ${D}${datadir}/luneos/adaptations/*/sparse; do
+        [ -d "$sparse" ] || continue
+        for sub in etc usr/lib/luneos/device; do
+            [ -d "$sparse/$sub" ] || continue
+            (cd "$sparse/$sub" && find . -type f) | while read -r rel; do
+                target="${D}/$sub/${rel#./}"
+                [ -e "$target" ] && continue
+                install -d "$(dirname "$target")"
+                install -m 0644 /dev/null "$target"
+            done
+        done
+    done
+}
+FILES:${PN} += "${nonarch_libdir}/luneos/device"
