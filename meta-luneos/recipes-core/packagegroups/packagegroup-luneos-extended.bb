@@ -518,6 +518,13 @@ RDEPENDS:${PN}:append:halium = " luneos-widevine-bridge"
 # Use (the enableWidevineCdm preference), never redistributed in our images.
 RDEPENDS:${PN}:append:halium = " widevine-installer"
 
+# Legacy webOS PDK games. As with Widevine, LuneOS ships only the installer:
+# the runtime (Debian armel libraries, Palm's libraries and fonts, pdk-luneos's
+# shims) is downloaded to /var/lib/pdk when the owner opts in at First Use (the
+# enableLegacyPdk preference). Every machine: ARM CPUs run the titles natively
+# where they can, the rest under qemu-user-arm.
+RDEPENDS:${PN} += "pdk-installer"
+
 # Waydroid needs a kernel of 3.18 or newer (binder, ashmem and the namespaces its
 # LineageOS container uses), and the four Halium machines on a 3.4 vendor kernel
 # (sm-t520 is the fourth, the Exynos 5420 tablet) have none of that. The ":halium" line above would otherwise pull waydroid and its
