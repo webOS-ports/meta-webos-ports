@@ -20,9 +20,9 @@ PV = "1.0.0+git"
 # webOS-ports/mojo-framework (see legacy-compat's README), written to
 # /etc/mojo-framework/sources.conf. With no URL the installer does nothing.
 LEGACY_COMPAT_RELEASE ?= "https://github.com/webOS-ports/legacy-compat/releases/download/20261203"
-MOJO_FRAMEWORK_URL ?= "${LEGACY_COMPAT_RELEASE}/mojo-framework-6465fc9.tar.xz"
-MOJO_FRAMEWORK_SHA256 ?= "de323c132247200f3b1057fc636d71cac3ac1f623654c95b1a5251e4550c84a0"
-MOJO_FRAMEWORK_SIZE ?= "1212868"
+MOJO_FRAMEWORK_URL ?= "${LEGACY_COMPAT_RELEASE}/mojo-framework-9b4d2a2.tar.xz"
+MOJO_FRAMEWORK_SHA256 ?= "5ed1972fc0e9b01096e98382f3f20a45b231d36b19d97fb452a05e2177e4cf9d"
+MOJO_FRAMEWORK_SIZE ?= "1217852"
 
 MOJO_DEST = "${localstatedir}/lib/mojo-framework"
 # What the tarball holds, each linked from ${webos_frameworksdir}.
