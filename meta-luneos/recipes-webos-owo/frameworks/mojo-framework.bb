@@ -20,7 +20,11 @@ LICENSE = "CLOSED"
 # Versioned by the webOS release the payload comes from, now that the
 # package spans two frameworks (Mojo 1 submission 506, Mojo 2 submission 205).
 PV = "3.0.5+git"
-SRCREV = "6465fc92537e6197d0df88ac9eb80f67299018e1"
+# The pin moved to 9b4d2a2, which sorts below the previous 6465fc9 in
+# git0+<hash> (version-going-backwards); the epoch keeps package feeds moving
+# forward.
+PE = "1"
+SRCREV = "9b4d2a2762161dcaaedcfa18ae6459acbfc4e8c9"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths
