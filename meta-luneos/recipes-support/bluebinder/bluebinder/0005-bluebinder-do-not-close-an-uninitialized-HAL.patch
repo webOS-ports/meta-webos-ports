@@ -1,0 +1,103 @@
+From 1c486519fa12bdd1cb007839686a364513fad7f6 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 3 Dec 2026 20:46:36 +0100
+Subject: [PATCH] Do not close a HAL instance that was never initialized
+
+When the HAL dies, binder_remote_died() looks the service up again and
+then calls configure_bt(FALSE), i.e. close(), on the new instance. That
+instance was just started by init and never got initialize(). The Pixel
+6a's Android 12 HAL (android.hardware.bluetooth@1.1-service.bcmbtlinux)
+aborts on that close() with std::bad_function_call in
+BluetoothHci::close(), because the callbacks it would call are unset.
+Its death brings us back into binder_remote_died(), which closes the next
+instance: a loop every ~5 s, hci0 stays down, and only restarting
+bluebinder ends it.
+
+What set it off on that phone was a soft block of the bluetooth rfkill
+switch 0.4 s after the HAL initialized on the first boot: the driver
+powered the chip down under the HAL, which read a zero byte from the
+UART and aborted ("Host Received Unimplemented Packet Type: 0"). Any HAL
+death leads into the same loop.
+
+Remember whether initialize() was sent to the current instance, and only
+close() one that was. After reconnecting, initialize the new instance if
+the host still wants bluetooth on, else leave it for the next rfkill
+unblock.
+
+The vhci write failing with ENXIO just before ("Writing packet from HAL
+to vhci device failed: No such device or address") is a side effect:
+dev_write_packet() already drops the packet, and the HAL had died.
+
+Found with the remote tester's logs (codepoet80, achunt2143/lunejay
+PR #1, fix 15), Pixel 6a, Android 12 SD2A, 3 Dec 2026.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ bluebinder.c | 28 ++++++++++++++++++++++++++--
+ 1 file changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/bluebinder.c b/bluebinder.c
+index 9c1b6d8..b6ba7c8 100644
+--- a/bluebinder.c
++++ b/bluebinder.c
+@@ -245,6 +245,8 @@ struct proxy {
+     const struct bluetooth_hal_protocol *protocol;
+ 
+     bool bluetooth_hal_initialized;
++    /* initialize() was sent to the current HAL instance and not yet closed */
++    bool bluetooth_hal_init_requested;
+ 
+     int death_id;
+ 
+@@ -450,6 +452,8 @@ configure_bt(
+         if (status != GBINDER_STATUS_OK) {
+             fprintf(stderr, "ERROR: init reply: %p, %d\n", reply, status);
+             fail = TRUE;
++        } else {
++            proxy->bluetooth_hal_init_requested = TRUE;
+         }
+ 
+         gbinder_remote_reply_unref(reply);
+@@ -457,8 +461,20 @@ configure_bt(
+     } else {
+         GBinderRemoteReply *reply;
+ 
+-        fprintf(stderr, "Turning bluetooth off\n");
+         proxy->bluetooth_hal_initialized = FALSE;
++        if (!proxy->bluetooth_hal_init_requested) {
++            /*
++             * Nothing to close: this HAL instance was never initialized, e.g.
++             * the one init just restarted. Some HALs abort on close() before
++             * initialize() (Pixel 6a bcmbtlinux: bad_function_call in
++             * BluetoothHci::close()), and that death would bring us here again.
++             */
++            fprintf(stderr, "Bluetooth HAL not initialized, nothing to turn off\n");
++            return;
++        }
++        proxy->bluetooth_hal_init_requested = FALSE;
++
++        fprintf(stderr, "Turning bluetooth off\n");
+ 
+         reply = gbinder_client_transact_sync_reply(proxy->binder_client,
+             proxy->protocol->tx_close, NULL, &status);
+@@ -704,7 +720,15 @@ binder_remote_died(
+ 
+     proxy->binder_client = gbinder_client_new(proxy->remote, proxy->protocol->service_iface);
+ 
+-    configure_bt(proxy, FALSE);
++    /*
++     * A new HAL instance starts uninitialized. Closing it is pointless and can
++     * kill it again (see configure_bt), so only bring it up if the host still
++     * wants bluetooth on; otherwise the next rfkill unblock does it.
++     */
++    proxy->bluetooth_hal_initialized = FALSE;
++    proxy->bluetooth_hal_init_requested = FALSE;
++    if (proxy->bluetooth_powered_known && proxy->bluetooth_powered)
++        configure_bt(proxy, TRUE);
+ 
+     return;
+ 
+-- 
+2.53.0
+

@@ -22,6 +22,7 @@ inherit systemd
 SRC_URI = "git://github.com/mer-hybris/bluebinder.git;branch=master;protocol=https \
            file://0003-bluebinder-set-under-reported-supported-commands.patch \
            file://0004-bluebinder_post-read-the-address-file-through-the-co.patch \
+           file://0005-bluebinder-do-not-close-an-uninitialized-HAL.patch \
 "
 SRC_URI:append:tissot-halium = " file://0002-service-load-after-wifi-module-load.patch"
 SRC_URI:append:vince-halium = " file://0002-service-load-after-wifi-module-load.patch"
