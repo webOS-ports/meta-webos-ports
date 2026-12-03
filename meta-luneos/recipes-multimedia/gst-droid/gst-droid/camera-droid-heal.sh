@@ -72,8 +72,9 @@ CAMERA_DEVICE=0
 # of a oneshot unit sitting in the boot transaction. Boards that need it ship
 # @HEAL_CONF@ from luneos-device-config.
 HEAL_CONF="@HEAL_CONF@"
-[ -e "${HEAL_CONF}" ] || {
-    echo "${HEAL_CONF} not present, this board does not opt in to camera healing"
+# Not empty, as in the unit: every device has an empty placeholder there.
+[ -s "${HEAL_CONF}" ] || {
+    echo "${HEAL_CONF} empty or not present, this board does not opt in to camera healing"
     exit 0
 }
 
