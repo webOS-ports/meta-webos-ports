@@ -327,6 +327,8 @@ WEBOS_LS2_CONF_VALIDATE_SKIP_GROUP = " \
 #   fingerprint.identify          webos-fingerprint-adapter (MACHINE_FEATURES
 #                                 fingerprint), once herrie/identify-group is in
 #   fingerprint.operation         webos-fingerprint-adapter, as above
+#   fmradio.operation             org.webosports.service.fmradio (MACHINE_FEATURES
+#                                 fm-radio): the Music app's FM radio
 #   killswitch.query              org.webosports.service.killswitch
 #                                 (MACHINE_FEATURES killswitch)
 #   office.operation              org.webosports.service.office (no image yet):
@@ -338,6 +340,7 @@ WEBOS_LS2_CONF_VALIDATE_SKIP_GROUP += " \
     filemanager-service.operation \
     fingerprint.identify \
     fingerprint.operation \
+    fmradio.operation \
     killswitch.query \
     office.operation \
 "
