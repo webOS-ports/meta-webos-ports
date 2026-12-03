@@ -4,6 +4,14 @@
 # instead. Re-diff against oe-core's copy when updating.
 FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 
+# Where the host keys go on a read-only rootfs. oe-core's default is
+# /var/run/ssh, a tmpfs, so every boot would make new host keys and every
+# client would warn about a changed key. /var is persistent on LuneOS (bound
+# from the data partition by the initramfs). With read-only-rootfs, the
+# image's /etc/default/ssh says the same (webos_read_only_rootfs_hook in
+# webos_image.bbclass).
+OPENSSH_HOST_KEY_DIR_READONLY_CONFIG = "${localstatedir}/lib/ssh"
+
 # sshd only in developer mode: a drop-in for sshd.socket (see the file).
 SRC_URI += "file://sshd-devmode.conf"
 

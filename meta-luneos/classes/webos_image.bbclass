@@ -83,6 +83,17 @@ webos_read_only_rootfs_hook () {
             ${IMAGE_ROOTFS}${sysconfdir}/fstab; then
         bbfatal "read-only-rootfs: no read-only / in ${sysconfdir}/fstab"
     fi
+
+    # Without host keys in the image, oe-core's hook (which runs after this
+    # one) switches sshd to sshd_config_readonly and appends
+    # SYSCONFDIR=${SYSCONFDIR:-/var/run/ssh} to /etc/default/ssh. Set ours
+    # first, so it keeps the persistent directory the openssh bbappend puts
+    # the HostKey lines in (OPENSSH_HOST_KEY_DIR_READONLY_CONFIG), and not a
+    # tmpfs that would make new host keys at every boot.
+    if [ -d ${IMAGE_ROOTFS}${sysconfdir}/ssh ] && [ ! -e ${IMAGE_ROOTFS}${sysconfdir}/ssh/ssh_host_rsa_key ]; then
+        install -d ${IMAGE_ROOTFS}${sysconfdir}/default
+        echo "SYSCONFDIR=${localstatedir}/lib/ssh" >> ${IMAGE_ROOTFS}${sysconfdir}/default/ssh
+    fi
 }
 ROOTFS_POSTPROCESS_COMMAND += '${@bb.utils.contains("IMAGE_FEATURES", "read-only-rootfs", "webos_read_only_rootfs_hook ", "", d)}'
 
