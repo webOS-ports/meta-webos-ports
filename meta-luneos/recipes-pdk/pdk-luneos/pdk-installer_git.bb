@@ -19,21 +19,20 @@ SRCREV = "c285229412eedcfcdf8b15599726110ff0d6a5ef"
 PV = "1.0.0+git"
 
 # Where the two downloads that are not Debian's come from, written to
-# /etc/pdk/sources.conf. A tarball cannot carry its own checksum, so they are
-# pinned here rather than in pdk-luneos. Empty means not offered: with no
-# shims URL the installer does nothing, and with no overlay URL it installs
-# without Palm's files (fewer titles run).
-#
-#   the shims and pdk-run: pdk-luneos's "make dist", published as a release
-PDK_SHIMS_URL ?= ""
-PDK_SHIMS_SHA256 ?= ""
-PDK_SHIMS_SIZE ?= "0"
-#   Palm's libraries and fonts: pdk-luneos's tools/mk-palm-overlay, from webOS
-#   images the builder owns, hosted where devices can fetch it. Not
-#   redistributable by LuneOS, so never set by default.
-PDK_PALM_OVERLAY_URL ?= ""
-PDK_PALM_OVERLAY_SHA256 ?= ""
-PDK_PALM_OVERLAY_SIZE ?= "0"
+# /etc/pdk/sources.conf: assets of a dated release of webOS-ports/legacy-compat,
+# whose README says how each is built. A tarball cannot carry its own checksum,
+# so they are pinned here. Set a URL empty to leave it out: with no shims URL
+# the installer does nothing, and with no overlay URL it installs without
+# Palm's files (fewer titles run).
+LEGACY_COMPAT_RELEASE ?= "https://github.com/webOS-ports/legacy-compat/releases/download/20261203"
+#   the shims and pdk-run: pdk-luneos's "make dist" at SRCREV
+PDK_SHIMS_URL ?= "${LEGACY_COMPAT_RELEASE}/pdk-luneos-armel-c285229.tar.xz"
+PDK_SHIMS_SHA256 ?= "8f0e9743648bd8b33dfc10990ac178b28274f66cd21bc4ec116b164943a85247"
+PDK_SHIMS_SIZE ?= "40472"
+#   HP Palm's libraries and fonts: pdk-luneos's tools/mk-palm-overlay
+PDK_PALM_OVERLAY_URL ?= "${LEGACY_COMPAT_RELEASE}/palm-overlay-1.tar.xz"
+PDK_PALM_OVERLAY_SHA256 ?= "c29a8d66e45182eba92d1fea725cec493a3a57432d316eb61c173357d14ff6cc"
+PDK_PALM_OVERLAY_SIZE ?= "24704268"
 
 PDK_PREFIX = "/opt/pdk"
 PDK_DEST = "${localstatedir}/lib/pdk"
