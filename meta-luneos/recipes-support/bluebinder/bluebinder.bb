@@ -82,6 +82,26 @@ do_install() {
         -e 's|^After=droid-hal-init.service$|After=android-system.service|' \
         -e 's|^WantedBy=graphical.target$|WantedBy=multi-user.target|' \
         ${D}${systemd_unitdir}/system/bluebinder.service
+
+    # Two assumptions in the helper scripts break on Pixels (from the bluejay
+    # Android 16 port, and seen again on bluejay with the Android 12 vendor):
+    #
+    # 6. bluebinder_wait.sh waits for an init.svc.* property with "bluetooth"
+    #    in its name. The HAL service is named after the vendor's
+    #    implementation - init.svc.bcmbtlinux-1.1 on the Android 12 vendor - so
+    #    the wait never ends, the unit sits in start-pre ("Waiting for
+    #    bluetooth service") for ever, and systemd stays "starting".
+    # 7. bluebinder_post.sh fails the unit with "Failed to get bluetooth
+    #    address!" when no property names an address source, as on both
+    #    vendors. On the Android 16 one the controller then came up with its
+    #    own address, which BlueZ used, so failing here only threw away a
+    #    working hci0.
+    sed -i \
+        -e 's/grep "init\.svc\.\*bluetooth"/grep -E "init\.svc\..*(bluetooth|bcmbt)"/g' \
+        ${D}${sbindir}/bluebinder_wait.sh
+    sed -i \
+        -e '/Failed to get bluetooth address!/{s/.*/    echo "No bluetooth address source, using the controller'"'"'s own"/;n;s/exit 1/exit 0/}' \
+        ${D}${sbindir}/bluebinder_post.sh
 }
 
 FILES:${PN} += "${sbindir}/bluebinder_post.sh ${sbindir}/bluebinder_wait.sh"
