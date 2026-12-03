@@ -83,8 +83,9 @@ ROOTFS_POSTPROCESS_COMMAND += "luneos_ssh_local_password"
 #     LUNEOS_SSH_AUTHORIZED_KEYS = "/home/me/.ssh/id_ed25519.pub /home/me/.ssh/work.pub"
 # Public key FILES on the build host, separated by spaces, each holding one or
 # more key lines. They go to root's home as the image's /etc/passwd has it
-# (/root), .ssh 0700 and authorized_keys 0600, root's; every line is checked as
-# org.webosports.service.devmode checks a key added in Settings. Empty by
+# (/home/root, ROOT_HOME in luneos.conf), .ssh 0700 and authorized_keys 0600,
+# root's; every line is checked as org.webosports.service.devmode checks a key
+# added in Settings. Empty by
 # default: an image that leaves your desk must not carry anyone's key.
 LUNEOS_SSH_AUTHORIZED_KEYS ??= ""
 
