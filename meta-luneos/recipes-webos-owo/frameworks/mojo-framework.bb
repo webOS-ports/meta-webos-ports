@@ -24,7 +24,8 @@ PV = "3.0.5+git"
 # git0+<hash> (version-going-backwards); the epoch keeps package feeds moving
 # forward.
 PE = "1"
-SRCREV = "bd9c89829f8624ec821ed459326b32b95c711a9c"
+require recipes-webos-owo/frameworks/mojo-framework-srcrev.inc
+SRCREV = "${MOJO_FRAMEWORK_SRCREV}"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths

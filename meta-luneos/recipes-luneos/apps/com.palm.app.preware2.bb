@@ -9,10 +9,11 @@ inherit allarch
 inherit webos_enyojs_application
 inherit webos_app
 
+PE = "1"
 PV = "2.1.5+git"
-SRCREV = "484d569a19224386abd22211a9d60c904eb1115a"
-# 484d569a is on herrie/preware2-legacy-packages (preware PR #61), not yet merged into webOS-ports/webOS-OSE; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/preware2-legacy-packages"
+require recipes-luneos/apps/preware-srcrev.inc
+SRCREV = "${PREWARE_SRCREV}"
+WEBOS_GIT_PARAM_BRANCH = "${PREWARE_BRANCH}"
 
 # Recipe name is the app id, because webos_application derives
 # WEBOS_APPLICATION_NAME from PN and installs into

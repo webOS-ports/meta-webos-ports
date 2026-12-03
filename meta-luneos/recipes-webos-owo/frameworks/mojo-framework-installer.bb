@@ -15,14 +15,17 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 SRC_URI = "git://github.com/webOS-ports/legacy-compat.git;protocol=https;branch=master"
 SRCREV = "e7da61aa50873d0ad160eb553fb1f9ff4a1313c2"
 PV = "1.0.0+git"
+# The Mojo it downloads is set by mojo-framework-srcrev.inc, not by this recipe's own SRCREV, so
+# a new Mojo leaves PV as it was: PR goes up with each Mojo pin, or devices never see the change.
+PR = "r1"
 
 # The frameworks: an asset of a dated legacy-compat release, a git archive of
 # webOS-ports/mojo-framework (see legacy-compat's README), written to
 # /etc/mojo-framework/sources.conf. With no URL the installer does nothing.
-LEGACY_COMPAT_RELEASE ?= "https://github.com/webOS-ports/legacy-compat/releases/download/20261203"
-MOJO_FRAMEWORK_URL ?= "${LEGACY_COMPAT_RELEASE}/mojo-framework-9b4d2a2.tar.xz"
-MOJO_FRAMEWORK_SHA256 ?= "5ed1972fc0e9b01096e98382f3f20a45b231d36b19d97fb452a05e2177e4cf9d"
-MOJO_FRAMEWORK_SIZE ?= "1217852"
+# The commit, its archive's SHA-256 and size, and the release are in
+# mojo-framework-srcrev.inc, shared with mojo-framework.
+require recipes-webos-owo/frameworks/mojo-framework-srcrev.inc
+MOJO_FRAMEWORK_URL ?= "${LEGACY_COMPAT_RELEASE}/mojo-framework-${@d.getVar('MOJO_FRAMEWORK_SRCREV')[:7]}.tar.xz"
 
 MOJO_DEST = "${localstatedir}/lib/mojo-framework"
 # What the tarball holds, each linked from ${webos_frameworksdir}.
