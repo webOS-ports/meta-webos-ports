@@ -13,7 +13,7 @@ inherit webos_system_bus
 inherit webos_filesystem_paths
 inherit webos_app
 
-PE = "1"
+PE = "2"
 PV = "0.9.10+git"
 PR = "r3"
 
