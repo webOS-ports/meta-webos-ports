@@ -87,12 +87,18 @@ do_install() {
     # shell's SIM restart prompt off.
     install -m 0644 ${UNPACKDIR}/sim-hotplug.json ${D}${sysconfdir}/luneos/sim-hotplug.json
 
+    # Empty target for the generated gbinder API level to shadow. Empty, it
+    # changes nothing: libgbinder reads it as a keyfile without groups and keeps
+    # /etc/gbinder.conf's fallback.
+    install -d ${D}${sysconfdir}/gbinder.d
+    install -m 0644 /dev/null ${D}${sysconfdir}/gbinder.d/10-luneos-device.conf
+
     # Empty target for generators/80-bluebinder-env to shadow.
     install -d ${D}${localstatedir}/lib/environment/bluebinder
     install -m 0644 ${UNPACKDIR}/bluebinder-luneos-device.conf \
         ${D}${localstatedir}/lib/environment/bluebinder/luneos-device.conf
 }
 
-FILES:${PN} += "${systemd_unitdir}/system/pulseaudio.service.d ${datadir}/luneos/adaptations ${libdir}/luneos-device-config ${sysconfdir}/configd/layers/overlay ${sysconfdir}/default/pulseaudio.conf ${localstatedir}/lib/environment/bluebinder/luneos-device.conf ${sysconfdir}/luneos/hardware-keys.json ${sysconfdir}/luneos/sim-hotplug.json"
+FILES:${PN} += "${systemd_unitdir}/system/pulseaudio.service.d ${datadir}/luneos/adaptations ${libdir}/luneos-device-config ${sysconfdir}/configd/layers/overlay ${sysconfdir}/default/pulseaudio.conf ${localstatedir}/lib/environment/bluebinder/luneos-device.conf ${sysconfdir}/luneos/hardware-keys.json ${sysconfdir}/luneos/sim-hotplug.json ${sysconfdir}/gbinder.d/10-luneos-device.conf"
 
 SYSTEMD_SERVICE:${PN} = "luneos-device-config.service"
