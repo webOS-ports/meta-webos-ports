@@ -13,9 +13,9 @@ inherit webos_cmake
 inherit webos_app
 inherit pkgconfig
 
-PE = "5"
+PE = "6"
 PV = "0.4.0-1+git"
-SRCREV = "81432425f2bed84a0120ae8247bdc31cb22fd840"
+SRCREV = "2155a6a9081c223f0b7a38455a31a226123fdb88"
 
 # This app is developed on qml-based, not master.
 WEBOS_GIT_PARAM_BRANCH = "qml-based"

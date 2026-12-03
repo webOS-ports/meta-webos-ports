@@ -12,4 +12,4 @@
 # LSC_SRCREV on the merge, once it is in.
 #
 LSC_BRANCH = "main"
-LSC_SRCREV = "29951aef421f8baff2803aae78b7f7743d37a460"
+LSC_SRCREV = "d50b6a8f9b012781391f51ca590b677c8dad84e2"

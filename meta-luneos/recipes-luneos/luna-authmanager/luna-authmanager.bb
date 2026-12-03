@@ -5,9 +5,9 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7ca
 
 DEPENDS = "glib-2.0 luna-service2 json-c qtbase libxcrypt"
 
-PE = "1"
+PE = "2"
 PV = "1.0.0+git"
-SRCREV = "e630ad4ff1c9e025de18b4279196cb3b8772ac02"
+SRCREV = "b2ed8c449b63955c1619efcef6bb0b4526585c63"
 
 WEBOS_SYSTEM_BUS_SKIP_DO_TASKS = ""
 

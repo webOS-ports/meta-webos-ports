@@ -6,7 +6,7 @@ LIC_FILES_CHKSUM = "file://COPYING;md5=db37b6ead2dec60580595736ff983452"
 PV = "2.0.0+git"
 PE = "1"
 PR = "r1"
-SRCREV = "15ee51fd8efede392ebc84524fb4711de7a3ddc4"
+SRCREV = "3725f2769d629d0aa9617123cbca2c11a403731d"
 
 DEPENDS = "qtbase qtdeclarative qtdeclarative-native poppler"
 

@@ -8,7 +8,7 @@ inherit allarch
 inherit webos_filesystem_paths
 inherit webos_app
 
-SRCREV = "93c482177d915059e49ed6d25e234df54418c74d"
+SRCREV = "c4f9e322be6e324547bd111b09332943f4fe6290"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 

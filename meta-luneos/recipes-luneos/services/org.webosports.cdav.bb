@@ -10,7 +10,7 @@ inherit webos_system_bus
 inherit webos_app
 
 PV = "0.3.34+git"
-SRCREV = "d7db9efe15a822be3ef1376630bfa4b56d5a4218"
+SRCREV = "f5c970d44c569d7376b7480e8fd229acb388e269"
 
 SERVICE_NAME = "org.webosports.service.cdav"
 WEBOS_REPO_NAME = "org.webosports.service.contacts.carddav"
