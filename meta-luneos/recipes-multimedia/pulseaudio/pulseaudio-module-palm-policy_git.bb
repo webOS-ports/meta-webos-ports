@@ -23,6 +23,7 @@ SRCREV = "6dd04ce19eb356da006bfdeaf85a09c4665619d4"
 
 SRC_URI = "git://github.com/webOS-ports/pulseaudio-webos.git;branch=webOS-ports/webOS-OSE;protocol=https \
     file://Makefile \
+    file://0001-module-palm-policy-take-audiod-s-new-connection-instead-of-spinning.patch \
 "
 
 inherit pkgconfig
