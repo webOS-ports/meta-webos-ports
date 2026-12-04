@@ -43,10 +43,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0029-ofono-binder-Give-the-IMS-atom-the-extension-s-state.patch \
            file://0030-ofono-binder-Let-a-call-extension-say-which-call-a-n.patch \
            file://0031-ofono-binder-Pass-the-extension-s-call-id-with-its-n.patch \
+           file://0032-ofono-binder-Set-up-the-IMS-data-call-for-an-extensi.patch \
 "
 
 PV = "1.1.42"
-PR = "r18"
+PR = "r19"
 SRCREV = "11a9f8a5d7112aaf973210049e782f95dbdfb63f"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "

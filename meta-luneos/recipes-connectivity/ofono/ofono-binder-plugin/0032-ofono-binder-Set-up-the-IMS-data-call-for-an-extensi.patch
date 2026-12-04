@@ -1,0 +1,2090 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Set up the IMS data call for an extension that
+ needs it
+
+Samsung's Shannon modems run IMS (SIP, IPsec, media) in the modem, but
+leave the IMS PDN to the host: Android's IMS service asks for a network
+with the IMS capability and hands its addresses and P-CSCF servers down
+to the modem. Nothing did that here. An extension can't set the call up
+itself either: BinderData takes a call it didn't set up for a stray one
+and deactivates it.
+
+Add version 4 of the IMS extension interface. An extension sets
+BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL, says with get_data_call_wanted()
+whether it wants the call (and emits its state handler when that
+changes), and gets the call with set_data_call(): cid, MTU, interface,
+addresses, gateways, DNS and P-CSCF servers, again on every change, and
+NULL once it is gone. Older extensions and those without the flag are
+never asked.
+
+BinderImsData, created with the modem when the slot does IMS, sets the
+call up on the IMS data profile with the "ims" context's APN, or 23.003's
+"ims" when there is no such context, holds on to it, and keeps the
+extension posted. It takes the call down when the extension stops
+wanting it, follows the slot's data role like any other call (BinderData
+takes the calls down when data is disallowed), and retries a failed or
+lost call after the modem's suggested time, or 5 s doubling up to 5 min.
+The call is not an oFono context: the modem does SIP and media itself.
+
+[unit] unit_ext_ims: the new calls on version 3 and 4 implementations,
+with and without the flag. unit_ims_data: set-up, APN, wanted and
+unwanted, cancellation, disallowed data, failures and back-off, the
+modem's retry time, changes and loss of the call.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ Makefile                           |    1 +
+ lib/include/binder_ext_ims.h       |   34 +-
+ lib/include/binder_ext_ims_impl.h  |    9 +-
+ lib/src/binder_ext_ims.c           |   33 +
+ src/binder_ims_data.c              |  378 ++++++++++
+ src/binder_ims_data.h              |   55 ++
+ src/binder_modem.c                 |   11 +
+ unit/Makefile                      |    1 +
+ unit/unit_ext_ims/unit_ext_ims.c   |  263 +++++++
+ unit/unit_ims_data/Makefile        |    8 +
+ unit/unit_ims_data/unit_ims_data.c | 1058 ++++++++++++++++++++++++++++
+ 11 files changed, 1847 insertions(+), 4 deletions(-)
+ create mode 100644 src/binder_ims_data.c
+ create mode 100644 src/binder_ims_data.h
+ create mode 100644 unit/unit_ims_data/Makefile
+ create mode 100644 unit/unit_ims_data/unit_ims_data.c
+
+diff --git a/Makefile b/Makefile
+index 9db285e..b6825fa 100644
+--- a/Makefile
++++ b/Makefile
+@@ -71,6 +71,7 @@ SRC = \
+   binder_gprs.c \
+   binder_gprs_context.c \
+   binder_ims.c \
++  binder_ims_data.c \
+   binder_ims_reg.c \
+   binder_logger.c \
+   binder_modem.c \
+diff --git a/lib/include/binder_ext_ims.h b/lib/include/binder_ext_ims.h
+index faa7a6d..daee775 100644
+--- a/lib/include/binder_ext_ims.h
++++ b/lib/include/binder_ext_ims.h
+@@ -27,7 +27,9 @@ typedef enum binder_ext_ims_interface_flags {
+     BINDER_EXT_IMS_INTERFACE_FLAG_SMS_SUPPORT = 0x01,
+     BINDER_EXT_IMS_INTERFACE_FLAG_VOICE_SUPPORT = 0x02,
+     /* get_wfc_preference */
+-    BINDER_EXT_IMS_INTERFACE_FLAG_WFC_PREFERENCE_SUPPORT = 0x04
++    BINDER_EXT_IMS_INTERFACE_FLAG_WFC_PREFERENCE_SUPPORT = 0x04,
++    /* get_data_call_wanted and set_data_call */
++    BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL = 0x08
+ } BINDER_EXT_IMS_INTERFACE_FLAGS;
+ 
+ typedef enum binder_ext_ims_state {
+@@ -55,6 +57,27 @@ typedef enum binder_ext_ims_wfc_preference {
+     BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_ONLY
+ } BINDER_EXT_IMS_WFC_PREFERENCE;
+ 
++/*
++ * The IMS data call, for a modem whose IMS stack runs over a PDN that the
++ * host has to set up (Android's IMS service does this on Samsung Shannon
++ * modems; Qualcomm and MediaTek modems set it up themselves). Such an
++ * implementation sets BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL, says
++ * through get_data_call_wanted() whether it wants the call now and emits
++ * the state handler when that changes. The plugin then sets the call up
++ * on the IMS data profile, and hands it over with set_data_call(): again
++ * whenever it changes, and NULL once it is gone or could not be set up.
++ * The strings are only valid for the duration of the call.
++ */
++typedef struct binder_ext_ims_data_call {
++    int cid;
++    int mtu;
++    const char* ifname;
++    const char* const* addresses; /* "address/prefix" or "address" */
++    const char* const* gateways;
++    const char* const* dnses;
++    const char* const* pcscf;
++} BinderExtImsDataCall;
++
+ typedef enum binder_ext_ims_flags {
+     BINDER_EXT_IMS_NO_FLAGS = 0,
+     BINDER_EXT_IMS_FLAG_AUTO = 0x01
+@@ -112,6 +135,15 @@ BINDER_EXT_IMS_WFC_PREFERENCE
+ binder_ext_ims_get_wfc_preference(
+     BinderExtIms* ext);
+ 
++gboolean
++binder_ext_ims_get_data_call_wanted(
++    BinderExtIms* ext);
++
++void
++binder_ext_ims_set_data_call(
++    BinderExtIms* ext,
++    const BinderExtImsDataCall* call);
++
+ guint
+ binder_ext_ims_set_registration(
+     BinderExtIms* ext,
+diff --git a/lib/include/binder_ext_ims_impl.h b/lib/include/binder_ext_ims_impl.h
+index 3157f53..a44656b 100644
+--- a/lib/include/binder_ext_ims_impl.h
++++ b/lib/include/binder_ext_ims_impl.h
+@@ -22,7 +22,7 @@
+ 
+ G_BEGIN_DECLS
+ 
+-#define BINDER_EXT_IMS_INTERFACE_VERSION 3
++#define BINDER_EXT_IMS_INTERFACE_VERSION 4
+ 
+ /*
+  * Implementation sets field to BINDER_EXT_IMS_INTERFACE_VERSION.
+@@ -56,6 +56,11 @@ typedef struct binder_ext_ims_interface {
+     /* Version 3 */
+     BINDER_EXT_IMS_WFC_PREFERENCE (*get_wfc_preference)(BinderExtIms* ext);
+ 
++    /* Version 4 */
++    gboolean (*get_data_call_wanted)(BinderExtIms* ext);
++    void (*set_data_call)(BinderExtIms* ext,
++        const BinderExtImsDataCall* call);
++
+     /* Padding for future expansion */
+     void (*_reserved1)(void);
+     void (*_reserved2)(void);
+@@ -63,8 +68,6 @@ typedef struct binder_ext_ims_interface {
+     void (*_reserved4)(void);
+     void (*_reserved5)(void);
+     void (*_reserved6)(void);
+-    void (*_reserved7)(void);
+-    void (*_reserved8)(void);
+ } BinderExtImsInterface;
+ 
+ #define BINDER_EXT_IMS_GET_IFACE(obj) G_TYPE_INSTANCE_GET_INTERFACE(obj, \
+diff --git a/lib/src/binder_ext_ims.c b/lib/src/binder_ext_ims.c
+index c6eb43d..e5e3e72 100644
+--- a/lib/src/binder_ext_ims.c
++++ b/lib/src/binder_ext_ims.c
+@@ -92,6 +92,39 @@ binder_ext_ims_get_wfc_preference(
+     return BINDER_EXT_IMS_WFC_PREFERENCE_UNKNOWN;
+ }
+ 
++gboolean
++binder_ext_ims_get_data_call_wanted(
++    BinderExtIms* self)
++{
++    if (G_LIKELY(self)) {
++        BinderExtImsInterface* iface = GET_IFACE(self);
++
++        /* Implementations before version 4 have no such slot */
++        if (iface->version >= 4 &&
++            (iface->flags & BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL) &&
++            iface->get_data_call_wanted) {
++            return iface->get_data_call_wanted(self);
++        }
++    }
++    return FALSE;
++}
++
++void
++binder_ext_ims_set_data_call(
++    BinderExtIms* self,
++    const BinderExtImsDataCall* call)
++{
++    if (G_LIKELY(self)) {
++        BinderExtImsInterface* iface = GET_IFACE(self);
++
++        if (iface->version >= 4 &&
++            (iface->flags & BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL) &&
++            iface->set_data_call) {
++            iface->set_data_call(self, call);
++        }
++    }
++}
++
+ guint
+ binder_ext_ims_set_registration(
+     BinderExtIms* self,
+diff --git a/src/binder_ims_data.c b/src/binder_ims_data.c
+new file mode 100644
+index 0000000..2a7402d
+--- /dev/null
++++ b/src/binder_ims_data.c
+@@ -0,0 +1,378 @@
++/*
++ * oFono - Open Source Telephony - binder based adaptation
++ *
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++#include "binder_ims_data.h"
++#include "binder_data.h"
++#include "binder_log.h"
++#include "binder_util.h"
++
++#include "binder_ext_ims.h"
++
++#include <ofono/gprs.h>
++#include <ofono/gprs-context.h>
++#include <ofono/log.h>
++#include <ofono/watch.h>
++
++#include <gutil_macros.h>
++#include <gutil_misc.h>
++#include <gutil_strv.h>
++
++/*
++ * Some IMS stacks, Samsung's Shannon one for instance, run in the modem
++ * but leave the IMS PDN to the host: on Android, the IMS service asks for
++ * a network with the IMS capability and passes its addresses and P-CSCF
++ * servers down to the modem. This sets the call up the same way the
++ * "ims" context would be, holds on to it (otherwise BinderData takes it
++ * for a stray call and tears it down), and keeps the extension posted.
++ * It is not an oFono context: nothing on the host routes over it, the
++ * modem does SIP and media itself.
++ */
++
++#define RETRY_MIN_SEC (5)
++#define RETRY_MAX_SEC (300)
++
++enum binder_ims_data_events {
++    DATA_EVENT_CALLS,
++    DATA_EVENT_ALLOWED,
++    DATA_EVENT_COUNT
++};
++
++struct binder_ims_data {
++    BinderData* data;
++    BinderExtIms* ext;
++    struct ofono_watch* watch;
++    char* log_prefix;
++    gulong ext_state_id;
++    gulong data_event_id[DATA_EVENT_COUNT];
++    BinderDataRequest* setup_req;
++    BinderDataCall* call;
++    guint retry_id;
++    guint retry_sec;
++};
++
++#define DBG_(self,fmt,args...) DBG("%s" fmt, (self)->log_prefix, ##args)
++
++static void binder_ims_data_update(BinderImsData* self);
++
++static
++void
++binder_ims_data_notify(
++    BinderImsData* self)
++{
++    const BinderDataCall* call = self->call;
++
++    if (call) {
++        BinderExtImsDataCall dc;
++
++        memset(&dc, 0, sizeof(dc));
++        dc.cid = call->cid;
++        dc.mtu = call->mtu;
++        dc.ifname = call->ifname;
++        dc.addresses = (const char* const*)call->addresses;
++        dc.gateways = (const char* const*)call->gateways;
++        dc.dnses = (const char* const*)call->dnses;
++        dc.pcscf = (const char* const*)call->pcscf;
++        binder_ext_ims_set_data_call(self->ext, &dc);
++    } else {
++        binder_ext_ims_set_data_call(self->ext, NULL);
++    }
++}
++
++/* What the extension sees: the rest (retry time, status) is ours */
++static
++gboolean
++binder_ims_data_call_same(
++    const BinderDataCall* c1,
++    const BinderDataCall* c2)
++{
++    return c1->cid == c2->cid && c1->mtu == c2->mtu &&
++        !g_strcmp0(c1->ifname, c2->ifname) &&
++        gutil_strv_equal((const GStrV*)c1->addresses,
++            (const GStrV*)c2->addresses) &&
++        gutil_strv_equal((const GStrV*)c1->gateways,
++            (const GStrV*)c2->gateways) &&
++        gutil_strv_equal((const GStrV*)c1->dnses,
++            (const GStrV*)c2->dnses) &&
++        gutil_strv_equal((const GStrV*)c1->pcscf,
++            (const GStrV*)c2->pcscf);
++}
++
++static
++gboolean
++binder_ims_data_retry(
++    gpointer user_data)
++{
++    BinderImsData* self = user_data;
++
++    self->retry_id = 0;
++    binder_ims_data_update(self);
++    return G_SOURCE_REMOVE;
++}
++
++static
++void
++binder_ims_data_schedule_retry(
++    BinderImsData* self,
++    int suggested_ms)
++{
++    guint ms;
++
++    if (suggested_ms > 0) {
++        ms = (guint)suggested_ms;
++    } else {
++        ms = self->retry_sec * 1000;
++        self->retry_sec = MIN(self->retry_sec * 2, RETRY_MAX_SEC);
++    }
++    DBG_(self, "retrying in %u ms", ms);
++    gutil_source_clear(&self->retry_id);
++    self->retry_id = g_timeout_add(ms, binder_ims_data_retry, self);
++}
++
++static
++void
++binder_ims_data_drop_call(
++    BinderImsData* self,
++    gboolean deactivate)
++{
++    if (self->call) {
++        BinderDataCall* call = self->call;
++
++        self->call = NULL;
++        binder_data_call_release(self->data, call->cid, self);
++        if (deactivate) {
++            ofono_info("Deactivating IMS data call %d", call->cid);
++            binder_data_call_deactivate(self->data, call->cid, NULL, NULL);
++        }
++        binder_data_call_free(call);
++        binder_ims_data_notify(self);
++    }
++}
++
++static
++void
++binder_ims_data_cancel_setup(
++    BinderImsData* self)
++{
++    if (self->setup_req) {
++        BinderDataRequest* req = self->setup_req;
++
++        /*
++         * Detach first, cancelling would invoke the callback. A call that
++         * still comes up is not grabbed, and BinderData deactivates it.
++         */
++        self->setup_req = NULL;
++        binder_data_request_detach(req);
++        binder_data_request_cancel(req);
++    }
++}
++
++static
++void
++binder_ims_data_setup_cb(
++    BinderData* data,
++    RADIO_ERROR status,
++    const BinderDataCall* call,
++    void* user_data)
++{
++    BinderImsData* self = user_data;
++    int retry_ms = 0;
++
++    self->setup_req = NULL;
++    if (status == RADIO_ERROR_CANCELLED) {
++        /* Data got disallowed: binder_ims_data_allowed_changed() goes on */
++        DBG_(self, "cancelled");
++        return;
++    } else if (status != RADIO_ERROR_NONE) {
++        ofono_error("IMS data call failed: %s",
++            binder_radio_error_string(status));
++    } else if (!call) {
++        ofono_error("IMS data call failed");
++    } else if (call->status != RADIO_DATA_CALL_FAIL_NONE) {
++        ofono_error("IMS data call failed, cause %d", call->status);
++        retry_ms = call->retry_time;
++    } else if (!call->ifname) {
++        ofono_error("IMS data call has no interface");
++    } else {
++        ofono_info("IMS data call %d up on %s", call->cid, call->ifname);
++        self->call = binder_data_call_dup(call);
++        binder_data_call_grab(self->data, call->cid, self);
++        self->retry_sec = RETRY_MIN_SEC;
++        binder_ims_data_notify(self);
++        return;
++    }
++    binder_ims_data_schedule_retry(self, retry_ms);
++}
++
++static
++void
++binder_ims_data_setup(
++    BinderImsData* self)
++{
++    struct ofono_gprs* gprs = self->watch ? self->watch->gprs : NULL;
++    const struct ofono_gprs_primary_context* ims = gprs ?
++        ofono_gprs_context_settings_by_type(gprs,
++            OFONO_GPRS_CONTEXT_TYPE_IMS) : NULL;
++    struct ofono_gprs_primary_context ctx;
++
++    /* The "ims" context's settings if there is one, otherwise 23.003's */
++    if (ims && ims->apn[0]) {
++        ctx = *ims;
++    } else {
++        binder_default_ims_context(&ctx);
++    }
++    ofono_info("Setting up IMS data call, APN \"%s\"", ctx.apn);
++    self->setup_req = binder_data_call_setup(self->data, &ctx,
++        OFONO_GPRS_CONTEXT_TYPE_IMS, binder_ims_data_setup_cb, self);
++}
++
++static
++void
++binder_ims_data_update(
++    BinderImsData* self)
++{
++    const gboolean wanted = binder_ext_ims_get_data_call_wanted(self->ext);
++
++    if (wanted && binder_data_allowed(self->data)) {
++        if (!self->call && !self->setup_req && !self->retry_id) {
++            binder_ims_data_setup(self);
++        }
++    } else {
++        gutil_source_clear(&self->retry_id);
++        self->retry_sec = RETRY_MIN_SEC;
++        binder_ims_data_cancel_setup(self);
++        /* With data disallowed, BinderData takes the call down itself */
++        binder_ims_data_drop_call(self, wanted ? FALSE : TRUE);
++    }
++}
++
++static
++void
++binder_ims_data_calls_changed(
++    BinderData* data,
++    BINDER_DATA_PROPERTY property,
++    void* user_data)
++{
++    BinderImsData* self = user_data;
++
++    if (self->call) {
++        const BinderDataCall* call = binder_data_call_find(data->calls,
++            self->call->cid);
++
++        if (!call || call->active == RADIO_DATA_CALL_INACTIVE) {
++            ofono_info("IMS data call %d is gone", self->call->cid);
++            binder_ims_data_drop_call(self, FALSE);
++            binder_ims_data_schedule_retry(self, call ? call->retry_time : 0);
++        } else if (!binder_ims_data_call_same(self->call, call)) {
++            DBG_(self, "IMS data call %d changed", call->cid);
++            binder_data_call_free(self->call);
++            self->call = binder_data_call_dup(call);
++            binder_ims_data_notify(self);
++        }
++    }
++}
++
++static
++void
++binder_ims_data_allowed_changed(
++    BinderData* data,
++    BINDER_DATA_PROPERTY property,
++    void* user_data)
++{
++    BinderImsData* self = user_data;
++
++    DBG_(self, "data %sallowed", binder_data_allowed(data) ? "" : "dis");
++    binder_ims_data_update(self);
++}
++
++static
++void
++binder_ims_data_ext_state_changed(
++    BinderExtIms* ext,
++    void* user_data)
++{
++    binder_ims_data_update((BinderImsData*)user_data);
++}
++
++/*==========================================================================*
++ * API
++ *==========================================================================*/
++
++BinderImsData*
++binder_ims_data_new(
++    BinderData* data,
++    BinderExtIms* ext,
++    struct ofono_watch* watch,
++    const char* log_prefix)
++{
++    if (data && (binder_ext_ims_get_interface_flags(ext) &
++        BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL)) {
++        BinderImsData* self = g_new0(BinderImsData, 1);
++
++        self->data = binder_data_ref(data);
++        self->ext = binder_ext_ims_ref(ext);
++        self->watch = ofono_watch_ref(watch);
++        self->log_prefix = binder_dup_prefix(log_prefix);
++        self->retry_sec = RETRY_MIN_SEC;
++        self->ext_state_id = binder_ext_ims_add_state_handler(ext,
++            binder_ims_data_ext_state_changed, self);
++        self->data_event_id[DATA_EVENT_CALLS] =
++            binder_data_add_property_handler(data, BINDER_DATA_PROPERTY_CALLS,
++                binder_ims_data_calls_changed, self);
++        self->data_event_id[DATA_EVENT_ALLOWED] =
++            binder_data_add_property_handler(data,
++                BINDER_DATA_PROPERTY_ALLOWED,
++                binder_ims_data_allowed_changed, self);
++        binder_ims_data_update(self);
++        return self;
++    }
++    return NULL;
++}
++
++void
++binder_ims_data_free(
++    BinderImsData* self)
++{
++    if (self) {
++        gutil_source_clear(&self->retry_id);
++        binder_ext_ims_remove_handler(self->ext, self->ext_state_id);
++        binder_data_remove_handler(self->data,
++            self->data_event_id[DATA_EVENT_CALLS]);
++        binder_data_remove_handler(self->data,
++            self->data_event_id[DATA_EVENT_ALLOWED]);
++        binder_ims_data_cancel_setup(self);
++        if (self->call) {
++            BinderDataCall* call = self->call;
++
++            /* No more notifications: the extension may be going too */
++            self->call = NULL;
++            binder_data_call_release(self->data, call->cid, self);
++            binder_data_call_deactivate(self->data, call->cid, NULL, NULL);
++            binder_data_call_free(call);
++        }
++        binder_data_unref(self->data);
++        binder_ext_ims_unref(self->ext);
++        ofono_watch_unref(self->watch);
++        g_free(self->log_prefix);
++        g_free(self);
++    }
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/binder_ims_data.h b/src/binder_ims_data.h
+new file mode 100644
+index 0000000..eb16a39
+--- /dev/null
++++ b/src/binder_ims_data.h
+@@ -0,0 +1,55 @@
++/*
++ * oFono - Open Source Telephony - binder based adaptation
++ *
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++#ifndef BINDER_IMS_DATA_H
++#define BINDER_IMS_DATA_H
++
++#include "binder_types.h"
++
++#include "binder_ext_types.h"
++
++struct ofono_watch;
++
++/*
++ * Sets up the IMS data call for an IMS extension that wants the host to
++ * (BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL), keeps it up while the
++ * extension wants it and data is allowed on the slot, and tells the
++ * extension about it.
++ */
++
++typedef struct binder_ims_data BinderImsData;
++
++BinderImsData*
++binder_ims_data_new(
++    BinderData* data,
++    BinderExtIms* ext,
++    struct ofono_watch* watch,
++    const char* log_prefix)
++    BINDER_INTERNAL;
++
++void
++binder_ims_data_free(
++    BinderImsData* self)
++    BINDER_INTERNAL;
++
++#endif /* BINDER_IMS_DATA_H */
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/binder_modem.c b/src/binder_modem.c
+index 694dd7c..c8c0277 100644
+--- a/src/binder_modem.c
++++ b/src/binder_modem.c
+@@ -21,6 +21,7 @@
+ #include "binder_sim_settings.h"
+ #include "binder_cell_info.h"
+ #include "binder_ext_slot.h"
++#include "binder_ims_data.h"
+ #include "binder_ims_reg.h"
+ #include "binder_data.h"
+ #include "binder_util.h"
+@@ -99,6 +100,8 @@ struct binder_modem_priv {
+ 
+     BinderModemOnlineRequest set_online;
+     BinderModemOnlineRequest set_offline;
++
++    BinderImsData* ims_data;
+ };
+ 
+ #define RADIO_POWER_TAG(md) (md)
+@@ -482,6 +485,7 @@ binder_modem_remove(
+     gutil_source_remove(self->set_online.timeout_id);
+     gutil_source_remove(self->set_offline.timeout_id);
+ 
++    binder_ims_data_free(self->ims_data);
+     binder_ext_slot_unref(modem->ext);
+     binder_ims_reg_unref(modem->ims);
+     binder_network_unref(modem->network);
+@@ -580,6 +584,13 @@ binder_modem_create(
+         modem->ims = binder_ims_reg_new(clients->network_client, ext,
+             log_prefix);
+ 
++        /* An IMS extension may need the IMS data call set up for it */
++        if (config->features & BINDER_FEATURE_IMS) {
++            self->ims_data = binder_ims_data_new(data,
++                binder_ext_slot_get_interface(ext, BINDER_EXT_TYPE_IMS),
++                modem->watch, log_prefix);
++        }
++
+         #define BINDER_CLIENT_REF(TYPE,type,required) \
+         modem->clients.type##_client = radio_client_ref(clients->type##_client);
+         BINDER_FOREACH_CLIENT(BINDER_CLIENT_REF)
+diff --git a/unit/Makefile b/unit/Makefile
+index 958d773..d5a31ad 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -16,6 +16,7 @@ endif
+ 	@$(MAKE) -C unit_ext_plugin $*
+ 	@$(MAKE) -C unit_ext_slot $*
+ 	@$(MAKE) -C unit_ims $*
++	@$(MAKE) -C unit_ims_data $*
+ 	@$(MAKE) -C unit_ims_reg $*
+ 	@$(MAKE) -C unit_oplist $*
+ 	@$(MAKE) -C unit_radio_caps $*
+diff --git a/unit/unit_ext_ims/unit_ext_ims.c b/unit/unit_ext_ims/unit_ext_ims.c
+index fedbe4d..2adc2de 100644
+--- a/unit/unit_ext_ims/unit_ext_ims.c
++++ b/unit/unit_ext_ims/unit_ext_ims.c
+@@ -15,6 +15,8 @@
+ 
+ #include "binder_ext_ims_impl.h"
+ 
++#include <string.h>
++
+ #include <gutil_log.h>
+ 
+ /*==========================================================================*
+@@ -222,6 +224,184 @@ test_v2_ims_class_init(
+ {
+ }
+ 
++/*==========================================================================*
++ * Version 4 implementation that wants the host to set up the IMS PDN
++ *==========================================================================*/
++
++typedef GObjectClass TestDcImsClass;
++typedef struct test_dc_ims {
++    GObject parent;
++    int set_count;
++    int last_cid;
++    char* last_pcscf;
++} TestDcIms;
++
++static void test_dc_ims_iface_init(BinderExtImsInterface* iface);
++G_DEFINE_TYPE_WITH_CODE(TestDcIms, test_dc_ims, G_TYPE_OBJECT,
++G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_IMS, test_dc_ims_iface_init))
++
++#define TEST_TYPE_DC_IMS test_dc_ims_get_type()
++#define TEST_DC_IMS(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, TEST_TYPE_DC_IMS, \
++    TestDcIms)
++
++static
++gboolean
++test_dc_ims_get_data_call_wanted(
++    BinderExtIms* ext)
++{
++    return TRUE;
++}
++
++static
++void
++test_dc_ims_set_data_call(
++    BinderExtIms* ext,
++    const BinderExtImsDataCall* call)
++{
++    TestDcIms* self = TEST_DC_IMS(ext);
++
++    self->set_count++;
++    g_free(self->last_pcscf);
++    if (call) {
++        self->last_cid = call->cid;
++        self->last_pcscf = (call->pcscf && call->pcscf[0]) ?
++            g_strdup(call->pcscf[0]) : NULL;
++    } else {
++        self->last_cid = -1;
++        self->last_pcscf = NULL;
++    }
++}
++
++static
++void
++test_dc_ims_iface_init(
++    BinderExtImsInterface* iface)
++{
++    iface->flags |= BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL;
++    iface->version = BINDER_EXT_IMS_INTERFACE_VERSION;
++    iface->get_data_call_wanted = test_dc_ims_get_data_call_wanted;
++    iface->set_data_call = test_dc_ims_set_data_call;
++}
++
++static
++void
++test_dc_ims_init(
++    TestDcIms* self)
++{
++}
++
++static
++void
++test_dc_ims_finalize(
++    GObject* object)
++{
++    g_free(TEST_DC_IMS(object)->last_pcscf);
++    G_OBJECT_CLASS(test_dc_ims_parent_class)->finalize(object);
++}
++
++static
++void
++test_dc_ims_class_init(
++    TestDcImsClass* klass)
++{
++    G_OBJECT_CLASS(klass)->finalize = test_dc_ims_finalize;
++}
++
++/*==========================================================================*
++ * The same callbacks, but without BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL
++ *==========================================================================*/
++
++typedef GObjectClass TestNoFlagImsClass;
++typedef GObject TestNoFlagIms;
++
++static void test_noflag_ims_iface_init(BinderExtImsInterface* iface);
++G_DEFINE_TYPE_WITH_CODE(TestNoFlagIms, test_noflag_ims, G_TYPE_OBJECT,
++G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_IMS, test_noflag_ims_iface_init))
++
++#define TEST_TYPE_NOFLAG_IMS test_noflag_ims_get_type()
++
++static
++gboolean
++test_not_reached_wanted(
++    BinderExtIms* ext)
++{
++    g_assert_not_reached();
++    return TRUE;
++}
++
++static
++void
++test_not_reached_set_data_call(
++    BinderExtIms* ext,
++    const BinderExtImsDataCall* call)
++{
++    g_assert_not_reached();
++}
++
++static
++void
++test_noflag_ims_iface_init(
++    BinderExtImsInterface* iface)
++{
++    iface->version = BINDER_EXT_IMS_INTERFACE_VERSION;
++    iface->get_data_call_wanted = test_not_reached_wanted;
++    iface->set_data_call = test_not_reached_set_data_call;
++}
++
++static
++void
++test_noflag_ims_init(
++    TestNoFlagIms* self)
++{
++}
++
++static
++void
++test_noflag_ims_class_init(
++    TestNoFlagImsClass* klass)
++{
++}
++
++/*==========================================================================*
++ * Version 3 implementation that (wrongly) sets the flag: the slots after
++ * get_wfc_preference are padding in its vtable and are never called
++ *==========================================================================*/
++
++typedef GObjectClass TestV3ImsClass;
++typedef GObject TestV3Ims;
++
++static void test_v3_ims_iface_init(BinderExtImsInterface* iface);
++G_DEFINE_TYPE_WITH_CODE(TestV3Ims, test_v3_ims, G_TYPE_OBJECT,
++G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_IMS, test_v3_ims_iface_init))
++
++#define TEST_TYPE_V3_IMS test_v3_ims_get_type()
++
++static
++void
++test_v3_ims_iface_init(
++    BinderExtImsInterface* iface)
++{
++    iface->flags |= BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL;
++    iface->version = 3;
++    iface->get_wfc_preference = test_ims_get_wfc_preference;
++    iface->get_data_call_wanted = test_not_reached_wanted;
++    iface->set_data_call = test_not_reached_set_data_call;
++}
++
++static
++void
++test_v3_ims_init(
++    TestV3Ims* self)
++{
++}
++
++static
++void
++test_v3_ims_class_init(
++    TestV3ImsClass* klass)
++{
++}
++
+ /*==========================================================================*
+  * basic
+  *==========================================================================*/
+@@ -262,6 +442,8 @@ test_basic(
+         BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN);
+     g_assert_cmpint(binder_ext_ims_get_wfc_preference(NULL), == ,
+         BINDER_EXT_IMS_WFC_PREFERENCE_UNKNOWN);
++    g_assert(!binder_ext_ims_get_data_call_wanted(NULL));
++    binder_ext_ims_set_data_call(NULL, NULL);
+     g_assert_cmpint(binder_ext_ims_set_registration(NULL,
+         BINDER_EXT_IMS_REGISTRATION_ON, NULL, NULL, NULL), == ,0);
+     g_assert_cmpint(binder_ext_ims_add_state_handler(NULL, NULL, NULL), == ,0);
+@@ -278,6 +460,9 @@ test_basic(
+         BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
+     g_assert_cmpint(binder_ext_ims_get_wfc_preference(ims), == ,
+         BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_ONLY);
++    /* Version 4, but no flag and no callbacks */
++    g_assert(!binder_ext_ims_get_data_call_wanted(ims));
++    binder_ext_ims_set_data_call(ims, NULL);
+     g_assert_cmpuint(binder_ext_ims_set_registration(ims,
+         BINDER_EXT_IMS_REGISTRATION_ON, NULL, NULL, NULL), == ,TEST_CALL_ID);
+     id = binder_ext_ims_add_state_handler(ims, test_not_reached, NULL);
+@@ -339,6 +524,81 @@ test_v2(
+     binder_ext_ims_unref(ims);
+ }
+ 
++/*==========================================================================*
++ * data_call
++ *==========================================================================*/
++
++static
++void
++test_data_call(
++    void)
++{
++    TestDcIms* test = g_object_new(TEST_TYPE_DC_IMS, NULL);
++    BinderExtIms* ims = BINDER_EXT_IMS(test);
++    static const char* const addresses[] = { "10.0.0.2/32", NULL };
++    static const char* const pcscf[] = { "fd00:976a::9", "10.0.0.9", NULL };
++    BinderExtImsDataCall call;
++
++    memset(&call, 0, sizeof(call));
++    call.cid = 3;
++    call.ifname = "rmnet1";
++    call.addresses = addresses;
++    call.pcscf = pcscf;
++
++    g_assert(binder_ext_ims_get_interface_flags(ims) &
++        BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL);
++    g_assert(binder_ext_ims_get_data_call_wanted(ims));
++    binder_ext_ims_set_data_call(ims, &call);
++    g_assert_cmpint(test->set_count, == ,1);
++    g_assert_cmpint(test->last_cid, == ,3);
++    g_assert_cmpstr(test->last_pcscf, == ,"fd00:976a::9");
++    binder_ext_ims_set_data_call(ims, NULL);
++    g_assert_cmpint(test->set_count, == ,2);
++    g_assert_cmpint(test->last_cid, == ,-1);
++    g_assert(!test->last_pcscf);
++    binder_ext_ims_unref(ims);
++}
++
++/*==========================================================================*
++ * data_call_noflag
++ *==========================================================================*/
++
++static
++void
++test_data_call_noflag(
++    void)
++{
++    BinderExtIms* ims = BINDER_EXT_IMS(g_object_new(TEST_TYPE_NOFLAG_IMS,
++        NULL));
++    BinderExtImsDataCall call;
++
++    memset(&call, 0, sizeof(call));
++    g_assert(!binder_ext_ims_get_data_call_wanted(ims));
++    binder_ext_ims_set_data_call(ims, &call);
++    binder_ext_ims_unref(ims);
++}
++
++/*==========================================================================*
++ * v3
++ *==========================================================================*/
++
++static
++void
++test_v3(
++    void)
++{
++    BinderExtIms* ims = BINDER_EXT_IMS(g_object_new(TEST_TYPE_V3_IMS, NULL));
++    BinderExtImsDataCall call;
++
++    memset(&call, 0, sizeof(call));
++    g_assert_cmpint(binder_ext_ims_get_wfc_preference(ims), == ,
++        BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_ONLY);
++    g_assert(!binder_ext_ims_get_data_call_wanted(ims));
++    binder_ext_ims_set_data_call(ims, &call);
++    binder_ext_ims_set_data_call(ims, NULL);
++    binder_ext_ims_unref(ims);
++}
++
+ /*==========================================================================*
+  * Common
+  *==========================================================================*/
+@@ -352,6 +612,9 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("basic"), test_basic);
+     g_test_add_func(TEST_("dummy"), test_dummy);
+     g_test_add_func(TEST_("v2"), test_v2);
++    g_test_add_func(TEST_("v3"), test_v3);
++    g_test_add_func(TEST_("data_call"), test_data_call);
++    g_test_add_func(TEST_("data_call_noflag"), test_data_call_noflag);
+ 
+     gutil_log_default.level = g_test_verbose() ?
+         GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;
+diff --git a/unit/unit_ims_data/Makefile b/unit/unit_ims_data/Makefile
+new file mode 100644
+index 0000000..a43c90f
+--- /dev/null
++++ b/unit/unit_ims_data/Makefile
+@@ -0,0 +1,8 @@
++# -*- Mode: makefile-gmake -*-
++
++LINK_PKGS += libgbinder libgbinder-radio
++
++EXE = unit_ims_data
++PKGS += ofono
++
++include ../common/Makefile
+diff --git a/unit/unit_ims_data/unit_ims_data.c b/unit/unit_ims_data/unit_ims_data.c
+new file mode 100644
+index 0000000..42667f3
+--- /dev/null
++++ b/unit/unit_ims_data/unit_ims_data.c
+@@ -0,0 +1,1058 @@
++/*
++ * oFono - Open Source Telephony - binder based adaptation
++ *
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++/* The internals (retry timer, back-off) are checked too */
++#include "binder_ims_data.c"
++
++#include "binder_ext_ims_impl.h"
++
++#include <ofono/log.h>
++#include <ofono/misc.h>
++#include <ofono/netreg.h>
++#include <ofono/radio-settings.h>
++
++#include <gutil_log.h>
++
++#define TEST_(t) "/ims_data/" t
++
++/*==========================================================================*
++ * Stubs
++ *==========================================================================*/
++
++void ofono_dbg(const struct ofono_debug_desc* desc,
++    const char* format, ...) {}
++void ofono_debug(const char* format, ...) {}
++void ofono_info(const char* format, ...) {}
++void ofono_warn(const char* format, ...) {}
++void ofono_error(const char* format, ...) {}
++void ofono_encode_hex(const void* in, unsigned int n, char out[])
++    { out[0] = 0; }
++enum ofono_radio_access_mode ofono_radio_access_max_mode(
++    enum ofono_radio_access_mode mask)
++    { return mask; }
++const char* ofono_radio_access_mode_to_string(enum ofono_radio_access_mode m)
++    { return ""; }
++const char* ofono_access_technology_to_string(enum ofono_access_technology t)
++    { return ""; }
++const char* ofono_netreg_status_to_string(enum ofono_netreg_status status)
++    { return ""; }
++
++static struct ofono_gprs_primary_context test_gprs_ims_ctx;
++static gboolean test_gprs_has_ims;
++
++const struct ofono_gprs_primary_context*
++ofono_gprs_context_settings_by_type(
++    struct ofono_gprs* gprs,
++    enum ofono_gprs_context_type type)
++{
++    g_assert(gprs);
++    g_assert_cmpint(type, == ,OFONO_GPRS_CONTEXT_TYPE_IMS);
++    return test_gprs_has_ims ? &test_gprs_ims_ctx : NULL;
++}
++
++static int test_watch_refs;
++
++struct ofono_watch*
++ofono_watch_ref(
++    struct ofono_watch* watch)
++{
++    if (watch) {
++        test_watch_refs++;
++    }
++    return watch;
++}
++
++void
++ofono_watch_unref(
++    struct ofono_watch* watch)
++{
++    if (watch) {
++        test_watch_refs--;
++    }
++}
++
++/*==========================================================================*
++ * BinderData, as much of it as BinderImsData uses
++ *==========================================================================*/
++
++struct binder_data_request {
++    BinderDataCallSetupFunc cb;
++    void* arg;
++    char* apn;
++    gboolean cancelled;
++    gboolean cancel_called_back;
++};
++
++typedef struct test_data {
++    BinderData pub;
++    int refs;
++    gboolean allowed;
++    BinderDataPropertyFunc calls_cb;
++    void* calls_arg;
++    BinderDataPropertyFunc allowed_cb;
++    void* allowed_arg;
++    GSList* setups;      /* BinderDataRequest*, newest first */
++    GSList* deactivated; /* cid */
++    GHashTable* grabbed; /* cid -> cookie */
++} TestData;
++
++static TestData test_data;
++
++static
++void
++test_data_init(
++    void)
++{
++    memset(&test_data, 0, sizeof(test_data));
++    test_data.allowed = TRUE;
++    test_data.grabbed = g_hash_table_new(g_direct_hash, g_direct_equal);
++}
++
++static
++void
++test_data_request_free(
++    gpointer req)
++{
++    BinderDataRequest* dr = req;
++
++    g_free(dr->apn);
++    g_free(dr);
++}
++
++static
++void
++test_data_deinit(
++    void)
++{
++    g_assert_cmpint(test_data.refs, == ,0);
++    g_assert(!test_data.calls_cb);
++    g_assert(!test_data.allowed_cb);
++    g_slist_free_full(test_data.setups, test_data_request_free);
++    g_slist_free(test_data.deactivated);
++    g_hash_table_destroy(test_data.grabbed);
++    g_slist_free_full(test_data.pub.calls, (GDestroyNotify)
++        binder_data_call_free);
++    g_assert_cmpint(test_watch_refs, == ,0);
++}
++
++static
++BinderDataRequest*
++test_data_last_setup(
++    void)
++{
++    return test_data.setups ? test_data.setups->data : NULL;
++}
++
++static
++guint
++test_data_setup_count(
++    void)
++{
++    return g_slist_length(test_data.setups);
++}
++
++static
++gboolean
++test_data_deactivated(
++    int cid)
++{
++    return g_slist_find(test_data.deactivated, GINT_TO_POINTER(cid)) != NULL;
++}
++
++BinderData*
++binder_data_ref(
++    BinderData* data)
++{
++    g_assert(data == &test_data.pub);
++    test_data.refs++;
++    return data;
++}
++
++void
++binder_data_unref(
++    BinderData* data)
++{
++    g_assert(data == &test_data.pub);
++    g_assert_cmpint(test_data.refs, > ,0);
++    test_data.refs--;
++}
++
++gboolean
++binder_data_allowed(
++    BinderData* data)
++{
++    return test_data.allowed;
++}
++
++gulong
++binder_data_add_property_handler(
++    BinderData* data,
++    BINDER_DATA_PROPERTY property,
++    BinderDataPropertyFunc cb,
++    void* user_data)
++{
++    if (property == BINDER_DATA_PROPERTY_CALLS) {
++        g_assert(!test_data.calls_cb);
++        test_data.calls_cb = cb;
++        test_data.calls_arg = user_data;
++        return 1;
++    } else {
++        g_assert_cmpint(property, == ,BINDER_DATA_PROPERTY_ALLOWED);
++        g_assert(!test_data.allowed_cb);
++        test_data.allowed_cb = cb;
++        test_data.allowed_arg = user_data;
++        return 2;
++    }
++}
++
++void
++binder_data_remove_handler(
++    BinderData* data,
++    gulong id)
++{
++    if (id == 1) {
++        g_assert(test_data.calls_cb);
++        test_data.calls_cb = NULL;
++    } else if (id == 2) {
++        g_assert(test_data.allowed_cb);
++        test_data.allowed_cb = NULL;
++    } else {
++        g_assert_cmpuint(id, == ,0);
++    }
++}
++
++BinderDataRequest*
++binder_data_call_setup(
++    BinderData* data,
++    const struct ofono_gprs_primary_context* ctx,
++    enum ofono_gprs_context_type type,
++    BinderDataCallSetupFunc cb,
++    void* user_data)
++{
++    BinderDataRequest* dr = g_new0(BinderDataRequest, 1);
++
++    g_assert_cmpint(type, == ,OFONO_GPRS_CONTEXT_TYPE_IMS);
++    dr->cb = cb;
++    dr->arg = user_data;
++    dr->apn = g_strdup(ctx->apn);
++    test_data.setups = g_slist_prepend(test_data.setups, dr);
++    return dr;
++}
++
++BinderDataRequest*
++binder_data_call_deactivate(
++    BinderData* data,
++    int cid,
++    BinderDataCallDeactivateFunc cb,
++    void* user_data)
++{
++    test_data.deactivated = g_slist_append(test_data.deactivated,
++        GINT_TO_POINTER(cid));
++    return NULL;
++}
++
++void
++binder_data_request_detach(
++    BinderDataRequest* dr)
++{
++    dr->cb = NULL;
++    dr->arg = NULL;
++}
++
++void
++binder_data_request_cancel(
++    BinderDataRequest* dr)
++{
++    /* The real one invokes the callback unless it's detached */
++    dr->cancelled = TRUE;
++    if (dr->cb) {
++        BinderDataCallSetupFunc cb = dr->cb;
++
++        dr->cb = NULL;
++        dr->cancel_called_back = TRUE;
++        cb(&test_data.pub, RADIO_ERROR_CANCELLED, NULL, dr->arg);
++    }
++}
++
++gboolean
++binder_data_call_grab(
++    BinderData* data,
++    int cid,
++    void* cookie)
++{
++    g_assert(!g_hash_table_contains(test_data.grabbed,
++        GINT_TO_POINTER(cid)));
++    g_hash_table_insert(test_data.grabbed, GINT_TO_POINTER(cid), cookie);
++    return TRUE;
++}
++
++void
++binder_data_call_release(
++    BinderData* data,
++    int cid,
++    void* cookie)
++{
++    g_assert(g_hash_table_lookup(test_data.grabbed,
++        GINT_TO_POINTER(cid)) == cookie);
++    g_hash_table_remove(test_data.grabbed, GINT_TO_POINTER(cid));
++}
++
++BinderDataCall*
++binder_data_call_find(
++    GSList* l,
++    int cid)
++{
++    for (; l; l = l->next) {
++        BinderDataCall* call = l->data;
++
++        if (call->cid == cid) {
++            return call;
++        }
++    }
++    return NULL;
++}
++
++BinderDataCall*
++binder_data_call_dup(
++    const BinderDataCall* call)
++{
++    BinderDataCall* dc = g_new0(BinderDataCall, 1);
++
++    *dc = *call;
++    dc->ifname = g_strdup(call->ifname);
++    dc->dnses = g_strdupv(call->dnses);
++    dc->gateways = g_strdupv(call->gateways);
++    dc->addresses = g_strdupv(call->addresses);
++    dc->pcscf = g_strdupv(call->pcscf);
++    return dc;
++}
++
++void
++binder_data_call_free(
++    BinderDataCall* call)
++{
++    if (call) {
++        g_free(call->ifname);
++        g_strfreev(call->dnses);
++        g_strfreev(call->gateways);
++        g_strfreev(call->addresses);
++        g_strfreev(call->pcscf);
++        g_free(call);
++    }
++}
++
++static
++void
++test_data_set_allowed(
++    gboolean allowed)
++{
++    test_data.allowed = allowed;
++    if (test_data.allowed_cb) {
++        test_data.allowed_cb(&test_data.pub, BINDER_DATA_PROPERTY_ALLOWED,
++            test_data.allowed_arg);
++    }
++}
++
++/* Takes the calls */
++static
++void
++test_data_set_calls(
++    GSList* calls)
++{
++    g_slist_free_full(test_data.pub.calls, (GDestroyNotify)
++        binder_data_call_free);
++    test_data.pub.calls = calls;
++    if (test_data.calls_cb) {
++        test_data.calls_cb(&test_data.pub, BINDER_DATA_PROPERTY_CALLS,
++            test_data.calls_arg);
++    }
++}
++
++/* Completes the newest setup request */
++static
++void
++test_data_complete_setup(
++    RADIO_ERROR error,
++    const BinderDataCall* call)
++{
++    BinderDataRequest* dr = test_data_last_setup();
++    BinderDataCallSetupFunc cb;
++
++    g_assert(dr);
++    g_assert(dr->cb);
++    g_assert(!dr->cancelled);
++    cb = dr->cb;
++    dr->cb = NULL;
++    cb(&test_data.pub, error, call, dr->arg);
++}
++
++static
++BinderDataCall*
++test_call_new(
++    int cid,
++    const char* pcscf)
++{
++    BinderDataCall* call = g_new0(BinderDataCall, 1);
++
++    call->cid = cid;
++    call->status = RADIO_DATA_CALL_FAIL_NONE;
++    call->active = RADIO_DATA_CALL_ACTIVE;
++    call->mtu = 1400;
++    call->ifname = g_strdup("rmnet1");
++    call->addresses = g_strsplit("10.170.1.2/32 2607:fb90::1/64", " ", -1);
++    call->dnses = g_strsplit("10.177.0.34", " ", -1);
++    call->gateways = g_strsplit("10.170.1.1", " ", -1);
++    call->pcscf = pcscf ? g_strsplit(pcscf, " ", -1) : NULL;
++    return call;
++}
++
++/*==========================================================================*
++ * An IMS extension that wants the data call, or doesn't
++ *==========================================================================*/
++
++typedef GObjectClass TestExtImsClass;
++typedef struct test_ext_ims {
++    GObject parent;
++    gboolean wanted;
++    int notified;
++    int cid;
++    char* ifname;
++    char* pcscf;
++} TestExtIms;
++
++static void test_ext_ims_iface_init(BinderExtImsInterface* iface);
++G_DEFINE_TYPE_WITH_CODE(TestExtIms, test_ext_ims, G_TYPE_OBJECT,
++G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_IMS, test_ext_ims_iface_init))
++
++#define TEST_TYPE_EXT_IMS test_ext_ims_get_type()
++#define TEST_EXT_IMS(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, TEST_TYPE_EXT_IMS, \
++    TestExtIms)
++#define TEST_SIGNAL "test-state-changed"
++
++static guint test_ext_ims_signal;
++
++static
++gboolean
++test_ext_ims_get_data_call_wanted(
++    BinderExtIms* ext)
++{
++    return TEST_EXT_IMS(ext)->wanted;
++}
++
++static
++void
++test_ext_ims_set_data_call(
++    BinderExtIms* ext,
++    const BinderExtImsDataCall* call)
++{
++    TestExtIms* self = TEST_EXT_IMS(ext);
++
++    self->notified++;
++    g_free(self->ifname);
++    g_free(self->pcscf);
++    self->ifname = NULL;
++    self->pcscf = NULL;
++    self->cid = -1;
++    if (call) {
++        self->cid = call->cid;
++        self->ifname = g_strdup(call->ifname);
++        self->pcscf = call->pcscf ? g_strjoinv(" ", (char**)call->pcscf) :
++            NULL;
++        g_assert_cmpstr(call->addresses[0], == ,"10.170.1.2/32");
++        g_assert_cmpint(call->mtu, == ,1400);
++    }
++}
++
++static
++gulong
++test_ext_ims_add_state_handler(
++    BinderExtIms* ext,
++    BinderExtImsFunc handler,
++    void* user_data)
++{
++    return g_signal_connect(ext, TEST_SIGNAL, G_CALLBACK(handler),
++        user_data);
++}
++
++static
++void
++test_ext_ims_remove_handler(
++    BinderExtIms* ext,
++    gulong id)
++{
++    if (id) {
++        g_signal_handler_disconnect(ext, id);
++    }
++}
++
++static
++void
++test_ext_ims_iface_init(
++    BinderExtImsInterface* iface)
++{
++    iface->flags |= BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL;
++    iface->version = BINDER_EXT_IMS_INTERFACE_VERSION;
++    iface->add_state_handler = test_ext_ims_add_state_handler;
++    iface->remove_handler = test_ext_ims_remove_handler;
++    iface->get_data_call_wanted = test_ext_ims_get_data_call_wanted;
++    iface->set_data_call = test_ext_ims_set_data_call;
++}
++
++static
++void
++test_ext_ims_init(
++    TestExtIms* self)
++{
++    self->cid = -1;
++}
++
++static
++void
++test_ext_ims_finalize(
++    GObject* object)
++{
++    TestExtIms* self = TEST_EXT_IMS(object);
++
++    g_free(self->ifname);
++    g_free(self->pcscf);
++    G_OBJECT_CLASS(test_ext_ims_parent_class)->finalize(object);
++}
++
++static
++void
++test_ext_ims_class_init(
++    TestExtImsClass* klass)
++{
++    G_OBJECT_CLASS(klass)->finalize = test_ext_ims_finalize;
++    test_ext_ims_signal = g_signal_new(TEST_SIGNAL,
++        G_OBJECT_CLASS_TYPE(klass), G_SIGNAL_RUN_FIRST, 0,
++        NULL, NULL, NULL, G_TYPE_NONE, 0);
++}
++
++static
++TestExtIms*
++test_ext_ims_new(
++    gboolean wanted)
++{
++    TestExtIms* ext = g_object_new(TEST_TYPE_EXT_IMS, NULL);
++
++    ext->wanted = wanted;
++    return ext;
++}
++
++static
++void
++test_ext_ims_set_wanted(
++    TestExtIms* ext,
++    gboolean wanted)
++{
++    ext->wanted = wanted;
++    g_signal_emit(ext, test_ext_ims_signal, 0);
++}
++
++/* An IMS extension of the version-3 kind, without the flag */
++typedef GObjectClass TestOldImsClass;
++typedef GObject TestOldIms;
++
++static void test_old_ims_iface_init(BinderExtImsInterface* iface);
++G_DEFINE_TYPE_WITH_CODE(TestOldIms, test_old_ims, G_TYPE_OBJECT,
++G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_IMS, test_old_ims_iface_init))
++
++static void test_old_ims_iface_init(BinderExtImsInterface* iface)
++    { iface->version = 3; }
++static void test_old_ims_init(TestOldIms* self) {}
++static void test_old_ims_class_init(TestOldImsClass* klass) {}
++
++/*==========================================================================*
++ * Common
++ *==========================================================================*/
++
++typedef struct test_fixture {
++    TestExtIms* ext;
++    struct ofono_watch watch;
++    BinderImsData* imsd;
++} TestFixture;
++
++static
++void
++test_fixture_init(
++    TestFixture* f,
++    gboolean wanted)
++{
++    test_data_init();
++    test_gprs_has_ims = FALSE;
++    memset(&test_gprs_ims_ctx, 0, sizeof(test_gprs_ims_ctx));
++    memset(f, 0, sizeof(*f));
++    f->ext = test_ext_ims_new(wanted);
++    f->imsd = binder_ims_data_new(&test_data.pub, BINDER_EXT_IMS(f->ext),
++        &f->watch, "[test] ");
++    g_assert(f->imsd);
++    g_assert_cmpint(test_data.refs, == ,1);
++}
++
++static
++void
++test_fixture_deinit(
++    TestFixture* f)
++{
++    binder_ims_data_free(f->imsd);
++    g_object_unref(f->ext);
++    test_data_deinit();
++}
++
++/* Brings the call up as cid 1 */
++static
++void
++test_fixture_up(
++    TestFixture* f,
++    const char* pcscf)
++{
++    BinderDataCall* call = test_call_new(1, pcscf);
++
++    g_assert(f->imsd->setup_req);
++    test_data_complete_setup(RADIO_ERROR_NONE, call);
++    test_data_set_calls(g_slist_append(NULL, call));
++    g_assert(!f->imsd->setup_req);
++    g_assert(f->imsd->call);
++    g_assert(g_hash_table_lookup(test_data.grabbed, GINT_TO_POINTER(1)) ==
++        f->imsd);
++}
++
++/*==========================================================================*
++ * not_created
++ *==========================================================================*/
++
++static
++void
++test_not_created(
++    void)
++{
++    TestOldIms* old = g_object_new(test_old_ims_get_type(), NULL);
++    TestExtIms* ext = test_ext_ims_new(TRUE);
++
++    test_data_init();
++    g_assert(!binder_ims_data_new(&test_data.pub, NULL, NULL, NULL));
++    g_assert(!binder_ims_data_new(&test_data.pub, BINDER_EXT_IMS(old),
++        NULL, NULL));
++    g_assert(!binder_ims_data_new(NULL, BINDER_EXT_IMS(ext), NULL, NULL));
++    binder_ims_data_free(NULL);
++    g_assert_cmpuint(test_data_setup_count(), == ,0);
++    g_object_unref(old);
++    g_object_unref(ext);
++    test_data_deinit();
++}
++
++/*==========================================================================*
++ * up
++ *==========================================================================*/
++
++static
++void
++test_up(
++    void)
++{
++    TestFixture f;
++
++    test_fixture_init(&f, TRUE);
++    g_assert_cmpuint(test_data_setup_count(), == ,1);
++    g_assert_cmpstr(test_data_last_setup()->apn, == ,"ims");
++    g_assert_cmpint(f.ext->notified, == ,0);
++
++    test_fixture_up(&f, "fd00:976a:c305:1c08::9 10.177.0.9");
++    g_assert_cmpint(f.ext->notified, == ,1);
++    g_assert_cmpint(f.ext->cid, == ,1);
++    g_assert_cmpstr(f.ext->ifname, == ,"rmnet1");
++    g_assert_cmpstr(f.ext->pcscf, == ,"fd00:976a:c305:1c08::9 10.177.0.9");
++
++    /* The same list again is no news */
++    test_data_set_calls(g_slist_append(NULL,
++        test_call_new(1, "fd00:976a:c305:1c08::9 10.177.0.9")));
++    g_assert_cmpint(f.ext->notified, == ,1);
++
++    /* Going away takes the call down, without telling the extension */
++    binder_ims_data_free(f.imsd);
++    f.imsd = NULL;
++    g_assert(test_data_deactivated(1));
++    g_assert_cmpuint(g_hash_table_size(test_data.grabbed), == ,0);
++    g_assert_cmpint(f.ext->notified, == ,1);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * apn
++ *==========================================================================*/
++
++static
++void
++test_apn(
++    void)
++{
++    TestFixture f;
++    struct ofono_gprs* gprs = (struct ofono_gprs*)&f; /* Never looked at */
++
++    test_data_init();
++    memset(&f, 0, sizeof(f));
++    f.watch.gprs = gprs;
++    test_gprs_has_ims = TRUE;
++    memset(&test_gprs_ims_ctx, 0, sizeof(test_gprs_ims_ctx));
++    g_strlcpy(test_gprs_ims_ctx.apn, "ims.example",
++        sizeof(test_gprs_ims_ctx.apn));
++    f.ext = test_ext_ims_new(TRUE);
++    f.imsd = binder_ims_data_new(&test_data.pub, BINDER_EXT_IMS(f.ext),
++        &f.watch, NULL);
++    g_assert_cmpstr(test_data_last_setup()->apn, == ,"ims.example");
++    g_assert_cmpint(test_watch_refs, == ,1);
++
++    /* A context without an APN is no better than none */
++    test_data_complete_setup(RADIO_ERROR_GENERIC_FAILURE, NULL);
++    test_gprs_ims_ctx.apn[0] = 0;
++    gutil_source_clear(&f.imsd->retry_id);
++    binder_ims_data_update(f.imsd);
++    g_assert_cmpstr(test_data_last_setup()->apn, == ,"ims");
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * wanted
++ *==========================================================================*/
++
++static
++void
++test_wanted(
++    void)
++{
++    TestFixture f;
++
++    test_fixture_init(&f, FALSE);
++    g_assert_cmpuint(test_data_setup_count(), == ,0);
++
++    test_ext_ims_set_wanted(f.ext, TRUE);
++    g_assert_cmpuint(test_data_setup_count(), == ,1);
++    /* Asking again while it's being set up changes nothing */
++    test_ext_ims_set_wanted(f.ext, TRUE);
++    g_assert_cmpuint(test_data_setup_count(), == ,1);
++    test_fixture_up(&f, "10.177.0.9");
++    test_ext_ims_set_wanted(f.ext, TRUE);
++    g_assert_cmpuint(test_data_setup_count(), == ,1);
++
++    /* Not wanted any more: down it goes, and the extension hears */
++    test_ext_ims_set_wanted(f.ext, FALSE);
++    g_assert(test_data_deactivated(1));
++    g_assert_cmpuint(g_hash_table_size(test_data.grabbed), == ,0);
++    g_assert_cmpint(f.ext->notified, == ,2);
++    g_assert_cmpint(f.ext->cid, == ,-1);
++    g_assert(!f.imsd->call);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * unwanted_while_setting_up
++ *==========================================================================*/
++
++static
++void
++test_unwanted_while_setting_up(
++    void)
++{
++    TestFixture f;
++    BinderDataRequest* dr;
++
++    test_fixture_init(&f, TRUE);
++    dr = test_data_last_setup();
++    test_ext_ims_set_wanted(f.ext, FALSE);
++    /* Cancelled, without its callback */
++    g_assert(dr->cancelled);
++    g_assert(!dr->cancel_called_back);
++    g_assert(!f.imsd->setup_req);
++    g_assert_cmpint(f.ext->notified, == ,0);
++    g_assert(!f.imsd->retry_id);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * disallowed
++ *==========================================================================*/
++
++static
++void
++test_disallowed(
++    void)
++{
++    TestFixture f;
++
++    test_fixture_init(&f, TRUE);
++    test_fixture_up(&f, "10.177.0.9");
++
++    /* BinderData takes the calls down itself when data is disallowed */
++    test_data_set_allowed(FALSE);
++    g_assert(!test_data_deactivated(1));
++    g_assert_cmpuint(g_hash_table_size(test_data.grabbed), == ,0);
++    g_assert_cmpint(f.ext->notified, == ,2);
++    g_assert_cmpint(f.ext->cid, == ,-1);
++    g_assert_cmpuint(test_data_setup_count(), == ,1);
++
++    /* Wanting it while disallowed does nothing */
++    test_ext_ims_set_wanted(f.ext, TRUE);
++    g_assert_cmpuint(test_data_setup_count(), == ,1);
++
++    /* Allowed again: set up again */
++    test_data_set_allowed(TRUE);
++    g_assert_cmpuint(test_data_setup_count(), == ,2);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * cancelled
++ *==========================================================================*/
++
++static
++void
++test_cancelled(
++    void)
++{
++    TestFixture f;
++
++    /* BinderData cancels setups when data gets disallowed */
++    test_fixture_init(&f, TRUE);
++    test_data.allowed = FALSE;
++    test_data_complete_setup(RADIO_ERROR_CANCELLED, NULL);
++    g_assert(!f.imsd->setup_req);
++    g_assert(!f.imsd->retry_id);
++    g_assert_cmpint(f.ext->notified, == ,0);
++    test_data_set_allowed(TRUE);
++    g_assert_cmpuint(test_data_setup_count(), == ,2);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * failure
++ *==========================================================================*/
++
++static
++void
++test_failure(
++    void)
++{
++    TestFixture f;
++    BinderDataCall* call;
++
++    test_fixture_init(&f, TRUE);
++
++    /* Errors back off: 5, 10, 20 ... 300 seconds */
++    test_data_complete_setup(RADIO_ERROR_GENERIC_FAILURE, NULL);
++    g_assert(f.imsd->retry_id);
++    g_assert_cmpuint(f.imsd->retry_sec, == ,2 * RETRY_MIN_SEC);
++    /* Nothing new while the timer runs */
++    test_ext_ims_set_wanted(f.ext, TRUE);
++    g_assert_cmpuint(test_data_setup_count(), == ,1);
++    gutil_source_clear(&f.imsd->retry_id);
++    binder_ims_data_update(f.imsd);
++    g_assert_cmpuint(test_data_setup_count(), == ,2);
++
++    /* No call */
++    test_data_complete_setup(RADIO_ERROR_NONE, NULL);
++    g_assert_cmpuint(f.imsd->retry_sec, == ,4 * RETRY_MIN_SEC);
++    gutil_source_clear(&f.imsd->retry_id);
++    binder_ims_data_update(f.imsd);
++
++    /* No interface */
++    call = test_call_new(2, NULL);
++    g_free(call->ifname);
++    call->ifname = NULL;
++    test_data_complete_setup(RADIO_ERROR_NONE, call);
++    binder_data_call_free(call);
++    g_assert_cmpuint(f.imsd->retry_sec, == ,8 * RETRY_MIN_SEC);
++    g_assert_cmpint(f.ext->notified, == ,0);
++    g_assert_cmpuint(g_hash_table_size(test_data.grabbed), == ,0);
++
++    /* The back-off stops growing at the maximum */
++    f.imsd->retry_sec = RETRY_MAX_SEC;
++    gutil_source_clear(&f.imsd->retry_id);
++    binder_ims_data_update(f.imsd);
++    test_data_complete_setup(RADIO_ERROR_GENERIC_FAILURE, NULL);
++    g_assert_cmpuint(f.imsd->retry_sec, == ,RETRY_MAX_SEC);
++
++    /* Success resets it */
++    gutil_source_clear(&f.imsd->retry_id);
++    binder_ims_data_update(f.imsd);
++    test_fixture_up(&f, NULL);
++    g_assert_cmpuint(f.imsd->retry_sec, == ,RETRY_MIN_SEC);
++    g_assert_cmpint(f.ext->notified, == ,1);
++    g_assert(!f.ext->pcscf);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * retry
++ *==========================================================================*/
++
++static
++gboolean
++test_retry_quit(
++    gpointer loop)
++{
++    g_main_loop_quit(loop);
++    return G_SOURCE_REMOVE;
++}
++
++static
++gboolean
++test_timeout(
++    gpointer user_data)
++{
++    g_assert_not_reached();
++    return G_SOURCE_REMOVE;
++}
++
++static
++void
++test_retry(
++    void)
++{
++    TestFixture f;
++    GMainLoop* loop = g_main_loop_new(NULL, FALSE);
++    BinderDataCall* call;
++    guint timeout = g_timeout_add_seconds(10, test_timeout, NULL);
++
++    test_fixture_init(&f, TRUE);
++
++    /* A rejected PDN: the modem's suggested retry time is used */
++    call = test_call_new(3, NULL);
++    call->status = RADIO_DATA_CALL_FAIL_OPERATOR_BARRED;
++    call->retry_time = 20;
++    test_data_complete_setup(RADIO_ERROR_NONE, call);
++    binder_data_call_free(call);
++    g_assert(f.imsd->retry_id);
++    /* A suggested time leaves the back-off alone */
++    g_assert_cmpuint(f.imsd->retry_sec, == ,RETRY_MIN_SEC);
++
++    /* After 20 ms, the second attempt */
++    g_timeout_add(100, test_retry_quit, loop);
++    g_main_loop_run(loop);
++    g_assert(!f.imsd->retry_id);
++    g_assert_cmpuint(test_data_setup_count(), == ,2);
++    g_assert(f.imsd->setup_req);
++
++    g_source_remove(timeout);
++    g_main_loop_unref(loop);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * changed
++ *==========================================================================*/
++
++static
++void
++test_changed(
++    void)
++{
++    TestFixture f;
++    BinderDataCall* other = test_call_new(5, NULL);
++
++    test_fixture_init(&f, TRUE);
++    test_fixture_up(&f, "10.177.0.9");
++    g_assert_cmpint(f.ext->notified, == ,1);
++
++    /* The P-CSCF list changes; another call comes and goes */
++    test_data_set_calls(g_slist_append(g_slist_append(NULL,
++        test_call_new(1, "10.177.0.10")), other));
++    g_assert_cmpint(f.ext->notified, == ,2);
++    g_assert_cmpstr(f.ext->pcscf, == ,"10.177.0.10");
++    test_data_set_calls(g_slist_append(NULL, test_call_new(1,
++        "10.177.0.10")));
++    g_assert_cmpint(f.ext->notified, == ,2);
++
++    /* So does the interface */
++    other = test_call_new(1, "10.177.0.10");
++    g_free(other->ifname);
++    other->ifname = g_strdup("rmnet2");
++    test_data_set_calls(g_slist_append(NULL, other));
++    g_assert_cmpint(f.ext->notified, == ,3);
++    g_assert_cmpstr(f.ext->ifname, == ,"rmnet2");
++    g_assert(g_hash_table_lookup(test_data.grabbed, GINT_TO_POINTER(1)) ==
++        f.imsd);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * gone
++ *==========================================================================*/
++
++static
++void
++test_gone(
++    void)
++{
++    TestFixture f;
++    BinderDataCall* call;
++
++    test_fixture_init(&f, TRUE);
++    test_fixture_up(&f, "10.177.0.9");
++
++    /* The network drops it */
++    test_data_set_calls(NULL);
++    g_assert_cmpint(f.ext->notified, == ,2);
++    g_assert_cmpint(f.ext->cid, == ,-1);
++    g_assert(!f.imsd->call);
++    g_assert(!test_data_deactivated(1));
++    g_assert(f.imsd->retry_id);
++    g_assert_cmpuint(g_hash_table_size(test_data.grabbed), == ,0);
++
++    /* Up again; then listed but inactive, which is gone too */
++    gutil_source_clear(&f.imsd->retry_id);
++    binder_ims_data_update(f.imsd);
++    test_fixture_up(&f, "10.177.0.9");
++    call = test_call_new(1, "10.177.0.9");
++    call->active = RADIO_DATA_CALL_INACTIVE;
++    test_data_set_calls(g_slist_append(NULL, call));
++    g_assert_cmpint(f.ext->notified, == ,4);
++    g_assert(!f.imsd->call);
++    g_assert(f.imsd->retry_id);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * Common
++ *==========================================================================*/
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    gutil_log_default.level = g_test_verbose() ?
++        GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;
++    gutil_log_timestamp = FALSE;
++    g_test_add_func(TEST_("not_created"), test_not_created);
++    g_test_add_func(TEST_("up"), test_up);
++    g_test_add_func(TEST_("apn"), test_apn);
++    g_test_add_func(TEST_("wanted"), test_wanted);
++    g_test_add_func(TEST_("unwanted_while_setting_up"),
++        test_unwanted_while_setting_up);
++    g_test_add_func(TEST_("disallowed"), test_disallowed);
++    g_test_add_func(TEST_("cancelled"), test_cancelled);
++    g_test_add_func(TEST_("failure"), test_failure);
++    g_test_add_func(TEST_("retry"), test_retry);
++    g_test_add_func(TEST_("changed"), test_changed);
++    g_test_add_func(TEST_("gone"), test_gone);
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
