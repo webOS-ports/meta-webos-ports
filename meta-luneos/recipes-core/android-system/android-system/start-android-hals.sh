@@ -376,6 +376,26 @@ for _p in ${deviceinfo_android_props:-}; do
     fi
 done
 
+# A GSI ships no product build.prop, so ro.product.product.* stays empty, and
+# Google's camera HAL (Lyric) reads ro.product.product.manufacturer and .model
+# for the EXIF header of every JPEG: with them empty it aborts the still
+# capture ("Failed to get make from system properties"; on the Pixel 6a the
+# provider then dies, or Camera2Client times out waiting for the shutter).
+# The phone's identity is in ro.product.vendor.*, which the vendor sets; copy
+# it over where the product one is missing. These are write-once, so a value
+# from deviceinfo_android_props above or from a real product build.prop wins.
+# Found by the bluejay port (achunt2143) and the Pixel 6a Android 12 tester.
+for _k in brand device manufacturer model name; do
+    [ -z "$(getprop "ro.product.product.$_k")" ] || continue
+    _v=$(getprop "ro.product.vendor.$_k")
+    [ -n "$_v" ] || continue
+    if setprop "ro.product.product.$_k" "$_v"; then
+        echo "set ro.product.product.$_k=$_v from ro.product.vendor.$_k"
+    else
+        echo "could not set ro.product.product.$_k"
+    fi
+done
+
 conflict_match=$DISPLAY_CONFLICT_MATCH
 [ "${deviceinfo_has_camera:-}" = false ] &&
     conflict_match="$conflict_match $NO_CAMERA_MATCH"
