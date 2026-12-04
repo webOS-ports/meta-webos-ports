@@ -149,6 +149,11 @@ KERNEL_MODULE_PROBECONF:append:qemux86-64 = " vboxvideo"
 module_conf_vboxvideo:qemux86 = "blacklist vboxvideo"
 module_conf_vboxvideo:qemux86-64 = "blacklist vboxvideo"
 
+# The emulator's disk is LuneOS's own luneos-image.wks: oe-core's
+# qemux86-64.conf sets WKS_FILE ?= "qemux86-directdisk.wks", and as the machine
+# is parsed before the image, luneos-image.inc's own ?= never took effect.
+WKS_FILE:qemux86-64 = "luneos-image.wks"
+
 USER_CLASSES ?= ""
 
 # Configure Bluetooth service classes we want to support
