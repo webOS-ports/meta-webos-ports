@@ -220,9 +220,10 @@ CLEANBROKEN = "1"
 
 # No USE_NFTABLES: it only patches LXC_USE_NFT=true into waydroid-net.sh, and
 # the script still gates on finding an nft binary that answers "list ruleset".
-# None of our machines ship nft and none of the kernels have NF_TABLES, so every
-# device falls through to the iptables path regardless - verified on tissot,
-# mindphone and sargo, all of which NAT the container correctly. Setting a flag
+# None of our machines ship nft (the emulator and Pine64 kernels build NF_TABLES,
+# the others do not), so every device falls through to the iptables path
+# regardless - verified on tissot, mindphone and sargo, all of which NAT the
+# container correctly. Setting a flag
 # that nothing can honour only invites someone to believe it.
 EXTRA_OEMAKE = "SYSD_DIR=${systemd_system_unitdir} WAYDROID_VERSION=${SPV}"
 
