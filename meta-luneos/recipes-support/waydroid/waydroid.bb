@@ -158,7 +158,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0019-container_manager-stop-every-waydroid-sensord-not-on.patch \
     file://0020-images-let-a-padded-gralloc.waydroid-take-over-from-.patch \
     file://0021-user_manager-copy-an-app-s-icon-once-Android-has-wri.patch \
-    file://service-connectivity-netstats-fix-1790477549.jar \
+    file://service-connectivity-netstats-fix-1790477549.jar;unpack=0 \
     file://waydroid-luneos-prepare.sh \
     file://waydroid-luneos-prepare.service \
     file://waydroid-luneos-session.sh \
