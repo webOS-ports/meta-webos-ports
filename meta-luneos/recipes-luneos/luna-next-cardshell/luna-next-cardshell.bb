@@ -17,7 +17,9 @@ RDEPENDS:${PN} += " \
 PE = "7"
 PV = "0.6-0+git"
 
-SRCREV = "933a437165a2f9b04f26c0e2b4cd6c3aa5e78dc1"
+SRCREV = "bda30dd81a6b14df512ee4e549cf81cbacaf2643"
+# bda30dd8 is on herrie/sim-restart-prompt (luna-next-cardshell PR #526), not yet merged into master; back to that branch once it is.
+WEBOS_GIT_PARAM_BRANCH = "herrie/sim-restart-prompt"
 PR = "r1"
 
 inherit webos_ports_repo

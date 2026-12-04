@@ -7,7 +7,9 @@ DEPENDS = "luna-service2 json-c glib-2.0 luna-prefs glib-2.0-native python3-pack
 RRECOMMENDS:${PN} += "${VIRTUAL-RUNTIME_ofono} mmsd-tng"
 
 PV = "0.1.0-1+git"
-SRCREV = "506de7d7e91073c791f08775ae586ef7a05c791a"
+SRCREV = "20f8d8b1b346990264f494a3f88d638356be92a8"
+# 20f8d8b1 is on herrie/sim-contacts (webos-telephonyd PR #48), not yet merged into webOS-ports/webOS-OSE; back to that branch once it is.
+WEBOS_GIT_PARAM_BRANCH = "herrie/sim-contacts"
 
 inherit webos_ports_ose_repo
 inherit webos_filesystem_paths

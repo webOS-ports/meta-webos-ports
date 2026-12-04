@@ -18,7 +18,9 @@ RDEPENDS:${PN} += "util-linux"
 VIRTUAL-RUNTIME_cpushareholder ?= "cpushareholder-stub"
 RDEPENDS:${PN} += "${VIRTUAL-RUNTIME_cpushareholder}"
 
-SRCREV = "fb1908c8db4444fd5cdfab07b2d291e5fe2a6278"
+SRCREV = "bc04720be28c4b9a76e36aff0a16c06ad4d5f20d"
+# bc04720b is on herrie/model-name-ascii (wam PR #46), not yet merged into webOS-ports/webOS-OSE; back to that branch once it is.
+WEBOS_GIT_PARAM_BRANCH = "herrie/model-name-ascii"
 
 PV = "1.0.2-100"
 

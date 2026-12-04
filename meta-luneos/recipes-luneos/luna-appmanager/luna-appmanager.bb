@@ -20,7 +20,9 @@ LUNEOS_SYSTEMD_SERVICE = "${PN}.service"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
-SRCREV = "53043eebbb1d1cd8fc1231a3d8b0195125707551"
+SRCREV = "5a2cc933a1c7c74d6916231f621d5a89dd7a9a9f"
+# 5a2cc933 is on herrie/legacy-apps (luna-appmanager PR #63), not yet merged into master; back to that branch once it is.
+WEBOS_GIT_PARAM_BRANCH = "herrie/legacy-apps"
 
 PE = "1"
 PV = "1.0.0-24+git"

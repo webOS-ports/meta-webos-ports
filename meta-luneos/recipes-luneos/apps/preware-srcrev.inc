@@ -6,5 +6,7 @@
 # it names a pull request's branch only while LuneOS needs that pull request before it is merged.
 # Set it back, with PREWARE_SRCREV on the merge, once it is in.
 #
-PREWARE_BRANCH = "webOS-ports/webOS-OSE"
-PREWARE_SRCREV = "55db6109b55691ade1705ff218ddb76cf1842bfe"
+# 57c1f6a6 is on herrie/preware2-confined-scripts (preware PR #64, stacked on PR #63
+# herrie/pr61-review-fixes), not yet merged into webOS-ports/webOS-OSE; back to that branch once both are.
+PREWARE_BRANCH = "herrie/preware2-confined-scripts"
+PREWARE_SRCREV = "57c1f6a63d00c20ffd39ae2669e543239dcac757"

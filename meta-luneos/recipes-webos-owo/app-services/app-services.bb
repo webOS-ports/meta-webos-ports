@@ -18,7 +18,9 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7ca
 
 PE = "3"
 PV = "3.0.1-5+git"
-SRCREV = "371948a6c5bf4ebe8d59a92267e732c7f2bbdc69"
+SRCREV = "18f557cfedbb605753105731503c0a467d923503"
+# 18f557cf is on herrie/sim-contacts (app-services PR #45), not yet merged into webOS-ports/webOS-OSE; back to that branch once it is.
+WEBOS_GIT_PARAM_BRANCH = "herrie/sim-contacts"
 
 inherit webos_ports_ose_repo
 inherit webos_filesystem_paths
