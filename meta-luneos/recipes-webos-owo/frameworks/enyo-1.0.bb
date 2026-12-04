@@ -7,9 +7,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7ca
 
 PV = "1.0-128.2+git"
 PE = "4"
-SRCREV = "f29348054168a9ba127dc2ed8141bc2097107a7d"
-# f2934805 is on herrie/legacy-apps (enyo-1.0 PR #43), not yet merged into webOS-ports/master; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/legacy-apps"
+SRCREV = "a178ae46f433f63b6d38d6c293607bb77c2bbcbd"
 
 inherit webos_ports_fork_repo
 inherit webos_filesystem_paths

@@ -11,9 +11,7 @@ inherit webos_application
 inherit webos_app
 
 PV = "0.0.1+git"
-SRCREV = "46c6cac5d54af957a839555b7c52592c3e0ec6ff"
-# 46c6cac5 is on herrie/sim-contacts (org.webosports.app.contacts PR #37), not yet merged into master; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/sim-contacts"
+SRCREV = "2ce32d345cc7ef4fbfe198f47cd8653fb8c1f516"
 
 # For compatibility reasons we have to name the app internally as the old palm contacts
 # app. Maybe possible to switch that later.

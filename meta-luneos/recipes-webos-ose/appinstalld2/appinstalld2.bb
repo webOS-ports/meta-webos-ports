@@ -21,12 +21,10 @@ RDEPENDS:${PN} = " \
     python3-json \
 "
 
-SRCREV = "a91c5e835e9d24bd768a3f20d1276f64b02abeae"
-# a91c5e83 is on herrie/legacy-app-installs (appinstalld2 PR #11), not yet merged into webOS-ports/webOS-OSE; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/legacy-app-installs"
+SRCREV = "1eca5966b55db186d31ae5cb72da130636cd3461"
 
 PV = "1.0.0-49"
-PR = "r12"
+PR = "r13"
 
 inherit webos_component
 inherit webos_cmake

@@ -16,13 +16,11 @@ RDEPENDS:${PN} += "${VIRTUAL-RUNTIME_webos-customization}"
 
 VIRTUAL-RUNTIME_webos-customization ?= ""
 
-SRCREV = "ba7595578c938aedfe58191356e8aa1dee44d25a"
-# ba759557 is on herrie/legacy-apps (sam PR #16), not yet merged into webOS-ports/webOS-OSE; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/legacy-apps"
+SRCREV = "4b091129947647360e80bb57dd1ae94e39a4b46f"
 
 PV = "2.0.0-81"
 
-PR = "r47"
+PR = "r48"
 
 inherit webos_component
 inherit webos_cmake
