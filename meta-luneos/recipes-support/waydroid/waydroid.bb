@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r29"
+PR = "r30"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -158,6 +158,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0019-container_manager-stop-every-waydroid-sensord-not-on.patch \
     file://0020-images-let-a-padded-gralloc.waydroid-take-over-from-.patch \
     file://0021-user_manager-copy-an-app-s-icon-once-Android-has-wri.patch \
+    file://service-connectivity-netstats-fix-1790477549.jar \
     file://waydroid-luneos-prepare.sh \
     file://waydroid-luneos-prepare.service \
     file://waydroid-luneos-session.sh \
@@ -240,6 +241,12 @@ do_install() {
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-launchd ${D}${libexecdir}/waydroid-luneos-launchd
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-thaw ${D}${libexecdir}/waydroid-luneos-thaw
 
+    # Prebuilt framework jar for the NetworkStats bpf-null fix, applied into the
+    # Waydroid system overlay by waydroid-luneos-prepare, gated on the exact
+    # image it was built against. See apply_netstats_fix in that script.
+    install -d ${D}${datadir}/waydroid-luneos
+    install -m 0644 ${UNPACKDIR}/service-connectivity-netstats-fix-1790477549.jar ${D}${datadir}/waydroid-luneos/service-connectivity-netstats-fix-1790477549.jar
+
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-prepare.service ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-session.service ${D}${systemd_system_unitdir}
@@ -262,6 +269,7 @@ FILES:${PN} += " \
     ${libdir} \
     ${datadir}/dbus-1 \
     ${datadir}/polkit-1 \
+    ${datadir}/waydroid-luneos \
     ${prefix}/libexec \
     ${webos_applicationsdir}/Waydroid \
 "

@@ -181,6 +181,52 @@ copy_host_hal_libs() {
     done
 }
 
+# ---------------------------------------------------- NetworkStats bpf fix
+#
+# LuneOS hardening sets kernel.unprivileged_bpf_disabled=1, and this LineageOS
+# image's system_server and netd use unprivileged BPF (no CAP_BPF - adding bpf
+# to the container's lxc.cap.keep does not help, the image never asks for the
+# capability), so every bpf() on the network stats maps returns EPERM and the
+# IBpfMap handles come back null. That is only a logged am_wtf until an app is
+# uninstalled: NetworkStatsService.deleteKernelTagData then calls forEach on a
+# null map, the NPE is uncaught, and system_server restarts - taking every
+# running Android app down with it, and often leaving waydroidplatform
+# unregistered so the next launch wedges. Relaxing the sysctl would be a
+# host-wide security downgrade, so instead we shadow one framework jar through
+# Waydroid's system overlay with a build whose deleteKernelTagData returns early
+# when the map is null. The com.android.tethering APEX is flattened and
+# unverified on this image, so the jar is swapped with no repack or resign.
+#
+# Strictly gated on the one image the jar was built against: it carries that
+# build's dex, and shadowing a different build could stop system_server booting.
+# system_datetime in waydroid.cfg is the image's OTA timestamp and moves on
+# every image bump, so a newer image simply does not get the shadow until the
+# jar shipped here is regenerated for it (see waydroid.bb). The jar replaces
+# .../javalib/service-connectivity.jar inside the APEX; original sha256 of that
+# file in this build is 4cdd8de6c8508672ee6c3940e08ee136706b657956ba40a47f8c141b8214f09f.
+NETSTATS_FIX_DATETIME=1790477549
+NETSTATS_FIX_JAR=/usr/share/waydroid-luneos/service-connectivity-netstats-fix-1790477549.jar
+apply_netstats_fix() {
+    [ -f "$NETSTATS_FIX_JAR" ] || return 0
+    cfg=/var/lib/waydroid/waydroid.cfg
+    [ -f "$cfg" ] || return 0
+    dt=$(sed -n 's/^system_datetime[[:space:]]*=[[:space:]]*//p' "$cfg")
+    if [ "$dt" != "$NETSTATS_FIX_DATETIME" ]; then
+        log "image system_datetime '$dt' is not the build the NetworkStats fix was made for ($NETSTATS_FIX_DATETIME); leaving service-connectivity.jar alone"
+        return 0
+    fi
+    dest=/var/lib/waydroid/overlay/system/apex/com.android.tethering/javalib
+    target="$dest/service-connectivity.jar"
+    if [ -f "$target" ] && \
+       [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$(sha256sum "$NETSTATS_FIX_JAR" | cut -d' ' -f1)" ]; then
+        return 0
+    fi
+    mkdir -p "$dest" || return 1
+    cp "$NETSTATS_FIX_JAR" "$target" || return 1
+    chmod 0644 "$target"
+    log "shadowed service-connectivity.jar with the NetworkStats bpf-null fix"
+}
+
 # ----------------------------------------------------------------- no RIL
 #
 # On a Halium host the modem belongs to the host - ofono owns it - so the
@@ -577,6 +623,7 @@ rc=0
 alloc_binder_nodes  || rc=1
 bind_images         || rc=1
 copy_host_hal_libs  || rc=1
+apply_netstats_fix  || rc=1
 disable_external_camera || rc=1
 disable_camera_provider || rc=1
 
