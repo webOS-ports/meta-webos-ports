@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 # oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r1"
+PR = "r2"
 
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
@@ -122,6 +122,15 @@ SRC_URI += "file://0025-technology-leaving-offline-mode-must-not-depend-on-e.pat
 # for the active context's interface and off again when it disconnects.
 # With its unit tests, in unit/test-ofono.
 SRC_URI += "file://0026-ofono-take-IPv6-default-routes-only-on-an-active-con.patch"
+
+# BluetoothRfkillAdaptersOnly: manage only the rfkill switches of Bluetooth
+# adapters (hciN). On Halium the Android HAL powers the chip through a switch
+# of its own (the Pixel 6a's nitrous_bluetooth); connman blocked it at boot
+# and took the HAL's unblock for "Bluetooth is on" while bluebinder's hci0
+# stayed blocked, so Bluetooth needed turning off and on after every boot.
+# Off by default; connman-conf turns it on for Halium. With its unit test,
+# unit/test-rfkill.
+SRC_URI += "file://0027-rfkill-BluetoothRfkillAdaptersOnly-for-chips-powered.patch"
 
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's
 # CapabilityBoundingSet on connman-vpn.service is missing CAP_SYS_ADMIN and

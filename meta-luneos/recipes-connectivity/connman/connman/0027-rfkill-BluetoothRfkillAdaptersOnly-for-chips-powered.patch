@@ -1,0 +1,666 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Fri, 4 Dec 2026 16:19:22 +0100
+Subject: [PATCH] rfkill: BluetoothRfkillAdaptersOnly, for chips powered by a
+ HAL
+
+On a Halium phone the Android Bluetooth HAL powers the chip through a
+platform rfkill switch of its own (the Pixel 6a's nitrous_bluetooth),
+and Bluetooth reaches BlueZ through bluebinder's hci_vhci adapter, hci0,
+which has a switch of its own too. connman took both for switches of the
+Bluetooth technology:
+
+- at startup it blocked every Bluetooth switch with RFKILL_OP_CHANGE_ALL,
+  the HAL's included, while the HAL was bringing the chip up;
+- when the HAL unblocked its switch, connman took that for "Bluetooth is
+  on" and tried to power hci0, which was still blocked: "Bluetooth
+  device /org/bluez/hci0 not enabled", and Settings stayed at
+  initialising until Bluetooth was turned off and on by hand.
+
+The new main.conf option BluetoothRfkillAdaptersOnly makes connman
+manage only the switches of Bluetooth adapters, whose names the
+Bluetooth core gives as "hciN". Other Bluetooth switches are left alone:
+their events do not reach the technology, and connman blocks and
+unblocks Bluetooth one adapter at a time instead of with CHANGE_ALL,
+which would also reach the HAL's switch and set the kernel's default
+for switches yet to come.
+
+The default is false and leaves connman as it was: on phones whose
+platform switch is the chip's real power with nothing else driving it
+(hciattach-style ones), connman must keep blocking it.
+
+unit/test-rfkill feeds rfkill.c real event bytes through a file that
+stands in for /dev/rfkill, with a fake /sys/class/rfkill, and checks
+what reaches the technology layer and what is written back; it fails
+without either half of this change.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am           |  10 ++
+ doc/connman.conf.5.in |  10 ++
+ src/main.c            |  14 ++
+ src/main.conf         |   8 +
+ src/rfkill.c          | 116 ++++++++++++++-
+ unit/test-rfkill.c    | 334 ++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 485 insertions(+), 7 deletions(-)
+ create mode 100644 unit/test-rfkill.c
+
+diff --git a/Makefile.am b/Makefile.am
+index 4e7ac37..8487296 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -639,3 +639,13 @@ unit_test_offlinemode_LDADD = gdbus/libgdbus-internal.la \
+ 				@GLIB_LIBS@ @DBUS_LIBS@ -ldl
+ 
+ TESTS += unit/test-offlinemode
++
++noinst_PROGRAMS += unit/test-rfkill
++
++# rfkill.c as it is, with its paths pointed at a fake /dev/rfkill and sysfs.
++unit_test_rfkill_SOURCES = $(backtrace_sources) src/log.c \
++				unit/test-rfkill.c
++unit_test_rfkill_LDADD = gdbus/libgdbus-internal.la \
++				@GLIB_LIBS@ @DBUS_LIBS@ -ldl
++
++TESTS += unit/test-rfkill
+diff --git a/doc/connman.conf.5.in b/doc/connman.conf.5.in
+index 1aa5dbe..dafc96a 100644
+--- a/doc/connman.conf.5.in
++++ b/doc/connman.conf.5.in
+@@ -146,6 +146,16 @@ setting enabled applications will notice more network breaks than
+ normal. Note this options can't be used with VPNs.
+ Default value is false.
+ .TP
++.BI BluetoothRfkillAdaptersOnly=true\ \fR|\fB\ false
++Manage only the rfkill switches of Bluetooth adapters (HCI devices,
++"hciN"), and leave every other Bluetooth switch alone: connman neither
++blocks it nor takes its changes for the Bluetooth technology's state, and
++Bluetooth is blocked and unblocked one adapter at a time instead of for
++all switches at once. For devices whose Bluetooth chip is powered by a
++driver or HAL through a platform rfkill switch of its own, as Android
++HALs on Halium do.
++Default value is false.
++.TP
+ .BI TetheringTechnologies= technology\fR[,...]
+ List of technologies that are allowed to enable tethering separated by ",".
+ The default value is wifi,bluetooth,gadget. Only those technologies listed
+diff --git a/src/main.c b/src/main.c
+index 7944870..e037bc1 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -117,6 +117,7 @@ static struct {
+ 	bool allow_hostname_updates;
+ 	bool allow_domainname_updates;
+ 	bool single_tech;
++	bool bt_rfkill_adapters_only;
+ 	char **tethering_technologies;
+ 	char **wifi_tethering_interfaces;
+ 	bool persistent_tethering_mode;
+@@ -156,6 +157,7 @@ static struct {
+ 	.allow_hostname_updates = true,
+ 	.allow_domainname_updates = true,
+ 	.single_tech = false,
++	.bt_rfkill_adapters_only = false,
+ 	.tethering_technologies = NULL,
+ 	.wifi_tethering_interfaces = NULL,
+ 	.persistent_tethering_mode = false,
+@@ -197,6 +199,7 @@ static struct {
+ #define CONF_ALLOW_HOSTNAME_UPDATES     "AllowHostnameUpdates"
+ #define CONF_ALLOW_DOMAINNAME_UPDATES   "AllowDomainnameUpdates"
+ #define CONF_SINGLE_TECH                "SingleConnectedTechnology"
++#define CONF_BT_RFKILL_ADAPTERS_ONLY    "BluetoothRfkillAdaptersOnly"
+ #define CONF_TETHERING_TECHNOLOGIES      "TetheringTechnologies"
+ #define CONF_WIFI_TETHERING_INTERFACES  "WiFiTetheringInterfaces"
+ #define CONF_PERSISTENT_TETHERING_MODE  "PersistentTetheringMode"
+@@ -237,6 +240,7 @@ static const char *supported_options[] = {
+ 	CONF_ALLOW_HOSTNAME_UPDATES,
+ 	CONF_ALLOW_DOMAINNAME_UPDATES,
+ 	CONF_SINGLE_TECH,
++	CONF_BT_RFKILL_ADAPTERS_ONLY,
+ 	CONF_TETHERING_TECHNOLOGIES,
+ 	CONF_WIFI_TETHERING_INTERFACES,
+ 	CONF_PERSISTENT_TETHERING_MODE,
+@@ -625,6 +629,13 @@ static void parse_config(GKeyFile *config, const char *file)
+ 
+ 	g_clear_error(&error);
+ 
++	boolean = __connman_config_get_bool(config, GENERAL_GROUP,
++			CONF_BT_RFKILL_ADAPTERS_ONLY, &error);
++	if (!error)
++		connman_settings.bt_rfkill_adapters_only = boolean;
++
++	g_clear_error(&error);
++
+ 	tethering = __connman_config_get_string_list(config, GENERAL_GROUP,
+ 			CONF_TETHERING_TECHNOLOGIES, &len, &error);
+ 
+@@ -1109,6 +1120,9 @@ bool connman_setting_get_bool(const char *key)
+ 	if (g_str_equal(key, CONF_SINGLE_TECH))
+ 		return connman_settings.single_tech;
+ 
++	if (g_str_equal(key, CONF_BT_RFKILL_ADAPTERS_ONLY))
++		return connman_settings.bt_rfkill_adapters_only;
++
+ 	if (g_str_equal(key, CONF_PERSISTENT_TETHERING_MODE))
+ 		return connman_settings.persistent_tethering_mode;
+ 
+diff --git a/src/main.conf b/src/main.conf
+index 6ff10d5..eec999b 100644
+--- a/src/main.conf
++++ b/src/main.conf
+@@ -112,6 +112,14 @@
+ # normal. Default value is false.
+ # SingleConnectedTechnology = false
+ 
++# Manage only the rfkill switches of Bluetooth adapters (HCI devices,
++# "hciN"), and leave every other Bluetooth switch alone: connman neither
++# blocks it nor takes its changes for the Bluetooth technology's state.
++# For devices whose Bluetooth chip is powered by a driver or HAL through a
++# platform rfkill switch of its own, as Android HALs on Halium do.
++# Default value is false.
++# BluetoothRfkillAdaptersOnly = false
++
+ # List of technologies for which tethering is allowed separated by ",".
+ # The default value is wifi,bluetooth,gadget. Only those technologies
+ # listed here are used for tethering. If ethernet tethering is desired,
+diff --git a/src/rfkill.c b/src/rfkill.c
+index b2514c4..3b69060 100644
+--- a/src/rfkill.c
++++ b/src/rfkill.c
+@@ -58,6 +58,73 @@ struct rfkill_event {
+ 	uint8_t  hard;
+ };
+ 
++/* The paths, as variables so unit/test-rfkill can point them elsewhere */
++static const char *rfkill_device = "/dev/rfkill";
++static const char *rfkill_sysfs = "/sys/class/rfkill";
++
++/*
++ * BluetoothRfkillAdaptersOnly: of the Bluetooth switches, only those of a
++ * Bluetooth adapter (an HCI device, named "hciN" by the Bluetooth core)
++ * are connman's. Any other Bluetooth switch is left alone: never blocked,
++ * and its changes are not taken for the technology's state.
++ *
++ * On a Halium device the Android HAL powers the chip through a platform
++ * Bluetooth rfkill switch of its own (the Pixel's nitrous_bluetooth), and
++ * Bluetooth reaches BlueZ through bluebinder's hci_vhci adapter, hci0.
++ * Blocking that HAL switch cut the chip's power under the HAL while it
++ * started, and the HAL's own unblock was taken for "Bluetooth is on" while
++ * hci0 stayed blocked.
++ */
++static bool bt_adapters_only;
++static GHashTable *bt_adapters;	/* index -> 1, the switches we manage */
++static GHashTable *bt_ignored;	/* index -> 1, the switches we leave */
++
++static bool rfkill_is_bt_adapter(uint32_t idx)
++{
++	char *path, *name = NULL;
++	bool adapter;
++
++	path = g_strdup_printf("%s/rfkill%u/name", rfkill_sysfs, idx);
++	if (!g_file_get_contents(path, &name, NULL, NULL))
++		name = NULL;
++	g_free(path);
++
++	adapter = name && g_str_has_prefix(name, "hci");
++	connman_info("Bluetooth rfkill %u (%s): %s", idx,
++		name ? g_strstrip(name) : "no name",
++		adapter ? "an adapter, managed" : "not an adapter, left alone");
++	g_free(name);
++	return adapter;
++}
++
++/* Whether this event is for a switch BluetoothRfkillAdaptersOnly leaves alone */
++static bool rfkill_ignore(const struct rfkill_event *event)
++{
++	gpointer key = GUINT_TO_POINTER(event->idx);
++
++	if (!bt_adapters_only || event->type != RFKILL_TYPE_BLUETOOTH)
++		return false;
++
++	switch (event->op) {
++	case RFKILL_OP_ADD:
++		if (rfkill_is_bt_adapter(event->idx)) {
++			g_hash_table_add(bt_adapters, key);
++			g_hash_table_remove(bt_ignored, key);
++			return false;
++		}
++		g_hash_table_add(bt_ignored, key);
++		g_hash_table_remove(bt_adapters, key);
++		return true;
++	case RFKILL_OP_DEL:
++		g_hash_table_remove(bt_adapters, key);
++		return g_hash_table_remove(bt_ignored, key);
++	case RFKILL_OP_CHANGE:
++		return g_hash_table_contains(bt_ignored, key);
++	default:
++		return false;
++	}
++}
++
+ static enum connman_service_type convert_type(uint8_t type)
+ {
+ 	switch (type) {
+@@ -120,6 +187,9 @@ static GIOStatus rfkill_process(GIOChannel *chan)
+ 						event->type, event->op,
+ 						event->soft, event->hard);
+ 
++	if (rfkill_ignore(event))
++		return status;
++
+ 	type = convert_type(event->type);
+ 
+ 	switch (event->op) {
+@@ -167,19 +237,42 @@ int __connman_rfkill_block(enum connman_service_type type, bool block)
+ 	if (rfkill_type == NUM_RFKILL_TYPES)
+ 		return -EINVAL;
+ 
+-	fd = open("/dev/rfkill", O_RDWR | O_CLOEXEC);
++	fd = open(rfkill_device, O_RDWR | O_CLOEXEC);
+ 	if (fd < 0)
+ 		return -errno;
+ 
+ 	memset(&event, 0, sizeof(event));
+-	event.op = RFKILL_OP_CHANGE_ALL;
+ 	event.type = rfkill_type;
+ 	event.soft = block;
+ 
+-	len = write(fd, &event, sizeof(event));
+-	if (len < 0) {
+-		err = -errno;
+-		connman_error("Failed to change RFKILL state");
++	if (bt_adapters_only && rfkill_type == RFKILL_TYPE_BLUETOOTH) {
++		/*
++		 * One switch at a time: RFKILL_OP_CHANGE_ALL would also reach
++		 * the switches left alone, and it sets the kernel's default
++		 * for switches yet to come, so an adapter added later would
++		 * start out blocked whatever connman wants.
++		 */
++		GHashTableIter iter;
++		gpointer key;
++
++		event.op = RFKILL_OP_CHANGE;
++		g_hash_table_iter_init(&iter, bt_adapters);
++		while (g_hash_table_iter_next(&iter, &key, NULL)) {
++			event.idx = GPOINTER_TO_UINT(key);
++			len = write(fd, &event, sizeof(event));
++			if (len < 0) {
++				err = -errno;
++				connman_error("Failed to change RFKILL state "
++						"of %u", event.idx);
++			}
++		}
++	} else {
++		event.op = RFKILL_OP_CHANGE_ALL;
++		len = write(fd, &event, sizeof(event));
++		if (len < 0) {
++			err = -errno;
++			connman_error("Failed to change RFKILL state");
++		}
+ 	}
+ 
+ 	close(fd);
+@@ -195,7 +288,13 @@ int __connman_rfkill_init(void)
+ 
+ 	DBG("");
+ 
+-	fd = open("/dev/rfkill", O_RDONLY | O_CLOEXEC);
++	bt_adapters_only = connman_setting_get_bool("BluetoothRfkillAdaptersOnly");
++	if (!bt_adapters)
++		bt_adapters = g_hash_table_new(g_direct_hash, g_direct_equal);
++	if (!bt_ignored)
++		bt_ignored = g_hash_table_new(g_direct_hash, g_direct_equal);
++
++	fd = open(rfkill_device, O_RDONLY | O_CLOEXEC);
+ 	if (fd < 0) {
+ 		connman_error("Failed to open RFKILL control device");
+ 		return -EIO;
+@@ -231,4 +330,7 @@ void __connman_rfkill_cleanup(void)
+ 		g_source_remove(watch);
+ 		watch = 0;
+ 	}
++
++	g_clear_pointer(&bt_adapters, g_hash_table_destroy);
++	g_clear_pointer(&bt_ignored, g_hash_table_destroy);
+ }
+diff --git a/unit/test-rfkill.c b/unit/test-rfkill.c
+new file mode 100644
+index 0000000..0bc2d56
+--- /dev/null
++++ b/unit/test-rfkill.c
+@@ -0,0 +1,334 @@
++/*
++ *
++ *  Connection Manager
++ *
++ *  Copyright (C) 2026  Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program; if not, write to the Free Software
++ *  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
++ *
++ */
++
++/*
++ * BluetoothRfkillAdaptersOnly.
++ *
++ * A Pixel on Halium has two Bluetooth rfkill switches: the HAL's own chip
++ * power (nitrous_bluetooth) and bluebinder's adapter (hci0). connman took
++ * both for user switches: it blocked the HAL's while the HAL started, and
++ * took the HAL's unblock for "Bluetooth is on" while hci0 stayed blocked.
++ * With the option set, only hciN switches are connman's.
++ *
++ * src/rfkill.c is compiled into this test as it is, so its statics can be
++ * reached: its two paths point at a file standing in for /dev/rfkill and a
++ * fake /sys/class/rfkill. Events are real struct rfkill_event bytes; what
++ * reaches the technology layer is recorded by the stubs below, and what
++ * __connman_rfkill_block() writes is read back from the file.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <glib/gstdio.h>
++
++#include "../src/rfkill.c"
++
++/* Stand-ins for the technology layer and the settings */
++
++static bool setting_adapters_only;
++static GString *calls;	/* "add 3 s0;update 3 s1;" ... */
++
++bool connman_setting_get_bool(const char *key)
++{
++	if (g_str_equal(key, "BluetoothRfkillAdaptersOnly"))
++		return setting_adapters_only;
++	return false;
++}
++
++int __connman_technology_add_rfkill(unsigned int index,
++					enum connman_service_type type,
++					bool softblock, bool hardblock)
++{
++	g_string_append_printf(calls, "add %u t%d s%d;", index, type, softblock);
++	return 0;
++}
++
++int __connman_technology_update_rfkill(unsigned int index,
++					enum connman_service_type type,
++					bool softblock, bool hardblock)
++{
++	g_string_append_printf(calls, "update %u t%d s%d;", index, type,
++								softblock);
++	return 0;
++}
++
++int __connman_technology_remove_rfkill(unsigned int index,
++					enum connman_service_type type)
++{
++	g_string_append_printf(calls, "remove %u t%d;", index, type);
++	return 0;
++}
++
++/* The fake device and sysfs */
++
++static char *tmpdir;
++static char *dev_path;
++static char *sysfs_path;
++
++static void fake_switch(uint32_t idx, const char *name)
++{
++	char *dir = g_strdup_printf("%s/rfkill%u", sysfs_path, idx);
++	char *file = g_strdup_printf("%s/name", dir);
++
++	g_assert_cmpint(g_mkdir_with_parents(dir, 0755), ==, 0);
++	g_assert_true(g_file_set_contents(file, name, -1, NULL));
++	g_free(file);
++	g_free(dir);
++}
++
++static void append_event(GByteArray *buf, uint32_t idx, uint8_t type,
++					uint8_t op, uint8_t soft)
++{
++	struct rfkill_event ev = { .idx = idx, .type = type, .op = op,
++				.soft = soft, .hard = 0 };
++
++	g_byte_array_append(buf, (const guint8 *)&ev, sizeof(ev));
++}
++
++static void set_device(GByteArray *buf)
++{
++	g_assert_true(g_file_set_contents(dev_path,
++		buf ? (const char *)buf->data : "", buf ? (gssize)buf->len : 0,
++		NULL));
++}
++
++/* What __connman_rfkill_block() wrote, as "op idx type soft;" */
++static char *written(void)
++{
++	GString *out = g_string_new(NULL);
++	gchar *data;
++	gsize len, i;
++
++	g_assert_true(g_file_get_contents(dev_path, &data, &len, NULL));
++	g_assert_cmpuint(len % sizeof(struct rfkill_event), ==, 0);
++	for (i = 0; i < len; i += sizeof(struct rfkill_event)) {
++		struct rfkill_event ev;
++
++		memcpy(&ev, data + i, sizeof(ev));
++		g_string_append_printf(out, "%s %u t%u s%u;",
++			ev.op == RFKILL_OP_CHANGE_ALL ? "all" :
++			ev.op == RFKILL_OP_CHANGE ? "one" : "other",
++			ev.op == RFKILL_OP_CHANGE_ALL ? 0 : ev.idx,
++			ev.type, ev.soft);
++	}
++	g_free(data);
++	return g_string_free(out, FALSE);
++}
++
++/* Feed events after init, as the watch would */
++static void feed(GByteArray *buf)
++{
++	GIOChannel *chan;
++
++	set_device(buf);
++	chan = g_io_channel_new_file(dev_path, "r", NULL);
++	g_assert_nonnull(chan);
++	g_io_channel_set_encoding(chan, NULL, NULL);
++	g_io_channel_set_buffered(chan, FALSE);
++	while (rfkill_process(chan) == G_IO_STATUS_NORMAL)
++		;
++	g_io_channel_unref(chan);
++}
++
++static void setup(bool adapters_only)
++{
++	tmpdir = g_dir_make_tmp("test-rfkill-XXXXXX", NULL);
++	g_assert_nonnull(tmpdir);
++	dev_path = g_build_filename(tmpdir, "rfkill", NULL);
++	sysfs_path = g_build_filename(tmpdir, "class", NULL);
++	rfkill_device = dev_path;
++	rfkill_sysfs = sysfs_path;
++	setting_adapters_only = adapters_only;
++	calls = g_string_new(NULL);
++
++	/* A Pixel 6a on Halium: the HAL's chip switch, Wi-Fi, bluebinder's hci0 */
++	fake_switch(0, "nitrous_bluetooth\n");
++	fake_switch(1, "phy0\n");
++	fake_switch(3, "hci0\n");
++}
++
++static void rm_rf(const char *path)
++{
++	GDir *dir = g_dir_open(path, 0, NULL);
++	const char *name;
++
++	if (dir) {
++		while ((name = g_dir_read_name(dir))) {
++			char *child = g_build_filename(path, name, NULL);
++
++			rm_rf(child);
++			g_free(child);
++		}
++		g_dir_close(dir);
++	}
++	g_remove(path);
++}
++
++static void teardown(void)
++{
++	__connman_rfkill_cleanup();
++	rm_rf(tmpdir);
++	g_free(tmpdir);
++	g_free(dev_path);
++	g_free(sysfs_path);
++	g_string_free(calls, TRUE);
++	rfkill_device = "/dev/rfkill";
++	rfkill_sysfs = "/sys/class/rfkill";
++}
++
++/* The events a Pixel 6a's boot produces, read at init */
++static void boot_events(void)
++{
++	GByteArray *buf = g_byte_array_new();
++
++	append_event(buf, 0, RFKILL_TYPE_BLUETOOTH, RFKILL_OP_ADD, 1);
++	append_event(buf, 1, RFKILL_TYPE_WLAN, RFKILL_OP_ADD, 0);
++	append_event(buf, 3, RFKILL_TYPE_BLUETOOTH, RFKILL_OP_ADD, 0);
++	/* the HAL powers its chip on, and something blocks hci0 */
++	append_event(buf, 0, RFKILL_TYPE_BLUETOOTH, RFKILL_OP_CHANGE, 0);
++	append_event(buf, 3, RFKILL_TYPE_BLUETOOTH, RFKILL_OP_CHANGE, 1);
++	set_device(buf);
++	g_byte_array_unref(buf);
++	g_assert_cmpint(__connman_rfkill_init(), ==, 0);
++}
++
++static void test_adapters_only_events(void)
++{
++	setup(true);
++	boot_events();
++	/* the HAL's switch never reaches the technology layer */
++	g_assert_cmpstr(calls->str, ==,
++		"add 1 t3 s0;add 3 t4 s0;update 3 t4 s1;");
++	teardown();
++}
++
++static void test_adapters_only_block(void)
++{
++	char *w;
++
++	setup(true);
++	boot_events();
++
++	set_device(NULL);
++	g_assert_cmpint(__connman_rfkill_block(CONNMAN_SERVICE_TYPE_BLUETOOTH,
++							true), ==, 0);
++	w = written();
++	/* hci0 alone, by index: no CHANGE_ALL that would reach the HAL's */
++	g_assert_cmpstr(w, ==, "one 3 t2 s1;");
++	g_free(w);
++
++	set_device(NULL);
++	g_assert_cmpint(__connman_rfkill_block(CONNMAN_SERVICE_TYPE_BLUETOOTH,
++							false), ==, 0);
++	w = written();
++	g_assert_cmpstr(w, ==, "one 3 t2 s0;");
++	g_free(w);
++
++	/* other technologies are as before */
++	set_device(NULL);
++	g_assert_cmpint(__connman_rfkill_block(CONNMAN_SERVICE_TYPE_WIFI,
++							true), ==, 0);
++	w = written();
++	g_assert_cmpstr(w, ==, "all 0 t1 s1;");
++	g_free(w);
++	teardown();
++}
++
++static void test_adapters_only_hotplug(void)
++{
++	GByteArray *buf = g_byte_array_new();
++	char *w;
++
++	setup(true);
++	boot_events();
++
++	/* hci0 goes (bluebinder restarts) and comes back as hci0 at 4 */
++	append_event(buf, 3, RFKILL_TYPE_BLUETOOTH, RFKILL_OP_DEL, 0);
++	append_event(buf, 0, RFKILL_TYPE_BLUETOOTH, RFKILL_OP_CHANGE, 1);
++	append_event(buf, 0, RFKILL_TYPE_BLUETOOTH, RFKILL_OP_DEL, 0);
++	fake_switch(4, "hci0\n");
++	append_event(buf, 4, RFKILL_TYPE_BLUETOOTH, RFKILL_OP_ADD, 1);
++	g_string_truncate(calls, 0);
++	feed(buf);
++	g_byte_array_unref(buf);
++	g_assert_cmpstr(calls->str, ==, "remove 3 t4;add 4 t4 s1;");
++
++	set_device(NULL);
++	g_assert_cmpint(__connman_rfkill_block(CONNMAN_SERVICE_TYPE_BLUETOOTH,
++							false), ==, 0);
++	w = written();
++	g_assert_cmpstr(w, ==, "one 4 t2 s0;");
++	g_free(w);
++	teardown();
++}
++
++static void test_adapters_only_no_name(void)
++{
++	GByteArray *buf = g_byte_array_new();
++
++	setup(true);
++	/* a Bluetooth switch with no readable name is not taken for an adapter */
++	append_event(buf, 7, RFKILL_TYPE_BLUETOOTH, RFKILL_OP_ADD, 0);
++	set_device(buf);
++	g_byte_array_unref(buf);
++	g_assert_cmpint(__connman_rfkill_init(), ==, 0);
++	g_assert_cmpstr(calls->str, ==, "");
++	teardown();
++}
++
++static void test_default_unchanged(void)
++{
++	char *w;
++
++	setup(false);
++	boot_events();
++	/* without the option every switch is connman's, as upstream */
++	g_assert_cmpstr(calls->str, ==,
++		"add 0 t4 s1;add 1 t3 s0;add 3 t4 s0;"
++		"update 0 t4 s0;update 3 t4 s1;");
++
++	set_device(NULL);
++	g_assert_cmpint(__connman_rfkill_block(CONNMAN_SERVICE_TYPE_BLUETOOTH,
++							true), ==, 0);
++	w = written();
++	g_assert_cmpstr(w, ==, "all 0 t2 s1;");
++	g_free(w);
++	teardown();
++}
++
++int main(int argc, char *argv[])
++{
++	g_test_init(&argc, &argv, NULL);
++
++	g_test_add_func("/rfkill/adapters-only/events",
++					test_adapters_only_events);
++	g_test_add_func("/rfkill/adapters-only/block",
++					test_adapters_only_block);
++	g_test_add_func("/rfkill/adapters-only/hotplug",
++					test_adapters_only_hotplug);
++	g_test_add_func("/rfkill/adapters-only/no-name",
++					test_adapters_only_no_name);
++	g_test_add_func("/rfkill/default", test_default_unchanged);
++
++	return g_test_run();
++}

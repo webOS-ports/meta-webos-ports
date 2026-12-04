@@ -7,7 +7,7 @@ EXTENDPRAUTO:append = "webos4"
 # oe-core's connman-conf.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever main.conf or the files below change what is built.
-PR = "r1"
+PR = "r2"
 
 SRC_URI += " \
     file://main.conf \
@@ -81,6 +81,16 @@ do_install:append() {
 # these links is ofono's.
 do_install:append:halium() {
     sed -i 's/^\(NetworkInterfaceBlacklist = .*\)$/\1,wlan1,p2p0,aware_nmi,p2p-dev,p2p,ccmni-lan,rmnet_usb/' \
+        ${D}${sysconfdir}/connman/main.conf
+}
+
+# On Halium the Android Bluetooth HAL powers the chip through a platform
+# rfkill switch of its own, and BlueZ sees bluebinder's hci0. connman must
+# leave the HAL's switch alone (connman patch 0027). Not for every machine:
+# where nothing but connman drives the platform switch (hciattach-style
+# phones), it is the chip's real power and connman has to keep blocking it.
+do_install:append:halium() {
+    sed -i 's/^\[General\]$/[General]\nBluetoothRfkillAdaptersOnly = true/' \
         ${D}${sysconfdir}/connman/main.conf
 }
 
