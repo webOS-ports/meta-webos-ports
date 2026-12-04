@@ -19,6 +19,9 @@ IMAGE_FEATURES:append:halium = " read-only-rootfs"
 # The emulator: its disk has a luneos-data partition (luneos-image.wks) and its
 # initramfs (initramfs-scripts-simple) does the same from there.
 IMAGE_FEATURES:append:qemux86-64 = " read-only-rootfs"
+# The PineTab2: its disk has a luneos-data partition (meta-pine64-luneos's
+# wks) and it boots initramfs-scripts-simple.
+IMAGE_FEATURES:append:pinetab2 = " read-only-rootfs"
 
 inherit luneos_image
 
