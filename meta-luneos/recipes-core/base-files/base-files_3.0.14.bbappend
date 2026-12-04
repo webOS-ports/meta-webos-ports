@@ -13,8 +13,12 @@ dirs700 = " \
     ${webos_db8mediadir} \
 "
 
+# /media/developer is a mount point: the Halium initramfs binds it from the
+# data partition (developer-mode installs and pmlogdaemon's devlog), since a
+# read-only rootfs cannot create it when it is first needed.
 dirs755 += " \
     ${webos_cryptofsdir} \
+    ${webos_developerdir} \
     ${webos_picapkgdir} \
     ${webos_preferencesdir} \
 "
