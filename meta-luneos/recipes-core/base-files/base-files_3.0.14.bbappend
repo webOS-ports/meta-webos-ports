@@ -23,6 +23,11 @@ dirs755 += " \
     ${webos_preferencesdir} \
 "
 
+# /userdata is where the mainline initramfs (initramfs-scripts-simple) mounts
+# the luneos-data partition, and a read-only rootfs cannot create it at boot.
+# On Halium android-system ships it as well.
+dirs755 += "/userdata"
+
 # The user data directory. webOS shipped it 0777 because it used to be a VFAT
 # partition, which does not enforce permissions; on LuneOS it is ext4 (Halium
 # bind-mounts $datadir/userdata here) or simply part of /. Its writers are root

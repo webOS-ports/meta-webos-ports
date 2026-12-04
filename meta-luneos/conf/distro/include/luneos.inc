@@ -149,9 +149,15 @@ KERNEL_MODULE_PROBECONF:append:qemux86-64 = " vboxvideo"
 module_conf_vboxvideo:qemux86 = "blacklist vboxvideo"
 module_conf_vboxvideo:qemux86-64 = "blacklist vboxvideo"
 
-# The emulator's disk is LuneOS's own luneos-image.wks: oe-core's
-# qemux86-64.conf sets WKS_FILE ?= "qemux86-directdisk.wks", and as the machine
-# is parsed before the image, luneos-image.inc's own ?= never took effect.
+# The emulator boots through the mainline initramfs (initramfs-scripts-simple,
+# bundled into the kernel, which syslinux then loads), so that the rootfs can
+# be read-only with /var and /home on the luneos-data partition
+# (luneos-image.wks). The kernel has its disk and ext4 drivers built in.
+INITRAMFS_IMAGE:qemux86-64 = "initramfs-simple-image"
+INITRAMFS_IMAGE_BUNDLE:qemux86-64 = "1"
+# And that layout, which is LuneOS's own: oe-core's qemux86-64.conf sets
+# WKS_FILE ?= "qemux86-directdisk.wks", and as the machine is parsed before the
+# image, luneos-image.inc's own ?= never took effect.
 WKS_FILE:qemux86-64 = "luneos-image.wks"
 
 USER_CLASSES ?= ""
