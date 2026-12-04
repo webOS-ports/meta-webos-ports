@@ -35,6 +35,7 @@
 import errno
 import fcntl
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -64,17 +65,62 @@ class Platform:
     a plain systemctl restart - and every proxy we hold is dead after that. So
     nothing holds one for long: each call goes through here, and a failure
     drops the service so the next call builds a new one.
+
+    One failure it cannot drop its way out of: system_server can restart (a
+    crash, or waydroid upgrade) and come back with sys.boot_completed=1 and the
+    other lineageos.waydroid.* services registered, yet without re-registering
+    waydroidplatform. get_service() then blocks forever, every caller piles up
+    behind the lock, and the phone looks dead until the session is restarted by
+    hand. So once the service has answered at least once, bound the wait; and if
+    it then stays gone, restart the container, which does re-register it - a
+    session restart does not, since that leaves Android running.
     """
+
+    # Only applied after the first success: a cold boot legitimately blocks here
+    # until the container is up, and that wait must not be mistaken for a wedge.
+    GET_TIMEOUT = 20
+    # Consecutive misses that then trigger a restart, and the shortest gap
+    # between restarts so a hard wedge cannot turn into a loop.
+    RECOVER_AFTER = 2
+    RECOVER_COOLDOWN = 90
 
     def __init__(self, args, iplatform):
         self._args = args
         self._IPlatform = iplatform
         self._svc = None
         self._lock = threading.Lock()
+        self._connected = False
+        self._misses = 0
+        self._recovering = threading.Lock()
+        self._last_recover = 0.0
 
     def _service(self):
-        if self._svc is None:
+        if self._svc is not None:
+            return self._svc
+        if not self._connected:
+            # As waydroid intends: wait for the container to bring it up.
             self._svc = self._IPlatform.get_service(self._args)
+            return self._svc
+        # Bounded, so a vanished service cannot wedge the daemon. A fetch that
+        # times out is left to finish on its own, which it does once the
+        # container is back; meanwhile the caller gets a miss, not a hang.
+        box = {}
+
+        def fetch():
+            try:
+                box["svc"] = self._IPlatform.get_service(self._args)
+            except Exception as e:
+                box["err"] = e
+
+        t = threading.Thread(target=fetch, daemon=True)
+        t.start()
+        t.join(self.GET_TIMEOUT)
+        if t.is_alive():
+            raise TimeoutError(
+                "waydroidplatform did not answer in %ds" % self.GET_TIMEOUT)
+        if "err" in box:
+            raise box["err"]
+        self._svc = box.get("svc")
         return self._svc
 
     def call(self, fn):
@@ -82,12 +128,50 @@ class Platform:
             try:
                 svc = self._service()
                 if svc is None:
+                    self._missed()
                     return None
-                return fn(svc)
+                result = fn(svc)
+                self._connected = True
+                self._misses = 0
+                return result
             except Exception as e:
                 log("platform call failed (%s); will reconnect" % e)
                 self._svc = None
+                self._missed()
                 return None
+
+    def _missed(self):
+        # Never from a cold boot: recovery is for a service that worked and then
+        # disappeared, not for one that has not come up yet.
+        if not self._connected:
+            return
+        self._misses += 1
+        if self._misses < self.RECOVER_AFTER:
+            return
+        now = time.time()
+        if now - self._last_recover < self.RECOVER_COOLDOWN:
+            return
+        if not self._recovering.acquire(blocking=False):
+            return
+        self._misses = 0
+        self._last_recover = now
+        threading.Thread(target=self._recover, daemon=True).start()
+
+    def _recover(self):
+        try:
+            log("waydroidplatform gone after a restart; "
+                "restarting the container to re-register it")
+            # systemd-run --no-block so the restart is a transient unit that
+            # outlives this call, decoupled from the daemon. The container
+            # restarting is something Platform already copes with (see above).
+            subprocess.run(
+                ["systemd-run", "--no-block", "--collect",
+                 "systemctl", "restart", "waydroid-container.service"],
+                timeout=30)
+        except Exception as e:
+            log("could not restart the container: %s" % e)
+        finally:
+            self._recovering.release()
 
 
 FREEZER = "/sys/fs/cgroup/freezer/lxc.payload.waydroid/freezer.state"
