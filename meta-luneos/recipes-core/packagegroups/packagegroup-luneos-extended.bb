@@ -193,6 +193,7 @@ LIBHYBRIS_RDEPENDS = " \
     luneos-rtc-engine \
     qt6-qpa-hwcomposer-plugin \
     bluebinder \
+    halium-torch-bridge \
     \
     exiv2 \
     libpulse-simple0 \
