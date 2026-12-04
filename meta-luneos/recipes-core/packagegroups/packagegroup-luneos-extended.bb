@@ -202,6 +202,7 @@ LIBHYBRIS_RDEPENDS = " \
     ofono-binder-plugin \
     ofono-binder-plugin-ext-mtk \
     ofono-binder-plugin-ext-qti \
+    ofono-binder-plugin-ext-slsi \
     luneos-vowifi-qti \
     dummy-netd \
     wlan-suspend-mode \
