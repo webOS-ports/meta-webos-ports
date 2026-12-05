@@ -15,7 +15,7 @@ VIRTUAL-RUNTIME_cpushareholder ?= "cpushareholder-stub"
 VIRTUAL-RUNTIME_bash ?= "bash"
 RDEPENDS:${PN} = "luna-service2-security-conf ${VIRTUAL-RUNTIME_cpushareholder} ${VIRTUAL-RUNTIME_bash}"
 
-SRCREV = "e83cfebee5fd4b1a3a3d8e31dbbb673f38635c46"
+SRCREV = "ad1716577080830793e3f99fe22f321db284d2c1"
 
 PV = "3.21.2-48"
 PR = "r4"

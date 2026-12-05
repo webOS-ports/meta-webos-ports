@@ -20,7 +20,7 @@ PV = "0.1.1-0+git"
 # master, which has pull requests #91 (post-dial pause), #92 (video calls),
 # #106 (count a call's duration in seconds), #107 (supplementary services read
 # only when asked) and #108 (VoLTE for calls over IMS).
-SRCREV = "a714b0bdb8e4dbefdf0db7664d40f92e6a11c4bf"
+SRCREV = "a62d6311951d3b2ea3f90df114da3c9de2ea9b1c"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
