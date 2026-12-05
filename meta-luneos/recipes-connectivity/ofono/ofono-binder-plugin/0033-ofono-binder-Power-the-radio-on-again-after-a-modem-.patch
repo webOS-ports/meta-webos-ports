@@ -1,0 +1,603 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Power the radio on again after a modem restart
+
+When the modem restarts (a subsystem restart, or a crash) the RIL says
+the radio is unavailable and then off. binder_radio only asked for power
+again when the state changed while a power request of its own was
+pending, so after a restart the radio stayed off while oFono still had
+the modem online: no service until it was set offline and online again.
+binder_plugin can kick the radio on any RADIO_STATE_OFF, but only with
+confirm_radio_power_on, which defaults to off and no setting reads.
+
+Ask for power on when the radio goes from on to off without a request
+pending while it is meant to be on. A pending request, an off that was
+asked for, the off of a power cycle and an off while offline are left
+as they were.
+
+On a Nexus 5 (qcril, IRadio 1.1) after a modem subsystem restart the RIL
+reported unavailable, then off, and oFono stayed "searching" until
+Online was toggled. The new unit_radio test covers the restart, a second
+one, the answer arriving before the indication, offline, requested off,
+and the on and off requests that are pending.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ src/binder_radio.c           |  17 ++
+ unit/Makefile                |   1 +
+ unit/unit_radio/Makefile     |   7 +
+ unit/unit_radio/unit_radio.c | 503 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 528 insertions(+)
+ create mode 100644 unit/unit_radio/Makefile
+ create mode 100644 unit/unit_radio/unit_radio.c
+
+diff --git a/src/binder_radio.c b/src/binder_radio.c
+index e0f2b40..f9282db 100644
+--- a/src/binder_radio.c
++++ b/src/binder_radio.c
+@@ -254,6 +254,8 @@ binder_radio_state_changed(
+     }
+ 
+     if (radio_state != RADIO_STATE_UNAVAILABLE) {
++        const RADIO_STATE prev_state = self->last_known_state;
++
+         DBG_(self, "%s", binder_radio_state_string(radio_state));
+         if (self->power_cycle && binder_radio_state_off(radio_state)) {
+             DBG_(self, "switched off for power cycle");
+@@ -262,6 +264,21 @@ binder_radio_state_changed(
+ 
+         self->last_known_state = radio_state;
+ 
++        if (!self->pending_req && binder_radio_state_off(radio_state) &&
++            !binder_radio_state_off(prev_state) &&
++            binder_radio_power_should_be_on(self)) {
++            /*
++             * Switched off without being asked to: the modem has
++             * restarted (a subsystem restart or a crash), and the RIL
++             * comes back with the radio off. Nothing else asks for it
++             * again, so the modem would stay off the network while
++             * oFono still counts it as online.
++             */
++            DBG_(self, "switched off by the modem, powering on again");
++            binder_radio_submit_power_request(self, TRUE);
++            return;
++        }
++
+         if (self->pending_req) {
+             if (binder_radio_state_on(radio_state) ==
+                 binder_radio_power_should_be_on(self)) {
+diff --git a/unit/Makefile b/unit/Makefile
+index d5a31ad..6b4aa85 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -19,6 +19,7 @@ endif
+ 	@$(MAKE) -C unit_ims_data $*
+ 	@$(MAKE) -C unit_ims_reg $*
+ 	@$(MAKE) -C unit_oplist $*
++	@$(MAKE) -C unit_radio $*
+ 	@$(MAKE) -C unit_radio_caps $*
+ 	@$(MAKE) -C unit_sim $*
+ 	@$(MAKE) -C unit_sim_card $*
+diff --git a/unit/unit_radio/Makefile b/unit/unit_radio/Makefile
+new file mode 100644
+index 0000000..53105ef
+--- /dev/null
++++ b/unit/unit_radio/Makefile
+@@ -0,0 +1,7 @@
++# -*- Mode: makefile-gmake -*-
++
++LINK_PKGS += libgbinder
++
++EXE = unit_radio
++
++include ../common/Makefile
+diff --git a/unit/unit_radio/unit_radio.c b/unit/unit_radio/unit_radio.c
+new file mode 100644
+index 0000000..f080761
+--- /dev/null
++++ b/unit/unit_radio/unit_radio.c
+@@ -0,0 +1,503 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ */
++
++/* Which setRadioPower requests binder_radio.c makes, and when */
++
++#include "binder_radio.c"
++
++#include <gutil_log.h>
++
++GLOG_MODULE_DEFINE("unit_radio");
++
++#define TEST_PREFIX "/radio/"
++#define TEST_(t) TEST_PREFIX t
++
++struct radio_request {
++    int refcount;
++    RADIO_REQ code;
++    gboolean on;            /* The setRadioPower argument */
++    RadioRequestCompleteFunc complete;
++    GDestroyNotify destroy;
++    gpointer user_data;
++};
++
++struct radio_client {
++    int dummy;
++};
++
++static struct test_state {
++    GPtrArray* pending;     /* Submitted, not yet completed */
++    guint requests;         /* setRadioPower requests made */
++    gboolean last_bool;     /* What gbinder_writer_append_bool got first */
++    gboolean got_bool;
++    RadioClientIndicationFunc ind;
++    gpointer ind_data;
++    guint errors;           /* ofono_error() calls */
++} test;
++
++void ofono_dbg(const struct ofono_debug_desc* desc,
++    const char* format, ...) {}
++void ofono_debug(const char* format, ...) {}
++void ofono_info(const char* format, ...) {}
++void ofono_warn(const char* format, ...) {}
++void ofono_error(const char* format, ...) { test.errors++; }
++
++/* binder_util.c, which the library brings along, needs these to link */
++void ofono_encode_hex(const void* in, unsigned int n, char out[])
++    { g_assert_not_reached(); }
++enum ofono_radio_access_mode ofono_radio_access_max_mode(
++    enum ofono_radio_access_mode mask)
++    { g_assert_not_reached(); return mask; }
++RadioRequest* radio_request_new2(RadioRequestGroup* group, RADIO_REQ code,
++    GBinderWriter* args, RadioRequestCompleteFunc complete,
++    GDestroyNotify destroy, void* user_data)
++    { g_assert_not_reached(); return NULL; }
++gboolean radio_request_submit(RadioRequest* req)
++    { g_assert_not_reached(); return FALSE; }
++
++/*==========================================================================*
++ * Fake libgbinder and libgbinder-radio
++ *==========================================================================*/
++
++/*
++ * libgbinder has no public way to make a reader out of raw bytes, so the
++ * reader calls binder_radio.c makes walk a plain int32 array instead. The
++ * executable's definitions take precedence over libgbinder's.
++ */
++typedef struct test_reader {
++    const gint32* ptr;
++    const gint32* end;
++} TestReader;
++
++G_STATIC_ASSERT(sizeof(TestReader) <= sizeof(GBinderReader));
++
++void
++gbinder_reader_copy(
++    GBinderReader* dest,
++    const GBinderReader* src)
++{
++    memcpy(dest, src, sizeof(*dest));
++}
++
++gboolean
++gbinder_reader_read_int32(
++    GBinderReader* reader,
++    gint32* value)
++{
++    TestReader r;
++
++    /* Copied in and out: a GBinderReader is not a TestReader */
++    memcpy(&r, reader, sizeof(r));
++    if (r.ptr < r.end) {
++        *value = *r.ptr++;
++        memcpy(reader, &r, sizeof(r));
++        return TRUE;
++    }
++    return FALSE;
++}
++
++void
++gbinder_writer_append_bool(
++    GBinderWriter* writer,
++    gboolean value)
++{
++    if (!test.got_bool) {
++        test.got_bool = TRUE;
++        test.last_bool = value;
++    }
++}
++
++RadioRequest*
++radio_request_new(
++    RadioClient* client,
++    RADIO_REQ code,
++    GBinderWriter* args,
++    RadioRequestCompleteFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    RadioRequest* req = g_new0(RadioRequest, 1);
++
++    if (args) {
++        memset(args, 0, sizeof(*args));
++    }
++    req->refcount = 1;
++    req->code = code;
++    req->complete = complete;
++    req->destroy = destroy;
++    req->user_data = user_data;
++    test.got_bool = FALSE;
++    return req;
++}
++
++void
++radio_request_unref(
++    RadioRequest* req)
++{
++    if (req && !--req->refcount) {
++        if (req->destroy) {
++            req->destroy(req->user_data);
++        }
++        g_free(req);
++    }
++}
++
++RadioRequest*
++radio_request_try_submit(
++    RadioRequest* req)
++{
++    /* The writer has been filled by now */
++    g_assert(test.got_bool);
++    req->on = test.last_bool;
++    test.requests++;
++    req->refcount++;
++    g_ptr_array_add(test.pending, req);
++    return req;
++}
++
++void
++radio_request_drop(
++    RadioRequest* req)
++{
++    if (req) {
++        if (g_ptr_array_remove(test.pending, req)) {
++            g_assert_cmpint(req->refcount, >, 1);
++            req->refcount--;
++        }
++        radio_request_unref(req);
++    }
++}
++
++void radio_request_set_retry(RadioRequest* req, guint ms, int count)
++    {}
++void radio_request_set_retry_func(RadioRequest* req,
++    RadioRequestRetryFunc retry)
++    {}
++void radio_request_set_blocking(RadioRequest* req, gboolean blocking)
++    {}
++
++RadioClient* radio_client_ref(RadioClient* client)
++    { return client; }
++void radio_client_unref(RadioClient* client)
++    {}
++RADIO_AIDL_INTERFACE radio_client_aidl_interface(RadioClient* client)
++    { return RADIO_AIDL_INTERFACE_NONE; }
++RADIO_INTERFACE radio_client_interface(RadioClient* client)
++    { return RADIO_INTERFACE_1_4; }
++
++gulong
++radio_client_add_indication_handler(
++    RadioClient* client,
++    RADIO_IND code,
++    RadioClientIndicationFunc func,
++    gpointer user_data)
++{
++    g_assert_cmpint(code, ==, RADIO_IND_RADIO_STATE_CHANGED);
++    test.ind = func;
++    test.ind_data = user_data;
++    return 1;
++}
++
++void
++radio_client_remove_handler(
++    RadioClient* client,
++    gulong id)
++{
++    test.ind = NULL;
++}
++
++/*==========================================================================*
++ * Test helpers
++ *==========================================================================*/
++
++typedef struct test_setup {
++    RadioClient client;
++    BinderRadio* radio;
++    int tag;                /* Its address is the power_on tag */
++} TestSetup;
++
++/* The RIL says radioStateChanged(state) */
++static
++void
++test_indicate(
++    RADIO_STATE state)
++{
++    const gint32 data[] = { state };
++    const TestReader r = { data, data + G_N_ELEMENTS(data) };
++    GBinderReader reader;
++
++    memset(&reader, 0, sizeof(reader));
++    memcpy(&reader, &r, sizeof(r));
++    g_assert(test.ind);
++    test.ind(NULL, RADIO_IND_RADIO_STATE_CHANGED, &reader, test.ind_data);
++}
++
++/* The one pending setRadioPower request, which must be for on */
++static
++RadioRequest*
++test_pending_power(
++    gboolean on)
++{
++    RadioRequest* req;
++
++    g_assert_cmpuint(test.pending->len, ==, 1);
++    req = g_ptr_array_index(test.pending, 0);
++    g_assert_cmpint(req->code, ==, RADIO_REQ_SET_RADIO_POWER);
++    g_assert_cmpint(req->on, ==, on);
++    return req;
++}
++
++/* The RIL answers the pending setRadioPower request */
++static
++void
++test_complete(
++    gboolean on)
++{
++    RadioRequest* req = test_pending_power(on);
++
++    g_ptr_array_remove_index(test.pending, 0);
++    req->complete(req, RADIO_TX_STATUS_OK, RADIO_RESP_SET_RADIO_POWER,
++        RADIO_ERROR_NONE, NULL, req->user_data);
++    radio_request_unref(req);
++}
++
++static
++void
++test_setup_init(
++    TestSetup* setup)
++{
++    memset(&test, 0, sizeof(test));
++    memset(setup, 0, sizeof(*setup));
++    test.pending = g_ptr_array_new();
++    setup->radio = binder_radio_new(&setup->client, NULL);
++    /* The power off request it makes at startup */
++    test_complete(FALSE);
++    test_indicate(RADIO_STATE_OFF);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++}
++
++/* oFono sets the modem online: the radio is asked on and comes on */
++static
++void
++test_setup_online(
++    TestSetup* setup)
++{
++    binder_radio_set_online(setup->radio, TRUE);
++    binder_radio_power_on(setup->radio, &setup->tag);
++    test_complete(TRUE);
++    test_indicate(RADIO_STATE_ON);
++    g_assert_cmpint(setup->radio->state, ==, RADIO_STATE_ON);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++}
++
++static
++void
++test_setup_deinit(
++    TestSetup* setup)
++{
++    binder_radio_unref(setup->radio);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    g_assert_cmpuint(test.errors, ==, 0);
++    g_ptr_array_free(test.pending, TRUE);
++}
++
++/*==========================================================================*
++ * Tests
++ *==========================================================================*/
++
++/*
++ * A modem restart: the RIL says unavailable, then off. The radio is asked
++ * on again, and oFono never sees it off.
++ */
++static
++void
++test_modem_restart(
++    void)
++{
++    TestSetup setup;
++    guint before;
++
++    test_setup_init(&setup);
++    test_setup_online(&setup);
++    before = test.requests;
++
++    test_indicate(RADIO_STATE_UNAVAILABLE);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    test_indicate(RADIO_STATE_OFF);
++    g_assert_cmpuint(test.requests, ==, before + 1);
++    test_complete(TRUE);
++    test_indicate(RADIO_STATE_ON);
++
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_ON);
++    g_assert_cmpuint(test.requests, ==, before + 1);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    test_setup_deinit(&setup);
++}
++
++/* The RIL answers the request before it says the radio is on */
++static
++void
++test_modem_restart_answer_first(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_online(&setup);
++    test_indicate(RADIO_STATE_OFF);
++    test_complete(TRUE);
++    /* A second off before the on: not asked again for the same drop */
++    test_indicate(RADIO_STATE_OFF);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    test_indicate(RADIO_STATE_ON);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_ON);
++    test_setup_deinit(&setup);
++}
++
++/* A second restart later is handled the same way */
++static
++void
++test_modem_restart_twice(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_online(&setup);
++    test_indicate(RADIO_STATE_OFF);
++    test_complete(TRUE);
++    test_indicate(RADIO_STATE_ON);
++    test_indicate(RADIO_STATE_OFF);
++    test_complete(TRUE);
++    test_indicate(RADIO_STATE_ON);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_ON);
++    test_setup_deinit(&setup);
++}
++
++/* Offline: a radio that goes off is left off */
++static
++void
++test_offline_stays_off(
++    void)
++{
++    TestSetup setup;
++    guint before;
++
++    test_setup_init(&setup);
++    test_setup_online(&setup);
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test_complete(FALSE);
++    before = test.requests;
++    test_indicate(RADIO_STATE_OFF);
++    g_assert_cmpuint(test.requests, ==, before);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_OFF);
++    test_setup_deinit(&setup);
++}
++
++/* Switched off on request: the off is what was asked for */
++static
++void
++test_requested_off(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_online(&setup);
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test_pending_power(FALSE);
++    /* The RIL says off before it answers: the request is dropped */
++    test_indicate(RADIO_STATE_OFF);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_OFF);
++    test_setup_deinit(&setup);
++}
++
++/* Off while an on request is still pending: left to the pending request */
++static
++void
++test_off_while_pending(
++    void)
++{
++    TestSetup setup;
++    guint before;
++
++    test_setup_init(&setup);
++    binder_radio_set_online(setup.radio, TRUE);
++    binder_radio_power_on(setup.radio, &setup.tag);
++    before = test.requests;
++    test_indicate(RADIO_STATE_OFF);
++    g_assert_cmpuint(test.requests, ==, before);
++    test_complete(TRUE);
++    test_indicate(RADIO_STATE_ON);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_ON);
++    test_setup_deinit(&setup);
++}
++
++/*
++ * Online again while the off request is still pending: the off that
++ * follows is the one asked for, and the on waits for its request
++ */
++static
++void
++test_back_online_while_going_off(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_online(&setup);
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test_pending_power(FALSE);
++    binder_radio_set_online(setup.radio, TRUE);
++    binder_radio_power_on(setup.radio, &setup.tag);
++    test_indicate(RADIO_STATE_OFF);
++    /* Still the one off request, and then the queued on */
++    test_complete(FALSE);
++    test_complete(TRUE);
++    test_indicate(RADIO_STATE_ON);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_ON);
++    test_setup_deinit(&setup);
++}
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    gutil_log_default.level = g_test_verbose() ?
++        GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;
++    gutil_log_timestamp = FALSE;
++
++    g_test_add_func(TEST_("modem_restart"), test_modem_restart);
++    g_test_add_func(TEST_("modem_restart_answer_first"),
++        test_modem_restart_answer_first);
++    g_test_add_func(TEST_("modem_restart_twice"), test_modem_restart_twice);
++    g_test_add_func(TEST_("offline_stays_off"), test_offline_stays_off);
++    g_test_add_func(TEST_("requested_off"), test_requested_off);
++    g_test_add_func(TEST_("off_while_pending"), test_off_while_pending);
++    g_test_add_func(TEST_("back_online_while_going_off"),
++        test_back_online_while_going_off);
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
