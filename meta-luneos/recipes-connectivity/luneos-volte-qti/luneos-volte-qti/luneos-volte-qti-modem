@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+# Puts into a Qualcomm modem two settings VoLTE needs that older modem
+# software lacks, where the device's deviceinfo asks for them.
+#
+# LTE feature group indicators (deviceinfo_volte_qti_fgi). The modem sends the
+# network its feature group indicators (3GPP TS 36.331, featureGroupIndicators)
+# from the EFS file /nv/item_files/modem/lte/rrc/cap/fgi, a little-endian
+# 32-bit word whose most significant bit is FGI 1. The Nexus 5's has FGI 3
+# (5-bit RLC UM SN and 7-bit PDCP SN) and FGI 7 (RLC UM) off, and an eNB sets
+# up no voice bearer (QCI 1, which runs over RLC UM) for a UE without them:
+# on Odido every VoLTE call ended in SIP 503 "BEARER_RELEASED". With both bits
+# set, calls in and out had their QCI 1 bearer and audio both ways (5 Dec
+# 2026).
+#
+# The modem reads the word once, when it starts. Its LG system determination
+# code (sdefs.c: "expected FGI!", "Failed to rewrite .../cap/fgi") then puts
+# its own value back, within seconds of every start, and syncs the EFS: a
+# word written by hand counts for one modem start at most. So this keeps
+# watching the word (FGI_POLL), writes it again whenever it has been put back,
+# and has the modem sync its EFS to the remote storage partitions at once, so
+# the next start (a reboot or a modem restart) reads it. The marker
+# fgi-synced in the state directory says that the synced EFS holds the word.
+# When the word is found put back and the marker was not there, the start
+# that just happened read the old word, so the modem is restarted (subsystem
+# restart; never with a call up) to read the new one, and oFono's radio is
+# turned back on, which the restart leaves off. That happens once after the
+# first install, and after a boot whose earlier boot ended before its write
+# was synced. The word found first is kept in the state directory, once. A
+# modem without the file is left alone: what it uses instead is not known.
+# The file is read and written over /dev/diag (EFS2 diag subsystem), which
+# needs CONFIG_DIAG_CHAR in the kernel.
+#
+# A data profile for the IMS APN that asks for the P-CSCF in the PCO
+# (deviceinfo_volte_qti_ims_apn). qcril sets up a data call on a modem profile
+# whose APN and IP family match, and when none does on a temporary one that
+# asks for no P-CSCF. Without the request Odido gives the IMS PDN no P-CSCF,
+# by PCO or DHCPv6; with this profile it gives two, both ways. Done over QMI
+# WDS on a control channel qmuxd does not hold (QMI_DEV, /dev/smdcntl8 on the
+# Nexus 5). An existing profile for the APN is changed rather than a second
+# one added, since qcril takes the first that matches. The modem keeps it.
+#
+# Run by luneos-volte-qti-modem.service, only where the adaptation sets one of
+# the two; luneos-device-config writes them to /run/luneos-device.
+import json
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+RUN = os.environ.get('VOLTE_QTI_RUN', '/run/luneos-device')
+STATE = os.environ.get('STATE_DIRECTORY', '/var/lib/luneos-volte-qti')
+DIAG_DEV = os.environ.get('DIAG_DEV', '/dev/diag')
+QMI_DEV = os.environ.get('QMI_DEV', '/dev/smdcntl8')
+SSR = os.environ.get('SSR_MODEM', '/sys/kernel/debug/msm_subsys/modem')
+MODEM = os.environ.get('VOLTE_QTI_MODEM', '/ril_0')
+# How long to wait for the modem to answer, at boot and after a restart
+MODEM_WAIT = float(os.environ.get('VOLTE_QTI_MODEM_WAIT', '120'))
+# How often to look at the FGI word
+FGI_POLL = float(os.environ.get('VOLTE_QTI_FGI_POLL', '30'))
+# After the modem answers again, until qcril has said the radio is off
+RIL_SETTLE = float(os.environ.get('VOLTE_QTI_RIL_SETTLE', '15'))
+# How often to look again while a call is up
+CALL_RETRY = float(os.environ.get('VOLTE_QTI_CALL_RETRY', '30'))
+
+FGI_PATH = '/nv/item_files/modem/lte/rrc/cap/fgi'
+
+# diagchar (msm-3.4)
+DIAG_IOCTL_SWITCH_LOGGING = 7
+USB_MODE, SOCKET_MODE = 1, 5   # SOCKET_MODE: no command filter on what user space sends
+USER_SPACE_DATA_TYPE = 32
+# EFS2 diag subsystem
+EFS2 = 0x13
+EFS_OPEN, EFS_CLOSE, EFS_READ, EFS_WRITE = 2, 3, 4, 5
+# as in QCSuper's protocol/efs2.py and qtools' efsio.h
+EFS_SYNC_NO_WAIT, EFS_SYNC_GET_STATUS = 48, 49
+SYNC_WAIT = 30.0
+O_RDONLY, O_WRONLY = 0, 0x1
+ENOENT = 2
+
+# QMI (TLV ids as in libqmi's qmi-service-wds.json)
+QMI_CTL, QMI_WDS = 0x00, 0x01
+CTL_ALLOCATE_CID, CTL_RELEASE_CID = 0x0022, 0x0023
+WDS_CREATE_PROFILE, WDS_MODIFY_PROFILE = 0x0027, 0x0028
+WDS_GET_PROFILE_LIST, WDS_GET_PROFILE_SETTINGS = 0x002A, 0x002B
+PROFILE_3GPP = 0
+PDP_IPV4V6 = 3
+TLV_NAME, TLV_PDP_TYPE, TLV_APN, TLV_PCSCF_PCO = 0x10, 0x11, 0x14, 0x1F
+
+
+def log(*args):
+    print(*args, flush=True)
+
+
+# --- configuration ---------------------------------------------------------
+
+def parse_fgi_bits(text):
+    """FGI numbers (1..32) from "3 7", or ValueError"""
+    bits = []
+    for word in text.split():
+        n = int(word, 10)
+        if not 1 <= n <= 32:
+            raise ValueError('FGI %d is not 1..32' % n)
+        bits.append(n)
+    if not bits:
+        raise ValueError('no FGI given')
+    return sorted(set(bits))
+
+
+def read_conf(name):
+    try:
+        with open(os.path.join(RUN, name), encoding='utf-8') as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return None
+
+
+# --- feature group indicators ---------------------------------------------
+
+def fgi_mask(bits):
+    """the word with FGI n at bit 32 - n (FGI 1 is the most significant)"""
+    m = 0
+    for n in bits:
+        m |= 1 << (32 - n)
+    return m
+
+
+def fgi_with(raw, bits):
+    """the 4-byte little-endian EFS value raw with the FGIs bits set"""
+    if len(raw) != 4:
+        raise ValueError('%d bytes, not 4' % len(raw))
+    return struct.pack('<I', struct.unpack('<I', raw)[0] | fgi_mask(bits))
+
+
+def fgi_missing(raw, bits):
+    word = struct.unpack('<I', raw)[0]
+    return [n for n in bits if not word & fgi_mask([n])]
+
+
+# --- diag ------------------------------------------------------------------
+
+def crc16(data):
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x8408 if crc & 1 else crc >> 1
+    return crc ^ 0xFFFF
+
+
+def hdlc(payload):
+    """a diag command framed as diagchar wants it from user space"""
+    out = bytearray()
+    for b in payload + struct.pack('<H', crc16(payload)):
+        if b in (0x7E, 0x7D):
+            out += bytes((0x7D, b ^ 0x20))
+        else:
+            out.append(b)
+    return bytes(out) + b'\x7e'
+
+
+def unhdlc(chunk):
+    """the frames in chunk whose CRC holds, without it"""
+    for raw in chunk.split(b'\x7e'):
+        out = bytearray()
+        esc = False
+        for b in raw:
+            if esc:
+                out.append(b ^ 0x20)
+                esc = False
+            elif b == 0x7D:
+                esc = True
+            else:
+                out.append(b)
+        if len(out) >= 3 and crc16(bytes(out[:-2])) == struct.unpack('<H', out[-2:])[0]:
+            yield bytes(out[:-2])
+
+
+def diag_packets(buf):
+    """the HDLC chunks of one diagchar read: [type][count] then [len][data]..."""
+    if len(buf) < 8:
+        return
+    dtype, count = struct.unpack_from('<ii', buf)
+    if dtype != USER_SPACE_DATA_TYPE:
+        return
+    off = 8
+    for _ in range(count):
+        if off + 4 > len(buf):
+            return
+        n = struct.unpack_from('<i', buf, off)[0]
+        off += 4
+        yield buf[off:off + n]
+        off += n
+
+
+class Diag:
+    """EFS2 over /dev/diag. diagchar has no poll, so reads run in a thread-free
+    loop that a SIGALRM timer interrupts."""
+
+    def __init__(self, dev=DIAG_DEV):
+        import fcntl
+        import signal
+        self._fcntl = fcntl
+        self._signal = signal
+        self.fd = os.open(dev, os.O_RDWR)
+        fcntl.ioctl(self.fd, DIAG_IOCTL_SWITCH_LOGGING, SOCKET_MODE)
+        signal.signal(signal.SIGALRM, self._tick)
+
+    class Tick(Exception):
+        pass
+
+    @staticmethod
+    def _tick(*_):
+        raise Diag.Tick()
+
+    def close(self):
+        try:
+            self._fcntl.ioctl(self.fd, DIAG_IOCTL_SWITCH_LOGGING, USB_MODE)
+        finally:
+            os.close(self.fd)
+
+    def efs(self, cmd, body, timeout=3.0):
+        req = struct.pack('<BBH', 0x4B, EFS2, cmd) + body
+        os.write(self.fd, struct.pack('<i', USER_SPACE_DATA_TYPE) + hdlc(req))
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            self._signal.setitimer(self._signal.ITIMER_REAL, 1.0)
+            try:
+                buf = os.read(self.fd, 1 << 17)
+            except Diag.Tick:
+                continue
+            finally:
+                self._signal.setitimer(self._signal.ITIMER_REAL, 0)
+            for chunk in diag_packets(buf):
+                for f in unhdlc(chunk):
+                    if f[:4] == req[:4]:
+                        return f[4:]
+        raise TimeoutError('no answer to EFS command %d' % cmd)
+
+
+def efs_read(diag, path):
+    """(bytes, 0), or (None, errno)"""
+    r = diag.efs(EFS_OPEN, struct.pack('<ii', O_RDONLY, 0) + path.encode() + b'\0')
+    fd, err = struct.unpack_from('<ii', r)
+    if err:
+        return None, err
+    data = b''
+    try:
+        while True:
+            r = diag.efs(EFS_READ, struct.pack('<iII', fd, 512, len(data)))
+            _, _, nread, err = struct.unpack_from('<iIii', r)
+            if err:
+                return None, err
+            if nread <= 0:
+                break
+            data += r[16:16 + nread]
+            if nread < 512:
+                break
+    finally:
+        diag.efs(EFS_CLOSE, struct.pack('<i', fd))
+    return data, 0
+
+
+def efs_write(diag, path, data):
+    """overwrites the start of an existing file with data, in place: without
+    O_TRUNC a write that fails leaves the old content, not an empty file. 0
+    or an errno"""
+    r = diag.efs(EFS_OPEN, struct.pack('<ii', O_WRONLY, 0) + path.encode() + b'\0')
+    fd, err = struct.unpack_from('<ii', r)
+    if err:
+        return err
+    try:
+        r = diag.efs(EFS_WRITE, struct.pack('<iI', fd, 0) + data)
+        _, _, nwritten, err = struct.unpack_from('<iIii', r)
+        if not err and nwritten != len(data):
+            err = -1
+    finally:
+        diag.efs(EFS_CLOSE, struct.pack('<i', fd))
+    return err
+
+
+def efs_sync(diag, wait=SYNC_WAIT):
+    """has the modem write its EFS to the remote storage now; 0 once that is
+    done, else an errno, or -1 when it was not done in time"""
+    r = diag.efs(EFS_SYNC_NO_WAIT, struct.pack('<H', 1) + b'/\0')
+    _, token, err = struct.unpack_from('<HIi', r)
+    if err:
+        return err
+    end = time.monotonic() + wait
+    seq = 2
+    while time.monotonic() < end:
+        time.sleep(0.5)
+        r = diag.efs(EFS_SYNC_GET_STATUS, struct.pack('<HI', seq & 0xFFFF, token) + b'/\0')
+        seq += 1
+        _, done, err = struct.unpack_from('<HBi', r)
+        if err:
+            return err
+        if done == 1:
+            return 0
+    return -1
+
+
+def wait_for_modem(open_diag, path, secs):
+    """(diag, efs_read of path) once the modem answers, or (None, None)"""
+    end = time.monotonic() + secs
+    while True:
+        diag = None
+        try:
+            diag = open_diag()
+            return diag, efs_read(diag, path)
+        except FileNotFoundError:
+            raise
+        except (OSError, TimeoutError) as e:
+            if diag:
+                diag.close()
+            if time.monotonic() >= end:
+                log('modem: no answer over diag:', e)
+                return None, None
+        time.sleep(2)
+
+
+def keep_original(raw):
+    """the first FGI word found, kept once in the state directory"""
+    path = os.path.join(STATE, 'fgi.orig')
+    if os.path.exists(path):
+        return
+    write_state('fgi.orig', raw.hex() + '\n')
+    log('FGI: original %s kept in %s' % (raw.hex(), path))
+
+
+def write_state(name, text):
+    os.makedirs(STATE, exist_ok=True)
+    path = os.path.join(STATE, name)
+    with open(path + '.tmp', 'w', encoding='utf-8') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(path + '.tmp', path)
+    fsync_dir(STATE)
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+SYNCED = 'fgi-synced'
+
+
+def synced_marker(present=None):
+    """whether the synced EFS holds the word; set or clear it with present"""
+    path = os.path.join(STATE, SYNCED)
+    if present is None:
+        return os.path.exists(path)
+    if present:
+        write_state(SYNCED, '')
+    elif os.path.exists(path):
+        os.unlink(path)
+        fsync_dir(STATE)
+    return present
+
+
+def check_fgi(diag, raw, err, bits):
+    """one look at the word: 'ok', 'skip' (nothing to do, ever), 'failed',
+    'written' (this modem start read the word too) or 'restart' (written,
+    and this modem start read the old one)"""
+    if raw is None:
+        if err == ENOENT:
+            log('FGI: the modem has no %s, left alone' % FGI_PATH)
+            return 'skip'
+        log('FGI: reading %s: errno %d' % (FGI_PATH, err))
+        return 'failed'
+    if len(raw) != 4:
+        log('FGI: %s holds %d bytes, not 4: left alone' % (FGI_PATH, len(raw)))
+        return 'skip'
+    missing = fgi_missing(raw, bits)
+    if not missing:
+        return 'ok'
+    new = fgi_with(raw, bits)
+    keep_original(raw)
+    # the word was put back: a modem start since the last look. It read the
+    # word if the synced EFS had it then.
+    had = synced_marker()
+    synced_marker(False)
+    err = efs_write(diag, FGI_PATH, new)
+    after, rerr = efs_read(diag, FGI_PATH)
+    if err or after != new:
+        log('FGI: writing %s failed: errno %d, reads back %s' %
+            (new.hex(), err, after.hex() if after is not None else 'errno %d' % rerr))
+        return 'failed'
+    serr = efs_sync(diag)
+    if serr:
+        log('FGI: %s -> %s, but the EFS sync failed (%d)' % (raw.hex(), new.hex(), serr))
+        return 'failed'
+    synced_marker(True)
+    log('FGI: %s -> %s (FGI %s set), synced%s' %
+        (raw.hex(), new.hex(), ' '.join(map(str, missing)),
+         '' if had else '; this modem start read the old word'))
+    return 'written' if had else 'restart'
+
+
+# --- QMI WDS ---------------------------------------------------------------
+
+def tlv(t, value):
+    return struct.pack('<BH', t, len(value)) + value
+
+
+def parse_tlvs(buf):
+    out = {}
+    i = 0
+    while i + 3 <= len(buf):
+        t, n = struct.unpack_from('<BH', buf, i)
+        if i + 3 + n > len(buf):
+            break
+        out[t] = buf[i + 3:i + 3 + n]
+        i += 3 + n
+    return out
+
+
+def qmux_frame(svc, cid, txn, msg, body):
+    if svc == QMI_CTL:
+        sdu = struct.pack('<BBHH', 0, txn & 0xFF, msg, len(body)) + body
+    else:
+        sdu = struct.pack('<BHHH', 0, txn, msg, len(body)) + body
+    return b'\x01' + struct.pack('<HBBB', 5 + len(sdu), 0, svc, cid) + sdu
+
+
+def qmux_parse(b):
+    """(svc, cid, txn, msg, tlvs) of a QMUX response, or None"""
+    if b[:1] == b'\x01':
+        b = b[1:]
+    if len(b) < 5:
+        return None
+    _, _, svc, cid = struct.unpack_from('<HBBB', b)
+    sdu = b[5:]
+    if svc == QMI_CTL:
+        if len(sdu) < 6:
+            return None
+        _, txn, msg, n = struct.unpack_from('<BBHH', sdu)
+        body = sdu[6:6 + n]
+    else:
+        if len(sdu) < 7:
+            return None
+        _, txn, msg, n = struct.unpack_from('<BHHH', sdu)
+        body = sdu[7:7 + n]
+    return svc, cid, txn, msg, parse_tlvs(body)
+
+
+def qmi_error(tlvs):
+    """the QMI error of a response, 0 for success"""
+    if 0x02 not in tlvs or len(tlvs[0x02]) < 4:
+        return -1
+    res, err = struct.unpack('<HH', tlvs[0x02][:4])
+    return err if res else 0
+
+
+class Qmi:
+    def __init__(self, dev=QMI_DEV):
+        self.fd = os.open(dev, os.O_RDWR)
+        self.txn = 0
+        self.cid = None
+
+    def call(self, svc, cid, msg, body=b'', timeout=5.0):
+        self.txn = self.txn % 0xFF + 1
+        txn = self.txn
+        os.write(self.fd, qmux_frame(svc, cid, txn, msg, body))
+        end = time.monotonic() + timeout
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise TimeoutError('no answer to QMI message 0x%04x' % msg)
+            rl, _, _ = select.select([self.fd], [], [], left)
+            if not rl:
+                continue
+            r = qmux_parse(os.read(self.fd, 65536))
+            if r and r[0] == svc and (svc == QMI_CTL or r[1] == cid) and r[2] == txn and r[3] == msg:
+                return r[4]
+
+    def wds(self, msg, body=b''):
+        if self.cid is None:
+            t = self.call(QMI_CTL, 0, CTL_ALLOCATE_CID, tlv(0x01, bytes([QMI_WDS])))
+            if qmi_error(t) or len(t.get(0x01, b'')) < 2:
+                raise OSError('QMI: no WDS client (error %d)' % qmi_error(t))
+            self.cid = t[0x01][1]
+        return self.call(QMI_WDS, self.cid, msg, body)
+
+    def close(self):
+        try:
+            if self.cid is not None:
+                self.call(QMI_CTL, 0, CTL_RELEASE_CID, tlv(0x01, bytes([QMI_WDS, self.cid])))
+        except (OSError, TimeoutError):
+            pass
+        os.close(self.fd)
+
+
+def parse_profile_list(value):
+    """[(index, name)] of a Get Profile List answer's TLV 0x01"""
+    out = []
+    if not value:
+        return out
+    off = 1
+    for _ in range(value[0]):
+        if off + 3 > len(value):
+            break
+        _, index, n = struct.unpack_from('<BBB', value, off)
+        out.append((index, value[off + 3:off + 3 + n].decode(errors='replace')))
+        off += 3 + n
+    return out
+
+
+def profiles(qmi):
+    """[{'index', 'name', 'apn', 'pcscf_pco'}] of the 3GPP profiles"""
+    t = qmi.wds(WDS_GET_PROFILE_LIST, tlv(0x10, bytes([PROFILE_3GPP])))
+    if qmi_error(t):
+        raise OSError('QMI: profile list: error %d' % qmi_error(t))
+    out = []
+    for index, name in parse_profile_list(t.get(0x01, b'')):
+        s = qmi.wds(WDS_GET_PROFILE_SETTINGS, tlv(0x01, bytes([PROFILE_3GPP, index])))
+        if qmi_error(s):
+            log('QMI: profile %d: error %d' % (index, qmi_error(s)))
+            continue
+        out.append({'index': index, 'name': name,
+                    'apn': s.get(TLV_APN, b'').decode(errors='replace'),
+                    'pcscf_pco': s.get(TLV_PCSCF_PCO, b'\0')[:1] == b'\x01'})
+    return out
+
+
+def profile_action(found, apn):
+    """('ok', i) | ('modify', i) | ('create', None) for the APN's profile.
+    qcril takes the first profile whose APN matches, so that is the one."""
+    for p in found:
+        if p['apn'].lower() == apn.lower():
+            return ('ok' if p['pcscf_pco'] else 'modify'), p['index']
+    return 'create', None
+
+
+def check_ims_profile(qmi, apn):
+    """True when the profile was changed or created"""
+    action, index = profile_action(profiles(qmi), apn)
+    if action == 'ok':
+        log('IMS profile: profile %d for APN %s asks for the P-CSCF' % (index, apn))
+        return False
+    if action == 'modify':
+        t = qmi.wds(WDS_MODIFY_PROFILE, tlv(0x01, bytes([PROFILE_3GPP, index])) +
+                    tlv(TLV_PCSCF_PCO, b'\x01'))
+        what = 'profile %d for APN %s now asks for the P-CSCF' % (index, apn)
+    else:
+        t = qmi.wds(WDS_CREATE_PROFILE, tlv(0x01, bytes([PROFILE_3GPP])) +
+                    tlv(TLV_NAME, apn.encode()) + tlv(TLV_PDP_TYPE, bytes([PDP_IPV4V6])) +
+                    tlv(TLV_APN, apn.encode()) + tlv(TLV_PCSCF_PCO, b'\x01'))
+        if not qmi_error(t) and len(t.get(0x01, b'')) >= 2:
+            index = t[0x01][1]
+        what = 'profile %s for APN %s created, asks for the P-CSCF' % (index, apn)
+    if qmi_error(t):
+        raise OSError('QMI: %s profile for APN %s: error %d' % (action, apn, qmi_error(t)))
+    log('IMS profile:', what)
+    return True
+
+
+def sync_now(what):
+    """an EFS sync for a change made over QMI: the modem syncs by itself only
+    minutes later, and a restart before that loses the change"""
+    diag = None
+    try:
+        diag = Diag()
+        err = efs_sync(diag)
+    except (OSError, TimeoutError) as e:
+        err = str(e)
+    finally:
+        if diag:
+            diag.close()
+    if err:
+        log('%s: EFS sync failed (%s); the modem syncs by itself later' % (what, err))
+
+
+def ims_profile(apn, secs):
+    """check_ims_profile, waiting up to secs for the modem to answer. False
+    when it did not answer (worth another try later), True otherwise"""
+    end = time.monotonic() + secs
+    while True:
+        qmi = None
+        try:
+            qmi = Qmi()
+            if check_ims_profile(qmi, apn):
+                sync_now('IMS profile')
+            return True
+        except FileNotFoundError as e:
+            log('IMS profile: no QMI channel:', e)
+            return True
+        except TimeoutError as e:
+            if time.monotonic() >= end:
+                log('IMS profile:', e)
+                return False
+        except OSError as e:
+            log('IMS profile:', e)
+            return True
+        finally:
+            if qmi:
+                qmi.close()
+        time.sleep(2)
+
+
+# --- oFono -----------------------------------------------------------------
+
+def busctl(*args):
+    """(True, busctl's JSON "data" or None) when the call went through, else
+    (False, None)"""
+    try:
+        out = subprocess.run(['busctl', '--system', '--json=short'] + list(args),
+                             capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False, None
+    if out.returncode:
+        return False, None
+    try:
+        return True, json.loads(out.stdout).get('data') if out.stdout.strip() else None
+    except (ValueError, AttributeError):
+        return True, None
+
+
+def ofono_online():
+    _, data = busctl('call', 'org.ofono', MODEM, 'org.ofono.Modem', 'GetProperties')
+    try:
+        return bool(data[0]['Online']['data'])
+    except (TypeError, KeyError, IndexError):
+        return False
+
+
+def ofono_in_call():
+    _, data = busctl('call', 'org.ofono', MODEM, 'org.ofono.VoiceCallManager', 'GetCalls')
+    try:
+        return bool(data[0])
+    except (TypeError, IndexError):
+        return False
+
+
+def ofono_set_online(value):
+    return busctl('call', 'org.ofono', MODEM, 'org.ofono.Modem', 'SetProperty',
+                  'sv', 'Online', 'b', 'true' if value else 'false')[0]
+
+
+# --- modem restart ---------------------------------------------------------
+
+def restart_modem(open_diag):
+    """subsystem restart, so the modem reads the FGI word again"""
+    while ofono_in_call():
+        log('modem restart: waiting for the call to end')
+        time.sleep(CALL_RETRY)
+    online = ofono_online()
+    try:
+        with open(SSR, 'w', encoding='ascii') as f:
+            f.write('restart')
+    except OSError as e:
+        log('modem restart: %s: %s; the FGI word applies from the next start' % (SSR, e))
+        return False
+    log('modem restart: asked')
+    time.sleep(5)
+    try:
+        diag, _ = wait_for_modem(open_diag, FGI_PATH, MODEM_WAIT)
+    except FileNotFoundError:
+        diag = None
+    if not diag:
+        return False
+    diag.close()
+    log('modem restart: done')
+    # qcril reports the radio off after the restart, and oFono, which still
+    # counts the modem online, does not turn it back on
+    if online:
+        time.sleep(RIL_SETTLE)
+        ok = ofono_set_online(False)
+        time.sleep(2)
+        ok = ofono_set_online(True) and ok
+        log('modem restart: oFono radio %s' % ('back on' if ok else 'not switched, oFono did not answer'))
+    return True
+
+
+# --- main ------------------------------------------------------------------
+
+def fgi_look(bits):
+    """check_fgi on the word as it is now; 'failed' when the modem does not answer"""
+    try:
+        diag, (raw, err) = wait_for_modem(Diag, FGI_PATH, MODEM_WAIT)
+    except FileNotFoundError as e:
+        log('FGI: no diag (CONFIG_DIAG_CHAR):', e)
+        return 'skip'
+    if not diag:
+        return 'failed'
+    try:
+        return check_fgi(diag, raw, err, bits)
+    except (OSError, TimeoutError) as e:
+        log('FGI:', e)
+        return 'failed'
+    finally:
+        diag.close()
+
+
+def main():
+    fgi_conf = read_conf('volte-qti-fgi')
+    apn = read_conf('volte-qti-ims-apn')
+    bits = None
+    if fgi_conf:
+        try:
+            bits = parse_fgi_bits(fgi_conf)
+        except ValueError as e:
+            log('FGI: ignoring "%s": %s' % (fgi_conf, e))
+    if not bits and not apn:
+        log('nothing to do')
+        return 0
+
+    profile_done = not apn
+    reported = None
+    while True:
+        # the profile first: a restart for the FGI word then has it synced
+        # already, and the IMS PDN set up after the restart uses it
+        if not profile_done:
+            profile_done = ims_profile(apn, MODEM_WAIT)
+        result = fgi_look(bits) if bits else 'skip'
+        if result == 'restart':
+            restart_modem(Diag)
+            continue
+        if result != reported and result in ('ok', 'skip'):
+            if result == 'ok':
+                log('FGI: the word has FGI %s' % ' '.join(map(str, bits)))
+            reported = result
+        if result == 'skip' and profile_done:
+            return 0
+        time.sleep(FGI_POLL)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
