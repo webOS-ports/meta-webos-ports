@@ -3,7 +3,7 @@ LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 INHIBIT_DEFAULT_DEPS = "1"
-DEPENDS = "zip-native coreutils-native"
+DEPENDS = "zip-native unzip-native coreutils-native openssl-native"
 PACKAGE_ARCH = "${MACHINE_ARCH}"
 
 IMAGE_BASENAME = "luneos"
@@ -22,19 +22,53 @@ inherit webos_ports_repo kernel-artifact-names deploy nopackages
 # msm8916-mainline uses 512 KiB, so those machines override it.
 LK2ND_BOOT_IMAGE_OFFSET ?= "1M"
 
+# A LineageOS recovery of a user build refuses an unsigned package, with no way
+# to confirm it. So the package is signed, and the machine's initramfs adds
+# luneos-recovery.x509.pem to the recovery's otacerts.zip (see meta-brax's
+# initramfs-scripts-halium). The private key is in luneos-secrets; this is its path.
+RECOVERY_PACKAGE_SIGNING_KEY ??= ""
+
+# The Android system image the initramfs mounts. A machine whose rootfs carries it
+# (VIRTUAL-RUNTIME_android-system-image names a recipe) needs nothing here. A
+# machine that sets that variable empty - the GSI is not in the rootfs, as on q25 -
+# gets the pinned GSI next to rootfs.img as android-rootfs.img, the halium
+# "file_layout" name halium-boot.sh looks for. Without it the container has no
+# /android/system and the phone boots to nothing.
+RECOVERY_IMAGE_ANDROID_ROOTFS ?= "${@'halium-gsi-${MACHINE}.img' if d.getVar('VIRTUAL-RUNTIME_android-system-image') == '' else ''}"
+
+# The recovery's unzip holds a whole entry in memory, so userdata goes into the
+# zip in pieces of this many MiB. The installer writes them back to back.
+RECOVERY_PACKAGE_PART_MIB ?= "256"
+
+# Needed to detect if the certificate is present
+INITRAMFS_NAME = "initramfs-android-image-${MACHINE}.cpio.gz"
+
+# safe default values
+FASTBOOT_VBMETA_IMAGE ?= "vbmeta-disabled.img"
+FASTBOOT_VBMETA_PARTITION ?= ""
+FASTBOOT_BOOT_IMAGE ?= "${KERNEL_IMAGETYPE}.fastboot"
+FASTBOOT_DEBUG_BOOT_IMAGE ?= ""
+FASTBOOT_INIT_BOOT_IMAGE ?= ""
+RECOVERY_PACKAGE_DEVICE ?= "${MACHINE}"
+RECOVERY_UPDATE_BINARY_SHELL ?= "/sbin/sh"
+
 PV = "1.0.3+git"
-SRCREV = "d5a78e050dd43f62d70c8bf254cbaa2eba880c5a"
+SRCREV = "61949632e9b0177ec4da3d47e59a9c745c888198"
 
 WEBOS_REPO_NAME = "android-update-package"
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
+WEBOS_GIT_PARAM_BRANCH = "tofe/script-based"
+SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
+    file://sign-recovery-zip.py \
+"
 
 do_deploy() {
-    IMG="${DEPLOY_DIR_IMAGE}/${IMAGE_NAME}-${MACHINE}${IMAGE_NAME_SUFFIX}.tar.gz"
-    FASTBOOT="${DEPLOY_DIR_IMAGE}/${KERNEL_IMAGETYPE}.fastboot"
+    rm -rf ${WORKDIR}/build
+    mkdir -p ${WORKDIR}/build
+
+    #### boot/fastboot image
+    FASTBOOT="${DEPLOY_DIR_IMAGE}/${FASTBOOT_BOOT_IMAGE}"
     LK2ND="${DEPLOY_DIR_IMAGE}/lk2nd-${MACHINE}.img"
-    if [ ! -e $IMG ] ; then
-        bbfatal "Required base image is not available as tar.gz image! $IMG doesn't exist."
-    fi
+    
     if [ ! -e $FASTBOOT ] ; then
         bbfatal "Required kernel image is not available as zImage fastboot image! $FASTBOOT doesn't exist."
     fi
@@ -48,20 +82,116 @@ do_deploy() {
         FASTBOOT=${WORKDIR}/${KERNEL_IMAGETYPE}.fastboot-lk2nd
     fi
 
-    rm -rf ${WORKDIR}/build
-    mkdir -p ${WORKDIR}/build
-    ln -sf $IMG ${WORKDIR}/build/webos-rootfs.tar.gz
     ln -sf $FASTBOOT ${WORKDIR}/build/boot.img
+    ####
 
+    #### rootfs image. Support both ext4 and ext4.gz
+    IMG="${DEPLOY_DIR_IMAGE}/${IMAGE_NAME}-${MACHINE}${IMAGE_NAME_SUFFIX}.ext4"
+    if [ -e "$IMG.gz" ] ; then
+      ln -sf "$IMG.gz" ${WORKDIR}/build/rootfs.img.gz
+    elif [ -e "$IMG" ] ; then
+      gzip -c "$IMG" > ${WORKDIR}/build/rootfs.img.gz
+    else
+      bbfatal "Required base image is not available as ext4 image! $IMG doesn't exist."
+    fi
+    ####
+
+    #### (optional) halium GSI image
+    if [ -n "${RECOVERY_IMAGE_ANDROID_ROOTFS}" ] ; then
+        ANDROID_IMG="${DEPLOY_DIR_IMAGE}/${RECOVERY_IMAGE_ANDROID_ROOTFS}"
+        if [ ! -e "$ANDROID_IMG" ] ; then
+            bbfatal "No Android system image at $ANDROID_IMG"
+        fi
+        ln -sf "$ANDROID_IMG" ${WORKDIR}/build/android-rootfs.img
+    fi
+    ####
+
+    #### (optional) init_boot image
+    if [ -n "${FASTBOOT_INIT_BOOT_IMAGE}" ] ; then
+        [ -e "${DEPLOY_DIR_IMAGE}/${FASTBOOT_INIT_BOOT_IMAGE}" ] || \
+            bbfatal "init_boot image ${DEPLOY_DIR_IMAGE}/${FASTBOOT_INIT_BOOT_IMAGE} doesn't exist."
+        ln -sf "${DEPLOY_DIR_IMAGE}/${FASTBOOT_INIT_BOOT_IMAGE}" ${WORKDIR}/build/init_boot.img
+    fi
+    ####
+
+    #### (optional) vbmeta image
+    
+    # The installer writes vbmeta as it is, without fastboot's --disable-verity
+    # --disable-verification, so the flags have to be 3 in the image itself.
+    if [ -n "${FASTBOOT_VBMETA_PARTITION}" ] ; then
+        [ "${FASTBOOT_VBMETA_PARTITION}" = "vbmeta" ] || bbfatal "The installer only writes a partition named vbmeta."
+        VBMETA="${DEPLOY_DIR_IMAGE}/${FASTBOOT_VBMETA_IMAGE}"
+        [ -e "$VBMETA" ] || VBMETA=""
+        python3 - ${WORKDIR}/build/vbmeta.img $VBMETA <<'PYEOF'
+import struct, sys
+if len(sys.argv) > 2:
+    image = bytearray(open(sys.argv[2], 'rb').read())
+    if image[:4] != b'AVB0':
+        sys.exit('not a vbmeta image: ' + sys.argv[2])
+else:
+    fmt = '>4sIIQQI10QQII48s80x'
+    image = bytearray(struct.pack(fmt, b'AVB0', 1, 0, 0, 0, 0,
+                                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                  0, 0, 0, b'avbtool 1.2.0').ljust(4096, b'\0'))
+# AvbVBMetaImageHeader.flags: HASHTREE_DISABLED | VERIFICATION_DISABLED
+struct.pack_into('>I', image, 120, 3)
+open(sys.argv[1], 'wb').write(image)
+PYEOF
+    fi
+    ####
+
+    #### stage the whole repo for zip inclusion
     cp -r ${S}/* ${WORKDIR}/build
-    chmod +x ${WORKDIR}/build/webos_deploy.sh
+    ####
 
+    #### busybox, always useful to have
     cp ${DEPLOY_DIR_IMAGE}/busybox-static ${WORKDIR}/build/
+    ####
 
-    sed -i -e s:\#\#\#BOOT_PARTITION\#\#\#:${ANDROID_BOARD_BOOTIMAGE_PARTITION}:g \
-        ${WORKDIR}/build/META-INF/com/google/android/updater-script
+    #### machine specifics, included by the installer script
+    MACHINE_SETUP_FILE="${WORKDIR}/build/machine-setup.inc"
+    echo "# device specific variables for $MACHINE" > "$MACHINE_SETUP_FILE"
+    echo "DEVICE=${RECOVERY_PACKAGE_DEVICE}" >> "$MACHINE_SETUP_FILE"
+    echo "PART_MIB=${RECOVERY_PACKAGE_PART_MIB}" >> "$MACHINE_SETUP_FILE"
+    if [ -n "${ANDROID_BOARD_BOOTIMAGE_PARTITION}" ] ; then
+      echo "BOOT_PARTITION=${ANDROID_BOARD_BOOTIMAGE_PARTITION}" >> "$MACHINE_SETUP_FILE"
+    fi
+    ####
 
+    #### configure shell used by the script. /sbin/sh isn't necessarily available in all recovery shells
+    sed -i -e s:\#\#\#STARTUP_SCRIPT\#\#\#:${RECOVERY_UPDATE_BINARY_SHELL}:g \
+            ${WORKDIR}/build/META-INF/com/google/android/update-binary
+    ####
+
+    # "<sha256> <size> <parts> <name>", which the installer checks each partition
+    # against. The sum is of the whole image, as it ends up on the partition.
+    (cd ${WORKDIR}/build
+     echo "$(sha256sum $IMG | cut -d' ' -f1) $(stat -L -c %s $IMG) 0 rootfs.img" > SHA256SUMS
+     for image in *.img ; do
+         [ -e "$image" ] || continue
+         echo "$(sha256sum $image | cut -d' ' -f1) $(stat -L -c %s $image) 0 $image"
+     done >> SHA256SUMS)
+    ####
+
+    #### create recovery's zip !
     (cd ${WORKDIR}/build ; zip -r ${DEPLOYDIR}/${ZIP_NAME}.zip *)
+    ####
+
+    #### if a certificate was included in initramfs image, use it to sign recovery's zip
+    rm -rf ${WORKDIR}/luneos-recovery.x509.pem ${WORKDIR}/system
+    gunzip -c ${DEPLOY_DIR_IMAGE}/${INITRAMFS_NAME} | cpio -id -D ${WORKDIR} system/etc/security/otacerts.zip
+    if unzip "${WORKDIR}/system/etc/security/otacerts.zip" "luneos-recovery.x509.pem" -d ${WORKDIR} > /dev/null ; then
+      bbnote "Found luneos-recovery.x509.pem in initramfs, signing recovery package."
+      if [ -n "${RECOVERY_PACKAGE_SIGNING_KEY}" ] ; then
+        python3 ${UNPACKDIR}/sign-recovery-zip.py "${RECOVERY_PACKAGE_SIGNING_KEY}" \
+            ${WORKDIR}/luneos-recovery.x509.pem ${DEPLOYDIR}/${ZIP_NAME}.zip
+      else
+        bbfatal "RECOVERY_PACKAGE_SIGNING_KEY is not set (luneos-secrets)"
+      fi
+    else
+      bbnote "No luneos-recovery.x509.pem, leave recovery package unsigned."
+    fi
+    ####
 }
 
 do_deploy[sstate-outputdirs] = "${DEPLOY_DIR_IMAGE}"
