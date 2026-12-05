@@ -70,9 +70,33 @@ Is BBMULTICONFIG = \"pdk-armel\" set in conf/local.conf? See docs/yocto.md."
 
     # Device nodes likewise: the guest uses the host's /dev through the jail.
     find ${D}${PDK_PREFIX}/sysroot -type b -o -type c | xargs -r rm -f
+
+    # The soft-float loader's own search path, for titles that set
+    # LD_LIBRARY_PATH themselves. pdk-run names the sysroot's library folders
+    # in LD_LIBRARY_PATH, but a title's launcher may replace it: KOReader's
+    # sets it to its own koreader/libs alone, and luajit then failed with
+    # "libm.so.6: wrong ELF class: ELFCLASS64". The loader looks next in its
+    # built-in /lib/arm-linux-gnueabi and /usr/lib/arm-linux-gnueabi, then in
+    # /lib and /usr/lib, where this system's own 64-bit libraries are; on
+    # webOS the PDK's libraries (libSDL, libpdl, GLES) sat in /usr/lib. Give
+    # that folder a link to every library of the sysroot, the first of a name
+    # winning, in the order pdk-run's LD_LIBRARY_PATH gives them.
+    farm=${D}${nonarch_base_libdir}/arm-linux-gnueabi
+    install -d $farm
+    for dir in usr/lib/mesa26/lib lib usr/lib lib/arm-linux-gnueabi \
+               usr/lib/arm-linux-gnueabi usr/lib/arm-linux-gnueabi/pulseaudio \
+               usr/lib/pulseaudio; do
+        [ -d ${D}${PDK_PREFIX}/sysroot/$dir ] || continue
+        for f in ${D}${PDK_PREFIX}/sysroot/$dir/*.so ${D}${PDK_PREFIX}/sysroot/$dir/*.so.*; do
+            name=${f##*/}
+            [ -f "$f" ] || [ -L "$f" ] || continue
+            [ -e "$farm/$name" ] || [ -L "$farm/$name" ] || \
+                ln -s ${PDK_PREFIX}/sysroot/$dir/$name $farm/$name
+        done
+    done
 }
 
-FILES:${PN} = "${PDK_PREFIX}/sysroot"
+FILES:${PN} = "${PDK_PREFIX}/sysroot ${nonarch_base_libdir}/arm-linux-gnueabi"
 
 # Everything below is expected: this package is a foreign-architecture filesystem
 # tree, not a set of libraries for this machine.
