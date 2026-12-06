@@ -4,6 +4,7 @@ SRC_URI:append = " \
     file://0001-Add-UCM-configuration-for-Nexus-4-Mako.patch \
     file://0005-Add-UCM-for-PinePhonePro.patch \
     file://0007-Fix-UCM-for-RK817.patch \
+    file://0008-ucm2-PinePhonePro-take-the-microphone-from-the-right-.patch \
     git://github.com/msm8953-mainline/alsa-ucm-conf.git;protocol=https;branch=master;name=msm8953;destsuffix=${BP}/msm8953 \
     git://github.com/msm8916-mainline/alsa-ucm-conf.git;protocol=https;branch=master;name=msm8916;destsuffix=${BP}/msm8916 \
 "
