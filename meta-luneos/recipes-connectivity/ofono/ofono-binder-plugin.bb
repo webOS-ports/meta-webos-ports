@@ -12,7 +12,6 @@ DEPENDS += "luna-service2 json-c"
 inherit pkgconfig
 
 SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;protocol=https \
-           file://0001-ofono-binder-Don-t-read-non-basic-connman-technology.patch \
            file://0002-ofono-binder-Fix-SIM-card-status-and-logical-channel.patch \
            file://0003-ofono-binder-Implement-set_active_card_slot-with-set.patch \
            file://0004-ofono-binder-Fix-call-list-polls-during-call-control.patch \
@@ -48,9 +47,9 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0034-ofono-binder-Name-the-APN-in-setupDataCall-s-traffic.patch \
 "
 
-PV = "1.1.42"
-PR = "r21"
-SRCREV = "11a9f8a5d7112aaf973210049e782f95dbdfb63f"
+PV = "1.1.43"
+PR = "r22"
+SRCREV = "fa1db917178df0f7139e10933dc3a4efcb13f5f6"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
