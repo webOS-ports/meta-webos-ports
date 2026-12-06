@@ -15,7 +15,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
 SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=main"
-SRCREV = "986eebbf421bba87cf1c0ce2e8c5603cd4376033"
+SRCREV = "27e492ecfbb31f17e59b291b71536eb1e46cafae"
 PV = "1.0.0+git"
 
 # Where the two downloads that are not Debian's come from, written to
@@ -26,9 +26,9 @@ PV = "1.0.0+git"
 # Palm's files (fewer titles run).
 LEGACY_COMPAT_RELEASE ?= "https://github.com/webOS-ports/legacy-compat/releases/download/20261203"
 #   the shims and pdk-run: pdk-luneos's "make dist" at SRCREV
-PDK_SHIMS_URL ?= "${LEGACY_COMPAT_RELEASE}/pdk-luneos-armel-c285229.tar.xz"
-PDK_SHIMS_SHA256 ?= "8f0e9743648bd8b33dfc10990ac178b28274f66cd21bc4ec116b164943a85247"
-PDK_SHIMS_SIZE ?= "40472"
+PDK_SHIMS_URL ?= "${LEGACY_COMPAT_RELEASE}/pdk-luneos-armel-27e492e.tar.xz"
+PDK_SHIMS_SHA256 ?= "41ec2f6c838cacd35ab4ac5298941c0adb5044bde4f77cbe794f5202a25338bb"
+PDK_SHIMS_SIZE ?= "78992"
 #   HP Palm's libraries and fonts: pdk-luneos's tools/mk-palm-overlay
 PDK_PALM_OVERLAY_URL ?= "${LEGACY_COMPAT_RELEASE}/palm-overlay-1.tar.xz"
 PDK_PALM_OVERLAY_SHA256 ?= "c29a8d66e45182eba92d1fea725cec493a3a57432d316eb61c173357d14ff6cc"
