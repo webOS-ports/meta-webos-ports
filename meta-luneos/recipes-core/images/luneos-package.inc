@@ -53,7 +53,7 @@ RECOVERY_PACKAGE_DEVICE ?= "${MACHINE}"
 RECOVERY_UPDATE_BINARY_SHELL ?= "/sbin/sh"
 
 PV = "1.0.3+git"
-SRCREV = "d156c3259d680da9dfd0be77a5d84b9b85d9d082"
+SRCREV = "88ffdeb625e02513943d1f3f0d115ca629a264c6"
 
 WEBOS_REPO_NAME = "android-update-package"
 WEBOS_GIT_PARAM_BRANCH = "tofe/script-based-targz"
