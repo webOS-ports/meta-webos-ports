@@ -372,13 +372,17 @@
 		});
 	}
 
-	// WebKit bound numbers as numbers, null and undefined as NULL, and
-	// everything else as its string.
+	// webOS's WebKit (its V8 bindings, V8SQLTransactionCustom.cpp) bound
+	// numbers as numbers, null as NULL, and everything else as its string:
+	// undefined too, as "undefined" (WebKit's JavaScriptCore bindings, as in
+	// Safari, made that NULL). Apps rely on it: BibleZ HD stores a module's
+	// missing language and skips the text "undefined" when it lists them;
+	// a NULL there ends its language list before the first entry.
 	function bindable(args) {
 		var out = [];
 		for (var i = 0; args && i < args.length; i++) {
 			var a = args[i];
-			if (a === null || a === undefined) {
+			if (a === null) {
 				out.push(null);
 			} else if (typeof a === "number") {
 				out.push(a);
