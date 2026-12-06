@@ -8,14 +8,16 @@ LICENSE = "GPL-2.0-only"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=b715cfb435f635817e731d216639b0fd"
 SECTION = "webos/support"
 
-DEPENDS = "ofono ofono-ext libofonobinderpluginext libgbinder libgbinder-radio libglibutil glib-2.0"
+# libhybris: libandroid-properties, for the SIM's SMSC that rild keeps in
+# vendor.ril.sms.sim<slot>.smsc (SMS over IMS)
+DEPENDS = "ofono ofono-ext libofonobinderpluginext libgbinder libgbinder-radio libglibutil glib-2.0 libhybris"
 
 inherit pkgconfig
 
 COMPATIBLE_MACHINE = "^halium$"
 
 SRC_URI = "git://github.com/webOS-ports/ofono-binder-plugin-ext-slsi.git;protocol=https;branch=master"
-SRCREV = "a684c0b6421805b3b99744297a141b24540eac5d"
+SRCREV = "175ccbcb3791eb15bafbd31d03c2df45bf9958cd"
 
 PV = "0.1+git"
 
