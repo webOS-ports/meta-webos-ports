@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 6 Dec 2026 07:27:02 +0100
+Subject: [PATCH] fingerprint: log the AIDL HAL's version and full sensor
+ properties
+
+Under-display sensors need more from IFingerprint::getSensorProps than the
+sensor id: the sensor type, its location and radius on the display, and
+whether the HAL itself handles display touches and the illumination. Read
+every field, log it once at start-up, and keep the first sensor's values
+for the finger-down/up support an under-display sensor needs. Also log
+getInterfaceVersion, which decides between the old onPointerDown and the
+PointerContext calls.
+
+The Pixel 7's Goodix HAL is the first under-display sensor biomd meets; its
+vendor build.prop sets persist.vendor.udfps.lhbm_controlled_in_hal_supported,
+and this shows whether the HAL reports halControlsIllumination to match.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/fingerprint_binder_aidl.c | 185 +++++++++++++++++++++++++++++++---
+ 1 file changed, 169 insertions(+), 16 deletions(-)
+
+diff --git a/src/fingerprint_binder_aidl.c b/src/fingerprint_binder_aidl.c
+index d373603..2c0d0aa 100644
+--- a/src/fingerprint_binder_aidl.c
++++ b/src/fingerprint_binder_aidl.c
+@@ -32,6 +32,9 @@ enum FingerprintAidlFunctions {
+     FP_CREATE_SESSION,                                      /* 2 */
+ };
+ 
++/* every stable AIDL interface answers this one */
++#define AIDL_GET_INTERFACE_VERSION  0x00fffffe
++
+ /* android.hardware.biometrics.fingerprint.ISession */
+ enum SessionAidlFunctions {
+     SESSION_GENERATE_CHALLENGE = GBINDER_FIRST_CALL_TRANSACTION, /* 1 */
+@@ -151,6 +154,15 @@ struct _BiomFingerprintAidl {
+     gint32 sensor_id;
+     gboolean available;
+ 
++    /* from getSensorProps, first sensor; -1 where the HAL sent nothing */
++    gint32 hal_version;
++    gint32 sensor_type;
++    gint32 sensor_x;
++    gint32 sensor_y;
++    gint32 sensor_radius;
++    gboolean hal_handles_display_touches;
++    gboolean hal_controls_illumination;
++
+     /* enrollment in progress, waiting for onChallengeGenerated */
+     gboolean enroll_pending;
+     gchar* enroll_password;
+@@ -935,7 +947,97 @@ fingerprint_aidl_session_callback(GBinderLocalObject* obj, GBinderRemoteRequest*
+         (gbinder_local_object_new_reply(obj), 0) : NULL;
+ }
+ 
+-/* only reads the sensor id of the first SensorProps.commonProps */
++static gint32
++fingerprint_aidl_get_interface_version(BiomFingerprintAidl* self)
++{
++    GBinderLocalRequest* req;
++    GBinderRemoteReply* reply;
++    GBinderReader reader;
++    int status = GBINDER_STATUS_FAILED;
++    gint32 version = -1;
++
++    req = gbinder_client_new_request2(self->fingerprint_client, AIDL_GET_INTERFACE_VERSION);
++    reply = gbinder_client_transact_sync_reply(self->fingerprint_client,
++                                                AIDL_GET_INTERFACE_VERSION, req, &status);
++    if (fingerprint_aidl_reply_ok(reply, status, &reader, "IFingerprint::getInterfaceVersion") &&
++        !gbinder_reader_read_int32(&reader, &version))
++        version = -1;
++
++    gbinder_remote_reply_unref(reply);
++    gbinder_local_request_unref(req);
++
++    return version;
++}
++
++static const char*
++fingerprint_aidl_sensor_type_name(gint32 type)
++{
++    switch (type) {
++        case 0: return "UNKNOWN";
++        case 1: return "REAR";
++        case 2: return "UNDER_DISPLAY_ULTRASONIC";
++        case 3: return "UNDER_DISPLAY_OPTICAL";
++        case 4: return "POWER_BUTTON";
++        case 5: return "HOME_BUTTON";
++        default: return "?";
++    }
++}
++
++/*
++ * SensorProps.sensorLocations[i]: int displayId, int sensorLocationX,
++ * int sensorLocationY, int sensorRadius, String display (v2+),
++ * SensorShape sensorShape (v3+). The parcelable reader is bounded by the
++ * size the HAL wrote, so a field an older HAL does not send just fails to
++ * read.
++ */
++static void
++fingerprint_aidl_log_location(BiomFingerprintAidl* self, GBinderReader* list,
++                              gint32 sensor, gint32 index)
++{
++    GBinderReader loc;
++    gboolean non_null = FALSE;
++    gint32 display_id = -1, x = -1, y = -1, radius = -1, shape = -1;
++    char* display = NULL;
++
++    if (!gbinder_reader_start_parcelable(list, &loc, &non_null))
++        return;
++    if (non_null &&
++        gbinder_reader_read_int32(&loc, &display_id) &&
++        gbinder_reader_read_int32(&loc, &x) &&
++        gbinder_reader_read_int32(&loc, &y) &&
++        gbinder_reader_read_int32(&loc, &radius)) {
++        display = gbinder_reader_read_string16(&loc);
++        if (!gbinder_reader_read_int32(&loc, &shape))
++            shape = -1;
++        g_message("fingerprint sensor %d location %d: x %d, y %d, radius %d, "
++                  "displayId %d, display \"%s\", shape %d%s",
++                  sensor, index, x, y, radius, display_id,
++                  display ? display : "", shape,
++                  shape == 0 ? " (circle)" : "");
++        if (index == 0) {
++            self->sensor_x = x;
++            self->sensor_y = y;
++            self->sensor_radius = radius;
++        }
++    } else {
++        g_message("fingerprint sensor %d location %d: unreadable", sensor, index);
++    }
++    g_free(display);
++    gbinder_reader_finish_parcelable(&loc);
++}
++
++/*
++ * Reads IFingerprint::getSensorProps, logs every field an under-display
++ * sensor needs (type, location, who drives the touches and the
++ * illumination), keeps the first sensor's and returns its id.
++ *
++ * SensorProps: CommonProps commonProps, FingerprintSensorType sensorType,
++ * SensorLocation[] sensorLocations, boolean supportsNavigationGestures,
++ * boolean supportsDetectInteraction, boolean halHandlesDisplayTouches,
++ * boolean halControlsIllumination, @nullable TouchDetectionParameters.
++ * CommonProps: int sensorId, SensorStrength, int maxEnrollmentsPerUser, ...
++ * Byte-backed enums and booleans are int32 on the wire.
++ */
+ static gint32
+ fingerprint_aidl_get_sensor_id(BiomFingerprintAidl* self)
+ {
+@@ -945,31 +1047,82 @@ fingerprint_aidl_get_sensor_id(BiomFingerprintAidl* self)
+     int status = GBINDER_STATUS_FAILED;
+     gint32 sensor_id = 0;
+     gint32 count = 0;
++    gint32 i;
++    gboolean found = FALSE;
++
++    self->sensor_type = -1;
++    self->sensor_x = self->sensor_y = self->sensor_radius = -1;
++    self->hal_handles_display_touches = FALSE;
++    self->hal_controls_illumination = FALSE;
++
++    self->hal_version = fingerprint_aidl_get_interface_version(self);
++    g_message("IFingerprint interface version %d", self->hal_version);
+ 
+     req = gbinder_client_new_request2(self->fingerprint_client, FP_GET_SENSOR_PROPS);
+     reply = gbinder_client_transact_sync_reply(self->fingerprint_client,
+                                                 FP_GET_SENSOR_PROPS, req, &status);
+ 
+-    if (fingerprint_aidl_reply_ok(reply, status, &reader, "IFingerprint::getSensorProps")) {
+-        GBinderReader props, common;
+-        gboolean non_null = FALSE;
+-        gboolean found = FALSE;
+-
+-        /* SensorProps[], whose first field is CommonProps commonProps,
+-         * whose first field is int sensorId */
+-        if (gbinder_reader_read_int32(&reader, &count) && count > 0 &&
+-            gbinder_reader_start_parcelable(&reader, &props, &non_null)) {
+-            if (non_null && gbinder_reader_start_parcelable(&props, &common, &non_null)) {
+-                found = non_null && gbinder_reader_read_int32(&common, &sensor_id);
++    if (fingerprint_aidl_reply_ok(reply, status, &reader, "IFingerprint::getSensorProps") &&
++        gbinder_reader_read_int32(&reader, &count)) {
++        g_message("IFingerprint::getSensorProps: %d sensor(s)", count);
++
++        for (i = 0; i < count; i++) {
++            GBinderReader props, common;
++            gboolean non_null = FALSE;
++            gint32 id = -1, strength = -1, max_enrol = -1;
++            gint32 type = -1, nloc = 0, j;
++            gboolean nav = FALSE, detect = FALSE, touches = FALSE, illum = FALSE;
++            gboolean ok;
++
++            if (!gbinder_reader_start_parcelable(&reader, &props, &non_null))
++                break;
++            if (!non_null) {
++                gbinder_reader_finish_parcelable(&props);
++                continue;
++            }
++
++            if (gbinder_reader_start_parcelable(&props, &common, &non_null)) {
++                if (non_null && gbinder_reader_read_int32(&common, &id)) {
++                    if (!gbinder_reader_read_int32(&common, &strength))
++                        strength = -1;
++                    if (!gbinder_reader_read_int32(&common, &max_enrol))
++                        max_enrol = -1;
++                }
+                 gbinder_reader_finish_parcelable(&common);
+             }
++            g_message("fingerprint sensor %d: id %d, strength %d, max enrolments %d",
++                      i, id, strength, max_enrol);
++
++            ok = gbinder_reader_read_int32(&props, &type);
++            g_message("fingerprint sensor %d: type %d (%s)", i, type,
++                      ok ? fingerprint_aidl_sensor_type_name(type) : "unreadable");
++
++            if (ok && gbinder_reader_read_int32(&props, &nloc)) {
++                for (j = 0; j < nloc; j++)
++                    fingerprint_aidl_log_location(self, &props, i, j);
++                ok = gbinder_reader_read_bool(&props, &nav) &&
++                     gbinder_reader_read_bool(&props, &detect) &&
++                     gbinder_reader_read_bool(&props, &touches) &&
++                     gbinder_reader_read_bool(&props, &illum);
++                if (ok)
++                    g_message("fingerprint sensor %d: supportsNavigationGestures %d, "
++                              "supportsDetectInteraction %d, halHandlesDisplayTouches %d, "
++                              "halControlsIllumination %d", i, nav, detect, touches, illum);
++                else
++                    g_message("fingerprint sensor %d: flags unreadable", i);
++            }
++
++            if (!found && id >= 0) {
++                found = TRUE;
++                sensor_id = id;
++                self->sensor_type = type;
++                self->hal_handles_display_touches = touches;
++                self->hal_controls_illumination = illum;
++            }
+             gbinder_reader_finish_parcelable(&props);
+         }
+ 
+-        if (found) {
+-            g_debug("IFingerprint::getSensorProps reported %d sensor(s), first id %d",
+-                    count, sensor_id);
+-        } else {
++        if (!found) {
+             g_warning("Could not read a sensor id out of getSensorProps, assuming 0");
+             sensor_id = 0;
+         }
