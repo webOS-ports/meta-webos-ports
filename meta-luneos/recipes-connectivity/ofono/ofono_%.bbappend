@@ -113,6 +113,11 @@ SRC_URI:append = " \
   file://0167-phonebook-give-each-SIM-record-its-index-and-let-it-.patch \
   file://0168-phonebook-add-a-generic-driver-for-the-SIM-s-own-pho.patch \
   file://0169-unit-test-the-SIM-phonebook.patch \
+  file://0170-qmimodem-list-the-applications-on-the-card.patch \
+  file://0171-unit-test-the-application-list-from-the-QMI-card-sta.patch \
+  file://0172-gobi-create-the-SIM-authentication-atom.patch \
+  file://0173-qmimodem-fetch-a-T-0-card-s-answer-with-GET-RESPONSE.patch \
+  file://0174-unit-test-fetching-a-T-0-answer-with-GET-RESPONSE.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
