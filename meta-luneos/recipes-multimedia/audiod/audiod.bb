@@ -49,8 +49,8 @@ RDEPENDS:${PN} += "pulseaudio-module-combine-sink"
 #WEBOS_VERSION = "1.0.0-78_127c6cd6c9247979b4ead42d9b8fc8b5c48b47a2"
 PE = "1"
 PV = "1.0.0-79+git"
-SRCREV = "ce2d8ba5c1556cef249d66a5bf427a0a78454703"
-PR = "r41"
+SRCREV = "e3b9753c0b832b8d899e8e8e1855e87e6d7a7173"
+PR = "r42"
 
 inherit webos_component
 inherit webos_cmake

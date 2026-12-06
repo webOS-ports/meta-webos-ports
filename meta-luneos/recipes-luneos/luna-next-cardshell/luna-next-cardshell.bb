@@ -17,7 +17,7 @@ RDEPENDS:${PN} += " \
 PE = "7"
 PV = "0.6-0+git"
 
-SRCREV = "a29266bb194f8d21f6732b79881de75c4e74c658"
+SRCREV = "52c084505cb32d57f3eacdb9a4f7b0cfeb32680e"
 PR = "r1"
 
 inherit webos_ports_repo
