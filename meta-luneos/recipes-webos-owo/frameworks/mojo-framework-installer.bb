@@ -87,9 +87,10 @@ RCONFLICTS:${PN} = "mojo-framework"
 # legacy-fetch is stdlib Python: tarfile, lzma, hashlib, json, urllib + ssl.
 # luna-send (in luna-service2) asks, and the progress dashboard shows the
 # download. Then what mojo-framework itself needs: mojo.core is reached
-# through mojoloader, and Mojo 2's builtins load underscore and foundations.
+# through mojoloader, Mojo 2's builtins load underscore and foundations, and
+# mojo-compat.js loads WebSQL (openDatabase) from websql-framework.
 RDEPENDS:${PN} = " \
     python3-core python3-compression python3-crypt python3-io python3-json python3-netclient \
     luna-service2 org.webosports.app.progress \
-    mojoloader underscore foundation-frameworks \
+    mojoloader underscore foundation-frameworks websql-framework \
 "
