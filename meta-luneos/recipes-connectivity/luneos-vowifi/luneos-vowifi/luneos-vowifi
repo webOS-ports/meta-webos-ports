@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # Bring up the IKEv2 tunnel to the mobile operator's ePDG (VoWiFi,
 # 3GPP TS 24.302) whenever Wi-Fi is up and a SIM is ready, for devices whose
-# modem does no IMS itself (deviceinfo_vowifi_userspace="true").
+# modem does no IMS itself (deviceinfo_vowifi_userspace="true"), or whose
+# modem runs IMS but leaves the ePDG to the host (deviceinfo_vowifi_modem=
+# "true", Samsung Shannon: ofono-binder-plugin-ext-slsi registers over it
+# and the vendor's wfc-pkt-router carries the modem's packets).
 #
 # - The SIM and operator come from oFono, Wi-Fi from connman.
 # - The ePDG is epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org (TS 23.003
@@ -25,6 +28,18 @@
 # - A failed attempt backs off (1 min doubling to 1 h). An ePDG that rejects
 #   with a back-off timer (TS 24.302 BACKOFF_TIMER) is honoured.
 #
+# Modem mode differs in this:
+# - The CHILD_SA is route-based: an XFRM interface (ipsec42, if_id 42) on
+#   the Wi-Fi, and the updown hook moves the inner address onto it.
+#   wfc-pkt-router finds the tunnel as the one non-rmnet interface that
+#   holds the inner address, taps it with AF_PACKET and sends from it.
+# - IPv4 and IPv6 inner addresses are asked for. Only packets routed into
+#   ipsec42 meet the policies (if_id), so ::/0 takes no other traffic.
+# - ofonod (ext-slsi) holds the tunnel down as luneos-imsd does. For a
+#   handover from LTE it first writes /run/luneos-vowifi/handover with the
+#   LTE IMS PDN's addresses, and the ePDG is asked for those (TS 24.302
+#   7.2.2: an IP address the UE asks for keeps the PDN).
+#
 # The connection file holds the subscriber's NAI, so it lives in a 0700
 # directory under /run and the IMSI is never logged.
 
@@ -40,10 +55,20 @@ RUN = "/run/luneos-vowifi"
 CONF = RUN + "/swanctl.conf"
 UPDOWN = "/usr/libexec/luneos-vowifi/updown"
 ENV = RUN + "/ims.env"
+ACCESS = RUN + "/access.env"
 HOLD = RUN + "/hold"
 PENDING = RUN + "/pending"
 RESTART = RUN + "/restart"
 PROC_COMM = "/proc/%d/comm"
+HANDOVER = RUN + "/handover"
+MODEM_FLAG = "/run/luneos-device/vowifi-modem"
+# Processes whose hold counts: the userspace IMS client, and oFono with the
+# Shannon IMS extension
+HOLDERS = ("luneos-imsd", "ofonod")
+XFRM_IF = "ipsec42"
+XFRM_IF_ID = 42
+# The tunnel's MTU in modem mode, as Android's IWLAN reports it
+XFRM_MTU = 1280
 CONN = "vowifi"
 CHILD = "ims"
 APN = "ims"
@@ -122,12 +147,55 @@ def wifi_state():
 
 
 def by_imsd(pid):
-    """pid is a running luneos-imsd."""
+    """pid is a running luneos-imsd (or ofonod: it holds the tunnel too)."""
     try:
         with open(PROC_COMM % pid) as f:
-            return f.read().strip() == "luneos-imsd"
+            return f.read().strip() in HOLDERS
     except OSError:
         return False
+
+
+def modem_mode():
+    """The modem runs IMS and only needs the tunnel (deviceinfo_vowifi_modem)."""
+    return os.path.exists(MODEM_FLAG)
+
+
+def handover_vips():
+    """The addresses ofonod wants kept for a handover from LTE: (v4, v6)."""
+    v4 = v6 = None
+    try:
+        with open(HANDOVER) as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                try:
+                    if k == "VOWIFI_HO_VIP4":
+                        socket.inet_pton(socket.AF_INET, v)
+                        v4 = v
+                    elif k == "VOWIFI_HO_VIP6":
+                        socket.inet_pton(socket.AF_INET6, v)
+                        v6 = v
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return v4, v6
+
+
+def wifi_bssid(iface):
+    """The access point wpa_supplicant is associated with, aa:bb:cc:dd:ee:ff."""
+    w = "fi.w1.wpa_supplicant1"
+    r = call(w, "/fi/w1/wpa_supplicant1", w, "GetInterface", "(o)", GLib.Variant("(s)", (iface,)))
+    if not r:
+        return None
+    bss = call(w, r[0], "org.freedesktop.DBus.Properties", "Get", "(v)",
+               GLib.Variant("(ss)", (w + ".Interface", "CurrentBSS")))
+    if not bss or not bss[0] or bss[0] == "/":
+        return None
+    b = call(w, bss[0], "org.freedesktop.DBus.Properties", "Get", "(v)",
+             GLib.Variant("(ss)", (w + ".BSS", "BSSID")))
+    if not b or len(b[0]) != 6:
+        return None
+    return ":".join("%02x" % x for x in bytes(b[0]))
 
 
 def held():
@@ -191,14 +259,28 @@ def run(*cmd, quiet=False):
     return p
 
 
-def write_conf(imsi, mcc, mnc, epdg_addrs):
+def write_conf(imsi, mcc, mnc, epdg_addrs, modem=False):
     mnc3 = mnc.zfill(3)
     nai = "0%s@nai.epc.mnc%s.mcc%s.3gppnetwork.org" % (imsi, mnc3, mcc)
+    if modem:
+        v4, v6 = handover_vips()
+        vips = "%s,%s" % (v4 or "0.0.0.0", v6 or "::")
+        remote_ts = "0.0.0.0/0,::/0"
+        # Route-based: only what is routed into the XFRM interface
+        child_extra = "                if_id_in = %d\n                if_id_out = %d\n" % (XFRM_IF_ID, XFRM_IF_ID)
+        remote_ts_comment = ("# Both families: with if_id the policies take only what\n"
+                             "                # is routed into %s." % XFRM_IF)
+    else:
+        vips = "0.0.0.0"
+        remote_ts = "0.0.0.0/0"
+        child_extra = ""
+        remote_ts_comment = ("# IPv4 only: without an IPv6 inner address a ::/0 policy would\n"
+                             "                # take all of the phone's IPv6 traffic into the IMS APN.")
     conf = """connections {
     %(conn)s {
         version = 2
         remote_addrs = %(addrs)s
-        vips = 0.0.0.0
+        vips = %(vips)s
         encap = yes
         mobike = no
         fragmentation = yes
@@ -220,10 +302,9 @@ def write_conf(imsi, mcc, mnc, epdg_addrs):
         children {
             %(child)s {
                 local_ts = dynamic
-                # IPv4 only: without an IPv6 inner address a ::/0 policy would
-                # take all of the phone's IPv6 traffic into the IMS APN.
-                remote_ts = 0.0.0.0/0
-                esp_proposals = aes128-sha1,aes128-sha256,aes256-sha256,aes256-sha1,aes128gcm16
+                %(remote_ts_comment)s
+                remote_ts = %(remote_ts)s
+%(child_extra)s                esp_proposals = aes128-sha1,aes128-sha256,aes256-sha256,aes256-sha1,aes128gcm16
                 updown = %(updown)s
                 start_action = none
                 dpd_action = clear
@@ -232,7 +313,8 @@ def write_conf(imsi, mcc, mnc, epdg_addrs):
     }
 }
 """ % {"conn": CONN, "addrs": ",".join(epdg_addrs), "nai": nai, "apn": APN,
-       "child": CHILD, "updown": UPDOWN}
+       "child": CHILD, "updown": UPDOWN, "vips": vips, "remote_ts": remote_ts,
+       "child_extra": child_extra, "remote_ts_comment": remote_ts_comment}
     os.makedirs(RUN, mode=0o700, exist_ok=True)
     os.chmod(RUN, 0o700)
     tmp = CONF + ".tmp"
@@ -264,6 +346,7 @@ class VoWiFi:
         self.pending = None         # PENDING as last written; None: not yet
         self.restart_wait = RESTART_WAIT
         self.restarted_at = None    # the last restart luneos-imsd asked for
+        self.xfrm_dev = None        # modem mode: the Wi-Fi ipsec42 is on
 
     def set_pending(self, on):
         """Tell luneos-imsd that the tunnel would come up but for its hold."""
@@ -291,6 +374,34 @@ class VoWiFi:
         for r in self.routes:
             run("ip", "route", "del", *r, quiet=True)
         self.routes = []
+        if self.xfrm_dev:
+            run("ip", "link", "del", XFRM_IF, quiet=True)
+            self.xfrm_dev = None
+
+    def xfrm_up(self, iface):
+        """Modem mode: the XFRM interface the CHILD_SA's packets go through."""
+        if self.xfrm_dev == iface:
+            return True
+        run("ip", "link", "del", XFRM_IF, quiet=True)
+        if run("ip", "link", "add", XFRM_IF, "type", "xfrm", "dev", iface,
+               "if_id", str(XFRM_IF_ID)).returncode:
+            return False
+        run("ip", "link", "set", XFRM_IF, "mtu", str(XFRM_MTU), "up")
+        self.xfrm_dev = iface
+        return True
+
+    def write_access(self, iface):
+        """What the updown hook adds to ims.env about the Wi-Fi."""
+        bssid = wifi_bssid(iface)
+        try:
+            os.makedirs(RUN, mode=0o700, exist_ok=True)
+            with open(ACCESS, "w") as f:
+                f.write("VOWIFI_IFNAME=%s\n" % XFRM_IF)
+                f.write("VOWIFI_MTU=%d\n" % XFRM_MTU)
+                if bssid:
+                    f.write("VOWIFI_BSSID=%s\n" % bssid)
+        except OSError as e:
+            log("access: %s" % e)
 
     def forget_env(self):
         """Withdraw ims.env, so the IMS client stops using the tunnel.
@@ -391,7 +502,14 @@ class VoWiFi:
             r = ("%s/32" % a, "via", gw, "dev", iface)
             if run("ip", "route", "replace", *r).returncode == 0:
                 self.routes.append(r)
-        write_conf(imsi, mcc, mnc, addrs)
+        modem = modem_mode()
+        if modem:
+            if not self.xfrm_up(iface):
+                self.drop_routes()
+                self.fail(0)
+                return
+            self.write_access(iface)
+        write_conf(imsi, mcc, mnc, addrs, modem)
         if run("swanctl", "--load-conns", "--file", CONF).returncode:
             self.fail(0)
             return

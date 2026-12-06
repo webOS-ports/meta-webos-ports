@@ -172,9 +172,9 @@ class Hold(Harness):
             f.write(text)
 
     def hold(self, pid=4242, comm="luneos-imsd\n"):
-        self.write(vw.HOLD, "%d\n" % pid)
+        Hold.write(self, vw.HOLD, "%d\n" % pid)
         if comm is not None:
-            self.write(vw.PROC_COMM % pid, comm)
+            Hold.write(self, vw.PROC_COMM % pid, comm)
 
     def test_hold_takes_the_tunnel_down_and_keeps_it_down(self):
         self.hold()
@@ -395,3 +395,131 @@ class SimState(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModemHolder(Harness):
+    """ofonod (ext-slsi) holds the tunnel down like luneos-imsd."""
+
+    def test_ofonod_holds(self):
+        Hold.hold(self, comm="ofonod\n")
+        self.v.tick()
+        self.assertTrue(self.terminated())
+        self.assertIsNone(self.v.up_key)
+
+
+class ModemConf(unittest.TestCase):
+    """The connection modem mode writes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for name, value in (("RUN", self.tmp.name),
+                            ("CONF", os.path.join(self.tmp.name, "swanctl.conf")),
+                            ("HANDOVER", os.path.join(self.tmp.name, "handover"))):
+            p = mock.patch.object(vw, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def conf(self, modem):
+        vw.write_conf("001010123456789", "001", "01", ["192.0.2.1"], modem)
+        with open(vw.CONF) as f:
+            return f.read()
+
+    def test_userspace_unchanged(self):
+        c = self.conf(False)
+        self.assertIn("vips = 0.0.0.0\n", c)
+        self.assertIn("remote_ts = 0.0.0.0/0\n", c)
+        self.assertNotIn("if_id", c)
+
+    def test_modem_both_families_route_based(self):
+        c = self.conf(True)
+        self.assertIn("vips = 0.0.0.0,::\n", c)
+        self.assertIn("remote_ts = 0.0.0.0/0,::/0\n", c)
+        self.assertIn("if_id_in = 42\n", c)
+        self.assertIn("if_id_out = 42\n", c)
+
+    def test_modem_handover_asks_for_lte_addresses(self):
+        with open(vw.HANDOVER, "w") as f:
+            f.write("VOWIFI_HO_VIP4=10.20.30.40\nVOWIFI_HO_VIP6=2607:fb90:1:2::3\n")
+        self.assertIn("vips = 10.20.30.40,2607:fb90:1:2::3\n", self.conf(True))
+        # Not in userspace mode: that handover is luneos-imsd's business
+        self.assertIn("vips = 0.0.0.0\n", self.conf(False))
+
+    def test_handover_garbage_ignored(self):
+        with open(vw.HANDOVER, "w") as f:
+            f.write("VOWIFI_HO_VIP4=10.20.30\nVOWIFI_HO_VIP6=zz::1\njunk\n")
+        self.assertEqual(vw.handover_vips(), (None, None))
+        self.assertIn("vips = 0.0.0.0,::\n", self.conf(True))
+
+    def test_handover_v4_only(self):
+        with open(vw.HANDOVER, "w") as f:
+            f.write("VOWIFI_HO_VIP4=10.20.30.40\n")
+        self.assertIn("vips = 10.20.30.40,::\n", self.conf(True))
+
+
+class ModemTunnel(Harness):
+    """Modem mode: the XFRM interface comes and goes with the tunnel."""
+
+    def setUp(self):
+        p = mock.patch.object(vw, "modem_mode", lambda: True)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(vw, "wifi_bssid", lambda iface: "aa:bb:cc:dd:ee:0f")
+        p.start()
+        self.addCleanup(p.stop)
+        run_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(run_dir.cleanup)
+        for name, value in (("RUN", run_dir.name),
+                            ("ACCESS", os.path.join(run_dir.name, "access.env"))):
+            p = mock.patch.object(vw, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        super().setUp()
+
+    def test_xfrm_interface_made_on_the_wifi(self):
+        self.v.down("test")
+        self.cmds.clear()
+        self.now += vw.MIN_INTERVAL
+        os.remove(vw.ACCESS)
+        self.v.tick()
+        with open(vw.ACCESS) as f:
+            access = f.read()
+        self.assertIn(("ip", "link", "add", "ipsec42", "type", "xfrm", "dev", "wlan0",
+                       "if_id", "42"), self.cmds)
+        self.assertIn(("ip", "link", "set", "ipsec42", "mtu", "1280", "up"), self.cmds)
+        self.assertIn("VOWIFI_BSSID=aa:bb:cc:dd:ee:0f\n", access)
+        self.assertIn("VOWIFI_MTU=1280\n", access)
+        add = self.cmds.index(("ip", "link", "add", "ipsec42", "type", "xfrm", "dev", "wlan0",
+                               "if_id", "42"))
+        init = [i for i, c in enumerate(self.cmds) if c[:2] == ("swanctl", "--initiate")][0]
+        self.assertLess(add, init, "the interface must be there before the tunnel")
+
+    def test_xfrm_interface_goes_with_the_tunnel(self):
+        self.assertEqual(self.v.xfrm_dev, "wlan0")
+        self.v.down("test")
+        self.assertIn(("ip", "link", "del", "ipsec42"), self.cmds)
+        self.assertIsNone(self.v.xfrm_dev)
+
+    def test_failed_interface_is_a_failed_attempt(self):
+        self.v.down("test")
+        self.cmds.clear()
+        self.now += vw.MIN_INTERVAL
+
+        def failing(*cmd, quiet=False):
+            self.cmds.append(cmd)
+            return Proc(1 if cmd[:3] == ("ip", "link", "add") else 0)
+
+        with mock.patch.object(vw, "run", failing):
+            self.v.tick()
+        self.assertFalse(self.initiated())
+        self.assertIsNone(self.v.up_key)
+        self.assertGreater(self.v.next_try, self.now)
+
+    def test_xfrm_interface_follows_the_wifi(self):
+        self.cmds.clear()
+        self.assertTrue(self.v.xfrm_up("wlan0"))
+        self.assertEqual(self.cmds, [], "already there on that Wi-Fi")
+        self.assertTrue(self.v.xfrm_up("wlan1"))
+        self.assertIn(("ip", "link", "add", "ipsec42", "type", "xfrm", "dev", "wlan1",
+                       "if_id", "42"), self.cmds)
+        self.assertEqual(self.v.xfrm_dev, "wlan1")

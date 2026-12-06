@@ -9,14 +9,59 @@
 #
 # Nothing else is done here: charon installs no routes for this connection
 # (install_routes = no), and only traffic from the inner address uses it.
+#
+# Modem mode (/run/luneos-device/vowifi-modem, the modem runs IMS): the inner
+# addresses move from lo, where charon puts them, to the XFRM interface
+# luneos-vowifi made, which wfc-pkt-router looks for them on; packets from
+# them are routed into it (table 42); the kernel is kept from answering what
+# comes in on it (only the router's copy counts: no RST, no ICMP); and the
+# Wi-Fi's details are added to ims.env for the modem.
 
 RUN=/run/luneos-vowifi
 ENV=$RUN/ims.env
+ACCESS=$RUN/access.env
+XFRM_IF=ipsec42
+TABLE=42
+
+modem() { [ -e /run/luneos-device/vowifi-modem ]; }
+
+# modem_addr add|del <address> <4|6>
+modem_addr() {
+    if [ "$3" = 6 ]; then len=128; ipt=ip6tables; fam=-6; else len=32; ipt=iptables; fam=-4; fi
+    if [ "$1" = add ]; then
+        ip $fam addr del "$2/$len" dev lo 2>/dev/null
+        ip $fam addr replace "$2/$len" dev "$XFRM_IF" nodad 2>/dev/null ||
+            ip $fam addr replace "$2/$len" dev "$XFRM_IF"
+        ip $fam route replace default dev "$XFRM_IF" table "$TABLE"
+        ip $fam rule del from "$2" lookup "$TABLE" 2>/dev/null
+        ip $fam rule add from "$2" lookup "$TABLE" pref 100
+        $ipt -w -C INPUT -i "$XFRM_IF" -d "$2" -j DROP 2>/dev/null ||
+            $ipt -w -I INPUT -i "$XFRM_IF" -d "$2" -j DROP
+    else
+        $ipt -w -D INPUT -i "$XFRM_IF" -d "$2" -j DROP 2>/dev/null
+        ip $fam rule del from "$2" lookup "$TABLE" 2>/dev/null
+        ip $fam addr del "$2/$len" dev "$XFRM_IF" 2>/dev/null
+    fi
+    return 0
+}
+
+# modem_addrs add|del: every inner address of this CHILD_SA
+modem_addrs() {
+    i=1
+    while eval "v=\${PLUTO_MY_SOURCEIP4_$i:-}"; [ -n "$v" ]; do
+        modem_addr "$1" "$v" 4; i=$((i + 1))
+    done
+    i=1
+    while eval "v=\${PLUTO_MY_SOURCEIP6_$i:-}"; [ -n "$v" ]; do
+        modem_addr "$1" "$v" 6; i=$((i + 1))
+    done
+}
 
 case "$PLUTO_VERB" in
     up-client|up-client-v6|up-host|up-host-v6)
         mkdir -p "$RUN"
         chmod 0700 "$RUN"
+        modem && modem_addrs add
         tmp=$ENV.tmp
         {
             echo "VOWIFI_REQID=$PLUTO_REQID"
@@ -40,12 +85,26 @@ case "$PLUTO_VERB" in
             while eval "v=\${PLUTO_P_CSCF6_$i:-}"; [ -n "$v" ]; do
                 echo "VOWIFI_PCSCF6_$i=$v"; i=$((i + 1))
             done
+            i=1
+            while eval "v=\${PLUTO_DNS4_$i:-}"; [ -n "$v" ]; do
+                echo "VOWIFI_DNS4_$i=$v"; i=$((i + 1))
+            done
+            i=1
+            while eval "v=\${PLUTO_DNS6_$i:-}"; [ -n "$v" ]; do
+                echo "VOWIFI_DNS6_$i=$v"; i=$((i + 1))
+            done
+            if modem; then
+                [ -r "$ACCESS" ] && cat "$ACCESS"
+                [ -r "/sys/class/net/$XFRM_IF/ifindex" ] &&
+                    echo "VOWIFI_IFINDEX=$(cat "/sys/class/net/$XFRM_IF/ifindex")"
+            fi
         } > "$tmp"
         chmod 0600 "$tmp"
         mv -f "$tmp" "$ENV"
         ;;
     down-client|down-client-v6|down-host|down-host-v6)
         rm -f "$ENV"
+        modem && modem_addrs del
         ;;
 esac
 exit 0
