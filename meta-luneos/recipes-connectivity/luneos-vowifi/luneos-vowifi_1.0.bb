@@ -21,13 +21,18 @@ S = "${UNPACKDIR}"
 
 inherit systemd allarch
 
-PR = "r6"
+PR = "r7"
 
+# fips-prf: eap-aka derives its keys with the FIPS 186 PRF, and without the
+# plugin charon cannot create the method at all - it answers the ePDG's
+# EAP-AKA request with a NAK ("EAP method not supported"), seen on a
+# PinePhone Pro on 5 Dec 2026. Nothing else pulls it in.
 RDEPENDS:${PN} = " \
     python3-core python3-io python3-pygobject iproute2 \
     strongswan strongswan-plugin-vici strongswan-plugin-updown \
     strongswan-plugin-eap-aka strongswan-plugin-eap-identity \
     strongswan-plugin-eap-simaka-ofono strongswan-plugin-p-cscf \
+    strongswan-plugin-fips-prf \
 "
 
 do_install() {
