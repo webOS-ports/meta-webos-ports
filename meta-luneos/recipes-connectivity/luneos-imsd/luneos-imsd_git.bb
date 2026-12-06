@@ -11,7 +11,7 @@ DEPENDS = "glib-2.0 libosip2 gstreamer1.0 luna-service2 ofono libofonobinderplug
 HOMEPAGE = "https://github.com/webOS-ports/luneos-imsd"
 
 PV = "0.1.0+git"
-SRCREV = "df18bf8e7d9968ceeb028a259b3b5da8b38af0f9"
+SRCREV = "46352bddc1091f213b53acbb35cbd2d1cefcf03d"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 inherit webos_ports_repo
