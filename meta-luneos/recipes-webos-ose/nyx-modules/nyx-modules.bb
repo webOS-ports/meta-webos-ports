@@ -22,7 +22,7 @@ RDEPENDS:${PN} += "nyx-conf"
 # merged as commits) rather than webosose plus a patch stack. Pinned with a
 # plain SRCREV: submission tags are a webosose convention and this branch
 # carries none.
-SRCREV = "ed7d7e04fa53362786c937895e46d75b2921d597"
+SRCREV = "75ba9abd1730a188a8757192eee3c40dbff576f7"
 
 PR = "r65"
 

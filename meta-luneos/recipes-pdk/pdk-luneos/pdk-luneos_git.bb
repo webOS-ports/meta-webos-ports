@@ -13,7 +13,7 @@ PV = "1.0.0+git"
 
 # Pin this to a release commit before shipping. AUTOREV is only appropriate while
 # the shims are still moving.
-SRCREV = "ca3604cfe4e19ad9df9cc62bb38c184f72b22a27"
+SRCREV = "27e492ecfbb31f17e59b291b71536eb1e46cafae"
 
 # Plain git fetch rather than meta-luneos's webos_ports_repo class, so this layer
 # parses standalone without meta-webos-ports present.
