@@ -45,10 +45,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0031-ofono-binder-Pass-the-extension-s-call-id-with-its-n.patch \
            file://0032-ofono-binder-Set-up-the-IMS-data-call-for-an-extensi.patch \
            file://0033-ofono-binder-Power-the-radio-on-again-after-a-modem-.patch \
+           file://0034-ofono-binder-Name-the-APN-in-setupDataCall-s-traffic.patch \
 "
 
 PV = "1.1.42"
-PR = "r20"
+PR = "r21"
 SRCREV = "11a9f8a5d7112aaf973210049e782f95dbdfb63f"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "

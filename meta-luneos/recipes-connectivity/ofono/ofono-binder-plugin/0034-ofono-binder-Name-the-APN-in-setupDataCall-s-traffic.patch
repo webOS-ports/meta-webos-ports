@@ -1,0 +1,375 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Name the APN in setupDataCall's traffic descriptor
+
+setupDataCall_1_6 was sent with an empty (noinit) traffic descriptor and
+matchAllRuleAllowed set, so every data call asked for the match-all
+rule. The AIDL setupDataCall named no DNN either, and allowed the
+match-all rule for the default APN only. Android builds every APN's data
+profile with a traffic descriptor naming the APN as its DNN, with no
+OsAppId (Android 12's DataConnection, Android 17's DataProfileManager),
+and allows the match-all rule whenever there is no OsAppId.
+
+A Samsung SLSI modem appears to keep one call on the match-all rule. On
+a Pixel 6a (Android 12 vendor, T-Mobile US) at IRadio 1.6 the IMS data
+call came up, and the internet call set up 3 ms later ended it: each
+call's dataCallListChanged listed that call alone, the call before it
+was reported gone, and oFono set it up again, which ended the other one.
+IMS never registered and mobile data stopped working. At IRadio 1.4 the
+same modem refused the IMS call outright with cause 2253 (0x8CD, "match
+all rule not allowed"); the request rild builds for 1.4 has no field for
+the rule at all. Over AIDL the IMS call was sent with the match-all rule
+not allowed, which is what that cause names.
+
+Send the traffic descriptor with the APN as its DNN, over HIDL 1.6 and
+AIDL, and allow the match-all rule over AIDL for every call, as Android
+does. With no APN there is nothing to name: the HIDL descriptor stays
+noinit and the AIDL DNN null. The HIDL safe_union offsets, a
+discriminator at 0 and the value at 8, are those the vendor's
+android.hardware.radio@1.6 reads OptionalDnn with.
+
+On the Pixel 6a above, at IRadio 1.6 with this change (5 Dec 2026), the
+IMS and internet calls stay up side by side, IMS registers, and VoLTE
+calls and incoming SMS over IMS work, with Wi-Fi on, mobile data off, or
+both off. The AIDL half has not run on a device yet. unit_data checks
+what both write.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ src/binder_data.c          |  88 ++++++++++++++++++++----
+ unit/unit_data/unit_data.c | 133 ++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 206 insertions(+), 15 deletions(-)
+
+diff --git a/src/binder_data.c b/src/binder_data.c
+index e5d80da..3bda998 100644
+--- a/src/binder_data.c
++++ b/src/binder_data.c
+@@ -2297,8 +2297,8 @@ binder_data_api_read_get_data_call_list_resp_hidl_1_6(
+ }
+ 
+ /*
+- * The safe_unions of setupDataCall_1_6, only ever sent as noinit (all zero,
+- * no embedded buffers): a discriminator, then the union, aligned.
++ * The safe_unions of setupDataCall_1_6: a discriminator, then the union,
++ * aligned. The slice info is only ever sent as noinit (all zero).
+  */
+ typedef struct binder_data_optional_slice_info {
+     guint8 discriminator;
+@@ -2307,16 +2307,69 @@ typedef struct binder_data_optional_slice_info {
+ G_STATIC_ASSERT(G_STRUCT_OFFSET(BinderDataOptionalSliceInfo, value) == 4);
+ G_STATIC_ASSERT(sizeof(BinderDataOptionalSliceInfo) == 24);
+ 
+-/* TrafficDescriptor: OptionalDnn and OptionalOsAppId, 24 bytes each */
++/*
++ * OptionalTrafficDescriptor, with its TrafficDescriptor value spelled out:
++ * OptionalDnn and OptionalOsAppId, 24 bytes each, each a discriminator and
++ * then its 8-aligned value (a string, or the vec<uint8_t> of an OsAppId).
++ */
+ typedef struct binder_data_optional_traffic_descriptor {
+     guint8 discriminator;
+     guint8 padding[7];        /* The union is 8-aligned */
+-    guint8 value[48];
++    guint8 dnn_discriminator;
++    guint8 dnn_padding[7];
++    GBinderHidlString dnn;
++    guint8 os_app_id_discriminator;
++    guint8 os_app_id_padding[7];
++    GBinderHidlVec os_app_id;
+ } BinderDataOptionalTrafficDescriptor;
+ G_STATIC_ASSERT(G_STRUCT_OFFSET(BinderDataOptionalTrafficDescriptor,
+-    value) == 8);
++    dnn_discriminator) == 8);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(BinderDataOptionalTrafficDescriptor,
++    dnn) == 16);
++G_STATIC_ASSERT(G_STRUCT_OFFSET(BinderDataOptionalTrafficDescriptor,
++    os_app_id_discriminator) == 32);
+ G_STATIC_ASSERT(sizeof(BinderDataOptionalTrafficDescriptor) == 56);
+ 
++/* The safe_union discriminator of a value that is there */
++#define BINDER_DATA_SAFE_UNION_VALUE (1)
++
++static const GBinderWriterField binder_data_optional_traffic_descriptor_f[] = {
++    GBINDER_WRITER_FIELD_HIDL_STRING(BinderDataOptionalTrafficDescriptor,dnn),
++    GBINDER_WRITER_FIELD_END()
++};
++static const GBinderWriterType binder_data_optional_traffic_descriptor_type = {
++    GBINDER_WRITER_STRUCT_NAME_AND_SIZE(BinderDataOptionalTrafficDescriptor),
++    binder_data_optional_traffic_descriptor_f
++};
++
++/*
++ * The traffic descriptor names the call's APN as its DNN, as Android's
++ * DataConnection does for every APN but an enterprise one. With none, a
++ * Samsung SLSI modem takes each new call for the one match-all session
++ * and drops the call before it: on a Pixel 6a the IMS and the internet
++ * call came up in turn, each ending the other. With no APN there is
++ * nothing to name, and it stays noinit.
++ */
++static
++void
++binder_data_write_traffic_descriptor_1_6(
++    GBinderWriter* args,
++    const BinderDataRequestSetup* setup)
++{
++    BinderDataOptionalTrafficDescriptor* td =
++        gbinder_writer_new0(args, BinderDataOptionalTrafficDescriptor);
++
++    if (setup->apn && setup->apn[0]) {
++        td->discriminator = BINDER_DATA_SAFE_UNION_VALUE;
++        td->dnn_discriminator = BINDER_DATA_SAFE_UNION_VALUE;
++        binder_copy_hidl_string(args, &td->dnn, setup->apn);
++        gbinder_writer_append_struct(args, td,
++            &binder_data_optional_traffic_descriptor_type, NULL);
++    } else {
++        gbinder_writer_append_buffer_object(args, td, sizeof(*td));
++    }
++}
++
+ static
+ void
+ binder_data_api_write_setup_data_call_args_hidl_1_6(
+@@ -2342,9 +2395,8 @@ binder_data_api_write_setup_data_call_args_hidl_1_6(
+     gbinder_writer_append_buffer_object(args, /* sliceInfo, noinit */
+         gbinder_writer_new0(args, BinderDataOptionalSliceInfo),
+         sizeof(BinderDataOptionalSliceInfo));
+-    gbinder_writer_append_buffer_object(args, /* trafficDescriptor, noinit */
+-        gbinder_writer_new0(args, BinderDataOptionalTrafficDescriptor),
+-        sizeof(BinderDataOptionalTrafficDescriptor));
++    binder_data_write_traffic_descriptor_1_6(args, setup);
++    /* No OsAppId, so the match-all rule may be used, as on Android */
+     gbinder_writer_append_bool(args, TRUE);  /* matchAllRuleAllowed */
+ }
+ 
+@@ -2633,8 +2685,14 @@ binder_data_api_write_setup_data_call_args_aidl(
+     gbinder_writer_append_bool(&dp, FALSE); /* persistent */
+     gbinder_writer_append_bool(&dp, FALSE); /* alwaysOn */
+ 
++    /*
++     * The traffic descriptor names the APN as its DNN, as Android's data
++     * profiles do for every APN (see the 1.6 writer above). With no APN
++     * the DNN stays null.
++     */
+     gbinder_writer_start_parcelable(&dp, &td); /* trafficDescriptor */
+-    gbinder_writer_append_string16(&td, NULL);   /* trafficDescriptor.dnn */
++    gbinder_writer_append_string16(&td,          /* trafficDescriptor.dnn */
++        (setup->apn && setup->apn[0]) ? setup->apn : NULL);
+     gbinder_writer_append_null_parcelable(&td);  /* trafficDescriptor.osAppId */
+     gbinder_writer_finish_parcelable(&td);
+     gbinder_writer_finish_parcelable(&dp);
+@@ -2646,11 +2704,13 @@ binder_data_api_write_setup_data_call_args_aidl(
+     gbinder_writer_append_int32(args, 0);        /* dnses [0] */
+     gbinder_writer_append_int32(args, 0);        /* pduSessionId */
+     gbinder_writer_append_null_parcelable(args); /* sliceInfo */
+-    /* 5G rejects the default PDN unless the match-all URSP rule is allowed
+-     * (MATCH_ALL_RULE_NOT_ALLOWED); allow it for the default APN only */
+-    gbinder_writer_append_bool(args,             /* matchAllRuleAllowed */
+-        (binder_radio_apn_types_for_profile(setup->profile_id, config) &
+-            RADIO_APN_TYPE_DEFAULT) != 0);
++    /*
++     * Without the match-all URSP rule the modem rejects the call with
++     * MATCH_ALL_RULE_NOT_ALLOWED: on 5G the default PDN, and on a Samsung
++     * SLSI modem the IMS PDN as well. Android allows it for every call
++     * whose traffic descriptor has no OsAppId, which none of ours has.
++     */
++    gbinder_writer_append_bool(args, TRUE);      /* matchAllRuleAllowed */
+ }
+ 
+ static
+diff --git a/unit/unit_data/unit_data.c b/unit/unit_data/unit_data.c
+index b184ed7..e09c13c 100644
+--- a/unit/unit_data/unit_data.c
++++ b/unit/unit_data/unit_data.c
+@@ -30,6 +30,7 @@ static struct test_writer_log {
+     GSList* allocs;        /* gbinder_writer_malloc() memory */
+     GSList* buffers;       /* Contents of each buffer object, in order */
+     GSList* structs;       /* Contents of each appended struct, in order */
++    GString* bools;        /* The value of each appended bool, 0 or 1 */
+ } test;
+ 
+ /*==========================================================================*
+@@ -102,6 +103,39 @@ gbinder_writer_append_bool(
+     gboolean value)
+ {
+     test_call("bool");
++    g_string_append_c(test.bools, value ? '1' : '0');
++}
++
++void
++gbinder_writer_append_string16(
++    GBinderWriter* writer,
++    const char* utf8)
++{
++    test_call("s16(%s)", utf8 ? utf8 : "null");
++}
++
++void
++gbinder_writer_start_parcelable(
++    GBinderWriter* writer,
++    GBinderWriter* parcelable)
++{
++    test_call("{");
++}
++
++void
++gbinder_writer_finish_parcelable(
++    GBinderWriter* parcelable)
++{
++    test_call("}");
++}
++
++void
++gbinder_writer_append_parcelable(
++    GBinderWriter* writer,
++    const void* buf,
++    gsize len)
++{
++    test_call(buf ? "parcelable" : "nullp");
+ }
+ 
+ void
+@@ -266,6 +300,7 @@ test_start(
+ {
+     memset(&test, 0, sizeof(test));
+     test.calls = g_string_new(NULL);
++    test.bools = g_string_new(NULL);
+ }
+ 
+ static
+@@ -274,6 +309,7 @@ test_finish(
+     void)
+ {
+     g_string_free(test.calls, TRUE);
++    g_string_free(test.bools, TRUE);
+     g_slist_free_full(test.allocs, g_free);
+     g_slist_free_full(test.buffers, (GDestroyNotify) g_bytes_unref);
+     g_slist_free_full(test.structs, (GDestroyNotify) g_bytes_unref);
+@@ -328,7 +364,10 @@ test_setup_data_call_1_5(
+     test_finish();
+ }
+ 
+-/* Each 1.6 safe_union is a buffer object of its own, all zero (noinit) */
++/*
++ * The slice info is a noinit buffer object; the traffic descriptor names
++ * the APN as its DNN, as Android's DataConnection does
++ */
+ static
+ void
+ test_setup_data_call_1_6(
+@@ -337,10 +376,47 @@ test_setup_data_call_1_6(
+     BinderDataRequestSetup setup;
+     BinderDataProfileConfig config;
+     GBinderWriter writer;
++    const BinderDataOptionalTrafficDescriptor* td;
++    GBytes* bytes;
+ 
+     test_start();
+     test_setup_init(&setup, &config);
+     memset(&writer, 0, sizeof(writer));
++    binder_data_api_write_setup_data_call_args_hidl_1_6(&writer, &setup,
++        &config, RADIO_TECH_LTE);
++    g_assert_cmpstr(test.calls->str, == ,
++        "i32 struct(112) bool i32 strvec strvec i32 buf(24) struct(56) bool");
++    g_assert_cmpuint(g_slist_length(test.buffers), == , 1);
++    g_assert(test_all_zero(test.buffers->data));
++
++    /* The profile, then the traffic descriptor */
++    g_assert_cmpuint(g_slist_length(test.structs), == , 2);
++    bytes = test.structs->next->data;
++    g_assert_cmpuint(g_bytes_get_size(bytes), == , sizeof(*td));
++    td = g_bytes_get_data(bytes, NULL);
++    g_assert_cmpuint(td->discriminator, == , 1);
++    g_assert_cmpuint(td->dnn_discriminator, == , 1);
++    g_assert_cmpuint(td->dnn.len, == , strlen("internet"));
++    g_assert_cmpstr(td->dnn.data.str, == , "internet");
++    g_assert_cmpuint(td->os_app_id_discriminator, == , 0);
++    g_assert_cmpuint(td->os_app_id.count, == , 0);
++    test_finish();
++}
++
++/* With no APN there is no DNN, and the traffic descriptor stays noinit */
++static
++void
++test_setup_data_call_1_6_no_apn(
++    void)
++{
++    BinderDataRequestSetup setup;
++    BinderDataProfileConfig config;
++    GBinderWriter writer;
++
++    test_start();
++    test_setup_init(&setup, &config);
++    setup.apn = "";
++    memset(&writer, 0, sizeof(writer));
+     binder_data_api_write_setup_data_call_args_hidl_1_6(&writer, &setup,
+         &config, RADIO_TECH_LTE);
+     g_assert_cmpstr(test.calls->str, == ,
+@@ -351,6 +427,56 @@ test_setup_data_call_1_6(
+     test_finish();
+ }
+ 
++/*
++ * The AIDL DataProfileInfo's traffic descriptor names the APN as its DNN,
++ * and the match-all rule is allowed, for the IMS APN as for any other
++ */
++static
++void
++test_setup_data_call_aidl(
++    void)
++{
++    BinderDataRequestSetup setup;
++    BinderDataProfileConfig config;
++    GBinderWriter writer;
++
++    test_start();
++    test_setup_init(&setup, &config);
++    setup.apn = "ims";
++    setup.profile_id = RADIO_DATA_PROFILE_IMS;
++    memset(&writer, 0, sizeof(writer));
++    binder_data_api_write_setup_data_call_args_aidl(&writer, &setup,
++        &config, RADIO_TECH_LTE);
++    g_assert_cmpstr(test.calls->str, == , "i32 { i32 s16(ims) i32 i32 i32 "
++        "s16(null) s16(null) i32 i32 i32 i32 bool i32 i32 i32 i32 "
++        "bool bool bool { s16(ims) nullp } } "
++        "bool i32 i32 i32 i32 nullp bool");
++    /* enabled, preferred, persistent, alwaysOn, roamingAllowed, matchAll */
++    g_assert_cmpstr(test.bools->str, == , "100011");
++    test_finish();
++}
++
++/* With no APN the DNN is null; the match-all rule is still allowed */
++static
++void
++test_setup_data_call_aidl_no_apn(
++    void)
++{
++    BinderDataRequestSetup setup;
++    BinderDataProfileConfig config;
++    GBinderWriter writer;
++
++    test_start();
++    test_setup_init(&setup, &config);
++    setup.apn = "";
++    memset(&writer, 0, sizeof(writer));
++    binder_data_api_write_setup_data_call_args_aidl(&writer, &setup,
++        &config, RADIO_TECH_LTE);
++    g_assert(strstr(test.calls->str, "{ s16(null) nullp }"));
++    g_assert_cmpstr(test.bools->str, == , "100011");
++    test_finish();
++}
++
+ /* The profile struct the last setupDataCall wrote */
+ static
+ const void*
+@@ -474,6 +600,11 @@ int main(int argc, char* argv[])
+     gutil_log_timestamp = FALSE;
+     g_test_add_func(TEST_("setup_data_call_1_5"), test_setup_data_call_1_5);
+     g_test_add_func(TEST_("setup_data_call_1_6"), test_setup_data_call_1_6);
++    g_test_add_func(TEST_("setup_data_call_1_6_no_apn"),
++        test_setup_data_call_1_6_no_apn);
++    g_test_add_func(TEST_("setup_data_call_aidl"), test_setup_data_call_aidl);
++    g_test_add_func(TEST_("setup_data_call_aidl_no_apn"),
++        test_setup_data_call_aidl_no_apn);
+     g_test_add_func(TEST_("bearer_bitmap_1_2"), test_bearer_bitmap_1_2);
+     g_test_add_func(TEST_("bearer_bitmap_1_4"), test_bearer_bitmap_1_4);
+     g_test_add_func(TEST_("bearer_bitmap_1_5"), test_bearer_bitmap_1_5);
