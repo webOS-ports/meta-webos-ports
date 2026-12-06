@@ -15,7 +15,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
 SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=main"
-SRCREV = "c285229412eedcfcdf8b15599726110ff0d6a5ef"
+SRCREV = "986eebbf421bba87cf1c0ce2e8c5603cd4376033"
 PV = "1.0.0+git"
 
 # Where the two downloads that are not Debian's come from, written to
@@ -55,13 +55,19 @@ PDK_PALM_FONTS = " \
 PDK_DEST = "${localstatedir}/lib/pdk"
 
 do_configure[noexec] = "1"
-do_compile[noexec] = "1"
 
-inherit systemd
+# pdk-hybridd, which runs hybrid web apps' PDK plugins for their pages, is
+# native code; the rest of this recipe is scripts. See docs/hybrid.md.
+do_compile() {
+    mkdir -p ${B}/out
+    ${CC} ${CFLAGS} ${LDFLAGS} -o ${B}/out/pdk-hybridd ${S}/src/hybridd.c ${S}/src/hybrid_wire.c
+}
+
+inherit systemd webos_filesystem_paths
 # The path unit runs the installer when the opt-in is set; the service also at
 # each online boot, which covers an opt-in made offline and image updates that
 # pin other files.
-SYSTEMD_SERVICE:${PN} = "pdk-install.path pdk-install.service"
+SYSTEMD_SERVICE:${PN} = "pdk-install.path pdk-install.service pdk-hybridd.socket"
 SYSTEMD_AUTO_ENABLE = "enable"
 
 do_install() {
@@ -71,6 +77,16 @@ do_install() {
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${S}/tools/installer/pdk-install.service ${D}${systemd_system_unitdir}/
     install -m 0644 ${S}/tools/installer/pdk-install.path    ${D}${systemd_system_unitdir}/
+
+    # Hybrid apps: the daemon, socket-activated, and the page's side, which
+    # mojo-compat.js and enyo.js load from here. Until the runtime is
+    # installed there is no pdk-run, and a plugin's start fails in the page.
+    install -d ${D}${sbindir}
+    install -m 0755 ${B}/out/pdk-hybridd ${D}${sbindir}/pdk-hybridd
+    install -m 0644 ${S}/tools/systemd/pdk-hybridd.socket  ${D}${systemd_system_unitdir}/
+    install -m 0644 ${S}/tools/systemd/pdk-hybridd.service ${D}${systemd_system_unitdir}/
+    install -d ${D}${webos_frameworksdir}/pdkhybrid
+    install -m 0644 ${S}/web/hybrid.js ${D}${webos_frameworksdir}/pdkhybrid/hybrid.js
 
     install -d ${D}${libexecdir}/pdk ${D}${datadir}/pdk
     install -m 0755 ${S}/tools/pdk-sysroot-assemble ${D}${libexecdir}/pdk/pdk-sysroot-assemble
@@ -123,6 +139,8 @@ EOF
 FILES:${PN} = " \
     ${bindir}/pdk-install ${bindir}/pdk-install-ifenabled \
     ${systemd_system_unitdir}/pdk-install.service ${systemd_system_unitdir}/pdk-install.path \
+    ${sbindir}/pdk-hybridd ${webos_frameworksdir}/pdkhybrid \
+    ${systemd_system_unitdir}/pdk-hybridd.socket ${systemd_system_unitdir}/pdk-hybridd.service \
     ${libexecdir}/pdk ${datadir}/pdk ${sysconfdir}/pdk ${sysconfdir}/profile.d/pdk.sh \
     ${PDK_PREFIX} ${base_libdir}/ld-linux.so.3 \
     ${sysconfdir}/fonts/conf.d/90-pdk-palm-fonts.conf \
