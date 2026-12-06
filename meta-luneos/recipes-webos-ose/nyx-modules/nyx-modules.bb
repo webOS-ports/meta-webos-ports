@@ -24,7 +24,7 @@ RDEPENDS:${PN} += "nyx-conf"
 # carries none.
 SRCREV = "f98731586b7e69212c2a8186891f8788d7d99253"
 
-PR = "r64"
+PR = "r65"
 
 EXTRA_OECMAKE += "\
     -DDISTRO_VERSION:STRING='${DISTRO_VERSION}' \
@@ -73,6 +73,11 @@ require recipes-webos-ose/nyx-modules/nyx-modules-machines.inc
 PV = "7.1.0-26"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
+
+# From the Pixel 6a port (Andrew Hunt), until it is merged into the fork:
+# haptics for vibrators that are force-feedback input devices with FF_PERIODIC
+# but no FF_RUMBLE, as the Cirrus cs40l26 on the Pixel 6a and Pixel 7 is.
+SRC_URI += "file://0001-haptics-drive-force-feedback-devices-that-only-do-FF_PERIODIC.patch"
 
 do_install:append:tenderloin-halium() {
     install -d ${D}${systemd_system_unitdir}/nyx.target.d/
