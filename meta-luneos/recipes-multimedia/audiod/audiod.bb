@@ -15,6 +15,9 @@ LIC_FILES_CHKSUM = " \
 # headers come from LG's PulseAudio fork; LuneOS builds the module standalone
 # against upstream PulseAudio instead, so the header dependency is explicit.
 DEPENDS = "glib-2.0 libpbnjson luna-service2 pmloglib luna-prefs boost pulseaudio pulseaudio-module-palm-policy"
+# alsa-lib: on a mainline phone audiod routes calls through the card's UCM
+# profile (palmLegacyManager/ucmRoute.h), which PulseAudio does not see.
+DEPENDS += "alsa-lib"
 # Deliberately not the bare "pulseaudio" package that the upstream recipe lists:
 # it is empty in this configuration, and pulseaudio-server below is what actually
 # carries the daemon.
