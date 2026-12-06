@@ -66,10 +66,27 @@ if grep -qiE '^[[:space:]]*InterfaceType[[:space:]]*=[[:space:]]*aidl' "$CONF"; 
     PATTERN='radio\.modem\.IRadioModem/slot[0-9]+'
 fi
 
-i=0
-while [ "$i" -lt "$TIMEOUT" ]; do
-    have=$(binder-list -d "$DEV" 2>/dev/null |
-           grep -oE "$PATTERN" | sed 's|.*/||' | sort -u)
+# binder-list can block for good: on the moto g06 (6 Dec 2026) it never
+# returned from /dev/hwbinder, so this loop never got to its own timeout and
+# systemd killed the whole ExecStartPre after 90 s, every 90 s. There is no
+# timeout(1) in the image (busybox is built without it), so each listing gets a
+# watchdog that kills it after LIST_TIMEOUT seconds, and the loop runs to a
+# wall-clock deadline rather than counting rounds. The watchdog's output goes
+# to /dev/null: otherwise its sleep would hold the $( ) pipe open and every
+# listing would take the full LIST_TIMEOUT.
+LIST_TIMEOUT=${OFONO_BINDER_WAIT_LIST_TIMEOUT:-5}
+list_slots() {
+    binder-list -d "$DEV" 2>/dev/null &
+    lpid=$!
+    ( sleep "$LIST_TIMEOUT"; kill -9 "$lpid" 2>/dev/null ) >/dev/null 2>&1 &
+    wpid=$!
+    wait "$lpid" 2>/dev/null
+    kill "$wpid" 2>/dev/null
+}
+
+start=$(date +%s)
+while [ $(( $(date +%s) - start )) -lt "$TIMEOUT" ]; do
+    have=$(list_slots | grep -oE "$PATTERN" | sed 's|.*/||' | sort -u)
     missing=
     for s in $slots; do
         echo "$have" | grep -qx "$s" || missing="$missing $s"
@@ -83,7 +100,6 @@ while [ "$i" -lt "$TIMEOUT" ]; do
         exit 0
     fi
     sleep 1
-    i=$((i + 1))
 done
 
 echo "ofono-binder-wait: giving up after ${TIMEOUT}s; still missing:$missing"
