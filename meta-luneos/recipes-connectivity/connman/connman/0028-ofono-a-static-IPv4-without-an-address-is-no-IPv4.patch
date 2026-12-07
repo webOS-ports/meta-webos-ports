@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Mon, 7 Dec 2026 06:08:22 +0100
+Subject: [PATCH] ofono: a static IPv4 without an address is no IPv4
+
+A dual-stack context that the network answers with IPv6 only never
+connected. On a Pixel 6a on T-Mobile US (6 Dec 2026) the modem reported
+the internet call as IPV4V6 with one IPv6 address and an IPv4 gateway of
+0.0.0.0; the oFono binder plugin passed that on as IPv4 "Method" static
+with no "Address", and the plugin here took the static method, built an
+IPv4 config without an address, and the connection failed. The context
+was deactivated 2 ms after it came up, every time, while setting
+the context to IPv6 only kept it up.
+
+A static IPv4 with no address is no IPv4 at all: leave the IPv4 method
+unknown and let the IPv6 settings connect the service. And since each
+Settings dict describes the context's IPv4 in full, start from an unknown
+method every time, so a static method from an earlier activation does
+not outlive one without IPv4. A method that is off (the context's
+Protocol is ipv6) stays off.
+
+With its unit tests, in unit/test-ofono.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ plugins/ofono.c   |  18 +++++
+ unit/test-ofono.c | 170 +++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 186 insertions(+), 2 deletions(-)
+
+diff --git a/plugins/ofono.c b/plugins/ofono.c
+index 1affbf6..1bf558c 100644
+--- a/plugins/ofono.c
++++ b/plugins/ofono.c
+@@ -901,6 +901,13 @@ static void extract_ipv4_settings(DBusMessageIter *array,
+ 	connman_ipaddress_free(context->ipv4_address);
+ 	context->ipv4_address = NULL;
+ 
++	/*
++	 * Each Settings dict describes the context's IPv4 in full, so a
++	 * method from an earlier activation does not outlive it.
++	 */
++	if (context->ipv4_method != CONNMAN_IPCONFIG_METHOD_OFF)
++		context->ipv4_method = CONNMAN_IPCONFIG_METHOD_UNKNOWN;
++
+ 	if (dbus_message_iter_get_arg_type(array) != DBUS_TYPE_ARRAY)
+ 		return;
+ 
+@@ -969,6 +976,17 @@ static void extract_ipv4_settings(DBusMessageIter *array,
+ 	if (context->ipv4_method != CONNMAN_IPCONFIG_METHOD_FIXED)
+ 		goto out;
+ 
++	/*
++	 * A dual-stack context the network answered with IPv6 only: the
++	 * ofono binder plugin reports a static IPv4 without an address (a
++	 * Pixel 6a on T-Mobile US, 6 Dec 2026). That is no IPv4 at all, not
++	 * a failed connection: the IPv6 settings carry it.
++	 */
++	if (!address) {
++		context->ipv4_method = CONNMAN_IPCONFIG_METHOD_UNKNOWN;
++		goto out;
++	}
++
+ 	context->ipv4_address = connman_ipaddress_alloc(AF_INET);
+ 	if (!context->ipv4_address) {
+ 		context->index = -1;
+diff --git a/unit/test-ofono.c b/unit/test-ofono.c
+index e00b20e..3ee3128 100644
+--- a/unit/test-ofono.c
++++ b/unit/test-ofono.c
+@@ -106,7 +106,10 @@ int connman_inet_ifup(int index)
+ }
+ 
+ int connman_inet_ifdown(int index) { return 0; }
+-int connman_inet_ifindex(const char *name) { return -1; }
++int connman_inet_ifindex(const char *name)
++{
++	return g_strcmp0(name, "rmnet0") == 0 ? 7 : -1;
++}
+ 
+ char *connman_inet_ifname(int index)
+ {
+@@ -205,7 +208,7 @@ void connman_network_driver_unregister(struct connman_network_driver *driver)
+ 
+ struct connman_ipaddress *connman_ipaddress_alloc(int family)
+ {
+-	return NULL;
++	return (struct connman_ipaddress *) &fake_address;
+ }
+ void connman_ipaddress_free(struct connman_ipaddress *ipaddress) {}
+ int connman_ipaddress_set_ipv4(struct connman_ipaddress *ipaddress,
+@@ -395,6 +398,163 @@ static void test_write_ipv6_conf_file(void)
+ 	g_free(dir);
+ }
+ 
++/* One a{sv} entry: key -> variant of one string */
++static void append_string(DBusMessageIter *dict, const char *key,
++				const char *value)
++{
++	DBusMessageIter entry, variant;
++
++	dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL,
++				&entry);
++	dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
++	dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s",
++				&variant);
++	dbus_message_iter_append_basic(&variant, DBUS_TYPE_STRING, &value);
++	dbus_message_iter_close_container(&entry, &variant);
++	dbus_message_iter_close_container(dict, &entry);
++}
++
++/* One a{sv} entry: key -> variant of a one-string array */
++static void append_string_array(DBusMessageIter *dict, const char *key,
++				const char *value)
++{
++	DBusMessageIter entry, variant, array;
++
++	dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL,
++				&entry);
++	dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
++	dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "as",
++				&variant);
++	dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY, "s",
++				&array);
++	dbus_message_iter_append_basic(&array, DBUS_TYPE_STRING, &value);
++	dbus_message_iter_close_container(&variant, &array);
++	dbus_message_iter_close_container(&entry, &variant);
++	dbus_message_iter_close_container(dict, &entry);
++}
++
++/*
++ * oFono's IPv4 Settings dict: Interface rmnet0, then the given Method,
++ * Address and Gateway where not NULL, and one IPv4 DNS server.
++ */
++static void extract_ipv4(struct network_context *context, const char *method,
++				const char *address, const char *gateway)
++{
++	DBusMessage *msg;
++	DBusMessageIter iter, dict;
++
++	msg = dbus_message_new_signal("/ril_0/context1",
++				"org.ofono.ConnectionContext", "PropertyChanged");
++	g_assert(msg);
++	dbus_message_iter_init_append(msg, &iter);
++	dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
++				&dict);
++	append_string(&dict, "Interface", "rmnet0");
++	if (method)
++		append_string(&dict, "Method", method);
++	if (address)
++		append_string(&dict, "Address", address);
++	if (gateway)
++		append_string(&dict, "Gateway", gateway);
++	append_string_array(&dict, "DomainNameServers", "10.177.0.34");
++	dbus_message_iter_close_container(&iter, &dict);
++
++	dbus_message_iter_init(msg, &iter);
++	extract_ipv4_settings(&iter, context);
++	dbus_message_unref(msg);
++}
++
++/* oFono's Settings for a context without IPv4: an empty dict */
++static void extract_no_ipv4(struct network_context *context)
++{
++	DBusMessage *msg;
++	DBusMessageIter iter, dict;
++
++	msg = dbus_message_new_signal("/ril_0/context1",
++				"org.ofono.ConnectionContext", "PropertyChanged");
++	g_assert(msg);
++	dbus_message_iter_init_append(msg, &iter);
++	dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
++				&dict);
++	dbus_message_iter_close_container(&iter, &dict);
++
++	dbus_message_iter_init(msg, &iter);
++	extract_ipv4_settings(&iter, context);
++	dbus_message_unref(msg);
++}
++
++/* A context with IPv4 as oFono reports it */
++static void test_ipv4_static(void)
++{
++	struct network_context *context = active_context(-1);
++
++	reset();
++	context->ipv4_address = NULL;
++	extract_ipv4(context, "static", "192.0.2.10", "192.0.2.1");
++	g_assert_cmpint(context->ipv4_method, ==,
++				CONNMAN_IPCONFIG_METHOD_FIXED);
++	g_assert(context->ipv4_address);
++	g_assert_cmpint(context->index, ==, 7);
++	g_assert_cmpstr(context->ipv4_nameservers, ==, "10.177.0.34");
++	free_context(context);
++}
++
++/*
++ * A dual-stack context answered with IPv6 only: a static method with no
++ * address is no IPv4, and the context still connects over IPv6.
++ */
++static void test_ipv4_static_without_address(void)
++{
++	struct network_context *context = active_context(-1);
++
++	reset();
++	context->ipv4_address = NULL;
++	extract_ipv4(context, "static", NULL, "0.0.0.0");
++	g_assert_cmpint(context->ipv4_method, ==,
++				CONNMAN_IPCONFIG_METHOD_UNKNOWN);
++	g_assert(!context->ipv4_address);
++	g_assert_cmpint(context->index, ==, 7);
++
++	context->ipv6_method = CONNMAN_IPCONFIG_METHOD_AUTO;
++	set_connected(&modem, context);
++	g_assert(connected_order);
++	g_assert(connected_value);
++	free_context(context);
++}
++
++/* No method from an earlier activation survives one without IPv4 */
++static void test_ipv4_gone_on_reactivation(void)
++{
++	struct network_context *context = active_context(-1);
++
++	reset();
++	context->ipv4_address = NULL;
++	extract_ipv4(context, "static", "192.0.2.10", "192.0.2.1");
++	g_assert_cmpint(context->ipv4_method, ==,
++				CONNMAN_IPCONFIG_METHOD_FIXED);
++	context->ipv4_address = NULL;
++
++	extract_no_ipv4(context);
++	g_assert_cmpint(context->ipv4_method, ==,
++				CONNMAN_IPCONFIG_METHOD_UNKNOWN);
++	g_assert(!context->ipv4_address);
++	free_context(context);
++}
++
++/* A context set to IPv6 only keeps its IPv4 off */
++static void test_ipv4_off_stays_off(void)
++{
++	struct network_context *context = active_context(-1);
++
++	reset();
++	context->ipv4_address = NULL;
++	context->ipv4_method = CONNMAN_IPCONFIG_METHOD_OFF;
++	extract_no_ipv4(context);
++	g_assert_cmpint(context->ipv4_method, ==,
++				CONNMAN_IPCONFIG_METHOD_OFF);
++	free_context(context);
++}
++
+ int main(int argc, char *argv[])
+ {
+ 	g_test_init(&argc, &argv, NULL);
+@@ -412,6 +572,12 @@ int main(int argc, char *argv[])
+ 				test_disconnected_drops_ra_default_route);
+ 	g_test_add_func("/ofono/ipv6/no-interface",
+ 				test_no_interface_no_ipv6_conf);
++	g_test_add_func("/ofono/ipv4/static", test_ipv4_static);
++	g_test_add_func("/ofono/ipv4/static-without-address",
++				test_ipv4_static_without_address);
++	g_test_add_func("/ofono/ipv4/gone-on-reactivation",
++				test_ipv4_gone_on_reactivation);
++	g_test_add_func("/ofono/ipv4/off-stays-off", test_ipv4_off_stays_off);
+ 	g_test_add_func("/ofono/ipv6/write-conf-file",
+ 				test_write_ipv6_conf_file);
+ 

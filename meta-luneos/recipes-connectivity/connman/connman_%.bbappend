@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 # oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r2"
+PR = "r3"
 
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
@@ -131,6 +131,12 @@ SRC_URI += "file://0026-ofono-take-IPv6-default-routes-only-on-an-active-con.pat
 # Off by default; connman-conf turns it on for Halium. With its unit test,
 # unit/test-rfkill.
 SRC_URI += "file://0027-rfkill-BluetoothRfkillAdaptersOnly-for-chips-powered.patch"
+
+# A dual-stack context the network answers with IPv6 only (T-Mobile US on a
+# Pixel 6a): oFono reports a static IPv4 without an address, which the plugin
+# took for a failed connection. That is no IPv4; the IPv6 settings connect.
+# With its unit tests, in unit/test-ofono.
+SRC_URI += "file://0028-ofono-a-static-IPv4-without-an-address-is-no-IPv4.patch"
 
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's
 # CapabilityBoundingSet on connman-vpn.service is missing CAP_SYS_ADMIN and
