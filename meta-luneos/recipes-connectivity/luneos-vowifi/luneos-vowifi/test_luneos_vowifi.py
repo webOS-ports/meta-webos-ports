@@ -522,7 +522,80 @@ class ModemConf(unittest.TestCase):
     def test_handover_v4_only(self):
         with open(vw.HANDOVER, "w") as f:
             f.write("VOWIFI_HO_VIP4=10.20.30.40\n")
-        self.assertIn("vips = 10.20.30.40,::\n", self.conf(True))
+        self.assertIn("vips = 10.20.30.40\n", self.conf(True))
+
+    def test_handover_v6_only_asks_for_no_ipv4(self):
+        # T-Mobile US: the LTE IMS PDN is IPv6 only
+        with open(vw.HANDOVER, "w") as f:
+            f.write("VOWIFI_HO_VIP6=2607:fb90:1:2::3\n")
+        c = self.conf(True)
+        self.assertIn("vips = 2607:fb90:1:2::3\n", c)
+        self.assertNotIn("0.0.0.0,", c)
+
+    def test_returns_vips(self):
+        self.assertEqual(vw.write_conf("001010123456789", "001", "01", ["192.0.2.1"], True),
+                         "0.0.0.0,::")
+        with open(vw.HANDOVER, "w") as f:
+            f.write("VOWIFI_HO_VIP6=2607:fb90:1:2::3\n")
+        self.assertEqual(vw.write_conf("001010123456789", "001", "01", ["192.0.2.1"], True),
+                         "2607:fb90:1:2::3")
+        self.assertEqual(vw.write_conf("001010123456789", "001", "01", ["192.0.2.1"], False),
+                         "0.0.0.0")
+
+
+# swanctl --initiate --loglevel 2 of a handover the ePDG refused; the
+# parsed/generating lines are the tester's (bluejay, 7 Dec 2026)
+REFUSED = """[IKE] building INTERNAL_IP6_ADDRESS attribute
+[IKE] building INTERNAL_IP6_DNS attribute
+[IKE] building P_CSCF_IP6_ADDRESS attribute
+[ENC] generating IKE_AUTH request 1 [ IDi N(INIT_CONTACT) IDr CPRQ(ADDR6 DNS6 PCSCF6) SA TSi TSr N(EAP_ONLY) N(MSG_ID_SYN_SUP) ]
+[ENC] parsed IKE_AUTH response 2 [ EAP/SUCC ]
+[ENC] parsed INFORMATIONAL request 0 [ D ]
+[ENC] parsed IKE_AUTH response 3 [ N(INT_ADDR_FAIL) ]
+[IKE] AUTH payload missing
+[ENC] generating INFORMATIONAL request 4 [ N(AUTH_FAILED) ]
+"""
+
+UP = """[IKE] building INTERNAL_IP4_ADDRESS attribute
+[IKE] building INTERNAL_IP6_ADDRESS attribute
+[ENC] parsed IKE_AUTH response 3 [ AUTH CPRP(ADDR6 DNS6 DNS6 PCSCF6) SA TSi TSr ]
+[IKE] processing INTERNAL_IP6_ADDRESS attribute
+[IKE] processing INTERNAL_IP6_DNS attribute
+[IKE] processing INTERNAL_IP6_DNS attribute
+[IKE] processing P_CSCF_IP6_ADDRESS attribute
+"""
+
+
+class Report(unittest.TestCase):
+    def test_refused_handover(self):
+        r = vw.ike_report(REFUSED)
+        self.assertEqual(r[0], "asked for INTERNAL_IP6_ADDRESS INTERNAL_IP6_DNS P_CSCF_IP6_ADDRESS")
+        self.assertEqual(r[1], "got no attributes")
+        self.assertIn("ePDG sent N(INT_ADDR_FAIL) in IKE_AUTH 3: it could not assign the inner "
+                      "address asked for", r)
+        # our own AUTH_FAILED is not the ePDG's
+        self.assertFalse(any("AUTH_FAILED" in l for l in r), r)
+
+    def test_up(self):
+        r = vw.ike_report(UP)
+        self.assertEqual(r[0], "asked for INTERNAL_IP4_ADDRESS INTERNAL_IP6_ADDRESS")
+        self.assertEqual(r[1], "got INTERNAL_IP6_ADDRESS INTERNAL_IP6_DNS P_CSCF_IP6_ADDRESS")
+        self.assertEqual(len(r), 2)
+
+    def test_attributes_once(self):
+        # charon builds the request again for the next of the ePDG's addresses
+        r = vw.ike_report(REFUSED + REFUSED)
+        self.assertEqual(r[0], "asked for INTERNAL_IP6_ADDRESS INTERNAL_IP6_DNS P_CSCF_IP6_ADDRESS")
+
+    def test_3gpp_notify_kept_as_is(self):
+        r = vw.ike_report("[ENC] parsed IKE_AUTH response 1 [ N(41041) ]\n")
+        self.assertEqual(r, ["got no attributes", "ePDG sent N(41041) in IKE_AUTH 1"])
+
+    def test_describe_vips(self):
+        self.assertEqual(vw.describe_vips("0.0.0.0,::"), "any IPv4 address, any IPv6 address")
+        self.assertEqual(vw.describe_vips("2607:fb90:1:2::3"),
+                         "IPv6 2607:fb90:1:2::3 (kept from LTE)")
+        self.assertEqual(vw.describe_vips("10.20.30.40"), "IPv4 10.20.30.40 (kept from LTE)")
 
 
 class ModemTunnel(Harness):
@@ -582,6 +655,31 @@ class ModemTunnel(Harness):
         self.assertFalse(self.initiated())
         self.assertIsNone(self.v.up_key)
         self.assertGreater(self.v.next_try, self.now)
+
+    def test_refused_handover_is_logged(self):
+        self.v.down("test")
+        self.cmds.clear()
+        self.logs.clear()
+        self.now += vw.MIN_INTERVAL
+
+        def refused(*cmd, quiet=False):
+            self.cmds.append(cmd)
+            if cmd[:2] == ("swanctl", "--initiate"):
+                return Proc(1, REFUSED)
+            return Proc(0)
+
+        with mock.patch.object(vw, "run", refused), \
+                mock.patch.object(vw, "write_conf", lambda *a: "2607:fb90:1:2::3"):
+            self.v.tick()
+        init = [c for c in self.cmds if c[:2] == ("swanctl", "--initiate")][0]
+        self.assertEqual(init[-2:], ("--loglevel", "2"))
+        self.assertIn("initiating the ePDG tunnel to epdg.epc.mnc001.mcc001.pub.3gppnetwork.org "
+                      "over wlan0, asking for IPv6 2607:fb90:1:2::3 (kept from LTE)", self.logs)
+        self.assertIn("  asked for INTERNAL_IP6_ADDRESS INTERNAL_IP6_DNS P_CSCF_IP6_ADDRESS",
+                      self.logs)
+        self.assertIn("  ePDG sent N(INT_ADDR_FAIL) in IKE_AUTH 3: it could not assign the inner "
+                      "address asked for", self.logs)
+        self.assertIsNone(self.v.up_key)
 
     def test_xfrm_interface_follows_the_wifi(self):
         self.cmds.clear()

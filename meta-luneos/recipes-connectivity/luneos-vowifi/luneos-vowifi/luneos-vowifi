@@ -37,8 +37,14 @@
 #   ipsec42 meet the policies (if_id), so ::/0 takes no other traffic.
 # - ofonod (ext-slsi) holds the tunnel down as luneos-imsd does. For a
 #   handover from LTE it first writes /run/luneos-vowifi/handover with the
-#   LTE IMS PDN's addresses, and the ePDG is asked for those (TS 24.302
-#   7.2.2: an IP address the UE asks for keeps the PDN).
+#   LTE IMS PDN's addresses, and the ePDG is asked for those and for no
+#   other family (TS 24.302 7.2.2: an IP address the UE asks for keeps the
+#   PDN). A T-Mobile US ePDG refused the handover of an IPv6-only IMS PDN
+#   asked for both families with INTERNAL_ADDRESS_FAILURE (7 Dec 2026);
+#   whether the IPv4 request was why is not known yet.
+# - Each attempt logs what it asks the ePDG for, and a failed one which
+#   configuration attributes went out and came back and the notify the ePDG
+#   answered with, from swanctl's log at level 2.
 #
 # /run/luneos-vowifi is root:radio 1770: ofonod runs as radio (uid 1001,
 # binder.conf Identity) and writes its hold and handover files there and
@@ -50,6 +56,7 @@
 
 import grp
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -305,12 +312,68 @@ def run(*cmd, quiet=False):
     return p
 
 
+# IKEv2 notifies as charon prints them (its short names for RFC 7296 3.10.1)
+# and what an ePDG means by them. 3GPP's own (TS 24.302 8.1.2.2) are left as
+# charon prints them: the number in brackets.
+NOTIFY_MEANING = {
+    "INT_ADDR_FAIL": "it could not assign the inner address asked for",
+    "AUTH_FAILED": "it did not accept the authentication",
+    "NO_PROP": "it accepted none of the proposals",
+    "TS_UNACCEPT": "it did not accept the traffic selectors",
+    "FAIL_CP_REQ": "it wanted a configuration request",
+    "INVAL_SYN": "it found the message malformed",
+    "INVAL_KE": "it wanted another Diffie-Hellman group",
+    "NO_ADD_SAS": "it takes no more SAs",
+}
+
+
+def describe_vips(vips):
+    """What a vips line asks the ePDG for, in words for the log."""
+    out = []
+    for a in vips.split(","):
+        if a == "0.0.0.0":
+            out.append("any IPv4 address")
+        elif a == "::":
+            out.append("any IPv6 address")
+        else:
+            out.append("%s %s (kept from LTE)" % ("IPv6" if ":" in a else "IPv4", a))
+    return ", ".join(out)
+
+
+def ike_report(text):
+    """From swanctl --loglevel 2: the attributes sent and received, and the
+    notifies the ePDG answered with, as lines for the log."""
+    sent, got, lines = [], [], []
+    for line in text.splitlines():
+        m = re.search(r"building (\S+) attribute", line)
+        if m and m.group(1) not in sent:
+            sent.append(m.group(1))
+        m = re.search(r"processing (\S+) attribute", line)
+        if m and m.group(1) not in got:
+            got.append(m.group(1))
+        m = re.search(r"parsed (\S+) (?:response|request) (\d+) \[(.*)\]", line)
+        if m:
+            for n in re.findall(r"N\(([^)]+)\)", m.group(3)):
+                meaning = NOTIFY_MEANING.get(n)
+                lines.append("ePDG sent N(%s) in %s %s%s" % (
+                    n, m.group(1), m.group(2), ": " + meaning if meaning else ""))
+    if sent:
+        lines.insert(0, "asked for %s" % " ".join(sent))
+    lines.insert(1 if sent else 0, "got %s" % (" ".join(got) or "no attributes"))
+    return lines
+
+
 def write_conf(imsi, mcc, mnc, epdg_addrs, modem=False):
+    """Write the connection; returns the vips line's value."""
     mnc3 = mnc.zfill(3)
     nai = "0%s@nai.epc.mnc%s.mcc%s.3gppnetwork.org" % (imsi, mnc3, mcc)
     if modem:
         v4, v6 = handover_vips()
-        vips = "%s,%s" % (v4 or "0.0.0.0", v6 or "::")
+        if v4 or v6:
+            # a handover: only the LTE PDN's own families
+            vips = ",".join(a for a in (v4, v6) if a)
+        else:
+            vips = "0.0.0.0,::"
         remote_ts = "0.0.0.0/0,::/0"
         # Route-based: only what is routed into the XFRM interface
         child_extra = "                if_id_in = %d\n                if_id_out = %d\n" % (XFRM_IF_ID, XFRM_IF_ID)
@@ -367,6 +430,7 @@ def write_conf(imsi, mcc, mnc, epdg_addrs, modem=False):
     with os.fdopen(fd, "w") as f:
         f.write(conf)
     os.replace(tmp, CONF)
+    return vips
 
 
 def write_simaka_conf(modem):
@@ -588,22 +652,31 @@ class VoWiFi:
                 self.fail(0)
                 return
             self.write_access(iface)
-        write_conf(imsi, mcc, mnc, addrs, modem)
+        vips = write_conf(imsi, mcc, mnc, addrs, modem)
         if write_simaka_conf(modem_path):
             run("swanctl", "--reload-settings")
         if run("swanctl", "--load-conns", "--file", CONF).returncode:
             self.fail(0)
             return
-        log("initiating the ePDG tunnel to %s over %s" % (fqdn, iface))
-        p = run("swanctl", "--initiate", "--child", CHILD, "--ike", CONN, "--timeout", "60", quiet=True)
+        log("initiating the ePDG tunnel to %s over %s%s" % (
+            fqdn, iface, ", asking for " + describe_vips(vips) if vips else ""))
+        # Level 2: the configuration attributes, for the reports below
+        p = run("swanctl", "--initiate", "--child", CHILD, "--ike", CONN, "--timeout", "60",
+                "--loglevel", "2", quiet=True)
+        out = p.stdout + p.stderr
         if p.returncode == 0 and self.tunnel_established():
             log("ePDG tunnel up")
+            # what the ePDG gave: the attributes that came back
+            for line in ike_report(out):
+                if line.startswith("got "):
+                    log("  " + line)
             self.up_key = key
             self.backoff = BACKOFF_MIN
             return
-        out = p.stdout + p.stderr
         reason = [l for l in out.splitlines() if "AUTH" in l or "failed" in l or "notify" in l]
         log("ePDG tunnel failed: %s" % ("; ".join(reason[-3:]) or "see charon's log"))
+        for line in ike_report(out):
+            log("  " + line)
         run("swanctl", "--terminate", "--ike", CONN, "--timeout", "5", quiet=True)
         self.drop_routes()
         self.fail(backoff_from_log(out))
