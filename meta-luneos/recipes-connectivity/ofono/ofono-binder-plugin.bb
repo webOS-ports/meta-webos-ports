@@ -47,10 +47,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0033-ofono-binder-Switch-to-the-card-slot-with-a-card-whe.patch \
            file://0034-ofono-binder-Read-Radio-1.6-data-call-addresses-as-L.patch \
            file://0035-ofono-binder-Take-the-system-state-from-luna-service.patch \
+           file://0036-ofono-binder-Keep-ActiveCardSlot-in-step-with-the-sl.patch \
 "
 
 PV = "1.1.43"
-PR = "r24"
+PR = "r25"
 SRCREV = "a75766d94664b8c414d1ddce2b2972a5bcab289d"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
