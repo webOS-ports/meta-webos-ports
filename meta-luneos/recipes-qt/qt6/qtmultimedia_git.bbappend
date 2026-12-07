@@ -1,6 +1,6 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 
-PR = "r1"
+PR = "r2"
 
 # The GStreamer-specific Qt SPI (QGStreamerVideoSource + QGStreamerInterface,
 # QtMultimedia/spi/) is off by default (AUTODETECT false). The Camera app
@@ -23,3 +23,5 @@ SRC_URI += "file://0006-gstreamer-mediarecorder-apply-the-audio-settings-to-the-
 SRC_URI += "file://0007-video-pack-padded-rows-before-uploading-them-where-the-RHI-cannot-take-a-stride.patch"
 
 SRC_URI += "file://0008-gstreamer-show-gst-droid-hardware-decoder-buffers-as-external-textures.patch"
+
+SRC_URI += "file://0009-gstreamer-keep-the-video-orientation-on-gst-droid-hardware-decoder-buffers.patch"
