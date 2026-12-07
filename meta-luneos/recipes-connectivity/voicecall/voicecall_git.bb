@@ -5,7 +5,7 @@ LIC_FILES_CHKSUM = "file://src/main.cpp;beginline=1;endline=18;md5=a513bca9b1708
 DEPENDS += "qtbase qtmultimedia qtpositioning libqofono"
 
 PV = "0.9.0+git"
-PR = "r2"
+PR = "r3"
 SRCREV = "648ff950747c572091ba40327afb1aea22955ba8"
 
 inherit qt6-qmake
@@ -34,10 +34,14 @@ SRC_URI = "git://github.com/sailfishos/voicecall.git;protocol=https;branch=maste
            file://0015-voicecall-Say-whether-a-call-is-carried-over-IMS.patch \
            file://0016-oneshot-Don-t-follow-user-controlled-links-when-movi.patch \
            file://0017-ofono-Report-a-call-held-by-the-remote-party.patch \
+           file://0018-plugins-Make-the-MCE-plugin-optional.patch \
 "
 
 #enable debugging in voicecall. This is now merged upstream so we don't need patches anymore to enable this for each individual file.
 EXTRA_QMAKEVARS_PRE += "CONFIG+=enable-debug VOICECALL_INSTALL_LIBDIR=${libdir}"
+# LuneOS has no MCE: its plugin would only fail a D-Bus call on every call
+# state change. luna-displaymanager takes the call state from audiod.
+EXTRA_QMAKEVARS_PRE += "CONFIG+=disable-mce"
 
 # Separated build dirs doesn't work with this component currently due to the way it deals
 # with its self build dependencies.
