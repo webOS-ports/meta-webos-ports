@@ -118,6 +118,7 @@ SRC_URI:append = " \
   file://0172-gobi-create-the-SIM-authentication-atom.patch \
   file://0173-qmimodem-fetch-a-T-0-card-s-answer-with-GET-RESPONSE.patch \
   file://0174-unit-test-fetching-a-T-0-answer-with-GET-RESPONSE.patch \
+  file://0175-qmimodem-report-a-call-s-IMS-flag-and-its-cellular-b.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
