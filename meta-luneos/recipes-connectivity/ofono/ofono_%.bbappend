@@ -5,7 +5,6 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # Bump it whenever the patches below change what is built.
 PR = "r15"
 
-DEPENDS += "dbus-glib libmce-glib"
 # The modem stack differs per machine class. The default is the mainline
 # kernel stack; a Halium device instead drives its modem through
 # ofono-binder-plugin, which needs the extension APIs, and must not pull in

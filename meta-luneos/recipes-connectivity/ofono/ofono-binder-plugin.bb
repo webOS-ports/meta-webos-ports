@@ -6,6 +6,10 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=79d356a113871df9a6301458b5de257a"
 SECTION = "webos/support"
 
 DEPENDS = "ofono ofono-ext libgbinder libgbinder-radio glib-2.0 libglibutil libofonobinderpluginext"
+# Battery and charger states still come from MCE, through libmce-glib.
+# It used to arrive only through ofono's DEPENDS, which oFono itself
+# never used.
+DEPENDS += "libmce-glib"
 # LUNEOS=1: the display state comes from luna-displaymanager, not MCE
 DEPENDS += "luna-service2 json-c"
 
