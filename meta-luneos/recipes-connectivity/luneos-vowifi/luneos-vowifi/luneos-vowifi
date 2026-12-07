@@ -40,9 +40,15 @@
 #   LTE IMS PDN's addresses, and the ePDG is asked for those (TS 24.302
 #   7.2.2: an IP address the UE asks for keeps the PDN).
 #
-# The connection file holds the subscriber's NAI, so it lives in a 0700
-# directory under /run and the IMSI is never logged.
+# /run/luneos-vowifi is root:radio 1770: ofonod runs as radio (uid 1001,
+# binder.conf Identity) and writes its hold and handover files there and
+# reads ims.env, and the sticky bit keeps it off the files root wrote. What
+# only charon and this daemon read - the connection file, which holds the
+# subscriber's NAI, the access details and the modem for eap-simaka-ofono -
+# lives in the 0700 charon/ below it, so ofonod can neither read nor plant
+# any of it. The IMSI is never logged.
 
+import grp
 import os
 import socket
 import subprocess
@@ -52,10 +58,16 @@ import time
 from gi.repository import Gio, GLib
 
 RUN = "/run/luneos-vowifi"
-CONF = RUN + "/swanctl.conf"
+PRIVATE = RUN + "/charon"
+CONF = PRIVATE + "/swanctl.conf"
+# charon includes it into charon.plugins.eap-simaka-ofono
+# (charon-luneos-vowifi.conf)
+SIMAKA_CONF = PRIVATE + "/eap-simaka-ofono.conf"
 UPDOWN = "/usr/libexec/luneos-vowifi/updown"
 ENV = RUN + "/ims.env"
-ACCESS = RUN + "/access.env"
+ACCESS = PRIVATE + "/access.env"
+# ofonod's group once it has changed identity
+RUN_GROUP = "radio"
 HOLD = RUN + "/hold"
 PENDING = RUN + "/pending"
 RESTART = RUN + "/restart"
@@ -96,6 +108,24 @@ bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
 
 def log(msg):
     print("luneos-vowifi: " + msg, flush=True)
+
+
+def make_run():
+    """RUN as root:radio 1770 (0700 without a radio group), PRIVATE 0700.
+
+    Also run before ofono.service (luneos-vowifi-rundir.service): ofonod
+    watches ims.env from its start, and its sandbox makes /run read-only
+    but for a RUN that already exists then (ReadWritePaths=).
+    """
+    os.makedirs(RUN, exist_ok=True)
+    try:
+        os.chown(RUN, -1, grp.getgrnam(RUN_GROUP).gr_gid)
+        mode = 0o1770
+    except (KeyError, OSError):
+        mode = 0o700
+    os.chmod(RUN, mode)
+    os.makedirs(PRIVATE, mode=0o700, exist_ok=True)
+    os.chmod(PRIVATE, 0o700)
 
 
 def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
@@ -315,13 +345,37 @@ def write_conf(imsi, mcc, mnc, epdg_addrs, modem=False):
 """ % {"conn": CONN, "addrs": ",".join(epdg_addrs), "nai": nai, "apn": APN,
        "child": CHILD, "updown": UPDOWN, "vips": vips, "remote_ts": remote_ts,
        "child_extra": child_extra, "remote_ts_comment": remote_ts_comment}
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
-    os.chmod(RUN, 0o700)
+    make_run()
     tmp = CONF + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(conf)
     os.replace(tmp, CONF)
+
+
+def write_simaka_conf(modem):
+    """Have eap-simaka-ofono run AKA on the USIM of the modem sim_state() chose.
+
+    Left to itself the plugin takes the first modem oFono lists, which on a
+    dual-SIM phone can be the one without the SIM (bluejay with its eSIM on
+    /ril_0: GetApplications on /ril_1, "no USIM application found", 6 Dec
+    2026). Returns whether the setting changed; charon then needs
+    --reload-settings.
+    """
+    text = "modem = %s\n" % modem
+    try:
+        with open(SIMAKA_CONF) as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    make_run()
+    tmp = SIMAKA_CONF + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, SIMAKA_CONF)
+    return True
 
 
 def backoff_from_log(text):
@@ -354,7 +408,7 @@ class VoWiFi:
             return
         try:
             if on:
-                os.makedirs(os.path.dirname(PENDING), mode=0o700, exist_ok=True)
+                make_run()
                 with open(PENDING, "w"):
                     pass
             else:
@@ -394,7 +448,7 @@ class VoWiFi:
         """What the updown hook adds to ims.env about the Wi-Fi."""
         bssid = wifi_bssid(iface)
         try:
-            os.makedirs(RUN, mode=0o700, exist_ok=True)
+            make_run()
             with open(ACCESS, "w") as f:
                 f.write("VOWIFI_IFNAME=%s\n" % XFRM_IF)
                 f.write("VOWIFI_MTU=%d\n" % XFRM_MTU)
@@ -465,7 +519,7 @@ class VoWiFi:
             self.sim_lost_at = None
             if self.up_key is not None and self.up_key[:3] == sim[1:]:
                 log("SIM back, tunnel kept")
-        _modem, imsi, mcc, mnc = sim
+        modem_path, imsi, mcc, mnc = sim
         service, iface, _addr, gw = wifi
         # Not the address: it can change under DHCP without the ePDG minding,
         # and the tunnel must never chase its own inner address.
@@ -510,6 +564,8 @@ class VoWiFi:
                 return
             self.write_access(iface)
         write_conf(imsi, mcc, mnc, addrs, modem)
+        if write_simaka_conf(modem_path):
+            run("swanctl", "--reload-settings")
         if run("swanctl", "--load-conns", "--file", CONF).returncode:
             self.fail(0)
             return
@@ -549,6 +605,9 @@ class VoWiFi:
 
 
 def main():
+    if sys.argv[1:] == ["--rundir"]:
+        make_run()
+        return 0
     v = VoWiFi()
     loop = GLib.MainLoop()
     pending = [False]
@@ -587,7 +646,7 @@ def main():
 
     GLib.timeout_add_seconds(30, periodic)
     # luneos-imsd's hold, as it comes and goes
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    make_run()
     hold_monitor = Gio.File.new_for_path(HOLD).monitor_file(Gio.FileMonitorFlags.NONE, None)
     hold_monitor.connect("changed", kick)
     restart_monitor = Gio.File.new_for_path(RESTART).monitor_file(Gio.FileMonitorFlags.NONE, None)

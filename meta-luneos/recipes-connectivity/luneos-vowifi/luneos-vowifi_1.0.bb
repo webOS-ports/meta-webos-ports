@@ -14,6 +14,7 @@ SRC_URI = " \
     file://luneos-vowifi \
     file://luneos-vowifi-updown \
     file://luneos-vowifi.service \
+    file://luneos-vowifi-rundir.service \
     file://charon-luneos-vowifi.conf \
     file://strongswan-luneos-vowifi.conf \
 "
@@ -23,7 +24,7 @@ S = "${UNPACKDIR}"
 
 inherit systemd allarch
 
-PR = "r8"
+PR = "r9"
 
 # fips-prf: eap-aka derives its keys with the FIPS 186 PRF, and without the
 # plugin charon cannot create the method at all - it answers the ePDG's
@@ -43,10 +44,11 @@ do_install() {
     install -m 0755 ${UNPACKDIR}/luneos-vowifi ${D}${sbindir}/luneos-vowifi
     install -m 0755 ${UNPACKDIR}/luneos-vowifi-updown ${D}${libexecdir}/luneos-vowifi/updown
     install -m 0644 ${UNPACKDIR}/luneos-vowifi.service ${D}${systemd_system_unitdir}/
+    install -m 0644 ${UNPACKDIR}/luneos-vowifi-rundir.service ${D}${systemd_system_unitdir}/
     install -m 0644 ${UNPACKDIR}/charon-luneos-vowifi.conf ${D}${sysconfdir}/strongswan.d/charon/luneos-vowifi.conf
     install -m 0644 ${UNPACKDIR}/strongswan-luneos-vowifi.conf ${D}${sysconfdir}/strongswan.d/luneos-vowifi.conf
 }
 
-SYSTEMD_SERVICE:${PN} = "luneos-vowifi.service"
+SYSTEMD_SERVICE:${PN} = "luneos-vowifi.service luneos-vowifi-rundir.service"
 SYSTEMD_AUTO_ENABLE = "enable"
-FILES:${PN} += "${systemd_system_unitdir}/luneos-vowifi.service"
+FILES:${PN} += "${systemd_system_unitdir}/luneos-vowifi.service ${systemd_system_unitdir}/luneos-vowifi-rundir.service"

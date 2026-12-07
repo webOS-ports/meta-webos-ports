@@ -54,6 +54,9 @@ class Harness(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         patches = [
+            mock.patch.object(vw, "RUN", self.tmp.name),
+            mock.patch.object(vw, "PRIVATE", os.path.join(self.tmp.name, "charon")),
+            mock.patch.object(vw, "SIMAKA_CONF", os.path.join(self.tmp.name, "charon", "simaka.conf")),
             mock.patch.object(vw, "HOLD", os.path.join(self.tmp.name, "hold")),
             mock.patch.object(vw, "PENDING", os.path.join(self.tmp.name, "pending")),
             mock.patch.object(vw, "RESTART", os.path.join(self.tmp.name, "restart")),
@@ -414,7 +417,8 @@ class ModemConf(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         for name, value in (("RUN", self.tmp.name),
-                            ("CONF", os.path.join(self.tmp.name, "swanctl.conf")),
+                            ("PRIVATE", os.path.join(self.tmp.name, "charon")),
+                            ("CONF", os.path.join(self.tmp.name, "charon", "swanctl.conf")),
                             ("HANDOVER", os.path.join(self.tmp.name, "handover"))):
             p = mock.patch.object(vw, name, value)
             p.start()
@@ -469,8 +473,8 @@ class ModemTunnel(Harness):
         self.addCleanup(p.stop)
         run_dir = tempfile.TemporaryDirectory()
         self.addCleanup(run_dir.cleanup)
-        for name, value in (("RUN", run_dir.name),
-                            ("ACCESS", os.path.join(run_dir.name, "access.env"))):
+        # Harness points RUN and PRIVATE at its own directory
+        for name, value in (("ACCESS", os.path.join(run_dir.name, "access.env")),):
             p = mock.patch.object(vw, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -523,3 +527,78 @@ class ModemTunnel(Harness):
         self.assertIn(("ip", "link", "add", "ipsec42", "type", "xfrm", "dev", "wlan1",
                        "if_id", "42"), self.cmds)
         self.assertEqual(self.v.xfrm_dev, "wlan1")
+
+
+class SimakaModem(Harness):
+    """eap-simaka-ofono is pointed at the modem whose SIM is ready."""
+
+    def reloads(self):
+        return [c for c in self.cmds if c[:2] == ("swanctl", "--reload-settings")]
+
+    def again(self):
+        """The tunnel is lost and set up again."""
+        self.v.up_key = None
+        self.now += vw.MIN_INTERVAL
+        self.v.tick()
+
+    def test_first_attempt_writes_the_modem(self):
+        with open(vw.SIMAKA_CONF) as f:
+            self.assertEqual(f.read(), "modem = /ril_0\n")
+        self.assertEqual(os.stat(vw.SIMAKA_CONF).st_mode & 0o777, 0o600)
+
+    def test_same_modem_no_reload(self):
+        self.again()
+        self.assertTrue(self.initiated())
+        self.assertEqual(self.reloads(), [])
+
+    def test_other_modem_rewritten_and_reloaded_before_initiate(self):
+        self.sim = ("/ril_1",) + SIM[1:]
+        self.again()
+        with open(vw.SIMAKA_CONF) as f:
+            self.assertEqual(f.read(), "modem = /ril_1\n")
+        verbs = [c[1] for c in self.cmds if c[0] == "swanctl"]
+        self.assertLess(verbs.index("--reload-settings"), verbs.index("--initiate"))
+
+
+class MakeRun(unittest.TestCase):
+    """The run directory ofonod shares, and the private one it may not see."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        for name, value in (("RUN", self.run_dir),
+                            ("PRIVATE", os.path.join(self.run_dir, "charon"))):
+            p = mock.patch.object(vw, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def modes(self):
+        return (os.stat(vw.RUN).st_mode & 0o7777, os.stat(vw.PRIVATE).st_mode & 0o7777)
+
+    def test_radio_group_sticky_and_group_writable(self):
+        gid = os.getgid()
+        with mock.patch.object(vw.grp, "getgrnam", lambda n: mock.Mock(gr_gid=gid)):
+            vw.make_run()
+        self.assertEqual(self.modes(), (0o1770, 0o700))
+        self.assertEqual(os.stat(vw.RUN).st_gid, gid)
+
+    def test_no_radio_group_private(self):
+        def missing(name):
+            raise KeyError(name)
+        with mock.patch.object(vw.grp, "getgrnam", missing):
+            vw.make_run()
+        self.assertEqual(self.modes(), (0o700, 0o700))
+
+    def test_tightens_a_loose_private_dir(self):
+        os.makedirs(vw.PRIVATE, mode=0o777)
+        os.chmod(vw.PRIVATE, 0o777)
+        with mock.patch.object(vw.grp, "getgrnam", lambda n: mock.Mock(gr_gid=os.getgid())):
+            vw.make_run()
+        self.assertEqual(self.modes()[1], 0o700)
+
+    def test_rundir_option_only_makes_the_directories(self):
+        with mock.patch.object(vw.sys, "argv", ["luneos-vowifi", "--rundir"]), \
+                mock.patch.object(vw, "VoWiFi", side_effect=AssertionError("daemon started")):
+            self.assertEqual(vw.main(), 0)
+        self.assertTrue(os.path.isdir(vw.PRIVATE))
