@@ -1,0 +1,1946 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Take the system state from luna-service2 on
+ LuneOS
+
+LuneOS has no MCE. With SYSTEM=luna the display state comes from
+luna-displaymanager and the battery and charger states from batteryd,
+over luna-service2:
+
+- display: a subscription to luna://com.palm.display/status while
+  com.palm.display is up, "state" in the first reply and "event" in
+  later ones. Dimmed counts as on.
+- battery: batteryd's batteryStatus signal and, whenever batteryd
+  appears, its batteryStatusQuery. "percent" maps to EMPTY at 2% or
+  less and LOW at 10% or less, the limits MCE uses.
+- charger: batteryd's chargerStatus signal and chargerStatusQuery;
+  "connected" says whether any charger is.
+
+An error reply, or the service going away, makes that state unknown;
+an addmatch error says nothing about it.
+
+ofonod joins the luna bus as org.webosports.ofono.binder, retrying every
+2 s until the hub is up. The role, permission and manifest files the
+hub needs are in LuneOS/sysbus; make install puts them in place with
+SYSTEM=luna. The queries need batteryd.management.
+
+[unit] Add unit_system_luna, built with SYSTEM=luna.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ .../org.webosports.ofono.binder.manifest.json |   10 +
+ .../org.webosports.ofono.binder.perm.json     |    3 +
+ .../org.webosports.ofono.binder.role.json     |   12 +
+ Makefile                                      |   26 +
+ src/binder_system_luna.c                      |  674 ++++++++++
+ unit/Makefile                                 |    3 +
+ unit/coverage/run                             |    1 +
+ unit/unit_system_luna/Makefile                |    9 +
+ unit/unit_system_luna/unit_system_luna.c      | 1082 +++++++++++++++++
+ 9 files changed, 1820 insertions(+)
+ create mode 100644 LuneOS/sysbus/org.webosports.ofono.binder.manifest.json
+ create mode 100644 LuneOS/sysbus/org.webosports.ofono.binder.perm.json
+ create mode 100644 LuneOS/sysbus/org.webosports.ofono.binder.role.json
+ create mode 100644 src/binder_system_luna.c
+ create mode 100644 unit/unit_system_luna/Makefile
+ create mode 100644 unit/unit_system_luna/unit_system_luna.c
+
+diff --git a/LuneOS/sysbus/org.webosports.ofono.binder.manifest.json b/LuneOS/sysbus/org.webosports.ofono.binder.manifest.json
+new file mode 100644
+index 0000000..1182f6c
+--- /dev/null
++++ b/LuneOS/sysbus/org.webosports.ofono.binder.manifest.json
+@@ -0,0 +1,10 @@
++{
++    "id": "org.webosports.ofono.binder",
++    "version": "1.0.0",
++    "roleFiles": [
++        "/usr/share/luna-service2/roles.d/org.webosports.ofono.binder.role.json"
++    ],
++    "clientPermissionFiles": [
++        "/usr/share/luna-service2/client-permissions.d/org.webosports.ofono.binder.perm.json"
++    ]
++}
+diff --git a/LuneOS/sysbus/org.webosports.ofono.binder.perm.json b/LuneOS/sysbus/org.webosports.ofono.binder.perm.json
+new file mode 100644
+index 0000000..9e471be
+--- /dev/null
++++ b/LuneOS/sysbus/org.webosports.ofono.binder.perm.json
+@@ -0,0 +1,3 @@
++{
++    "org.webosports.ofono.binder": ["display.query", "batteryd.management"]
++}
+diff --git a/LuneOS/sysbus/org.webosports.ofono.binder.role.json b/LuneOS/sysbus/org.webosports.ofono.binder.role.json
+new file mode 100644
+index 0000000..03ccdcf
+--- /dev/null
++++ b/LuneOS/sysbus/org.webosports.ofono.binder.role.json
+@@ -0,0 +1,12 @@
++{
++    "exeName": "/usr/sbin/ofonod",
++    "type": "regular",
++    "trustLevel": "oem",
++    "allowedNames": ["org.webosports.ofono.binder"],
++    "permissions": [
++        {
++            "service": "org.webosports.ofono.binder",
++            "outbound": ["com.palm.display", "com.webos.service.battery"]
++        }
++    ]
++}
+diff --git a/Makefile b/Makefile
+index c0ac3e6..4b718cb 100644
+--- a/Makefile
++++ b/Makefile
+@@ -86,6 +86,12 @@ ifeq ($(SYSTEM),mce)
+ LDPKGS += libmce-glib
+ endif
+ 
++# SYSTEM=luna (LuneOS): the display state from luna-displaymanager, the
++# battery and charger states from batteryd, over luna-service2.
++ifeq ($(SYSTEM),luna)
++LDPKGS += luna-service2 json-c
++endif
++
+ #
+ # Directories
+ #
+@@ -247,8 +253,28 @@ ABS_PLUGINDIR := $(shell echo /$(PLUGINDIR) | sed -r 's|/+|/|g')
+ INSTALL = install
+ INSTALL_PLUGIN_DIR = $(DESTDIR)$(ABS_PLUGINDIR)
+ 
++#
++# With SYSTEM=luna ofonod joins the luna bus. The hub lets it on only
++# under a name its role file allows for ofonod, lets it make the calls
++# only with the groups its permission file lists, and reads those two
++# files only when a manifest lists them.
++#
++
++LS2_NAME = org.webosports.ofono.binder
++LS2_FILES = LuneOS/sysbus
++LS2_DIR = $(DESTDIR)/usr/share/luna-service2
++
+ install: $(INSTALL_PLUGIN_DIR)
+ 	$(INSTALL) -m 755 $(RELEASE_SO) $(INSTALL_PLUGIN_DIR)
++ifeq ($(SYSTEM),luna)
++	$(INSTALL) -d $(LS2_DIR)/roles.d $(LS2_DIR)/client-permissions.d \
++	    $(LS2_DIR)/manifests.d
++	$(INSTALL) -m 644 $(LS2_FILES)/$(LS2_NAME).role.json $(LS2_DIR)/roles.d
++	$(INSTALL) -m 644 $(LS2_FILES)/$(LS2_NAME).perm.json \
++	    $(LS2_DIR)/client-permissions.d
++	$(INSTALL) -m 644 $(LS2_FILES)/$(LS2_NAME).manifest.json \
++	    $(LS2_DIR)/manifests.d
++endif
+ 
+ $(INSTALL_PLUGIN_DIR):
+ 	$(INSTALL) -d $@
+diff --git a/src/binder_system_luna.c b/src/binder_system_luna.c
+new file mode 100644
+index 0000000..77b3771
+--- /dev/null
++++ b/src/binder_system_luna.c
+@@ -0,0 +1,674 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++/*
++ * The system state on LuneOS, which has no MCE: the display state from
++ * luna-displaymanager (com.palm.display), the battery and charger states
++ * from batteryd (com.webos.service.battery), all over luna-service2. The
++ * hub needs the role, permission and manifest files in LuneOS/sysbus to
++ * let ofonod in.
++ */
++
++#include "binder_system_impl.h"
++#include "binder_log.h"
++
++#include <luna-service2/lunaservice.h>
++#include <json-c/json.h>
++
++#include <string.h>
++
++#define LUNA_NAME "org.webosports.ofono.binder"
++
++#define LUNA_DISPLAY_SERVICE "com.palm.display"
++#define LUNA_DISPLAY_STATUS "luna://com.palm.display/status"
++#define LUNA_SUBSCRIBE "{\"subscribe\":true}"
++
++/*
++ * batteryd sends batteryStatus and chargerStatus signals when something
++ * changes, and answers batteryStatusQuery and chargerStatusQuery with the
++ * current state. The signals are subscribed to once; they reach us
++ * whenever batteryd is there to send them.
++ */
++#define LUNA_BATTERY_SERVICE "com.webos.service.battery"
++#define LUNA_SIGNAL_ADDMATCH "palm://com.palm.lunabus/signal/addmatch"
++#define LUNA_BATTERY_MATCH \
++    "{\"category\":\"/com/palm/power\",\"method\":\"batteryStatus\"}"
++#define LUNA_CHARGER_MATCH \
++    "{\"category\":\"/com/palm/power\",\"method\":\"chargerStatus\"}"
++#define LUNA_BATTERY_QUERY \
++    "luna://com.webos.service.battery/com/palm/power/batteryStatusQuery"
++#define LUNA_CHARGER_QUERY \
++    "luna://com.webos.service.battery/com/palm/power/chargerStatusQuery"
++#define LUNA_QUERY "{}"
++
++/* The limits MCE uses for EMPTY and LOW, in percent (battery-udev.c) */
++#define LUNA_BATTERY_EMPTY_PERCENT 2
++#define LUNA_BATTERY_LOW_PERCENT 10
++
++/* How long to wait before trying the hub again; the test changes it */
++static guint binder_system_luna_retry_ms = 2000;
++
++typedef enum binder_system_luna_call {
++    LUNA_CALL_DISPLAY_STATUS,
++    LUNA_CALL_BATTERY_MATCH,
++    LUNA_CALL_CHARGER_MATCH,
++    LUNA_CALL_BATTERY_QUERY,
++    LUNA_CALL_CHARGER_QUERY,
++    LUNA_CALL_COUNT
++} BINDER_SYSTEM_LUNA_CALL;
++
++/* What a payload says */
++typedef enum binder_system_luna_parse {
++    LUNA_PARSE_NOTHING,     /* Nothing about the state in question */
++    LUNA_PARSE_ERROR,       /* An error reply */
++    LUNA_PARSE_UNKNOWN,     /* A value that can't be: the state isn't known */
++    LUNA_PARSE_STATE        /* The state */
++} BINDER_SYSTEM_LUNA_PARSE;
++
++typedef BinderSystemClass BinderSystemLunaClass;
++
++typedef struct binder_system_luna {
++    BinderSystem system;
++    LSHandle* handle;
++    void* display_watch;
++    void* battery_watch;
++    LSMessageToken call[LUNA_CALL_COUNT];
++    guint retry_id;
++    gboolean register_failed;
++} BinderSystemLuna;
++
++#define PARENT_TYPE BINDER_SYSTEM_TYPE
++#define PARENT_CLASS binder_system_luna_parent_class
++#define THIS_TYPE binder_system_luna_get_type()
++#define THIS(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, THIS_TYPE, BinderSystemLuna)
++
++G_DEFINE_TYPE(BinderSystemLuna, binder_system_luna, PARENT_TYPE)
++
++GType
++binder_system_impl_get_type()
++{
++    return THIS_TYPE;
++}
++
++/*==========================================================================*
++ * Payloads
++ *==========================================================================*/
++
++static
++json_object*
++binder_system_luna_parse_object(
++    const char* payload)
++{
++    json_object* root = payload ? json_tokener_parse(payload) : NULL;
++
++    if (root && !json_object_is_type(root, json_type_object)) {
++        json_object_put(root);
++        root = NULL;
++    }
++    return root;
++}
++
++static
++gboolean
++binder_system_luna_failed(
++    json_object* root)
++{
++    json_object* value;
++
++    return json_object_object_get_ex(root, "returnValue", &value) &&
++        json_object_is_type(value, json_type_boolean) &&
++        !json_object_get_boolean(value);
++}
++
++/* luna://com.palm.display/status: "state" first, "event" after that */
++static
++BINDER_SYSTEM_LUNA_PARSE
++binder_system_luna_parse_display(
++    const char* payload,
++    BINDER_DISPLAY_STATE* state)
++{
++    BINDER_SYSTEM_LUNA_PARSE result = LUNA_PARSE_NOTHING;
++    json_object* root = binder_system_luna_parse_object(payload);
++
++    if (root) {
++        json_object* value;
++
++        if (binder_system_luna_failed(root)) {
++            result = LUNA_PARSE_ERROR;
++        } else if (json_object_object_get_ex(root, "state", &value) &&
++            json_object_is_type(value, json_type_string)) {
++            const char* s = json_object_get_string(value);
++
++            if (!strcmp(s, "off")) {
++                *state = BINDER_DISPLAY_STATE_OFF;
++                result = LUNA_PARSE_STATE;
++            } else if (!strcmp(s, "on") || !strcmp(s, "dimmed")) {
++                *state = BINDER_DISPLAY_STATE_ON;
++                result = LUNA_PARSE_STATE;
++            }
++        } else if (json_object_object_get_ex(root, "event", &value) &&
++            json_object_is_type(value, json_type_string)) {
++            const char* e = json_object_get_string(value);
++
++            if (!strcmp(e, "displayOff")) {
++                *state = BINDER_DISPLAY_STATE_OFF;
++                result = LUNA_PARSE_STATE;
++            } else if (!strcmp(e, "displayOn") ||
++                !strcmp(e, "displayDimmed")) {
++                *state = BINDER_DISPLAY_STATE_ON;
++                result = LUNA_PARSE_STATE;
++            }
++        }
++        json_object_put(root);
++    }
++    return result;
++}
++
++/* batteryStatus and the batteryStatusQuery reply: "percent" */
++static
++BINDER_SYSTEM_LUNA_PARSE
++binder_system_luna_parse_battery(
++    const char* payload,
++    BINDER_BATTERY_STATE* state)
++{
++    BINDER_SYSTEM_LUNA_PARSE result = LUNA_PARSE_NOTHING;
++    json_object* root = binder_system_luna_parse_object(payload);
++
++    if (root) {
++        json_object* value;
++
++        if (binder_system_luna_failed(root)) {
++            result = LUNA_PARSE_ERROR;
++        } else if (json_object_object_get_ex(root, "percent", &value) &&
++            json_object_is_type(value, json_type_int)) {
++            const int percent = json_object_get_int(value);
++
++            if (percent < 0 || percent > 100) {
++                result = LUNA_PARSE_UNKNOWN;
++            } else {
++                *state = (percent <= LUNA_BATTERY_EMPTY_PERCENT) ?
++                    BINDER_BATTERY_STATE_EMPTY :
++                    (percent <= LUNA_BATTERY_LOW_PERCENT) ?
++                    BINDER_BATTERY_STATE_LOW :
++                    BINDER_BATTERY_STATE_OK;
++                result = LUNA_PARSE_STATE;
++            }
++        }
++        json_object_put(root);
++    }
++    return result;
++}
++
++/*
++ * chargerStatus and the chargerStatusQuery reply: "connected", any
++ * charger, which is what MCE's charger state says too.
++ */
++static
++BINDER_SYSTEM_LUNA_PARSE
++binder_system_luna_parse_charger(
++    const char* payload,
++    BINDER_CHARGER_STATE* state)
++{
++    BINDER_SYSTEM_LUNA_PARSE result = LUNA_PARSE_NOTHING;
++    json_object* root = binder_system_luna_parse_object(payload);
++
++    if (root) {
++        json_object* value;
++
++        if (binder_system_luna_failed(root)) {
++            result = LUNA_PARSE_ERROR;
++        } else if (json_object_object_get_ex(root, "connected", &value) &&
++            json_object_is_type(value, json_type_boolean)) {
++            *state = json_object_get_boolean(value) ?
++                BINDER_CHARGER_STATE_ON : BINDER_CHARGER_STATE_OFF;
++            result = LUNA_PARSE_STATE;
++        }
++        json_object_put(root);
++    }
++    return result;
++}
++
++/*==========================================================================*
++ * States
++ *==========================================================================*/
++
++static
++void
++binder_system_luna_set_display(
++    BinderSystemLuna* self,
++    BINDER_DISPLAY_STATE state)
++{
++    if (self->system.display_state != state) {
++        DBG("display %d", state);
++        self->system.display_state = state;
++        binder_system_impl_display_state_changed(&self->system);
++    }
++}
++
++static
++void
++binder_system_luna_set_battery(
++    BinderSystemLuna* self,
++    BINDER_BATTERY_STATE state)
++{
++    if (self->system.battery_state != state) {
++        DBG("battery %d", state);
++        self->system.battery_state = state;
++        binder_system_impl_battery_state_changed(&self->system);
++    }
++}
++
++static
++void
++binder_system_luna_set_charger(
++    BinderSystemLuna* self,
++    BINDER_CHARGER_STATE state)
++{
++    if (self->system.charger_state != state) {
++        DBG("charger %d", state);
++        self->system.charger_state = state;
++        binder_system_impl_charger_state_changed(&self->system);
++    }
++}
++
++/*==========================================================================*
++ * luna-service2
++ *==========================================================================*/
++
++static
++void
++binder_system_luna_error(
++    const char* what,
++    LSError* error)
++{
++    ofono_error("%s failed: %s", what, error->message ? error->message : "?");
++    LSErrorFree(error);
++}
++
++static
++void
++binder_system_luna_cancel(
++    BinderSystemLuna* self,
++    BINDER_SYSTEM_LUNA_CALL call)
++{
++    if (self->call[call] != LSMESSAGE_TOKEN_INVALID) {
++        LSError error;
++
++        LSErrorInit(&error);
++        if (!LSCallCancel(self->handle, self->call[call], &error)) {
++            LSErrorFree(&error);
++        }
++        self->call[call] = LSMESSAGE_TOKEN_INVALID;
++    }
++}
++
++static
++void
++binder_system_luna_call(
++    BinderSystemLuna* self,
++    BINDER_SYSTEM_LUNA_CALL call,
++    const char* uri,
++    const char* payload,
++    gboolean one_reply,
++    LSFilterFunc fn)
++{
++    LSError error;
++    gboolean ok;
++
++    binder_system_luna_cancel(self, call);
++    LSErrorInit(&error);
++    ok = one_reply ?
++        LSCallOneReply(self->handle, uri, payload, fn, self, self->call + call,
++            &error) :
++        LSCall(self->handle, uri, payload, fn, self, self->call + call,
++            &error);
++    if (!ok) {
++        self->call[call] = LSMESSAGE_TOKEN_INVALID;
++        binder_system_luna_error(uri, &error);
++    }
++}
++
++static
++bool
++binder_system_luna_display_cb(
++    LSHandle* handle,
++    LSMessage* message,
++    void* user_data)
++{
++    BinderSystemLuna* self = THIS(user_data);
++    BINDER_DISPLAY_STATE state = BINDER_DISPLAY_STATE_UNKNOWN;
++
++    switch (binder_system_luna_parse_display(LSMessageGetPayload(message),
++        &state)) {
++    case LUNA_PARSE_ERROR:
++        DBG("%s", LSMessageGetPayload(message));
++        /* fallthrough */
++    case LUNA_PARSE_UNKNOWN:
++    case LUNA_PARSE_STATE:
++        binder_system_luna_set_display(self, state);
++        break;
++    case LUNA_PARSE_NOTHING:
++        break;
++    }
++    return true;
++}
++
++static
++void
++binder_system_luna_battery_payload(
++    BinderSystemLuna* self,
++    LSMessage* message)
++{
++    BINDER_BATTERY_STATE battery = BINDER_BATTERY_STATE_UNKNOWN;
++
++    if (binder_system_luna_parse_battery(LSMessageGetPayload(message),
++        &battery) != LUNA_PARSE_NOTHING) {
++        binder_system_luna_set_battery(self, battery);
++    }
++}
++
++static
++void
++binder_system_luna_charger_payload(
++    BinderSystemLuna* self,
++    LSMessage* message)
++{
++    BINDER_CHARGER_STATE charger = BINDER_CHARGER_STATE_UNKNOWN;
++
++    if (binder_system_luna_parse_charger(LSMessageGetPayload(message),
++        &charger) != LUNA_PARSE_NOTHING) {
++        binder_system_luna_set_charger(self, charger);
++    }
++}
++
++/*
++ * The first reply to addmatch is the hub's {"returnValue":true}, then
++ * come the signals. Neither an addmatch error nor its success says
++ * anything about the battery or the charger; a signal with a value that
++ * can't be does.
++ */
++static
++bool
++binder_system_luna_battery_signal_cb(
++    LSHandle* handle,
++    LSMessage* message,
++    void* user_data)
++{
++    BinderSystemLuna* self = THIS(user_data);
++    BINDER_BATTERY_STATE state = BINDER_BATTERY_STATE_UNKNOWN;
++
++    switch (binder_system_luna_parse_battery(LSMessageGetPayload(message),
++        &state)) {
++    case LUNA_PARSE_UNKNOWN:
++    case LUNA_PARSE_STATE:
++        binder_system_luna_set_battery(self, state);
++        break;
++    case LUNA_PARSE_NOTHING:
++    case LUNA_PARSE_ERROR:
++        break;
++    }
++    return true;
++}
++
++static
++bool
++binder_system_luna_charger_signal_cb(
++    LSHandle* handle,
++    LSMessage* message,
++    void* user_data)
++{
++    BinderSystemLuna* self = THIS(user_data);
++    BINDER_CHARGER_STATE state = BINDER_CHARGER_STATE_UNKNOWN;
++
++    switch (binder_system_luna_parse_charger(LSMessageGetPayload(message),
++        &state)) {
++    case LUNA_PARSE_UNKNOWN:
++    case LUNA_PARSE_STATE:
++        binder_system_luna_set_charger(self, state);
++        break;
++    case LUNA_PARSE_NOTHING:
++    case LUNA_PARSE_ERROR:
++        break;
++    }
++    return true;
++}
++
++static
++bool
++binder_system_luna_battery_query_cb(
++    LSHandle* handle,
++    LSMessage* message,
++    void* user_data)
++{
++    BinderSystemLuna* self = THIS(user_data);
++
++    self->call[LUNA_CALL_BATTERY_QUERY] = LSMESSAGE_TOKEN_INVALID;
++    binder_system_luna_battery_payload(self, message);
++    return true;
++}
++
++static
++bool
++binder_system_luna_charger_query_cb(
++    LSHandle* handle,
++    LSMessage* message,
++    void* user_data)
++{
++    BinderSystemLuna* self = THIS(user_data);
++
++    self->call[LUNA_CALL_CHARGER_QUERY] = LSMESSAGE_TOKEN_INVALID;
++    binder_system_luna_charger_payload(self, message);
++    return true;
++}
++
++static
++bool
++binder_system_luna_display_status_cb(
++    LSHandle* handle,
++    const char* service,
++    bool connected,
++    void* user_data)
++{
++    BinderSystemLuna* self = THIS(user_data);
++
++    DBG("%s %s", service, connected ? "is up" : "is gone");
++    if (connected) {
++        binder_system_luna_call(self, LUNA_CALL_DISPLAY_STATUS,
++            LUNA_DISPLAY_STATUS, LUNA_SUBSCRIBE, FALSE,
++            binder_system_luna_display_cb);
++    } else {
++        binder_system_luna_cancel(self, LUNA_CALL_DISPLAY_STATUS);
++        binder_system_luna_set_display(self, BINDER_DISPLAY_STATE_UNKNOWN);
++    }
++    return true;
++}
++
++static
++bool
++binder_system_luna_battery_status_cb(
++    LSHandle* handle,
++    const char* service,
++    bool connected,
++    void* user_data)
++{
++    BinderSystemLuna* self = THIS(user_data);
++
++    DBG("%s %s", service, connected ? "is up" : "is gone");
++    if (connected) {
++        binder_system_luna_call(self, LUNA_CALL_BATTERY_QUERY,
++            LUNA_BATTERY_QUERY, LUNA_QUERY, TRUE,
++            binder_system_luna_battery_query_cb);
++        binder_system_luna_call(self, LUNA_CALL_CHARGER_QUERY,
++            LUNA_CHARGER_QUERY, LUNA_QUERY, TRUE,
++            binder_system_luna_charger_query_cb);
++    } else {
++        binder_system_luna_cancel(self, LUNA_CALL_BATTERY_QUERY);
++        binder_system_luna_cancel(self, LUNA_CALL_CHARGER_QUERY);
++        binder_system_luna_set_battery(self, BINDER_BATTERY_STATE_UNKNOWN);
++        binder_system_luna_set_charger(self, BINDER_CHARGER_STATE_UNKNOWN);
++    }
++    return true;
++}
++
++static
++void
++binder_system_luna_watch(
++    BinderSystemLuna* self,
++    const char* service,
++    LSServerStatusFunc fn,
++    void** cookie)
++{
++    LSError error;
++
++    LSErrorInit(&error);
++    if (LSRegisterServerStatusEx(self->handle, service, fn, self, cookie,
++        &error)) {
++        DBG("Watching %s", service);
++    } else {
++        *cookie = NULL;
++        binder_system_luna_error("LSRegisterServerStatusEx", &error);
++    }
++}
++
++static
++gboolean
++binder_system_luna_register(
++    BinderSystemLuna* self)
++{
++    LSError error;
++    LSHandle* handle = NULL;
++
++    LSErrorInit(&error);
++    if (!LSRegister(LUNA_NAME, &handle, &error)) {
++        /* Most likely the hub isn't up yet, complain only once */
++        if (!self->register_failed) {
++            self->register_failed = TRUE;
++            binder_system_luna_error("LSRegister", &error);
++        } else {
++            LSErrorFree(&error);
++        }
++        return FALSE;
++    }
++    self->handle = handle;
++    if (!LSGmainContextAttach(handle, g_main_context_default(), &error)) {
++        binder_system_luna_error("LSGmainContextAttach", &error);
++    } else {
++        binder_system_luna_call(self, LUNA_CALL_BATTERY_MATCH,
++            LUNA_SIGNAL_ADDMATCH, LUNA_BATTERY_MATCH, FALSE,
++            binder_system_luna_battery_signal_cb);
++        binder_system_luna_call(self, LUNA_CALL_CHARGER_MATCH,
++            LUNA_SIGNAL_ADDMATCH, LUNA_CHARGER_MATCH, FALSE,
++            binder_system_luna_charger_signal_cb);
++        binder_system_luna_watch(self, LUNA_DISPLAY_SERVICE,
++            binder_system_luna_display_status_cb, &self->display_watch);
++        binder_system_luna_watch(self, LUNA_BATTERY_SERVICE,
++            binder_system_luna_battery_status_cb, &self->battery_watch);
++    }
++    return TRUE;
++}
++
++static
++gboolean
++binder_system_luna_retry(
++    gpointer user_data)
++{
++    BinderSystemLuna* self = THIS(user_data);
++
++    if (binder_system_luna_register(self)) {
++        self->retry_id = 0;
++        return G_SOURCE_REMOVE;
++    }
++    return G_SOURCE_CONTINUE;
++}
++
++static
++void
++binder_system_luna_unwatch(
++    BinderSystemLuna* self,
++    void** cookie)
++{
++    if (*cookie) {
++        LSError error;
++
++        LSErrorInit(&error);
++        if (!LSCancelServerStatus(self->handle, *cookie, &error)) {
++            LSErrorFree(&error);
++        }
++        *cookie = NULL;
++    }
++}
++
++/*==========================================================================*
++ * Internals
++ *==========================================================================*/
++
++static
++void
++binder_system_luna_finalize(
++    GObject* object)
++{
++    BinderSystemLuna* self = THIS(object);
++
++    if (self->retry_id) {
++        g_source_remove(self->retry_id);
++    }
++    if (self->handle) {
++        LSError error;
++        int i;
++
++        for (i = 0; i < LUNA_CALL_COUNT; i++) {
++            binder_system_luna_cancel(self, i);
++        }
++        binder_system_luna_unwatch(self, &self->display_watch);
++        binder_system_luna_unwatch(self, &self->battery_watch);
++        LSErrorInit(&error);
++        if (!LSUnregister(self->handle, &error)) {
++            LSErrorFree(&error);
++        }
++    }
++    G_OBJECT_CLASS(PARENT_CLASS)->finalize(object);
++}
++
++static
++void
++binder_system_luna_init(
++    BinderSystemLuna* self)
++{
++    int i;
++
++    for (i = 0; i < LUNA_CALL_COUNT; i++) {
++        self->call[i] = LSMESSAGE_TOKEN_INVALID;
++    }
++    if (!binder_system_luna_register(self)) {
++        self->retry_id = g_timeout_add(binder_system_luna_retry_ms,
++            binder_system_luna_retry, self);
++    }
++}
++
++static
++void
++binder_system_luna_class_init(
++    BinderSystemLunaClass* klass)
++{
++    G_OBJECT_CLASS(klass)->finalize = binder_system_luna_finalize;
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/unit/Makefile b/unit/Makefile
+index b1e6058..5850f79 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -21,6 +21,9 @@ all:
+ 	@$(MAKE) -C unit_sim_card $*
+ 	@$(MAKE) -C unit_sim_settings $*
+ 	@$(MAKE) -C unit_system $*
++ifeq ($(SYSTEM),luna)
++	@$(MAKE) -C unit_system_luna $*
++endif
+ 	@$(MAKE) -C unit_sms $*
+ 	@$(MAKE) -C unit_util $*
+ 	@$(MAKE) -C unit_voicecall $*
+diff --git a/unit/coverage/run b/unit/coverage/run
+index 4e2b303..a53a9e4 100755
+--- a/unit/coverage/run
++++ b/unit/coverage/run
+@@ -19,6 +19,7 @@ unit_sim \
+ unit_sim_card \
+ unit_sim_settings \
+ unit_system \
++unit_system_luna \
+ unit_util \
+ unit_voicecall"
+ 
+diff --git a/unit/unit_system_luna/Makefile b/unit/unit_system_luna/Makefile
+new file mode 100644
+index 0000000..78bf79e
+--- /dev/null
++++ b/unit/unit_system_luna/Makefile
+@@ -0,0 +1,9 @@
++# -*- Mode: makefile-gmake -*-
++
++# luna-service2 is faked, only its headers are needed
++PKGS += luna-service2
++LINK_PKGS += json-c
++
++EXE = unit_system_luna
++
++include ../common/Makefile
+diff --git a/unit/unit_system_luna/unit_system_luna.c b/unit/unit_system_luna/unit_system_luna.c
+new file mode 100644
+index 0000000..009937c
+--- /dev/null
++++ b/unit/unit_system_luna/unit_system_luna.c
+@@ -0,0 +1,1082 @@
++/*
++ *  oFono - Open Source Telephony - binder based adaptation
++ *
++ *  Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ *  GNU General Public License for more details.
++ */
++
++/*
++ * The LuneOS system state (SYSTEM=luna). luna-service2 is faked; json-c
++ * is the real one, so the payloads are parsed as they would be on the
++ * phone. A fake LSMessage is its payload string.
++ */
++
++#include "binder_system_luna.c"
++
++#include <gutil_log.h>
++
++GLOG_MODULE_DEFINE("unit_system_luna");
++
++#define TEST_(t) "/system_luna/" t
++
++#define TEST_MAX_CALLS 64
++#define TEST_HANDLE ((LSHandle*)&test)
++
++typedef struct test_call {
++    char* uri;
++    char* payload;
++    LSFilterFunc fn;
++    void* ctx;
++    LSMessageToken token;
++    gboolean one_reply;
++    gboolean cancelled;
++} TestCall;
++
++typedef struct test_watch {
++    LSServerStatusFunc fn;
++    void* ctx;
++    gboolean cancelled;
++} TestWatch;
++
++static struct test_luna {
++    int register_fail;      /* How many LSRegister calls fail */
++    gboolean attach_fail;
++    gboolean call_fail;
++    gboolean watch_fail;
++    int registered;
++    int unregistered;
++    gboolean attached_default;
++    TestWatch display;
++    TestWatch battery;
++    TestCall call[TEST_MAX_CALLS];
++    int calls;
++    int errors_init;
++    int errors_freed;
++} test;
++
++/*==========================================================================*
++ * Stubs and fake luna-service2
++ *==========================================================================*/
++
++void ofono_debug(const char* format, ...) {}
++void ofono_error(const char* format, ...) {}
++
++static
++bool
++test_fail(
++    LSError* error,
++    const char* message)
++{
++    error->message = g_strdup(message);
++    return false;
++}
++
++bool
++LSErrorInit(
++    LSError* error)
++{
++    memset(error, 0, sizeof(*error));
++    test.errors_init++;
++    return true;
++}
++
++void
++LSErrorFree(
++    LSError* error)
++{
++    g_assert(error->message);
++    g_free(error->message);
++    error->message = NULL;
++    test.errors_freed++;
++}
++
++bool
++LSRegister(
++    const char* name,
++    LSHandle** sh,
++    LSError* error)
++{
++    g_assert_cmpstr(name, == ,LUNA_NAME);
++    if (test.register_fail > 0) {
++        test.register_fail--;
++        return test_fail(error, "No hub");
++    }
++    test.registered++;
++    *sh = TEST_HANDLE;
++    return true;
++}
++
++bool
++LSGmainContextAttach(
++    LSHandle* sh,
++    GMainContext* context,
++    LSError* error)
++{
++    g_assert(sh == TEST_HANDLE);
++    test.attached_default = (context == g_main_context_default());
++    return test.attach_fail ? test_fail(error, "Attach failed") : true;
++}
++
++static
++TestWatch*
++test_watch(
++    const char* service)
++{
++    if (!strcmp(service, LUNA_DISPLAY_SERVICE)) {
++        return &test.display;
++    } else if (!strcmp(service, LUNA_BATTERY_SERVICE)) {
++        return &test.battery;
++    }
++    g_assert_not_reached();
++    return NULL;
++}
++
++bool
++LSRegisterServerStatusEx(
++    LSHandle* sh,
++    const char* service,
++    LSServerStatusFunc fn,
++    void* ctx,
++    void** cookie,
++    LSError* error)
++{
++    TestWatch* watch = test_watch(service);
++
++    g_assert(sh == TEST_HANDLE);
++    g_assert(!watch->fn);
++    if (test.watch_fail) {
++        return test_fail(error, "Watch failed");
++    }
++    watch->fn = fn;
++    watch->ctx = ctx;
++    *cookie = watch;
++    return true;
++}
++
++bool
++LSCancelServerStatus(
++    LSHandle* sh,
++    void* cookie,
++    LSError* error)
++{
++    TestWatch* watch = cookie;
++
++    g_assert(sh == TEST_HANDLE);
++    g_assert(watch == &test.display || watch == &test.battery);
++    g_assert(!watch->cancelled);
++    watch->cancelled = TRUE;
++    return true;
++}
++
++static
++bool
++test_lscall(
++    LSHandle* sh,
++    const char* uri,
++    const char* payload,
++    LSFilterFunc fn,
++    void* ctx,
++    LSMessageToken* token,
++    LSError* error,
++    gboolean one_reply)
++{
++    TestCall* call;
++
++    g_assert(sh == TEST_HANDLE);
++    g_assert(token);
++    if (test.call_fail) {
++        return test_fail(error, "Call failed");
++    }
++    g_assert_cmpint(test.calls, < ,TEST_MAX_CALLS);
++    call = test.call + test.calls++;
++    call->uri = g_strdup(uri);
++    call->payload = g_strdup(payload);
++    call->fn = fn;
++    call->ctx = ctx;
++    call->one_reply = one_reply;
++    call->token = *token = test.calls;
++    return true;
++}
++
++bool
++LSCall(
++    LSHandle* sh,
++    const char* uri,
++    const char* payload,
++    LSFilterFunc fn,
++    void* ctx,
++    LSMessageToken* token,
++    LSError* error)
++{
++    return test_lscall(sh, uri, payload, fn, ctx, token, error, FALSE);
++}
++
++bool
++LSCallOneReply(
++    LSHandle* sh,
++    const char* uri,
++    const char* payload,
++    LSFilterFunc fn,
++    void* ctx,
++    LSMessageToken* token,
++    LSError* error)
++{
++    return test_lscall(sh, uri, payload, fn, ctx, token, error, TRUE);
++}
++
++bool
++LSCallCancel(
++    LSHandle* sh,
++    LSMessageToken token,
++    LSError* error)
++{
++    g_assert(sh == TEST_HANDLE);
++    g_assert_cmpint(token, > ,0);
++    g_assert_cmpint(token, <= ,test.calls);
++    g_assert(!test.call[token - 1].cancelled);
++    test.call[token - 1].cancelled = TRUE;
++    return true;
++}
++
++bool
++LSUnregister(
++    LSHandle* sh,
++    LSError* error)
++{
++    g_assert(sh == TEST_HANDLE);
++    test.unregistered++;
++    return true;
++}
++
++const char*
++LSMessageGetPayload(
++    LSMessage* message)
++{
++    return (const char*)message;
++}
++
++/*==========================================================================*
++ * Common
++ *==========================================================================*/
++
++static
++void
++test_start(
++    void)
++{
++    memset(&test, 0, sizeof(test));
++}
++
++/* Every call is answered or cancelled by now, and nothing is leaked */
++static
++void
++test_finish(
++    void)
++{
++    int i;
++
++    for (i = 0; i < test.calls; i++) {
++        g_free(test.call[i].uri);
++        g_free(test.call[i].payload);
++    }
++    g_assert_cmpint(test.errors_init, >= ,test.errors_freed);
++}
++
++/* The latest open call to uri with payload */
++static
++TestCall*
++test_find(
++    const char* uri,
++    const char* payload)
++{
++    int i;
++
++    for (i = test.calls - 1; i >= 0; i--) {
++        TestCall* call = test.call + i;
++
++        if (!call->cancelled && !strcmp(call->uri, uri) &&
++            !strcmp(call->payload, payload)) {
++            return call;
++        }
++    }
++    return NULL;
++}
++
++static
++int
++test_count(
++    const char* uri,
++    const char* payload)
++{
++    int i, n = 0;
++
++    for (i = 0; i < test.calls; i++) {
++        if (!strcmp(test.call[i].uri, uri) &&
++            !strcmp(test.call[i].payload, payload)) {
++            n++;
++        }
++    }
++    return n;
++}
++
++static
++void
++test_reply(
++    TestCall* call,
++    const char* payload)
++{
++    g_assert(call);
++    g_assert(!call->cancelled);
++    g_assert(call->fn(TEST_HANDLE, (LSMessage*)payload, call->ctx));
++    if (call->one_reply) {
++        /* The bus is done with it, cancelling it now would be wrong */
++        call->cancelled = TRUE;
++    }
++}
++
++#define test_display(payload) test_reply(test_find(LUNA_DISPLAY_STATUS, \
++    LUNA_SUBSCRIBE), payload)
++#define test_battery_signal(payload) test_reply(test_find(\
++    LUNA_SIGNAL_ADDMATCH, LUNA_BATTERY_MATCH), payload)
++#define test_charger_signal(payload) test_reply(test_find(\
++    LUNA_SIGNAL_ADDMATCH, LUNA_CHARGER_MATCH), payload)
++#define test_battery_query(payload) test_reply(test_find(\
++    LUNA_BATTERY_QUERY, LUNA_QUERY), payload)
++#define test_charger_query(payload) test_reply(test_find(\
++    LUNA_CHARGER_QUERY, LUNA_QUERY), payload)
++
++static
++void
++test_server(
++    TestWatch* watch,
++    const char* service,
++    gboolean up)
++{
++    g_assert(watch->fn);
++    g_assert(!watch->cancelled);
++    g_assert(watch->fn(TEST_HANDLE, service, up, watch->ctx));
++}
++
++#define test_display_up(up) test_server(&test.display, \
++    LUNA_DISPLAY_SERVICE, up)
++#define test_battery_up(up) test_server(&test.battery, \
++    LUNA_BATTERY_SERVICE, up)
++
++typedef struct test_counts {
++    int battery;
++    int charger;
++    int display;
++} TestCounts;
++
++static
++void
++test_battery_cb(
++    BinderSystem* system,
++    void* user_data)
++{
++    ((TestCounts*)user_data)->battery++;
++}
++
++static
++void
++test_charger_cb(
++    BinderSystem* system,
++    void* user_data)
++{
++    ((TestCounts*)user_data)->charger++;
++}
++
++static
++void
++test_display_cb(
++    BinderSystem* system,
++    void* user_data)
++{
++    ((TestCounts*)user_data)->display++;
++}
++
++static
++void
++test_add_handlers(
++    BinderSystem* system,
++    TestCounts* counts,
++    gulong* ids)
++{
++    ids[0] = binder_system_add_battery_state_handler(system,
++        test_battery_cb, counts);
++    ids[1] = binder_system_add_charger_state_handler(system,
++        test_charger_cb, counts);
++    ids[2] = binder_system_add_display_state_handler(system,
++        test_display_cb, counts);
++}
++
++/* Both services up, the display off, batteryd's answers in */
++static
++BinderSystem*
++test_system_up(
++    void)
++{
++    BinderSystem* system = binder_system_new();
++
++    test_display_up(TRUE);
++    test_display("{\"returnValue\":true,\"event\":\"request\","
++        "\"state\":\"off\",\"subscribed\":true}");
++    test_battery_up(TRUE);
++    test_battery_query("{\"percent\":50,\"percent_ui\":50}");
++    test_charger_query("{\"USBConnected\":false,\"Charging\":false,"
++        "\"connected\":false}");
++    g_assert_cmpint(system->display_state, == ,BINDER_DISPLAY_STATE_OFF);
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_OK);
++    g_assert_cmpint(system->charger_state, == ,BINDER_CHARGER_STATE_OFF);
++    return system;
++}
++
++/* Everything the object asked for is let go of */
++static
++void
++test_all_cancelled(
++    void)
++{
++    int i;
++
++    for (i = 0; i < test.calls; i++) {
++        g_assert(test.call[i].cancelled);
++    }
++    g_assert(test.display.cancelled);
++    g_assert(test.battery.cancelled);
++    g_assert_cmpint(test.unregistered, == ,1);
++}
++
++/*==========================================================================*
++ * Tests
++ *==========================================================================*/
++
++static
++void
++test_register(
++    void)
++{
++    BinderSystem* system;
++
++    test_start();
++    system = binder_system_new();
++    g_assert(system);
++    g_assert(G_TYPE_CHECK_INSTANCE_TYPE(system, THIS_TYPE));
++    g_assert_cmpint(test.registered, == ,1);
++    g_assert(test.attached_default);
++    g_assert(test.display.fn);
++    g_assert(test.battery.fn);
++
++    /* The signals are subscribed to at once, nothing else yet */
++    g_assert_cmpint(test.calls, == ,2);
++    g_assert(test_find(LUNA_SIGNAL_ADDMATCH, LUNA_BATTERY_MATCH));
++    g_assert(test_find(LUNA_SIGNAL_ADDMATCH, LUNA_CHARGER_MATCH));
++    g_assert_cmpstr(LUNA_SIGNAL_ADDMATCH, == ,
++        "palm://com.palm.lunabus/signal/addmatch");
++    g_assert_cmpstr(LUNA_BATTERY_MATCH, == ,
++        "{\"category\":\"/com/palm/power\",\"method\":\"batteryStatus\"}");
++    g_assert_cmpstr(LUNA_CHARGER_MATCH, == ,
++        "{\"category\":\"/com/palm/power\",\"method\":\"chargerStatus\"}");
++
++    /* Not known yet */
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_UNKNOWN);
++    g_assert_cmpint(system->charger_state, == ,BINDER_CHARGER_STATE_UNKNOWN);
++    g_assert_cmpint(system->display_state, == ,BINDER_DISPLAY_STATE_UNKNOWN);
++    g_assert(!binder_system_display_off(system));
++
++    /* The same object is shared */
++    g_assert(binder_system_new() == system);
++    binder_system_unref(system);
++    g_assert_cmpint(test.unregistered, == ,0);
++
++    test_display_up(TRUE);
++    g_assert_cmpint(test.calls, == ,3);
++    g_assert_cmpstr(test.call[2].uri, == ,"luna://com.palm.display/status");
++    g_assert_cmpstr(test.call[2].payload, == ,"{\"subscribe\":true}");
++    g_assert(!test.call[2].one_reply);
++
++    test_battery_up(TRUE);
++    g_assert_cmpint(test.calls, == ,5);
++    g_assert_cmpstr(test.call[3].uri, == ,"luna://com.webos.service.battery/"
++        "com/palm/power/batteryStatusQuery");
++    g_assert_cmpstr(test.call[4].uri, == ,"luna://com.webos.service.battery/"
++        "com/palm/power/chargerStatusQuery");
++    g_assert_cmpstr(test.call[3].payload, == ,"{}");
++    g_assert(test.call[3].one_reply);
++    g_assert(test.call[4].one_reply);
++
++    binder_system_unref(system);
++    test_all_cancelled();
++    test_finish();
++}
++
++/* What luna-displaymanager posts on luna://com.palm.display/status */
++static
++void
++test_display_events(
++    void)
++{
++    BinderSystem* system;
++    TestCounts n;
++    gulong id[3];
++
++    test_start();
++    memset(&n, 0, sizeof(n));
++    system = binder_system_new();
++    test_add_handlers(system, &n, id);
++    test_display_up(TRUE);
++
++    test_display("{\"returnValue\":true,\"event\":\"request\","
++        "\"state\":\"off\",\"subscribed\":true}");
++    g_assert(binder_system_display_off(system));
++    g_assert_cmpint(n.display, == ,1);
++    /* Dimmed is on */
++    test_display("{\"returnValue\":true,\"event\":\"displayDimmed\"}");
++    g_assert_cmpint(system->display_state, == ,BINDER_DISPLAY_STATE_ON);
++    g_assert_cmpint(n.display, == ,2);
++    test_display("{\"returnValue\":true,\"event\":\"displayOn\"}");
++    g_assert_cmpint(system->display_state, == ,BINDER_DISPLAY_STATE_ON);
++    g_assert_cmpint(n.display, == ,2);
++    test_display("{\"returnValue\":true,\"event\":\"displayOff\"}");
++    g_assert(binder_system_display_off(system));
++    g_assert_cmpint(n.display, == ,3);
++    test_display("{\"returnValue\":true,\"event\":\"displayOn\","
++        "\"dockMode\":true}");
++    g_assert_cmpint(system->display_state, == ,BINDER_DISPLAY_STATE_ON);
++    g_assert_cmpint(n.display, == ,4);
++    test_display("{\"returnValue\":true,\"event\":\"request\","
++        "\"state\":\"off\"}");
++    g_assert(binder_system_display_off(system));
++    g_assert_cmpint(n.display, == ,5);
++    /* A dimmed display is on in the first reply too */
++    test_display("{\"returnValue\":true,\"event\":\"request\","
++        "\"state\":\"dimmed\"}");
++    g_assert_cmpint(system->display_state, == ,BINDER_DISPLAY_STATE_ON);
++    g_assert_cmpint(n.display, == ,6);
++    /* The other two stay as they were */
++    g_assert_cmpint(n.battery, == ,0);
++    g_assert_cmpint(n.charger, == ,0);
++
++    binder_system_remove_all_handlers(system, id);
++    binder_system_unref(system);
++    test_finish();
++}
++
++/* Replies that say nothing about on or off change nothing */
++static
++void
++test_display_ignore(
++    void)
++{
++    static const char* payloads[] = {
++        "{\"returnValue\":true,\"event\":\"changedTimeout\",\"timeout\":30}",
++        "{\"returnValue\":true,\"event\":\"blockedDisplay\"}",
++        "{\"returnValue\":true,\"event\":\"unblockedDisplay\"}",
++        "{\"returnValue\":true,\"event\":\"displayActive\"}",
++        "{\"returnValue\":true,\"event\":\"displayInactive\"}",
++        "{\"returnValue\":true,\"state\":\"unknown\"}",
++        "{\"returnValue\":true,\"state\":1}",
++        "{\"returnValue\":true,\"event\":7}",
++        "{\"returnValue\":\"false\"}",
++        "{\"returnValue\":true}",
++        "{}",
++        "[]",
++        "\"displayOn\"",
++        "{",
++        "",
++        NULL
++    };
++    BinderSystem* system;
++    TestCounts n;
++    gulong id[3];
++    guint i;
++
++    test_start();
++    memset(&n, 0, sizeof(n));
++    system = test_system_up();
++    test_add_handlers(system, &n, id);
++    for (i = 0; i < G_N_ELEMENTS(payloads); i++) {
++        test_display(payloads[i]);
++        g_assert(binder_system_display_off(system));
++    }
++    g_assert_cmpint(n.display, == ,0);
++    binder_system_remove_all_handlers(system, id);
++    binder_system_unref(system);
++    test_finish();
++}
++
++/* An error reply, say the permission is missing: the state isn't known */
++static
++void
++test_display_error(
++    void)
++{
++    BinderSystem* system;
++
++    test_start();
++    system = test_system_up();
++    test_display("{\"returnValue\":false,\"errorCode\":-1,"
++        "\"errorText\":\"Not permitted\"}");
++    g_assert_cmpint(system->display_state, == ,BINDER_DISPLAY_STATE_UNKNOWN);
++    g_assert(!binder_system_display_off(system));
++    binder_system_unref(system);
++    test_finish();
++}
++
++/* luna-displaymanager goes away and comes back */
++static
++void
++test_display_restart(
++    void)
++{
++    BinderSystem* system;
++    TestCall* call;
++
++    test_start();
++    system = test_system_up();
++    call = test_find(LUNA_DISPLAY_STATUS, LUNA_SUBSCRIBE);
++    g_assert(call);
++    test_display_up(FALSE);
++    g_assert(call->cancelled);
++    g_assert_cmpint(system->display_state, == ,BINDER_DISPLAY_STATE_UNKNOWN);
++    /* Nothing else is touched */
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_OK);
++    g_assert_cmpint(system->charger_state, == ,BINDER_CHARGER_STATE_OFF);
++
++    test_display_up(TRUE);
++    g_assert_cmpint(test_count(LUNA_DISPLAY_STATUS, LUNA_SUBSCRIBE), == ,2);
++    test_display("{\"returnValue\":true,\"event\":\"request\","
++        "\"state\":\"on\"}");
++    g_assert_cmpint(system->display_state, == ,BINDER_DISPLAY_STATE_ON);
++    binder_system_unref(system);
++    test_all_cancelled();
++    test_finish();
++}
++
++/* The battery levels, as MCE splits them */
++static
++void
++test_battery_levels(
++    void)
++{
++    static const struct {
++        const char* payload;
++        BINDER_BATTERY_STATE state;
++    } levels[] = {
++        { "{\"percent\":100}", BINDER_BATTERY_STATE_OK },
++        { "{\"percent\":11}", BINDER_BATTERY_STATE_OK },
++        { "{\"percent\":10}", BINDER_BATTERY_STATE_LOW },
++        { "{\"percent\":3}", BINDER_BATTERY_STATE_LOW },
++        { "{\"percent\":2}", BINDER_BATTERY_STATE_EMPTY },
++        { "{\"percent\":0}", BINDER_BATTERY_STATE_EMPTY },
++        { "{\"percent\":101}", BINDER_BATTERY_STATE_UNKNOWN },
++        { "{\"percent\":42}", BINDER_BATTERY_STATE_OK },
++        { "{\"percent\":-1}", BINDER_BATTERY_STATE_UNKNOWN },
++        { "{\"percent\":55,\"percent_ui\":56,\"temperature_C\":30,"
++          "\"current_mA\":-300,\"avg_current_mA\":-280,\"voltage_mV\":3900,"
++          "\"capacity_mAh\":1500.000000,\"capacity_full_mAh\":3000.000000,"
++          "\"capacity_design_mAh\":3100.000000,\"health\":\"good\"}",
++          BINDER_BATTERY_STATE_OK }
++    };
++    BinderSystem* system;
++    TestCounts n;
++    gulong id[3];
++    guint i;
++    int expect = 0;
++    BINDER_BATTERY_STATE last;
++
++    test_start();
++    memset(&n, 0, sizeof(n));
++    system = test_system_up();
++    test_add_handlers(system, &n, id);
++    last = system->battery_state;
++    for (i = 0; i < G_N_ELEMENTS(levels); i++) {
++        test_battery_signal(levels[i].payload);
++        g_assert_cmpint(system->battery_state, == ,levels[i].state);
++        if (levels[i].state != last) {
++            expect++;
++            last = levels[i].state;
++        }
++        g_assert_cmpint(n.battery, == ,expect);
++        g_assert(binder_system_battery_ok(system) ==
++            (levels[i].state == BINDER_BATTERY_STATE_OK));
++    }
++    g_assert_cmpint(n.charger, == ,0);
++    g_assert_cmpint(n.display, == ,0);
++    binder_system_remove_all_handlers(system, id);
++    binder_system_unref(system);
++    test_finish();
++}
++
++/*
++ * The hub answers addmatch with {"returnValue":true} first, and an
++ * addmatch error says nothing about the battery or the charger either.
++ */
++static
++void
++test_signal_ignore(
++    void)
++{
++    static const char* payloads[] = {
++        "{\"returnValue\":true}",
++        "{\"returnValue\":false,\"errorCode\":-1,\"errorText\":\"No\"}",
++        "{\"percent\":\"50\",\"connected\":\"true\"}",
++        "{\"percent\":50.5,\"connected\":1}",
++        "{\"Charging\":true}",
++        "[]",
++        "{",
++        "",
++        NULL
++    };
++    BinderSystem* system;
++    TestCounts n;
++    gulong id[3];
++    guint i;
++
++    test_start();
++    memset(&n, 0, sizeof(n));
++    system = test_system_up();
++    test_add_handlers(system, &n, id);
++    for (i = 0; i < G_N_ELEMENTS(payloads); i++) {
++        test_battery_signal(payloads[i]);
++        test_charger_signal(payloads[i]);
++        g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_OK);
++        g_assert_cmpint(system->charger_state, == ,BINDER_CHARGER_STATE_OFF);
++    }
++    g_assert_cmpint(n.battery, == ,0);
++    g_assert_cmpint(n.charger, == ,0);
++    binder_system_remove_all_handlers(system, id);
++    binder_system_unref(system);
++    test_finish();
++}
++
++/* What batteryd's chargerStatus signal says */
++static
++void
++test_charger_events(
++    void)
++{
++    BinderSystem* system;
++    TestCounts n;
++    gulong id[3];
++
++    test_start();
++    memset(&n, 0, sizeof(n));
++    system = test_system_up();
++    test_add_handlers(system, &n, id);
++    test_charger_signal("{\"type\":\"usb\",\"name\":\"usb\","
++        "\"connected\":true,\"current_mA\":500,"
++        "\"message_source\":\"batteryd\"}");
++    g_assert(binder_system_charging(system));
++    g_assert_cmpint(n.charger, == ,1);
++    test_charger_signal("{\"type\":\"usb\",\"name\":\"usb\","
++        "\"connected\":true,\"current_mA\":1500,"
++        "\"message_source\":\"batteryd\"}");
++    g_assert_cmpint(n.charger, == ,1);
++    test_charger_signal("{\"type\":\"none\",\"name\":\"none\","
++        "\"connected\":false,\"current_mA\":0,"
++        "\"message_source\":\"batteryd\"}");
++    g_assert(!binder_system_charging(system));
++    g_assert_cmpint(n.charger, == ,2);
++    g_assert_cmpint(n.battery, == ,0);
++    g_assert_cmpint(n.display, == ,0);
++    binder_system_remove_all_handlers(system, id);
++    binder_system_unref(system);
++    test_finish();
++}
++
++/*
++ * The answers to the queries. A signal can come first; an error answer
++ * makes the state unknown, an answer that says nothing leaves it alone.
++ */
++static
++void
++test_query_replies(
++    void)
++{
++    BinderSystem* system;
++
++    test_start();
++    system = binder_system_new();
++    test_battery_up(TRUE);
++    test_battery_signal("{\"percent\":80}");
++    test_charger_signal("{\"connected\":true}");
++    g_assert(binder_system_battery_ok(system));
++    g_assert(binder_system_charging(system));
++    test_battery_query("{\"returnValue\":false,\"errorCode\":-1,"
++        "\"errorText\":\"Not permitted\"}");
++    test_charger_query("{\"returnValue\":false,\"errorCode\":-1,"
++        "\"errorText\":\"Not permitted\"}");
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_UNKNOWN);
++    g_assert_cmpint(system->charger_state, == ,BINDER_CHARGER_STATE_UNKNOWN);
++
++    test_battery_up(FALSE);
++    test_battery_up(TRUE);
++    test_battery_signal("{\"percent\":5}");
++    test_charger_signal("{\"connected\":false}");
++    test_battery_query("{\"returnValue\":true}");
++    test_charger_query("{}");
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_LOW);
++    g_assert_cmpint(system->charger_state, == ,BINDER_CHARGER_STATE_OFF);
++
++    /* The charger query's answer carries more than "connected" */
++    test_battery_up(FALSE);
++    test_battery_up(TRUE);
++    test_battery_query("{\"percent\":1}");
++    test_charger_query("{\"DockConnected\":false,\"DockPower\":false,"
++        "\"DockSerialNo\":\"NULL\",\"USBConnected\":true,"
++        "\"USBName\":\"usb\",\"Charging\":true,\"connected\":true}");
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_EMPTY);
++    g_assert_cmpint(system->charger_state, == ,BINDER_CHARGER_STATE_ON);
++    binder_system_unref(system);
++    test_all_cancelled();
++    test_finish();
++}
++
++/* batteryd goes away and comes back */
++static
++void
++test_battery_restart(
++    void)
++{
++    BinderSystem* system;
++    TestCounts n;
++    gulong id[3];
++    TestCall* battery_match;
++    TestCall* charger_match;
++
++    test_start();
++    memset(&n, 0, sizeof(n));
++    system = test_system_up();
++    test_add_handlers(system, &n, id);
++    battery_match = test_find(LUNA_SIGNAL_ADDMATCH, LUNA_BATTERY_MATCH);
++    charger_match = test_find(LUNA_SIGNAL_ADDMATCH, LUNA_CHARGER_MATCH);
++    g_assert(battery_match);
++    g_assert(charger_match);
++
++    test_battery_up(FALSE);
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_UNKNOWN);
++    g_assert_cmpint(system->charger_state, == ,BINDER_CHARGER_STATE_UNKNOWN);
++    g_assert_cmpint(n.battery, == ,1);
++    g_assert_cmpint(n.charger, == ,1);
++    g_assert_cmpint(n.display, == ,0);
++    /* The signal subscriptions stay */
++    g_assert(!battery_match->cancelled);
++    g_assert(!charger_match->cancelled);
++
++    /* Gone again before the answers come: the queries are cancelled */
++    test_battery_up(TRUE);
++    g_assert_cmpint(test_count(LUNA_BATTERY_QUERY, LUNA_QUERY), == ,2);
++    g_assert_cmpint(test_count(LUNA_CHARGER_QUERY, LUNA_QUERY), == ,2);
++    test_battery_up(FALSE);
++    g_assert(!test_find(LUNA_BATTERY_QUERY, LUNA_QUERY));
++    g_assert(!test_find(LUNA_CHARGER_QUERY, LUNA_QUERY));
++
++    test_battery_up(TRUE);
++    test_battery_query("{\"percent\":9}");
++    test_charger_query("{\"connected\":true}");
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_LOW);
++    g_assert_cmpint(system->charger_state, == ,BINDER_CHARGER_STATE_ON);
++    g_assert_cmpint(n.battery, == ,2);
++    g_assert_cmpint(n.charger, == ,2);
++
++    /* A signal before the query's answer: the answer still counts */
++    test_battery_up(FALSE);
++    test_battery_up(TRUE);
++    test_battery_signal("{\"percent\":30}");
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_OK);
++    test_battery_query("{\"percent\":31}");
++    g_assert_cmpint(system->battery_state, == ,BINDER_BATTERY_STATE_OK);
++
++    binder_system_remove_all_handlers(system, id);
++    binder_system_unref(system);
++    test_all_cancelled();
++    test_finish();
++}
++
++/* Freed while the queries are out */
++static
++void
++test_free_pending(
++    void)
++{
++    BinderSystem* system;
++
++    test_start();
++    system = binder_system_new();
++    test_display_up(TRUE);
++    test_battery_up(TRUE);
++    g_assert(test_find(LUNA_BATTERY_QUERY, LUNA_QUERY));
++    g_assert(test_find(LUNA_CHARGER_QUERY, LUNA_QUERY));
++    binder_system_unref(system);
++    test_all_cancelled();
++    test_finish();
++}
++
++static
++gboolean
++test_timeout(
++    gpointer data)
++{
++    g_assert_not_reached();
++    return G_SOURCE_REMOVE;
++}
++
++/* The hub isn't up yet when ofonod starts */
++static
++void
++test_retry(
++    void)
++{
++    BinderSystem* system;
++    guint timeout;
++
++    test_start();
++    binder_system_luna_retry_ms = 10;
++    test.register_fail = 2;
++    system = binder_system_new();
++    g_assert_cmpint(test.registered, == ,0);
++    g_assert(!binder_system_display_off(system));
++
++    timeout = g_timeout_add_seconds(5, test_timeout, NULL);
++    while (!test.registered) {
++        g_main_context_iteration(NULL, TRUE);
++    }
++    g_source_remove(timeout);
++    g_assert_cmpint(test.register_fail, == ,0);
++    g_assert(test.display.fn);
++    g_assert(test.battery.fn);
++    g_assert_cmpint(test.calls, == ,2);
++    binder_system_unref(system);
++    g_assert_cmpint(test.unregistered, == ,1);
++    /* Complained once, both errors freed */
++    g_assert_cmpint(test.errors_freed, == ,2);
++    test_finish();
++}
++
++/* Freed while still waiting for the hub */
++static
++void
++test_free_waiting(
++    void)
++{
++    BinderSystem* system;
++
++    test_start();
++    binder_system_luna_retry_ms = 10;
++    test.register_fail = 1000;
++    system = binder_system_new();
++    binder_system_unref(system);
++    /* The retry timer is gone with it: nothing to run once it's due */
++    g_usleep(30000);
++    g_assert(!g_main_context_iteration(NULL, FALSE));
++    g_assert_cmpint(test.unregistered, == ,0);
++    test_finish();
++}
++
++static
++void
++test_attach_fail(
++    void)
++{
++    BinderSystem* system;
++
++    test_start();
++    test.attach_fail = TRUE;
++    system = binder_system_new();
++    g_assert(!test.display.fn);
++    g_assert(!test.battery.fn);
++    g_assert_cmpint(test.calls, == ,0);
++    binder_system_unref(system);
++    g_assert(!test.display.cancelled);
++    g_assert(!test.battery.cancelled);
++    g_assert_cmpint(test.unregistered, == ,1);
++    g_assert_cmpint(test.errors_freed, == ,1);
++    test_finish();
++}
++
++static
++void
++test_call_fail(
++    void)
++{
++    BinderSystem* system;
++
++    test_start();
++    test.call_fail = TRUE;
++    system = binder_system_new();
++    test_display_up(TRUE);
++    test_battery_up(TRUE);
++    g_assert_cmpint(test.calls, == ,0);
++    /* Two addmatches, the display status and two queries */
++    g_assert_cmpint(test.errors_freed, == ,5);
++    g_assert(!binder_system_display_off(system));
++    test_battery_up(FALSE);
++    test_display_up(FALSE);
++    binder_system_unref(system);
++    g_assert_cmpint(test.unregistered, == ,1);
++    test_finish();
++}
++
++static
++void
++test_watch_fail(
++    void)
++{
++    BinderSystem* system;
++
++    test_start();
++    test.watch_fail = TRUE;
++    system = binder_system_new();
++    g_assert(!test.display.fn);
++    g_assert(!test.battery.fn);
++    /* The signals are still subscribed to */
++    g_assert_cmpint(test.calls, == ,2);
++    g_assert_cmpint(test.errors_freed, == ,2);
++    binder_system_unref(system);
++    g_assert(!test.display.cancelled);
++    g_assert(!test.battery.cancelled);
++    g_assert_cmpint(test.unregistered, == ,1);
++    test_finish();
++}
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    gutil_log_default.level = g_test_verbose() ?
++        GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;
++    gutil_log_timestamp = FALSE;
++    g_test_add_func(TEST_("register"), test_register);
++    g_test_add_func(TEST_("display_events"), test_display_events);
++    g_test_add_func(TEST_("display_ignore"), test_display_ignore);
++    g_test_add_func(TEST_("display_error"), test_display_error);
++    g_test_add_func(TEST_("display_restart"), test_display_restart);
++    g_test_add_func(TEST_("battery_levels"), test_battery_levels);
++    g_test_add_func(TEST_("signal_ignore"), test_signal_ignore);
++    g_test_add_func(TEST_("charger_events"), test_charger_events);
++    g_test_add_func(TEST_("query_replies"), test_query_replies);
++    g_test_add_func(TEST_("battery_restart"), test_battery_restart);
++    g_test_add_func(TEST_("free_pending"), test_free_pending);
++    g_test_add_func(TEST_("retry"), test_retry);
++    g_test_add_func(TEST_("free_waiting"), test_free_waiting);
++    g_test_add_func(TEST_("attach_fail"), test_attach_fail);
++    g_test_add_func(TEST_("call_fail"), test_call_fail);
++    g_test_add_func(TEST_("watch_fail"), test_watch_fail);
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
