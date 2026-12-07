@@ -89,3 +89,8 @@ do_configure:prepend() {
 SRC_URI:append:halium = " \
     file://158/0001-Halium-let-a-device-opt-out-of-the-low-4GB-reservation.patch \
 "
+
+# The browser shell (Atlas) follows the per-device ANGLE switch WebAppMgr
+# already reads (WAM_USE_ANGLE=1 in /etc/wam/devices/<device>.conf, from the
+# wam recipe), so the browser gets WebGL wherever web apps do.
+SRC_URI += "file://158/0002-webOS-browser-shell-follow-the-per-device-ANGLE-switch.patch"
