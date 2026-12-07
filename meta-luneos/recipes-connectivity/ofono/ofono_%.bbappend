@@ -121,6 +121,7 @@ SRC_URI:append = " \
   file://0175-qmimodem-report-a-call-s-IMS-flag-and-its-cellular-b.patch \
   file://0176-qmimodem-report-the-modem-s-IMS-registration.patch \
   file://0177-qmimodem-route-SMS-status-reports-to-ofono_sms_statu.patch \
+  file://0178-qmimodem-implement-CHLD-supplementary-call-control.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
