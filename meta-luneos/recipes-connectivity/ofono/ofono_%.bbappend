@@ -120,6 +120,7 @@ SRC_URI:append = " \
   file://0174-unit-test-fetching-a-T-0-answer-with-GET-RESPONSE.patch \
   file://0175-qmimodem-report-a-call-s-IMS-flag-and-its-cellular-b.patch \
   file://0176-qmimodem-report-the-modem-s-IMS-registration.patch \
+  file://0177-qmimodem-route-SMS-status-reports-to-ofono_sms_statu.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
