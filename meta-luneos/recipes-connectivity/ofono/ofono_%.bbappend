@@ -122,6 +122,12 @@ SRC_URI:append = " \
   file://0176-qmimodem-report-the-modem-s-IMS-registration.patch \
   file://0177-qmimodem-route-SMS-status-reports-to-ofono_sms_statu.patch \
   file://0178-qmimodem-implement-CHLD-supplementary-call-control.patch \
+  file://0179-sim-auth-end-every-request-one-way-closing-its-chann.patch \
+  file://0180-sim-auth-tell-the-card-rejecting-AUTN-apart-from-oth.patch \
+  file://0181-sim-auth-queue-authentication-requests-instead-of-an.patch \
+  file://0182-qmimodem-open-a-logical-channel-with-the-AID-s-own-l.patch \
+  file://0183-sim-close-the-channel-just-opened-when-its-watchers.patch \
+  file://0184-unit-test-UmtsAuthenticate-and-GsmAuthenticate.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data

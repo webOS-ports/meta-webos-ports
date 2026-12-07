@@ -1,0 +1,392 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] sim-auth: end every request one way, closing its channel
+
+A UmtsAuthenticate or GsmAuthenticate request holds a session watch on
+the USIM, and the logical channel to the card stays open until the last
+watch is removed. Most ways a request ended removed it; the one taken when
+the modem failed the AUTHENTICATE APDU did not. It answered the caller and
+freed the request, but the watch, and so the channel, stayed. Every later
+request then reused that channel, which the modem may have dropped, and
+failed too, until ofonod restarted. A failed EAP-AKA run is reported to the
+network, which can then bar the client for a time.
+
+Other ways a request could get stuck:
+
+- ofono_sim_logical_access() refusing the APDU (no driver op, a session id
+  of 0) returns an error and never calls back, so the request stayed
+  pending and every later one was answered Busy;
+- a method called on a path with no session left the request pending with
+  no watch at all;
+- a driver failing the APDU at once freed the request while
+  get_session_cb() was still using it;
+- with several RANDs (GsmAuthenticate), the answer to a later RAND after an
+  error on an earlier one could be taken for the next request's.
+
+Every request now ends in auth_request_finish(), which answers the caller,
+removes the watch if there is one and drops the request. Driver callbacks
+hold a reference to their own request, not to the atom's pending one, so
+an answer that comes late only drops that reference. A GSM reply built
+from earlier RANDs is freed when an error replaces it.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/sim-auth.c | 214 +++++++++++++++++++++++++++++++++++++--------------------
+ 1 file changed, 140 insertions(+), 74 deletions(-)
+
+diff --git a/src/sim-auth.c b/src/sim-auth.c
+index c9b88b4..581d915 100644
+--- a/src/sim-auth.c
++++ b/src/sim-auth.c
+@@ -28,6 +28,14 @@
+  * Temporary handle used for the command authentication sequence.
+  */
+ struct auth_request {
++	struct ofono_sim_auth *sa;
++	/*
++	 * Driver calls not answered yet, and calls out that are still on
++	 * the stack: either can end the request, but not free it.
++	 */
++	unsigned int refs;
++	/* answered: callbacks still due only drop their reference */
++	bool finished;
+ 	/* DBus values for GSM authentication */
+ 	DBusMessage *msg;
+ 	DBusMessage *reply;
+@@ -64,6 +72,9 @@ struct ofono_sim_auth {
+ 	char *nai;
+ };
+ 
++static void auth_request_finish(struct ofono_sim_auth *sa,
++					DBusMessage *reply);
++
+ /*
+  * Find an application by path. 'path' should be a DBusMessage object path.
+  */
+@@ -125,16 +136,11 @@ static void sim_auth_unregister(struct ofono_atom *atom)
+ 
+ 	free_apps(sa);
+ 	l_free(sa->nai);
++	sa->nai = NULL;
+ 
+-	if (sa->pending) {
+-		__ofono_dbus_pending_reply(&sa->pending->msg,
++	if (sa->pending)
++		auth_request_finish(sa,
+ 				__ofono_error_sim_not_ready(sa->pending->msg));
+-
+-		__ofono_sim_remove_session_watch(sa->pending->session,
+-							sa->pending->watch_id);
+-		g_free(sa->pending);
+-		sa->pending = NULL;
+-	}
+ }
+ 
+ static void sim_auth_remove(struct ofono_atom *atom)
+@@ -187,6 +193,42 @@ static void append_dict_byte_array(DBusMessageIter *iter, const char *key,
+ 	dbus_message_iter_close_container(iter, &keyiter);
+ }
+ 
++static void auth_request_unref(struct auth_request *req)
++{
++	if (req->refs)
++		return;
++
++	g_free(req);
++}
++
++/*
++ * The one way a request ends: answer the caller and drop the session watch,
++ * the last one of which closes the logical channel. A driver callback still
++ * due for this request only drops its reference.
++ */
++static void auth_request_finish(struct ofono_sim_auth *sa,
++					DBusMessage *reply)
++{
++	struct auth_request *req = sa->pending;
++
++	sa->pending = NULL;
++	req->finished = true;
++
++	/* a GSM reply built from earlier RANDs, now replaced by reply */
++	if (req->reply && req->reply != reply)
++		dbus_message_unref(req->reply);
++
++	req->reply = NULL;
++
++	__ofono_dbus_pending_reply(&req->msg, reply);
++
++	if (req->watch_id)
++		__ofono_sim_remove_session_watch(req->session, req->watch_id);
++
++	req->watch_id = 0;
++	auth_request_unref(req);
++}
++
+ static void handle_umts(struct ofono_sim_auth *sa, const uint8_t *resp,
+ 		uint16_t len)
+ {
+@@ -230,13 +272,7 @@ umts_end:
+ 	if (!reply)
+ 		reply = __ofono_error_not_supported(sa->pending->msg);
+ 
+-	__ofono_dbus_pending_reply(&sa->pending->msg, reply);
+-
+-	__ofono_sim_remove_session_watch(sa->pending->session,
+-			sa->pending->watch_id);
+-
+-	g_free(sa->pending);
+-	sa->pending = NULL;
++	auth_request_finish(sa, reply);
+ }
+ 
+ static void handle_gsm(struct ofono_sim_auth *sa, const uint8_t *resp,
+@@ -246,8 +282,11 @@ static void handle_gsm(struct ofono_sim_auth *sa, const uint8_t *resp,
+ 	const uint8_t *sres = NULL;
+ 	const uint8_t *kc = NULL;
+ 
+-	if (!sim_parse_gsm_authenticate(resp, len, &sres, &kc))
+-		goto gsm_end;
++	if (!sim_parse_gsm_authenticate(resp, len, &sres, &kc)) {
++		auth_request_finish(sa,
++				__ofono_error_not_supported(sa->pending->msg));
++		return;
++	}
+ 
+ 	/* initial iteration, setup the reply message */
+ 	if (sa->pending->cb_count == 0) {
+@@ -274,44 +313,30 @@ static void handle_gsm(struct ofono_sim_auth *sa, const uint8_t *resp,
+ 	if (sa->pending->cb_count == sa->pending->num_rands) {
+ 		dbus_message_iter_close_container(&sa->pending->iter,
+ 				&sa->pending->dict);
+-		goto gsm_end;
++		auth_request_finish(sa, sa->pending->reply);
+ 	}
+-
+-	return;
+-
+-gsm_end:
+-	if (!sa->pending->reply)
+-		sa->pending->reply = __ofono_error_not_supported(
+-				sa->pending->msg);
+-
+-	__ofono_dbus_pending_reply(&sa->pending->msg, sa->pending->reply);
+-
+-	__ofono_sim_remove_session_watch(sa->pending->session,
+-			sa->pending->watch_id);
+-
+-	g_free(sa->pending);
+-
+-	sa->pending = NULL;
+ }
+ 
+ static void logical_access_cb(const struct ofono_error *error,
+ 		const unsigned char *resp, unsigned int len, void *data)
+ {
+-	struct ofono_sim_auth *sa = data;
++	struct auth_request *req = data;
++	struct ofono_sim_auth *sa = req->sa;
+ 
+-	/* error must have occurred in a previous CB */
+-	if (!sa->pending)
++	req->refs--;
++
++	/* answered already, after an error in an earlier callback */
++	if (req->finished) {
++		auth_request_unref(req);
+ 		return;
++	}
+ 
+ 	if (error->type != OFONO_ERROR_TYPE_NO_ERROR) {
+-		__ofono_dbus_pending_reply(&sa->pending->msg,
+-				__ofono_error_failed(sa->pending->msg));
+-		g_free(sa->pending);
+-		sa->pending = NULL;
++		auth_request_finish(sa, __ofono_error_failed(req->msg));
+ 		return;
+ 	}
+ 
+-	if (sa->pending->umts)
++	if (req->umts)
+ 		handle_umts(sa, resp, len);
+ 	else
+ 		handle_gsm(sa, resp, len);
+@@ -321,46 +346,100 @@ static void get_session_cb(ofono_bool_t active, int session_id,
+ 		void *data)
+ {
+ 	struct ofono_sim_auth *sa = data;
++	struct auth_request *req = sa->pending;
+ 	int i;
+ 
+ 	if (!active)
+ 		goto error;
+ 
+ 	/* save session ID for close_channel() */
+-	sa->pending->session_id = session_id;
++	req->session_id = session_id;
++
++	/* a driver may fail at once, and that ends - but must not free - req */
++	req->refs++;
+ 
+ 	/*
+ 	 * This will do the logical access num_rand times, providing a new
+ 	 * RAND seed each time. In the UMTS case, num_rands should be 1.
+ 	 */
+-	for (i = 0; i < sa->pending->num_rands; i++) {
++	for (i = 0; i < req->num_rands; i++) {
+ 		uint8_t auth_cmd[40];
+ 		int len = 0;
+ 
+-		if (sa->pending->umts)
++		if (req->umts)
+ 			len = sim_build_umts_authenticate(auth_cmd, 40,
+-					sa->pending->rands[i],
+-					sa->pending->autn);
++					req->rands[i], req->autn);
+ 		else
+ 			len = sim_build_gsm_authenticate(auth_cmd, 40,
+-					sa->pending->rands[i]);
++					req->rands[i]);
+ 
+ 		if (!len)
+-			goto error;
++			break;
++
++		req->refs++;
+ 
+-		ofono_sim_logical_access(sa->sim, session_id, auth_cmd, len,
+-				logical_access_cb, sa);
++		/* refused here, the callback never comes: end the request */
++		if (ofono_sim_logical_access(sa->sim, session_id, auth_cmd,
++					len, logical_access_cb, req) < 0) {
++			req->refs--;
++			break;
++		}
++
++		if (req->finished)
++			break;
+ 	}
+ 
++	req->refs--;
++
++	if (req->finished)
++		auth_request_unref(req);
++	else if (i < req->num_rands)
++		auth_request_finish(sa, __ofono_error_failed(req->msg));
++
+ 	return;
+ 
+ error:
+-	__ofono_dbus_pending_reply(&sa->pending->msg,
+-			__ofono_error_failed(sa->pending->msg));
+-	__ofono_sim_remove_session_watch(sa->pending->session,
+-			sa->pending->watch_id);
+-	g_free(sa->pending);
+-	sa->pending = NULL;
++	auth_request_finish(sa, __ofono_error_failed(req->msg));
++}
++
++/*
++ * Adds the session watch for a request set up in sa->pending. Fails, and
++ * answers the caller, if the method was called on no USIM/ISIM path.
++ */
++static void auth_request_start(struct ofono_sim_auth *sa)
++{
++	struct auth_request *req = sa->pending;
++	uint8_t *aid = find_aid_by_path(sa->aid_objects,
++					dbus_message_get_path(req->msg));
++
++	if (aid)
++		req->session = __ofono_sim_get_session_by_aid(sa->sim, aid);
++
++	unsigned int watch_id = 0;
++
++	/* an open session calls get_session_cb at once, which may end req */
++	req->refs++;
++
++	if (req->session)
++		watch_id = __ofono_sim_add_session_watch(req->session,
++						get_session_cb, sa, NULL);
++
++	req->refs--;
++
++	if (req->finished) {
++		/* ended inside the call, before its watch id was known */
++		if (watch_id)
++			__ofono_sim_remove_session_watch(req->session,
++								watch_id);
++
++		auth_request_unref(req);
++		return;
++	}
++
++	req->watch_id = watch_id;
++
++	if (!watch_id)
++		auth_request_finish(sa, __ofono_error_not_available(req->msg));
+ }
+ 
+ static DBusMessage *usim_gsm_authenticate(DBusConnection *conn,
+@@ -369,7 +448,6 @@ static DBusMessage *usim_gsm_authenticate(DBusConnection *conn,
+ 	struct ofono_sim_auth *sa = data;
+ 	DBusMessageIter iter;
+ 	DBusMessageIter array;
+-	uint8_t *aid;
+ 
+ 	if (sa->pending)
+ 		return __ofono_error_busy(msg);
+@@ -381,6 +459,7 @@ static DBusMessage *usim_gsm_authenticate(DBusConnection *conn,
+ 		return __ofono_error_invalid_format(msg);
+ 
+ 	sa->pending = g_new0(struct auth_request, 1);
++	sa->pending->sa = sa;
+ 
+ 	dbus_message_iter_recurse(&iter, &array);
+ 
+@@ -407,14 +486,8 @@ static DBusMessage *usim_gsm_authenticate(DBusConnection *conn,
+ 	if (sa->pending->num_rands < 2)
+ 		goto format_error;
+ 
+-	/*
+-	 * retrieve session from SIM
+-	 */
+-	aid = find_aid_by_path(sa->aid_objects, dbus_message_get_path(msg));
+-	sa->pending->session = __ofono_sim_get_session_by_aid(sa->sim, aid);
+ 	sa->pending->msg = dbus_message_ref(msg);
+-	sa->pending->watch_id = __ofono_sim_add_session_watch(
+-			sa->pending->session, get_session_cb, sa, NULL);
++	auth_request_start(sa);
+ 
+ 	return NULL;
+ 
+@@ -432,7 +505,6 @@ static DBusMessage *umts_common(DBusConnection *conn, DBusMessage *msg,
+ 	uint32_t rlen;
+ 	uint32_t alen;
+ 	struct ofono_sim_auth *sa = data;
+-	uint8_t *aid;
+ 
+ 	if (sa->pending)
+ 		return __ofono_error_busy(msg);
+@@ -448,20 +520,14 @@ static DBusMessage *umts_common(DBusConnection *conn, DBusMessage *msg,
+ 		return __ofono_error_invalid_format(msg);
+ 
+ 	sa->pending = g_new0(struct auth_request, 1);
++	sa->pending->sa = sa;
+ 	sa->pending->msg = dbus_message_ref(msg);
+ 	sa->pending->rands[0] = rand;
+ 	sa->pending->num_rands = 1;
+ 	sa->pending->autn = autn;
+ 	sa->pending->umts = 1;
+ 
+-	/*
+-	 * retrieve session from SIM
+-	 */
+-	aid = find_aid_by_path(sa->aid_objects, dbus_message_get_path(msg));
+-	sa->pending->session = __ofono_sim_get_session_by_aid(sa->sim, aid);
+-
+-	sa->pending->watch_id = __ofono_sim_add_session_watch(
+-			sa->pending->session, get_session_cb, sa, NULL);
++	auth_request_start(sa);
+ 
+ 	return NULL;
+ }
