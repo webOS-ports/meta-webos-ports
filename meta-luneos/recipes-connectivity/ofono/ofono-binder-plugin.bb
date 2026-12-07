@@ -51,7 +51,7 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
 "
 
 PV = "1.1.43"
-PR = "r25"
+PR = "r27"
 SRCREV = "a75766d94664b8c414d1ddce2b2972a5bcab289d"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
@@ -67,5 +67,19 @@ do_install() {
 }
 
 FILES:${PN} += "/usr/lib/ofono/plugins/binderplugin.so ${datadir}/luna-service2"
+
+# On a live device ls-hubd keeps the old role until it rescans: without
+# this, ofonod's batteryd calls were refused after an upgrade although
+# the new role allowed them. ofono is not restarted here, that would drop
+# a call; ofonod loads the new plugin, and registers, when it next starts.
+pkg_postinst:${PN}() {
+    if [ -n "$D" ]; then
+        exit 0
+    fi
+
+    if command -v ls-control > /dev/null 2>&1; then
+        ls-control scan-services || true
+    fi
+}
 
 RDEPENDS:${PN} += "ofono-ext ofono-ext-plugin"
