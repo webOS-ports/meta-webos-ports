@@ -48,6 +48,7 @@ class Harness(unittest.TestCase):
     def setUp(self):
         self.now = 1000.0
         self.sim, self.wifi = SIM, WIFI
+        self.usim = True
         self.cmds = []
         self.logs = []
         self.wakes = []
@@ -65,6 +66,7 @@ class Harness(unittest.TestCase):
             mock.patch.object(vw.time, "monotonic", lambda: self.now),
             mock.patch.object(vw, "sim_state", lambda: self.sim),
             mock.patch.object(vw, "wifi_state", lambda: self.wifi),
+            mock.patch.object(vw, "usim_ready", lambda path: self.usim),
             mock.patch.object(vw, "run", self.fake_run),
             mock.patch.object(vw, "resolve", lambda name: ["192.0.2.1"]),
             mock.patch.object(vw, "write_conf", lambda *a: None),
@@ -394,6 +396,68 @@ class SimState(unittest.TestCase):
     def test_no_ofono(self):
         with mock.patch.object(vw, "call", lambda *a, **k: None):
             self.assertIsNone(vw.sim_state())
+
+
+class UsimReady(unittest.TestCase):
+    """usim_ready(): oFono's SimAuthentication lists a USIM ("Umts")."""
+
+    def apps(self, reply):
+        def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
+            self.assertEqual((path, iface, method),
+                             ("/ril_0", "org.ofono.SimAuthentication", "GetApplications"))
+            return reply
+        return mock.patch.object(vw, "call", call)
+
+    def test_usim_listed(self):
+        with self.apps(({"/ril_0/A0000000871002": {"Type": "Umts", "Name": "USim"}},)):
+            self.assertTrue(vw.usim_ready("/ril_0"))
+
+    def test_only_an_isim(self):
+        with self.apps(({"/ril_0/A0000000871004": {"Type": "Ims", "Name": "ISim"}},)):
+            self.assertFalse(vw.usim_ready("/ril_0"))
+
+    def test_no_applications(self):
+        with self.apps(({},)):
+            self.assertFalse(vw.usim_ready("/ril_0"))
+
+    def test_no_interface_yet(self):
+        with self.apps(None):
+            self.assertFalse(vw.usim_ready("/ril_0"))
+
+
+class WaitForUsim(Harness):
+    """No attempt, and no back-off, until oFono can run AKA on the USIM."""
+
+    def setUp(self):
+        super().setUp()
+        # the tunnel goes down; the next attempt would be due
+        self.v.down("test")
+        self.cmds.clear()
+        self.logs.clear()
+        self.now += vw.MIN_INTERVAL
+
+    def test_no_attempt_while_the_usim_is_not_there(self):
+        self.usim = False
+        self.v.tick()
+        self.assertFalse(self.initiated())
+        self.assertEqual(self.v.backoff, vw.BACKOFF_MIN)
+        self.assertIn("waiting for oFono's USIM application", self.logs)
+
+    def test_logged_once(self):
+        self.usim = False
+        self.v.tick()
+        self.now += 30
+        self.v.tick()
+        self.assertEqual(self.logs.count("waiting for oFono's USIM application"), 1)
+
+    def test_attempt_at_once_when_it_comes(self):
+        self.usim = False
+        self.v.tick()
+        self.usim = True
+        self.now += 2
+        self.v.tick()
+        self.assertTrue(self.initiated())
+        self.assertIsNotNone(self.v.up_key)
 
 
 if __name__ == "__main__":
