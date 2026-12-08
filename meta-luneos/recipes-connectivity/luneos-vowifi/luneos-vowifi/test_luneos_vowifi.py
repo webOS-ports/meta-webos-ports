@@ -849,3 +849,87 @@ class MakeRun(unittest.TestCase):
                 mock.patch.object(vw, "VoWiFi", side_effect=AssertionError("daemon started")):
             self.assertEqual(vw.main(), 0)
         self.assertTrue(os.path.isdir(vw.PRIVATE))
+
+
+class Updown(unittest.TestCase):
+    """The strongSwan updown hook, run with its paths moved into a temporary
+    directory and with ip and iptables recorded instead of run."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = self.tmp.name
+        self.run_dir = os.path.join(d, "run")
+        self.flag = os.path.join(d, "vowifi-modem")
+        self.log = os.path.join(d, "cmds")
+        bin_dir = os.path.join(d, "bin")
+        os.makedirs(bin_dir)
+        for tool in ("ip", "iptables", "ip6tables", "chgrp"):
+            path = os.path.join(bin_dir, tool)
+            with open(path, "w") as f:
+                f.write('#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' % (tool, self.log))
+            os.chmod(path, 0o755)
+        with open(os.path.join(HERE, "luneos-vowifi-updown")) as f:
+            hook = f.read()
+        hook = hook.replace("RUN=/run/luneos-vowifi", "RUN=" + self.run_dir)
+        hook = hook.replace("/run/luneos-device/vowifi-modem", self.flag)
+        self.hook = os.path.join(d, "updown")
+        with open(self.hook, "w") as f:
+            f.write(hook)
+        self.path = bin_dir + ":" + os.environ.get("PATH", "/usr/bin:/bin")
+        self.env_file = os.path.join(self.run_dir, "ims.env")
+
+    def run_hook(self, verb, uniqueid, vip):
+        env = {"PATH": self.path, "PLUTO_VERB": verb, "PLUTO_UNIQUEID": str(uniqueid),
+               "PLUTO_REQID": "2", "PLUTO_ME": "192.168.1.2", "PLUTO_PEER": "192.0.2.1",
+               "PLUTO_MY_SOURCEIP4_1": vip, "PLUTO_P_CSCF4_1": "10.0.0.1"}
+        import subprocess
+        subprocess.run(["/bin/sh", self.hook], env=env, check=True)
+
+    def published(self):
+        with open(self.env_file) as f:
+            return dict(line.rstrip("\n").split("=", 1) for line in f)
+
+    def cmds(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return f.read().splitlines()
+
+    def test_up_then_down(self):
+        self.run_hook("up-client", 46, "10.0.0.46")
+        self.assertEqual(self.published()["VOWIFI_UNIQUEID"], "46")
+        self.assertEqual(self.published()["VOWIFI_VIP4_1"], "10.0.0.46")
+        self.run_hook("down-client", 46, "10.0.0.46")
+        self.assertFalse(os.path.exists(self.env_file))
+
+    def test_replaced_sa_going_down_late_keeps_the_new_one(self):
+        self.run_hook("up-client", 46, "10.0.0.46")
+        self.run_hook("up-client", 48, "10.0.0.48")
+        self.run_hook("down-client", 46, "10.0.0.46")
+        self.assertEqual(self.published()["VOWIFI_UNIQUEID"], "48")
+        self.run_hook("down-client", 48, "10.0.0.48")
+        self.assertFalse(os.path.exists(self.env_file))
+
+    def test_down_with_nothing_published(self):
+        self.run_hook("down-client", 46, "10.0.0.46")
+        self.assertFalse(os.path.exists(self.env_file))
+
+    def test_modem_mode_keeps_an_address_the_new_sa_was_given(self):
+        open(self.flag, "w").close()
+        self.run_hook("up-client", 46, "10.0.0.7")
+        self.run_hook("up-client", 48, "10.0.0.7")
+        before = len(self.cmds())
+        self.run_hook("down-client", 46, "10.0.0.7")
+        self.assertEqual(self.cmds()[before:], [])
+        self.run_hook("down-client", 48, "10.0.0.7")
+        self.assertIn("ip -4 addr del 10.0.0.7/32 dev ipsec42", self.cmds())
+
+    def test_modem_mode_drops_the_old_sa_address(self):
+        open(self.flag, "w").close()
+        self.run_hook("up-client", 46, "10.0.0.46")
+        self.run_hook("up-client", 48, "10.0.0.48")
+        before = len(self.cmds())
+        self.run_hook("down-client", 46, "10.0.0.46")
+        self.assertIn("ip -4 addr del 10.0.0.46/32 dev ipsec42", self.cmds()[before:])
+        self.assertEqual(self.published()["VOWIFI_UNIQUEID"], "48")
