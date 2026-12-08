@@ -15,7 +15,7 @@ inherit pkgconfig
 SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;protocol=https \
            file://0002-ofono-binder-Fix-SIM-card-status-and-logical-channel.patch \
            file://0003-ofono-binder-Implement-set_active_card_slot-with-set.patch \
-           file://0004-ofono-binder-Fix-call-list-polls-during-call-control.patch \
+           file://0004-ofono-binder-Don-t-poll-the-call-list-during-call-co.patch \
            file://0005-ofono-binder-Don-t-block-or-repeat-supplementary-ser.patch \
            file://0006-ofono-binder-Keep-the-IMS-atom-while-the-modem-is-of.patch \
            file://0007-ofono-binder-Add-support-for-RadioConfig-1.3-interfa.patch \
@@ -50,9 +50,9 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0036-ofono-binder-Keep-ActiveCardSlot-in-step-with-the-sl.patch \
 "
 
-PV = "1.1.43"
-PR = "r27"
-SRCREV = "a75766d94664b8c414d1ddce2b2972a5bcab289d"
+PV = "1.1.44"
+PR = "r28"
+SRCREV = "89e78ff2faec474510c995301dd4e6b0717d6613"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
