@@ -1,0 +1,764 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qmimodem: report each call list change once, in call id order
+
+A QMI_VOICE_ALL_CALL_STATUS_IND lists every call the modem knows, and
+ofono_call_list_notify() compares it with the previous list to report
+new, changed and ended calls. That comparison walks both lists in call
+id order, but the list was built in the order of the indication, and a
+Quectel EG25-G lists its newest call first. The walk itself also stepped
+past both lists after reporting a call new or ended, ran only as often
+as the longer list was long, and reported a call that arrived in state
+END without stepping past the old list's copy, which it then reported
+ended a second time.
+
+On a PinePhone Pro this showed on every second call: dialling call 2
+while call 1 was active reported call 1 ended and then created it again
+("Notify new call 1"), so the phone application saw the active call
+vanish and audiod switched the call audio off for a moment; merging two
+calls did the same to both, and a merged call that ended gave "Plugin
+notified us of call disconnect for unknown call".
+
+Build the list sorted by call id and move the comparison into
+call-list.c, a corrected port of drivers/common/call_list.c to ell: step
+past only the call dealt with, run until both lists are done, drop the
+calls that have ended so that the old list's copy is reported once, and
+compare calls field by field rather than with memcmp(), as struct
+ofono_call has padding. The driver keeps reporting through
+ofono_voicecall_notify_with_bearer() and with the remote hangup reason.
+
+unit/test-qmimodem-call-list replays the indications the EG25-G sent
+while a second call was dialled, two calls were merged into an IMS
+conference and the merged calls ended.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am                    |   8 +
+ drivers/qmimodem/call-list.c   | 120 +++++++++++
+ drivers/qmimodem/call-list.h   |  37 ++++
+ drivers/qmimodem/voicecall.c   |  91 +++-----
+ unit/test-qmimodem-call-list.c | 375 +++++++++++++++++++++++++++++++++
+ 5 files changed, 569 insertions(+), 62 deletions(-)
+ create mode 100644 drivers/qmimodem/call-list.c
+ create mode 100644 drivers/qmimodem/call-list.h
+ create mode 100644 unit/test-qmimodem-call-list.c
+
+diff --git a/Makefile.am b/Makefile.am
+index d5ec1bc..beba82a 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -381,6 +381,8 @@ builtin_sources += $(qmi_sources) \
+ 			drivers/qmimodem/util.h \
+ 			drivers/qmimodem/devinfo.c \
+ 			drivers/qmimodem/voicecall.c \
++			drivers/qmimodem/call-list.h \
++			drivers/qmimodem/call-list.c \
+ 			drivers/qmimodem/network-registration.c \
+ 			drivers/qmimodem/sim-legacy.c \
+ 			drivers/qmimodem/sim.c \
+@@ -863,6 +865,7 @@ unit_tests = unit/test-common unit/test-util \
+ 				unit/test-qmimodem-qmi \
+ 				unit/test-qmimodem-uim-apps \
+ 				unit/test-qmimodem-voice-mode \
++				unit/test-qmimodem-call-list \
+ 				unit/test-qmimodem-imsa \
+ 				unit/test-qmimodem-uim-apdu \
+ 				unit/test-rilmodem-cs \
+@@ -986,6 +989,11 @@ unit_test_qmimodem_voice_mode_SOURCES = unit/test-qmimodem-voice-mode.c
+ unit_test_qmimodem_voice_mode_LDADD = @GLIB_LIBS@
+ unit_objects += $(unit_test_qmimodem_voice_mode_OBJECTS)
+ 
++unit_test_qmimodem_call_list_SOURCES = unit/test-qmimodem-call-list.c \
++			drivers/qmimodem/call-list.c
++unit_test_qmimodem_call_list_LDADD = @GLIB_LIBS@ $(ell_ldadd)
++unit_objects += $(unit_test_qmimodem_call_list_OBJECTS)
++
+ unit_test_qmimodem_uim_apdu_SOURCES = unit/test-qmimodem-uim-apdu.c \
+ 			drivers/qmimodem/uim-apdu.c
+ unit_test_qmimodem_uim_apdu_LDADD = @GLIB_LIBS@ $(ell_ldadd)
+diff --git a/drivers/qmimodem/call-list.c b/drivers/qmimodem/call-list.c
+new file mode 100644
+index 0000000..465aa04
+--- /dev/null
++++ b/drivers/qmimodem/call-list.c
+@@ -0,0 +1,120 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <string.h>
++
++#include <ell/ell.h>
++
++#include <ofono/types.h>
++#include <src/common.h>
++
++#include "call-list.h"
++
++static int call_compare_by_id(const void *a, const void *b, void *user_data)
++{
++	const struct ofono_call *ca = a;
++	const struct ofono_call *cb = b;
++
++	if (ca->id < cb->id)
++		return -1;
++
++	if (ca->id > cb->id)
++		return 1;
++
++	return 0;
++}
++
++void qmi_call_list_add(struct l_queue *calls, struct ofono_call *call)
++{
++	l_queue_insert(calls, call, call_compare_by_id, NULL);
++}
++
++static bool number_differs(const struct ofono_phone_number *a,
++					const struct ofono_phone_number *b)
++{
++	return a->type != b->type || strcmp(a->number, b->number) != 0;
++}
++
++/* Whether a call's fields differ, field by field: the struct has padding */
++static bool call_changed(const struct ofono_call *a, const struct ofono_call *b)
++{
++	return a->type != b->type || a->direction != b->direction ||
++		a->status != b->status ||
++		number_differs(&a->phone_number, &b->phone_number) ||
++		number_differs(&a->called_number, &b->called_number) ||
++		strcmp(a->name, b->name) != 0 ||
++		a->clip_validity != b->clip_validity ||
++		a->cnap_validity != b->cnap_validity || a->ims != b->ims;
++}
++
++/*
++ * Steps past calls that have ended, from entry on, taking them out of
++ * calls: they count as gone, so the old list's copy is reported, once.
++ */
++static const struct l_queue_entry *skip_ended(struct l_queue *calls,
++					const struct l_queue_entry *entry)
++{
++	while (entry) {
++		struct ofono_call *call = entry->data;
++
++		if (call->status != CALL_STATUS_DISCONNECTED)
++			break;
++
++		entry = entry->next;
++		l_queue_remove(calls, call);
++		l_free(call);
++	}
++
++	return entry;
++}
++
++void qmi_call_list_merge(struct l_queue *old_calls, struct l_queue *new_calls,
++				const struct qmi_call_list_ops *ops,
++				void *user_data)
++{
++	const struct l_queue_entry *old_entry = l_queue_get_entries(old_calls);
++	const struct l_queue_entry *new_entry;
++
++	new_entry = skip_ended(new_calls, l_queue_get_entries(new_calls));
++
++	/* Walk both lists in id order, stepping past the call dealt with */
++	while (old_entry && new_entry) {
++		struct ofono_call *old_call = old_entry->data;
++		struct ofono_call *new_call = new_entry->data;
++
++		if (old_call->id < new_call->id) {
++			ops->disconnected(old_call->id, user_data);
++			old_entry = old_entry->next;
++			continue;
++		}
++
++		if (new_call->id < old_call->id)
++			ops->notify(new_call, user_data);
++		else {
++			if (call_changed(new_call, old_call))
++				ops->notify(new_call, user_data);
++
++			old_entry = old_entry->next;
++		}
++
++		new_entry = skip_ended(new_calls, new_entry->next);
++	}
++
++	for (; old_entry; old_entry = old_entry->next) {
++		const struct ofono_call *old_call = old_entry->data;
++
++		ops->disconnected(old_call->id, user_data);
++	}
++
++	while (new_entry) {
++		ops->notify(new_entry->data, user_data);
++		new_entry = skip_ended(new_calls, new_entry->next);
++	}
++}
+diff --git a/drivers/qmimodem/call-list.h b/drivers/qmimodem/call-list.h
+new file mode 100644
+index 0000000..750b9d0
+--- /dev/null
++++ b/drivers/qmimodem/call-list.h
+@@ -0,0 +1,37 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * The QMI voice driver's list of calls. Each call status indication carries
++ * every call the modem knows; qmi_call_list_merge() compares it with the
++ * previous one and reports what changed.
++ *
++ * Both lists must be ordered by call id: the modem lists its newest call
++ * first, so build the new list with qmi_call_list_add().
++ */
++
++struct l_queue;
++struct ofono_call;
++
++struct qmi_call_list_ops {
++	/* A call the previous list had and the new one has not, or has ended */
++	void (*disconnected)(unsigned int id, void *user_data);
++	/* A call that is new, or whose fields changed */
++	void (*notify)(struct ofono_call *call, void *user_data);
++};
++
++void qmi_call_list_add(struct l_queue *calls, struct ofono_call *call);
++
++/*
++ * Reports the differences between old_calls and new_calls through ops.
++ * Calls in new_calls whose status is CALL_STATUS_DISCONNECTED are reported
++ * through the old list and then removed from new_calls and freed, so that
++ * new_calls can take the place of old_calls afterwards. old_calls is left
++ * as it is.
++ */
++void qmi_call_list_merge(struct l_queue *old_calls, struct l_queue *new_calls,
++				const struct qmi_call_list_ops *ops,
++				void *user_data);
+diff --git a/drivers/qmimodem/voicecall.c b/drivers/qmimodem/voicecall.c
+index c0e44e9..60f180f 100644
+--- a/drivers/qmimodem/voicecall.c
++++ b/drivers/qmimodem/voicecall.c
+@@ -17,6 +17,7 @@
+ #include <ell/ell.h>
+ 
+ #include "voice.h"
++#include "call-list.h"
+ 
+ #include "qmi.h"
+ 
+@@ -59,20 +60,6 @@ struct qmi_voice_remote_party_number {
+ 	struct qmi_voice_remote_party_number_instance instance[0];
+ } __attribute__((__packed__));
+ 
+-static int ofono_call_compare(const void *a, const void *b, void *data)
+-{
+-	const struct ofono_call *ca = a;
+-	const struct ofono_call *cb = b;
+-
+-	if (ca->id < cb->id)
+-		return -1;
+-
+-	if (ca->id > cb->id)
+-		return 1;
+-
+-	return 0;
+-}
+-
+ static bool ofono_call_match_by_id(const void *a, const void *b)
+ {
+ 	const struct ofono_call *call = a;
+@@ -112,66 +99,45 @@ static void ofono_call_list_dial_callback(struct ofono_voicecall *vc,
+ 	call->status = CALL_STATUS_DIALING;
+ 	call->type = 0; /* voice */
+ 
+-	l_queue_insert(call_list, call, ofono_call_compare, NULL);
++	qmi_call_list_add(call_list, call);
+ 
+ 	ofono_voicecall_notify_with_bearer(vc, call,
+ 					OFONO_VOICECALL_BEARER_CELLULAR);
+ }
+ 
+-static void ofono_call_list_notify(struct ofono_voicecall *vc,
+-					struct l_queue *calls)
++static void call_list_disconnected(unsigned int id, void *user_data)
+ {
+-	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
+-	struct l_queue *old_calls = vd->call_list;
+-	struct l_queue *new_calls = calls;
+-	struct ofono_call *new_call, *old_call;
+-	const struct l_queue_entry *old_entry, *new_entry;
+-	uint i;
+-
+-	uint loop_length =
+-		MAX(l_queue_length(old_calls), l_queue_length(new_calls));
++	struct ofono_voicecall *vc = user_data;
+ 
+-	old_entry = l_queue_get_entries(old_calls);
+-	new_entry = l_queue_get_entries(new_calls);
++	ofono_voicecall_disconnected(vc, id,
++				OFONO_DISCONNECT_REASON_REMOTE_HANGUP, NULL);
++}
+ 
+-	for (i = 0; i < loop_length; ++i) {
+-		old_call = old_entry ? old_entry->data : NULL;
+-		new_call = new_entry ? new_entry->data : NULL;
++static void call_list_notify(struct ofono_call *call, void *user_data)
++{
++	struct ofono_voicecall *vc = user_data;
+ 
+-		if (new_call && new_call->status == CALL_STATUS_DISCONNECTED) {
+-			ofono_voicecall_disconnected(
+-				vc, new_call->id,
+-				OFONO_DISCONNECT_REASON_REMOTE_HANGUP, NULL);
+-			new_entry = new_entry->next;
+-			l_queue_remove(calls, new_call);
+-			l_free(new_call);
+-			continue;
+-		}
++	if (call->type != 0)
++		return;
+ 
+-		if (old_call &&
+-				(!new_call || (new_call->id > old_call->id)))
+-			ofono_voicecall_disconnected(
+-				vc, old_call->id,
+-				OFONO_DISCONNECT_REASON_REMOTE_HANGUP, NULL);
+-		else if (new_call &&
+-				(!old_call || (new_call->id < old_call->id))) {
+-			DBG("Notify new call %d", new_call->id);
+-			/* new call, signal it */
+-			if (new_call->type == 0)
+-				ofono_voicecall_notify_with_bearer(vc, new_call,
+-					OFONO_VOICECALL_BEARER_CELLULAR);
+-		} else if (memcmp(new_call, old_call, sizeof(*new_call)) &&
+-				new_call->type == 0)
+-			ofono_voicecall_notify_with_bearer(vc, new_call,
++	ofono_voicecall_notify_with_bearer(vc, call,
+ 					OFONO_VOICECALL_BEARER_CELLULAR);
++}
+ 
+-		if (old_entry)
+-			old_entry = old_entry->next;
+-		if (new_entry)
+-			new_entry = new_entry->next;
+-	}
++static const struct qmi_call_list_ops call_list_ops = {
++	.disconnected = call_list_disconnected,
++	.notify = call_list_notify,
++};
++
++/* calls must be in id order, as qmi_call_list_add() builds it */
++static void ofono_call_list_notify(struct ofono_voicecall *vc,
++					struct l_queue *calls)
++{
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++
++	qmi_call_list_merge(vd->call_list, calls, &call_list_ops, vc);
+ 
+-	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(vd->call_list, l_free);
+ 	vd->call_list = calls;
+ }
+ 
+@@ -383,7 +349,8 @@ static void all_call_status_ind(struct qmi_result *result, void *user_data)
+ 			call_info.state, call_info.mode,
+ 			call->ims ? " (IMS)" : "");
+ 
+-		l_queue_push_tail(calls, call);
++		/* the modem lists its newest call first */
++		qmi_call_list_add(calls, call);
+ 	}
+ 
+ 	ofono_call_list_notify(vc, calls);
+diff --git a/unit/test-qmimodem-call-list.c b/unit/test-qmimodem-call-list.c
+new file mode 100644
+index 0000000..061a952
+--- /dev/null
++++ b/unit/test-qmimodem-call-list.c
+@@ -0,0 +1,375 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * The QMI voice driver's call list: what qmi_call_list_merge() reports when
++ * a call status indication arrives. The sequences are those a Quectel EG25-G
++ * sent on a PinePhone Pro while a second call was dialled, two calls were
++ * merged into an IMS conference and the merged calls ended. The modem lists
++ * its newest call first.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdio.h>
++#include <string.h>
++#include <glib.h>
++#include <ell/ell.h>
++
++#include <ofono/types.h>
++#include <src/common.h>
++
++#include "drivers/qmimodem/call-list.h"
++
++struct events {
++	char log[256];
++};
++
++static void record(struct events *ev, char kind, unsigned int id)
++{
++	size_t len = strlen(ev->log);
++
++	g_assert_cmpuint(len + 8, <, sizeof(ev->log));
++	snprintf(ev->log + len, sizeof(ev->log) - len, "%s%c%u",
++						len ? " " : "", kind, id);
++}
++
++static void on_disconnected(unsigned int id, void *user_data)
++{
++	record(user_data, 'd', id);
++}
++
++static void on_notify(struct ofono_call *call, void *user_data)
++{
++	record(user_data, 'n', call->id);
++}
++
++static const struct qmi_call_list_ops ops = {
++	.disconnected = on_disconnected,
++	.notify = on_notify,
++};
++
++static struct ofono_call *new_call(unsigned int id, int status,
++							const char *number)
++{
++	struct ofono_call *call = l_new(struct ofono_call, 1);
++
++	call->id = id;
++	call->status = status;
++	call->ims = TRUE;
++	l_strlcpy(call->phone_number.number, number,
++					sizeof(call->phone_number.number));
++	return call;
++}
++
++/* Builds a list from (id, status) pairs in the modem's order */
++static struct l_queue *calls_in_modem_order(const unsigned int *ids,
++						const int *status, size_t n)
++{
++	struct l_queue *calls = l_queue_new();
++	size_t i;
++
++	for (i = 0; i < n; i++) {
++		char number[16];
++
++		snprintf(number, sizeof(number), "+3160000000%u", ids[i]);
++		qmi_call_list_add(calls,
++				new_call(ids[i], status[i], number));
++	}
++
++	return calls;
++}
++
++/* The ids left in a list, in list order */
++static void ids_of(struct l_queue *calls, char *out, size_t size)
++{
++	const struct l_queue_entry *entry;
++
++	out[0] = '\0';
++
++	for (entry = l_queue_get_entries(calls); entry; entry = entry->next) {
++		const struct ofono_call *call = entry->data;
++		size_t len = strlen(out);
++
++		snprintf(out + len, size - len, "%s%u", len ? " " : "",
++								call->id);
++	}
++}
++
++static const char *merge(struct l_queue *old_calls, struct l_queue *new_calls,
++						struct events *ev)
++{
++	memset(ev, 0, sizeof(*ev));
++	qmi_call_list_merge(old_calls, new_calls, &ops, ev);
++	return ev->log;
++}
++
++static void test_add_sorts_by_id(void)
++{
++	static const unsigned int ids[] = { 3, 1, 2 };
++	static const int status[] = { CALL_STATUS_DIALING, CALL_STATUS_HELD,
++							CALL_STATUS_HELD };
++	struct l_queue *calls = calls_in_modem_order(ids, status, 3);
++	char got[64];
++
++	ids_of(calls, got, sizeof(got));
++	g_assert_cmpstr(got, ==, "1 2 3");
++
++	l_queue_destroy(calls, l_free);
++}
++
++/*
++ * Dialling a second call: the modem lists the new call 2 before the active
++ * call 1. Only call 2 is new; call 1 must not be reported as ended and
++ * created again.
++ */
++static void test_second_call_dialled(void)
++{
++	static const unsigned int old_ids[] = { 1 };
++	static const int old_status[] = { CALL_STATUS_ACTIVE };
++	static const unsigned int new_ids[] = { 2, 1 };
++	static const int new_status[] = { CALL_STATUS_DIALING,
++						CALL_STATUS_ACTIVE };
++	struct l_queue *old_calls = calls_in_modem_order(old_ids,
++							old_status, 1);
++	struct l_queue *new_calls = calls_in_modem_order(new_ids,
++							new_status, 2);
++	struct events ev;
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "n2");
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++/* The first call is put on hold while the second rings */
++static void test_first_call_held(void)
++{
++	static const unsigned int old_ids[] = { 1, 2 };
++	static const int old_status[] = { CALL_STATUS_ACTIVE,
++						CALL_STATUS_DIALING };
++	static const unsigned int new_ids[] = { 2, 1 };
++	static const int new_status[] = { CALL_STATUS_ALERTING,
++						CALL_STATUS_HELD };
++	struct l_queue *old_calls = calls_in_modem_order(old_ids,
++							old_status, 2);
++	struct l_queue *new_calls = calls_in_modem_order(new_ids,
++							new_status, 2);
++	struct events ev;
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "n1 n2");
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++/*
++ * Merging into an IMS conference: the modem adds the conference call 3
++ * ("mmtel") ahead of the two held calls. Only call 3 is new.
++ */
++static void test_conference_call_added(void)
++{
++	static const unsigned int old_ids[] = { 1, 2 };
++	static const int old_status[] = { CALL_STATUS_HELD,
++						CALL_STATUS_HELD };
++	static const unsigned int new_ids[] = { 3, 2, 1 };
++	static const int new_status[] = { CALL_STATUS_DIALING,
++					CALL_STATUS_HELD, CALL_STATUS_HELD };
++	struct l_queue *old_calls = calls_in_modem_order(old_ids,
++							old_status, 2);
++	struct l_queue *new_calls = calls_in_modem_order(new_ids,
++							new_status, 3);
++	struct events ev;
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "n3");
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++/*
++ * A merged call ends: the modem still lists it, in state END. It is
++ * reported ended once, and left out of the new list.
++ */
++static void test_ended_call_reported_once(void)
++{
++	static const unsigned int old_ids[] = { 1, 2, 3 };
++	static const int old_status[] = { CALL_STATUS_HELD, CALL_STATUS_HELD,
++							CALL_STATUS_ACTIVE };
++	static const unsigned int new_ids[] = { 3, 2, 1 };
++	static const int new_status[] = { CALL_STATUS_ACTIVE,
++				CALL_STATUS_HELD, CALL_STATUS_DISCONNECTED };
++	struct l_queue *old_calls = calls_in_modem_order(old_ids,
++							old_status, 3);
++	struct l_queue *new_calls = calls_in_modem_order(new_ids,
++							new_status, 3);
++	struct events ev;
++	char left[64];
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "d1");
++
++	ids_of(new_calls, left, sizeof(left));
++	g_assert_cmpstr(left, ==, "2 3");
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++/* The last call ends while the conference call stays */
++static void test_last_leg_ends(void)
++{
++	static const unsigned int old_ids[] = { 2, 3 };
++	static const int old_status[] = { CALL_STATUS_HELD,
++						CALL_STATUS_ACTIVE };
++	static const unsigned int new_ids[] = { 3, 2 };
++	static const int new_status[] = { CALL_STATUS_ACTIVE,
++						CALL_STATUS_DISCONNECTED };
++	struct l_queue *old_calls = calls_in_modem_order(old_ids,
++							old_status, 2);
++	struct l_queue *new_calls = calls_in_modem_order(new_ids,
++							new_status, 2);
++	struct events ev;
++	char left[64];
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "d2");
++
++	ids_of(new_calls, left, sizeof(left));
++	g_assert_cmpstr(left, ==, "3");
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++/*
++ * A call that leaves the list without passing through END: only that call
++ * is reported ended, not the ones after it.
++ */
++static void test_call_gone_from_list(void)
++{
++	static const unsigned int old_ids[] = { 1, 2 };
++	static const int old_status[] = { CALL_STATUS_HELD,
++						CALL_STATUS_ACTIVE };
++	static const unsigned int new_ids[] = { 2 };
++	static const int new_status[] = { CALL_STATUS_ACTIVE };
++	struct l_queue *old_calls = calls_in_modem_order(old_ids,
++							old_status, 2);
++	struct l_queue *new_calls = calls_in_modem_order(new_ids,
++							new_status, 1);
++	struct events ev;
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "d1");
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++/* Every call ends at once */
++static void test_all_calls_end(void)
++{
++	static const unsigned int old_ids[] = { 1, 2 };
++	static const int old_status[] = { CALL_STATUS_HELD,
++						CALL_STATUS_ACTIVE };
++	static const unsigned int new_ids[] = { 2, 1 };
++	static const int new_status[] = { CALL_STATUS_DISCONNECTED,
++						CALL_STATUS_DISCONNECTED };
++	struct l_queue *old_calls = calls_in_modem_order(old_ids,
++							old_status, 2);
++	struct l_queue *new_calls = calls_in_modem_order(new_ids,
++							new_status, 2);
++	struct events ev;
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "d1 d2");
++	g_assert_true(l_queue_isempty(new_calls));
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++/* A call already ended that was never reported is not reported at all */
++static void test_unknown_ended_call_ignored(void)
++{
++	static const unsigned int new_ids[] = { 5 };
++	static const int new_status[] = { CALL_STATUS_DISCONNECTED };
++	struct l_queue *old_calls = l_queue_new();
++	struct l_queue *new_calls = calls_in_modem_order(new_ids,
++							new_status, 1);
++	struct events ev;
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "");
++	g_assert_true(l_queue_isempty(new_calls));
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++/* An indication that changes nothing reports nothing */
++static void test_unchanged_list_quiet(void)
++{
++	static const unsigned int ids[] = { 2, 1 };
++	static const int status[] = { CALL_STATUS_ACTIVE, CALL_STATUS_HELD };
++	struct l_queue *old_calls = calls_in_modem_order(ids, status, 2);
++	struct l_queue *new_calls = calls_in_modem_order(ids, status, 2);
++	struct events ev;
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "");
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++/* A change other than the state is reported too: the number, the IMS flag */
++static void test_other_fields_reported(void)
++{
++	static const unsigned int ids[] = { 1, 2 };
++	static const int status[] = { CALL_STATUS_ACTIVE, CALL_STATUS_HELD };
++	struct l_queue *old_calls = calls_in_modem_order(ids, status, 2);
++	struct l_queue *new_calls = calls_in_modem_order(ids, status, 2);
++	struct ofono_call *call;
++	struct events ev;
++
++	call = l_queue_peek_head(new_calls);
++	l_strlcpy(call->phone_number.number, "+31699999999",
++					sizeof(call->phone_number.number));
++	call = l_queue_peek_tail(new_calls);
++	call->ims = FALSE;
++
++	g_assert_cmpstr(merge(old_calls, new_calls, &ev), ==, "n1 n2");
++
++	l_queue_destroy(old_calls, l_free);
++	l_queue_destroy(new_calls, l_free);
++}
++
++int main(int argc, char **argv)
++{
++	g_test_init(&argc, &argv, NULL);
++
++	g_test_add_func("/qmimodem call list/add sorts by id",
++					test_add_sorts_by_id);
++	g_test_add_func("/qmimodem call list/second call dialled",
++					test_second_call_dialled);
++	g_test_add_func("/qmimodem call list/first call held",
++					test_first_call_held);
++	g_test_add_func("/qmimodem call list/conference call added",
++					test_conference_call_added);
++	g_test_add_func("/qmimodem call list/ended call reported once",
++					test_ended_call_reported_once);
++	g_test_add_func("/qmimodem call list/last leg ends",
++					test_last_leg_ends);
++	g_test_add_func("/qmimodem call list/call gone from list",
++					test_call_gone_from_list);
++	g_test_add_func("/qmimodem call list/all calls end",
++					test_all_calls_end);
++	g_test_add_func("/qmimodem call list/unknown ended call ignored",
++					test_unknown_ended_call_ignored);
++	g_test_add_func("/qmimodem call list/unchanged list quiet",
++					test_unchanged_list_quiet);
++	g_test_add_func("/qmimodem call list/other fields reported",
++					test_other_fields_reported);
++
++	return g_test_run();
++}

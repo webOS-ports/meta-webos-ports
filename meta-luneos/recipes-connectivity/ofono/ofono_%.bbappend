@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # oe-core's ofono_2.19.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r15"
+PR = "r16"
 
 # The modem stack differs per machine class. The default is the mainline
 # kernel stack; a Halium device instead drives its modem through
@@ -127,6 +127,8 @@ SRC_URI:append = " \
   file://0182-qmimodem-open-a-logical-channel-with-the-AID-s-own-l.patch \
   file://0183-sim-close-the-channel-just-opened-when-its-watchers.patch \
   file://0184-unit-test-UmtsAuthenticate-and-GsmAuthenticate.patch \
+  file://0185-qmimodem-report-each-call-list-change-once-in-call-i.patch \
+  file://0186-qmimodem-ignore-a-call-status-whose-remote-numbers-a.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
