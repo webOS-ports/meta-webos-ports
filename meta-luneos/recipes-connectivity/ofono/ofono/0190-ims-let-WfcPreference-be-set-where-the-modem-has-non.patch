@@ -1,0 +1,634 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] ims: let WfcPreference be set where the modem has none of its own
+
+WfcPreference was the modem's Wi-Fi calling preference, read-only,
+and only drivers that report one have it. A modem whose IMS knows
+nothing of Wi-Fi, such as a Quectel EG25-G next to an IMS client on
+the host that does VoWiFi, has no preference to report, and the user
+had nowhere to say whether calls should go over Wi-Fi or cellular
+first.
+
+With a driver that reports no preference, SetProperty now sets
+WfcPreference to "wifi", "cellular" or "wifi-only", for that client to
+follow. It is kept for each SIM in oFono's storage and is there again
+when the modem comes back. A preference the driver reports stays the
+modem's and read-only: setting it fails with NotSupported.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ doc/ims-api.txt |  16 ++-
+ src/ims.c       | 134 ++++++++++++++++++++-
+ unit/test-ims.c | 300 +++++++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 441 insertions(+), 9 deletions(-)
+
+diff --git a/doc/ims-api.txt b/doc/ims-api.txt
+index 8930b84..f1fedaf 100644
+--- a/doc/ims-api.txt
++++ b/doc/ims-api.txt
+@@ -64,14 +64,18 @@ Properties	boolean Registered [readonly]
+ 
+ 			Boolean representing whether SMS-over-IMS is available.
+ 
+-		string WfcPreference [readonly, optional]
++		string WfcPreference [readwrite, optional]
+ 
+-			Which access network the modem prefers for IMS
+-			where Wi-Fi calling is on, as set up for the
+-			modem (not here). Present only with drivers that
+-			report it. Possible values are:
++			Which access network is preferred for IMS where
++			Wi-Fi calling is on. With a driver that reports
++			the modem's own, it is that, as set up for the
++			modem, and read-only (SetProperty fails with
++			NotSupported). Otherwise it is the one set here,
++			for an IMS client on the host, kept for each SIM;
++			absent until set. Possible values are:
+ 
+ 			"wifi"		Wi-Fi preferred
+ 			"cellular"	Cellular preferred
+ 			"wifi-only"	Wi-Fi only
+-			"unknown"	The modem has not said
++			"unknown"	The modem has not said (it cannot
++					be set)
+diff --git a/src/ims.c b/src/ims.c
+index feceb11..320c03b 100644
+--- a/src/ims.c
++++ b/src/ims.c
+@@ -21,10 +21,14 @@
+ #include "ofono.h"
+ 
+ #include "common.h"
++#include "storage.h"
+ 
+ #define VOICE_CAPABLE_FLAG 0x1
+ #define SMS_CAPABLE_FLAG 0x4
+ 
++#define SETTINGS_STORE "ims"
++#define SETTINGS_GROUP "Settings"
++
+ struct ofono_ims {
+ 	int reg_info;
+ 	int ext_info;
+@@ -36,6 +40,13 @@ struct ofono_ims {
+ 	/* WfcPreference is on D-Bus once the driver has reported one */
+ 	bool wfc_preference_known;
+ 	enum ofono_ims_wfc_preference wfc_preference;
++	/*
++	 * Reported by the driver: the modem's own, read-only. Otherwise one
++	 * set over D-Bus, for the host's IMS client, and kept per SIM.
++	 */
++	bool wfc_preference_from_driver;
++	char *imsi;
++	GKeyFile *settings;
+ };
+ 
+ static const char *registration_technology_name[] = {
+@@ -59,6 +70,25 @@ static const char *ims_wfc_preference_to_string(
+ 	return "unknown";
+ }
+ 
++/* One a user can set: not "unknown" */
++static bool ims_wfc_preference_from_string(const char *str,
++				enum ofono_ims_wfc_preference *preference)
++{
++	if (str == NULL)
++		return false;
++
++	if (!strcmp(str, "wifi"))
++		*preference = OFONO_IMS_WFC_PREFERENCE_WIFI_PREFERRED;
++	else if (!strcmp(str, "cellular"))
++		*preference = OFONO_IMS_WFC_PREFERENCE_CELLULAR_PREFERRED;
++	else if (!strcmp(str, "wifi-only"))
++		*preference = OFONO_IMS_WFC_PREFERENCE_WIFI_ONLY;
++	else
++		return false;
++
++	return true;
++}
++
+ static DBusMessage *ims_get_properties(DBusConnection *conn,
+ 					DBusMessage *msg, void *data)
+ {
+@@ -231,11 +261,12 @@ skip:
+ 	ims_resume_sms(ims);
+ }
+ 
++static void ims_set_wfc_preference(struct ofono_ims *ims,
++				enum ofono_ims_wfc_preference preference);
++
+ void ofono_ims_wfc_preference_notify(struct ofono_ims *ims,
+ 				enum ofono_ims_wfc_preference preference)
+ {
+-	const char *value;
+-
+ 	if (ims == NULL)
+ 		return;
+ 
+@@ -253,6 +284,16 @@ void ofono_ims_wfc_preference_notify(struct ofono_ims *ims,
+ 	DBG("%s wfc preference:%s", __ofono_atom_get_path(ims->atom),
+ 				ims_wfc_preference_to_string(preference));
+ 
++	/* The modem's own from now on: no longer set over D-Bus */
++	ims->wfc_preference_from_driver = true;
++	ims_set_wfc_preference(ims, preference);
++}
++
++static void ims_set_wfc_preference(struct ofono_ims *ims,
++				enum ofono_ims_wfc_preference preference)
++{
++	const char *value;
++
+ 	/* The first report puts it on D-Bus, "unknown" too */
+ 	if (ims->wfc_preference_known && ims->wfc_preference == preference)
+ 		return;
+@@ -335,10 +376,63 @@ static DBusMessage *ofono_ims_unregister(DBusConnection *conn,
+ 	return NULL;
+ }
+ 
++/* WfcPreference, where the driver reports none: the host's IMS client's */
++static DBusMessage *ims_set_property(DBusConnection *conn,
++					DBusMessage *msg, void *data)
++{
++	struct ofono_ims *ims = data;
++	enum ofono_ims_wfc_preference preference;
++	DBusMessageIter iter, var;
++	const char *name;
++	const char *value;
++
++	if (!dbus_message_iter_init(msg, &iter) ||
++			dbus_message_iter_get_arg_type(&iter) !=
++							DBUS_TYPE_STRING)
++		return __ofono_error_invalid_args(msg);
++
++	dbus_message_iter_get_basic(&iter, &name);
++
++	if (!dbus_message_iter_next(&iter) ||
++			dbus_message_iter_get_arg_type(&iter) !=
++							DBUS_TYPE_VARIANT)
++		return __ofono_error_invalid_args(msg);
++
++	dbus_message_iter_recurse(&iter, &var);
++
++	if (strcmp(name, "WfcPreference") != 0)
++		return __ofono_error_invalid_args(msg);
++
++	if (dbus_message_iter_get_arg_type(&var) != DBUS_TYPE_STRING)
++		return __ofono_error_invalid_args(msg);
++
++	dbus_message_iter_get_basic(&var, &value);
++
++	if (!ims_wfc_preference_from_string(value, &preference))
++		return __ofono_error_invalid_format(msg);
++
++	/* The modem's own is set up for it, not here */
++	if (ims->wfc_preference_from_driver)
++		return __ofono_error_not_supported(msg);
++
++	if (ims->settings) {
++		g_key_file_set_string(ims->settings, SETTINGS_GROUP,
++						"WfcPreference", value);
++		storage_sync(ims->imsi, SETTINGS_STORE, ims->settings);
++	}
++
++	ims_set_wfc_preference(ims, preference);
++
++	return dbus_message_new_method_return(msg);
++}
++
+ static const GDBusMethodTable ims_methods[] = {
+ 	{ GDBUS_METHOD("GetProperties",
+ 			NULL, GDBUS_ARGS({ "properties", "a{sv}" }),
+ 			ims_get_properties) },
++	{ GDBUS_METHOD("SetProperty",
++			GDBUS_ARGS({ "property", "s" }, { "value", "v" }),
++			NULL, ims_set_property) },
+ 	{ GDBUS_ASYNC_METHOD("Register", NULL, NULL,
+ 			ofono_ims_send_register) },
+ 	{ GDBUS_ASYNC_METHOD("Unregister", NULL, NULL,
+@@ -364,6 +458,10 @@ static void ims_remove(struct ofono_atom *atom)
+ 	if (ims->driver && ims->driver->remove)
+ 		ims->driver->remove(ims);
+ 
++	if (ims->settings)
++		storage_close(ims->imsi, SETTINGS_STORE, ims->settings, FALSE);
++
++	g_free(ims->imsi);
+ 	g_free(ims);
+ }
+ 
+@@ -437,8 +535,40 @@ static void registration_init_cb(const struct ofono_error *error,
+ 	ofono_ims_finish_register(ims);
+ }
+ 
++/* A WfcPreference set before, for this SIM */
++static void ims_load_settings(struct ofono_ims *ims)
++{
++	struct ofono_modem *modem = __ofono_atom_get_modem(ims->atom);
++	struct ofono_sim *sim = __ofono_atom_find(OFONO_ATOM_TYPE_SIM, modem);
++	enum ofono_ims_wfc_preference preference;
++	const char *imsi = sim ? ofono_sim_get_imsi(sim) : NULL;
++	char *value;
++
++	if (imsi == NULL)
++		return;
++
++	ims->settings = storage_open(imsi, SETTINGS_STORE);
++	if (ims->settings == NULL)
++		return;
++
++	ims->imsi = g_strdup(imsi);
++
++	value = g_key_file_get_string(ims->settings, SETTINGS_GROUP,
++						"WfcPreference", NULL);
++
++	if (!ims->wfc_preference_from_driver &&
++			ims_wfc_preference_from_string(value, &preference)) {
++		ims->wfc_preference_known = true;
++		ims->wfc_preference = preference;
++	}
++
++	g_free(value);
++}
++
+ void ofono_ims_register(struct ofono_ims *ims)
+ {
++	ims_load_settings(ims);
++
+ 	if (!ims->driver->registration_status) {
+ 		ofono_ims_finish_register(ims);
+ 		return;
+diff --git a/unit/test-ims.c b/unit/test-ims.c
+index f950dde..5e8e9a2 100644
+--- a/unit/test-ims.c
++++ b/unit/test-ims.c
+@@ -10,7 +10,8 @@
+  * src/ims.c puts it on D-Bus for a driver that calls
+  * ofono_ims_registration_technology_notify(). And the WfcPreference
+  * property, from ofono_ims_wfc_preference_notify(): absent until the first
+- * report, then the driver's, registered or not.
++ * report, then the driver's, registered or not. With a driver that
++ * reports none, it is set over D-Bus and kept for each SIM.
+  */
+ 
+ #ifdef HAVE_CONFIG_H
+@@ -26,6 +27,7 @@
+ #include <gdbus.h>
+ 
+ #include "ofono.h"
++#include "storage.h"
+ #include "test-dbus.h"
+ 
+ #define MODEM_PATH "/test_0"
+@@ -143,6 +145,89 @@ void __ofono_atom_free(struct ofono_atom *atom)
+ 	g_free(atom);
+ }
+ 
++/* A SIM atom, when the test wants one, and its IMSI */
++static struct ofono_atom sim_atom;
++static const char *sim_imsi;
++
++/* A preference the driver reports before the atom is registered */
++static gboolean report_early;
++
++const char *ofono_sim_get_imsi(struct ofono_sim *sim)
++{
++	g_assert(sim == (struct ofono_sim *) &sim_atom);
++	return sim_imsi;
++}
++
++/* oFono's storage: the "ims" store's text for each IMSI */
++static GHashTable *stores;
++
++static void stores_reset(void)
++{
++	if (stores)
++		g_hash_table_destroy(stores);
++
++	stores = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
++}
++
++GKeyFile *storage_open(const char *imsi, const char *store)
++{
++	GKeyFile *keyfile = g_key_file_new();
++	const char *text;
++
++	g_assert_nonnull(imsi);
++	g_assert_cmpstr(store, ==, "ims");
++	text = g_hash_table_lookup(stores, imsi);
++	if (text)
++		g_assert_true(g_key_file_load_from_data(keyfile, text, -1, 0,
++								NULL));
++
++	return keyfile;
++}
++
++void storage_sync(const char *imsi, const char *store, GKeyFile *keyfile)
++{
++	g_assert_nonnull(imsi);
++	g_assert_cmpstr(store, ==, "ims");
++	g_hash_table_replace(stores, g_strdup(imsi),
++				g_key_file_to_data(keyfile, NULL, NULL));
++}
++
++void storage_close(const char *imsi, const char *store, GKeyFile *keyfile,
++			gboolean save)
++{
++	if (save)
++		storage_sync(imsi, store, keyfile);
++
++	g_key_file_free(keyfile);
++}
++
++/* What is kept for imsi, NULL for nothing */
++static char *stored_wfc(const char *imsi)
++{
++	const char *text = g_hash_table_lookup(stores, imsi);
++	GKeyFile *keyfile;
++	char *value;
++
++	if (text == NULL)
++		return NULL;
++
++	keyfile = g_key_file_new();
++	g_assert_true(g_key_file_load_from_data(keyfile, text, -1, 0, NULL));
++	value = g_key_file_get_string(keyfile, "Settings", "WfcPreference",
++									NULL);
++	g_key_file_free(keyfile);
++
++	return value;
++}
++
++static void check_stored(const char *imsi, const char *expected)
++{
++	char *value = stored_wfc(imsi);
++
++	g_assert_cmpstr(value, ==, expected);
++	g_free(value);
++}
++
+ /* An SMS atom, when the test wants one, counting what IMS resumes */
+ static struct ofono_atom sms_atom;
+ static gboolean have_sms;
+@@ -157,6 +242,8 @@ struct ofono_atom *__ofono_modem_find_atom(struct ofono_modem *modem,
+ 		return modem->atom;
+ 	case OFONO_ATOM_TYPE_SMS:
+ 		return have_sms ? &sms_atom : NULL;
++	case OFONO_ATOM_TYPE_SIM:
++		return sim_imsi ? &sim_atom : NULL;
+ 	default:
+ 		return NULL;
+ 	}
+@@ -355,6 +442,52 @@ static char *get_property(const char *property)
+ 	return tech;
+ }
+ 
++/*
++ * SetProperty: NULL when it succeeds, else the error's name. type is the
++ * variant's: a string value, or a boolean for a wrong one.
++ */
++static char *set_property(const char *name, int type, const char *value)
++{
++	DBusMessage *msg = test_dbus_new_call(&dbus, MODEM_PATH, IFACE,
++							"SetProperty");
++	struct reply reply = { FALSE, NULL };
++	DBusMessageIter iter, var;
++	dbus_bool_t flag = TRUE;
++	char *error = NULL;
++
++	dbus_message_iter_init_append(msg, &iter);
++	dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &name);
++	dbus_message_iter_open_container(&iter, DBUS_TYPE_VARIANT,
++				type == DBUS_TYPE_STRING ? "s" : "b", &var);
++	if (type == DBUS_TYPE_STRING)
++		dbus_message_iter_append_basic(&var, DBUS_TYPE_STRING, &value);
++	else
++		dbus_message_iter_append_basic(&var, DBUS_TYPE_BOOLEAN, &flag);
++	dbus_message_iter_close_container(&iter, &var);
++
++	test_dbus_send(&dbus, msg, on_reply, &reply);
++
++	while (!reply.done)
++		g_main_context_iteration(NULL, TRUE);
++
++	if (dbus_message_get_type(reply.msg) == DBUS_MESSAGE_TYPE_ERROR)
++		error = g_strdup(dbus_message_get_error_name(reply.msg));
++	else
++		g_assert_cmpint(dbus_message_get_type(reply.msg), ==,
++					DBUS_MESSAGE_TYPE_METHOD_RETURN);
++
++	dbus_message_unref(reply.msg);
++	return error;
++}
++
++static void check_set(const char *value, const char *expected_error)
++{
++	char *error = set_property("WfcPreference", DBUS_TYPE_STRING, value);
++
++	g_assert_cmpstr(error, ==, expected_error);
++	g_free(error);
++}
++
+ static void check_property(const char *property, const char *expected)
+ {
+ 	char *value = get_property(property);
+@@ -422,6 +555,9 @@ static void test_start(void)
+ 	other_signals = 0;
+ 	have_sms = FALSE;
+ 	sms_resumed = 0;
++	sim_atom.data = &sim_atom;
++	if (stores == NULL)
++		stores_reset();
+ 	offline = FALSE;
+ 	sms_atom.data = &sms_atom;
+ 
+@@ -437,6 +573,9 @@ static void test_start(void)
+ 
+ 	ims = ofono_ims_create(&modem, 0, "test", (void *) NULL);
+ 	g_assert_nonnull(ims);
++	if (report_early)
++		ofono_ims_wfc_preference_notify(ims,
++				OFONO_IMS_WFC_PREFERENCE_WIFI_PREFERRED);
+ 	ofono_ims_register(ims);
+ 	flush();
+ }
+@@ -449,6 +588,8 @@ static void test_end(void)
+ 	flush();
+ 	g_assert_null(tech_signals);
+ 	g_assert_null(wfc_signals);
++	sim_imsi = NULL;
++	report_early = FALSE;
+ 
+ 	dbus_connection_remove_filter(dbus.client_connection, client_filter,
+ 					NULL);
+@@ -682,6 +823,158 @@ static void test_wfc_invalid(void)
+ 	test_end();
+ }
+ 
++#define IMSI "001010123456789"
++#define OTHER_IMSI "001010987654321"
++#define INVALID_FORMAT "org.ofono.Error.InvalidFormat"
++#define INVALID_ARGS "org.ofono.Error.InvalidArguments"
++#define NOT_SUPPORTED "org.ofono.Error.NotSupported"
++
++/* With a driver that reports none, it is set, once per change, and kept */
++static void test_wfc_set(void)
++{
++	stores_reset();
++	sim_imsi = IMSI;
++	test_start();
++
++	check_wfc(NULL);
++	check_set("cellular", NULL);
++	check_wfc_signals("cellular", END);
++	check_wfc("cellular");
++	check_stored(IMSI, "cellular");
++
++	check_set("cellular", NULL);
++	check_wfc_signals(END);
++
++	check_set("wifi", NULL);
++	check_set("wifi-only", NULL);
++	check_wfc_signals("wifi", "wifi-only", END);
++	check_wfc("wifi-only");
++	check_stored(IMSI, "wifi-only");
++
++	/* Nothing else changes with it */
++	check_signals(END);
++	g_assert_cmpuint(other_signals, ==, 0);
++
++	test_end();
++}
++
++/* Only the values a user may pick, as a string, for WfcPreference only */
++static void test_wfc_set_invalid(void)
++{
++	char *error;
++
++	stores_reset();
++	sim_imsi = IMSI;
++	test_start();
++
++	check_set("unknown", INVALID_FORMAT);
++	check_set("Wifi", INVALID_FORMAT);
++	check_set("", INVALID_FORMAT);
++
++	error = set_property("WfcPreference", DBUS_TYPE_BOOLEAN, NULL);
++	g_assert_cmpstr(error, ==, INVALID_ARGS);
++	g_free(error);
++
++	error = set_property("Registered", DBUS_TYPE_STRING, "wifi");
++	g_assert_cmpstr(error, ==, INVALID_ARGS);
++	g_free(error);
++
++	check_wfc_signals(END);
++	check_wfc(NULL);
++	check_stored(IMSI, NULL);
++
++	test_end();
++}
++
++/* Kept for the SIM it was set with: there from the start, without a signal */
++static void test_wfc_set_kept(void)
++{
++	stores_reset();
++	sim_imsi = IMSI;
++	test_start();
++	check_set("cellular", NULL);
++	check_wfc_signals("cellular", END);
++	test_end();
++
++	sim_imsi = IMSI;
++	test_start();
++	check_wfc_signals(END);
++	check_wfc("cellular");
++	test_end();
++
++	/* Another SIM has its own */
++	sim_imsi = OTHER_IMSI;
++	test_start();
++	check_wfc(NULL);
++	check_set("wifi", NULL);
++	check_wfc_signals("wifi", END);
++	test_end();
++
++	check_stored(IMSI, "cellular");
++	check_stored(OTHER_IMSI, "wifi");
++
++	/* A value it does not know is not used */
++	g_hash_table_replace(stores, g_strdup(IMSI),
++			g_strdup("[Settings]\nWfcPreference=unknown\n"));
++	sim_imsi = IMSI;
++	test_start();
++	check_wfc(NULL);
++	test_end();
++}
++
++/* Without a SIM (no IMSI yet) it is set, and not kept */
++static void test_wfc_set_no_sim(void)
++{
++	guint kept;
++
++	stores_reset();
++	test_start();
++
++	check_set("cellular", NULL);
++	check_wfc_signals("cellular", END);
++	check_wfc("cellular");
++	kept = g_hash_table_size(stores);
++	g_assert_cmpuint(kept, ==, 0);
++
++	test_end();
++}
++
++/* The modem's own, reported by the driver, is not set here, nor replaced */
++static void test_wfc_set_driver(void)
++{
++	stores_reset();
++	g_hash_table_replace(stores, g_strdup(IMSI),
++			g_strdup("[Settings]\nWfcPreference=cellular\n"));
++	sim_imsi = IMSI;
++	test_start();
++	check_wfc("cellular");
++
++	ofono_ims_wfc_preference_notify(ims,
++				OFONO_IMS_WFC_PREFERENCE_WIFI_PREFERRED);
++	check_wfc_signals("wifi", END);
++
++	check_set("cellular", NOT_SUPPORTED);
++	check_wfc_signals(END);
++	check_wfc("wifi");
++	check_stored(IMSI, "cellular");
++
++	/* "unknown" from the driver is the modem's too */
++	ofono_ims_wfc_preference_notify(ims, OFONO_IMS_WFC_PREFERENCE_UNKNOWN);
++	check_wfc_signals("unknown", END);
++	check_set("wifi", NOT_SUPPORTED);
++
++	test_end();
++
++	/* Reported before the atom is registered: what was kept is not used */
++	report_early = TRUE;
++	sim_imsi = IMSI;
++	test_start();
++	check_wfc_signals(END);		/* not on D-Bus yet: no signal */
++	check_wfc("wifi");
++	check_set("cellular", NOT_SUPPORTED);
++	test_end();
++}
++
+ int main(int argc, char **argv)
+ {
+ 	test_dbus_require_bus();
+@@ -698,6 +991,11 @@ int main(int argc, char **argv)
+ 	T(no_wfc);
+ 	T(wfc);
+ 	T(wfc_invalid);
++	T(wfc_set);
++	T(wfc_set_invalid);
++	T(wfc_set_kept);
++	T(wfc_set_no_sim);
++	T(wfc_set_driver);
+ #undef T
+ 
+ 	return g_test_run();
