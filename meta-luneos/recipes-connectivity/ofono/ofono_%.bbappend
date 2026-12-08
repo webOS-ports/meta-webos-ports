@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # oe-core's ofono_2.19.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r18"
+PR = "r19"
 
 # The modem stack differs per machine class. The default is the mainline
 # kernel stack; a Halium device instead drives its modem through
@@ -131,6 +131,7 @@ SRC_URI:append = " \
   file://0186-qmimodem-ignore-a-call-status-whose-remote-numbers-a.patch \
   file://0187-qmimodem-show-an-IMS-conference-as-a-multiparty-call.patch \
   file://0188-qmimodem-report-when-the-far-end-holds-a-call-or-mak.patch \
+  file://0189-qmimodem-switch-the-modem-s-IMS-off-and-on.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data

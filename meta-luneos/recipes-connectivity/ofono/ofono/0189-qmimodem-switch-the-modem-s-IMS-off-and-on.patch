@@ -1,0 +1,596 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qmimodem: switch the modem's IMS off and on
+
+oFono's IpMultimediaSystem Register and Unregister answered
+NotImplemented with a QMI modem. A phone that also does IMS on the
+host, VoWiFi over an ePDG tunnel, needs them: the network gives a
+subscriber one IMS PDN and moves it to whichever side asked last. With
+both registered, a Quectel EG25-G on Odido took the PDN back over LTE
+within seconds to minutes of the tunnel coming up, and requests over
+the host's registration then got no answer at all.
+
+Unregister now disables the APN of the data profile the modem's IMS
+uses, the one with the IMS well-known APN; the modem de-registers
+within seconds. Register enables it again and detaches and attaches
+the packet domain, as the modem's IMS only looks for its PDN again at
+an attach; it registered within about five seconds.
+
+The IMS settings service's switch (Set IMS Services Enabled Setting)
+would be the direct way, but the EG25-G (firmware 30.203) answers
+every request to that service, reads included, with INTERNAL.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ drivers/qmimodem/ims.c    | 310 +++++++++++++++++++++++++++++++++++++-
+ drivers/qmimodem/imsa.h   |  62 ++++++++
+ plugins/gobi.c            |   9 +-
+ unit/test-qmimodem-imsa.c |  68 +++++++++
+ 4 files changed, 441 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/qmimodem/ims.c b/drivers/qmimodem/ims.c
+index 1579c4a..55fce61 100644
+--- a/drivers/qmimodem/ims.c
++++ b/drivers/qmimodem/ims.c
+@@ -7,8 +7,17 @@
+ /*
+  * The modem's own IMS registration, from its IMS application service
+  * (IMSA): whether it is registered, over which bearer, and whether the
+- * registration carries voice and SMS. The modem registers by itself; the
+- * atom only reports it.
++ * registration carries voice and SMS. The modem registers by itself.
++ *
++ * Unregister and Register switch the modem's IMS off and on. A phone that
++ * also does IMS on the host (VoWiFi over an ePDG tunnel) has to keep the
++ * modem's off meanwhile: the network gives a subscriber one IMS PDN and
++ * moves it to whichever side asked last, and the other side's IMS then
++ * goes silent. The IMS settings service would be the direct way, but the
++ * Quectel EG25-G answers every request to it with INTERNAL; disabling the
++ * APN of the IMS PDN's data profile works there. The modem de-registers
++ * within seconds; enabled again, its IMS starts at the next attach, so
++ * Register detaches and attaches the packet domain.
+  */
+ 
+ #ifdef HAVE_CONFIG_H
+@@ -16,6 +25,7 @@
+ #endif
+ 
+ #include <errno.h>
++#include <stdarg.h>
+ 
+ #include <ell/ell.h>
+ 
+@@ -25,10 +35,18 @@
+ 
+ #include "qmi.h"
+ #include "imsa.h"
++#include "nas.h"
++#include "wds.h"
+ #include "util.h"
+ 
++/* More 3GPP profiles than a modem keeps */
++#define MAX_PROFILES 32
++
+ struct ims_data {
+ 	struct qmi_service *imsa;
++	struct qmi_service *wds;	/* NULL: no Register and Unregister */
++	struct qmi_service *nas;
++	int profile;			/* of the IMS PDN, -1 until found */
+ };
+ 
+ /* One read of the registration, then of its services */
+@@ -163,6 +181,274 @@ static void status_changed(struct qmi_result *result, void *user_data)
+ 	qmi_ims_registration_status(ims, status_changed_cb, ims);
+ }
+ 
++/* One Register or Unregister: find the IMS PDN's profile, switch it */
++struct switch_request {
++	int ref;
++	struct ofono_ims *ims;
++	bool enable;
++	ofono_ims_register_cb_t cb;
++	void *data;
++	bool answered;
++	uint8_t indexes[MAX_PROFILES];
++	unsigned int n_indexes;
++	unsigned int next;
++	uint8_t querying;		/* the profile asked about */
++};
++
++static struct switch_request *switch_ref(struct switch_request *req)
++{
++	req->ref++;
++	return req;
++}
++
++/* A request the atom's removal cancels goes unanswered */
++static void switch_unref(void *user_data)
++{
++	struct switch_request *req = user_data;
++
++	if (--req->ref)
++		return;
++
++	l_free(req);
++}
++
++static void switch_answer(struct switch_request *req, bool ok)
++{
++	if (req->answered)
++		return;
++
++	req->answered = true;
++
++	if (ok)
++		CALLBACK_WITH_SUCCESS(req->cb, req->data);
++	else
++		CALLBACK_WITH_FAILURE(req->cb, req->data);
++}
++
++static bool switch_send(struct switch_request *req, struct qmi_service *service,
++			uint16_t message, struct qmi_param *param,
++			qmi_service_result_func_t func)
++{
++	if (qmi_service_send(service, message, param, func, switch_ref(req),
++							switch_unref) > 0)
++		return true;
++
++	req->ref--;
++	qmi_param_free(param);
++	return false;
++}
++
++static void attach_cb(struct qmi_result *result, void *user_data)
++{
++	uint16_t error;
++
++	/* NO_EFFECT: the modem attached again by itself */
++	if (qmi_result_set_error(result, &error))
++		DBG("attach: %s", qmi_result_get_error(result));
++}
++
++static void detach_cb(struct qmi_result *result, void *user_data)
++{
++	struct qmi_service *nas = user_data;
++	struct qmi_param *param;
++
++	if (qmi_result_set_error(result, NULL))
++		DBG("detach: %s", qmi_result_get_error(result));
++
++	param = qmi_param_new_uint8(QMI_NAS_PARAM_ATTACH_ACTION,
++					QMI_NAS_ATTACH_ACTION_ATTACH);
++
++	if (!qmi_service_send(nas, QMI_NAS_ATTACH_DETACH, param,
++					attach_cb, NULL, NULL))
++		qmi_param_free(param);
++}
++
++/* The modem's IMS looks for its PDN again at the next attach */
++static void reattach(struct ims_data *data)
++{
++	struct qmi_param *param;
++
++	if (!data->nas)
++		return;
++
++	param = qmi_param_new_uint8(QMI_NAS_PARAM_ATTACH_ACTION,
++					QMI_NAS_ATTACH_ACTION_DETACH);
++
++	if (!qmi_service_send(data->nas, QMI_NAS_ATTACH_DETACH, param,
++					detach_cb, data->nas, NULL))
++		qmi_param_free(param);
++}
++
++static void modify_profile_cb(struct qmi_result *result, void *user_data)
++{
++	struct switch_request *req = user_data;
++	struct ims_data *data = ofono_ims_get_data(req->ims);
++
++	if (qmi_result_set_error(result, NULL)) {
++		ofono_warn("Switching the IMS profile %s failed: %s",
++				req->enable ? "on" : "off",
++				qmi_result_get_error(result));
++		data->profile = -1;		/* look it up again next time */
++		switch_answer(req, false);
++		return;
++	}
++
++	DBG("IMS profile %d %s", data->profile,
++				req->enable ? "enabled" : "disabled");
++
++	if (req->enable)
++		reattach(data);
++
++	switch_answer(req, true);
++}
++
++static void modify_profile(struct switch_request *req)
++{
++	struct ims_data *data = ofono_ims_get_data(req->ims);
++	struct qmi_param *param = qmi_param_new();
++	struct {
++		uint8_t type;
++		uint8_t index;
++	} __attribute__((packed)) id = {
++		.type = QMI_WDS_PROFILE_TYPE_3GPP,
++		.index = data->profile,
++	};
++
++	qmi_param_append(param, QMI_WDS_PARAM_PROFILE_TYPE, sizeof(id), &id);
++	qmi_param_append_uint8(param, QMI_WDS_PARAM_APN_DISABLED, !req->enable);
++
++	if (!switch_send(req, data->wds, QMI_WDS_MODIFY_PROFILE, param,
++						modify_profile_cb))
++		switch_answer(req, false);
++}
++
++static void query_next_profile(struct switch_request *req);
++
++static void profile_settings_cb(struct qmi_result *result, void *user_data)
++{
++	struct switch_request *req = user_data;
++	struct ims_data *data = ofono_ims_get_data(req->ims);
++	uint8_t index = req->querying;
++	char *apn = NULL;
++	bool ims;
++
++	if (!qmi_result_set_error(result, NULL))
++		apn = qmi_result_get_string(result, QMI_WDS_PARAM_APN);
++
++	ims = qmi_imsa_is_ims_apn(apn);
++	DBG("profile %u: APN %s", index, apn ? apn : "(none)");
++	l_free(apn);
++
++	if (!ims) {
++		query_next_profile(req);
++		return;
++	}
++
++	data->profile = index;
++	modify_profile(req);
++}
++
++static void query_next_profile(struct switch_request *req)
++{
++	struct ims_data *data = ofono_ims_get_data(req->ims);
++	struct qmi_param *param;
++	struct {
++		uint8_t type;
++		uint8_t index;
++	} __attribute__((packed)) id = {
++		.type = QMI_WDS_PROFILE_TYPE_3GPP,
++	};
++
++	if (req->next >= req->n_indexes) {
++		ofono_warn("No data profile with the IMS APN: the modem's "
++				"IMS cannot be switched");
++		switch_answer(req, false);
++		return;
++	}
++
++	req->querying = req->indexes[req->next++];
++	id.index = req->querying;
++	param = qmi_param_new();
++	qmi_param_append(param, QMI_WDS_PARAM_PROFILE_TYPE, sizeof(id), &id);
++
++	if (!switch_send(req, data->wds, QMI_WDS_GET_PROFILE_SETTINGS, param,
++						profile_settings_cb))
++		switch_answer(req, false);
++}
++
++static void profile_list_cb(struct qmi_result *result, void *user_data)
++{
++	struct switch_request *req = user_data;
++	const uint8_t *list;
++	uint16_t len;
++	int n;
++
++	if (qmi_result_set_error(result, NULL)) {
++		ofono_warn("No data profile list: %s",
++					qmi_result_get_error(result));
++		switch_answer(req, false);
++		return;
++	}
++
++	list = qmi_result_get(result, QMI_WDS_RESULT_PROFILE_LIST, &len);
++	n = qmi_imsa_profile_indexes(list, len, req->indexes, MAX_PROFILES);
++	if (n < 0) {
++		ofono_warn("Malformed data profile list");
++		n = 0;
++	}
++
++	req->n_indexes = n;
++
++	query_next_profile(req);
++}
++
++static void set_ims_enabled(struct ofono_ims *ims, bool enable,
++				ofono_ims_register_cb_t cb, void *user_data)
++{
++	struct ims_data *data = ofono_ims_get_data(ims);
++	struct switch_request *req;
++	struct qmi_param *param;
++
++	DBG("%s", enable ? "on" : "off");
++
++	if (!data->wds) {
++		CALLBACK_WITH_FAILURE(cb, user_data);
++		return;
++	}
++
++	req = l_new(struct switch_request, 1);
++	req->ref = 1;
++	req->ims = ims;
++	req->enable = enable;
++	req->cb = cb;
++	req->data = user_data;
++
++	if (data->profile >= 0) {
++		modify_profile(req);
++	} else {
++		param = qmi_param_new_uint8(QMI_WDS_PARAM_LIST_PROFILE_TYPE,
++						QMI_WDS_PROFILE_TYPE_3GPP);
++
++		if (!switch_send(req, data->wds, QMI_WDS_GET_PROFILE_LIST,
++						param, profile_list_cb))
++			switch_answer(req, false);
++	}
++
++	switch_unref(req);
++}
++
++static void qmi_ims_register(struct ofono_ims *ims,
++				ofono_ims_register_cb_t cb, void *user_data)
++{
++	set_ims_enabled(ims, true, cb, user_data);
++}
++
++static void qmi_ims_unregister(struct ofono_ims *ims,
++				ofono_ims_register_cb_t cb, void *user_data)
++{
++	set_ims_enabled(ims, false, cb, user_data);
++}
++
+ static void register_indications_cb(struct qmi_result *result,
+ 							void *user_data)
+ {
+@@ -176,10 +462,13 @@ static void register_indications_cb(struct qmi_result *result,
+ 	ofono_ims_register(ims);
+ }
+ 
+-static int qmi_ims_probe(struct ofono_ims *ims, unsigned int vendor,
+-							void *user_data)
++/* The IMSA service, then the WDS and NAS ones or NULL */
++static int qmi_ims_probev(struct ofono_ims *ims, unsigned int vendor,
++							va_list args)
+ {
+-	struct qmi_service *imsa = user_data;
++	struct qmi_service *imsa = va_arg(args, struct qmi_service *);
++	struct qmi_service *wds = va_arg(args, struct qmi_service *);
++	struct qmi_service *nas = va_arg(args, struct qmi_service *);
+ 	struct qmi_param *param;
+ 	struct ims_data *data;
+ 
+@@ -194,6 +483,8 @@ static int qmi_ims_probe(struct ofono_ims *ims, unsigned int vendor,
+ 					register_indications_cb, ims, NULL)) {
+ 		qmi_param_free(param);
+ 		qmi_service_free(imsa);
++		qmi_service_free(wds);
++		qmi_service_free(nas);
+ 		return -EIO;
+ 	}
+ 
+@@ -204,6 +495,9 @@ static int qmi_ims_probe(struct ofono_ims *ims, unsigned int vendor,
+ 
+ 	data = l_new(struct ims_data, 1);
+ 	data->imsa = imsa;
++	data->wds = wds;
++	data->nas = nas;
++	data->profile = -1;
+ 	ofono_ims_set_data(ims, data);
+ 
+ 	return 0;
+@@ -218,12 +512,16 @@ static void qmi_ims_remove(struct ofono_ims *ims)
+ 	ofono_ims_set_data(ims, NULL);
+ 
+ 	qmi_service_free(data->imsa);
++	qmi_service_free(data->wds);
++	qmi_service_free(data->nas);
+ 	l_free(data);
+ }
+ 
+ static const struct ofono_ims_driver driver = {
+-	.probe			= qmi_ims_probe,
++	.probev			= qmi_ims_probev,
+ 	.remove			= qmi_ims_remove,
++	.ims_register		= qmi_ims_register,
++	.ims_unregister		= qmi_ims_unregister,
+ 	.registration_status	= qmi_ims_registration_status,
+ };
+ 
+diff --git a/drivers/qmimodem/imsa.h b/drivers/qmimodem/imsa.h
+index 67aa12d..e401094 100644
+--- a/drivers/qmimodem/imsa.h
++++ b/drivers/qmimodem/imsa.h
+@@ -9,6 +9,7 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <strings.h>
+ 
+ #include <ofono/ims.h>
+ 
+@@ -98,4 +99,65 @@ qmi_imsa_technology(int reg_info, bool have_tech, uint32_t tech)
+ 	return OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
+ }
+ 
++/*
++ * The modem's IMS is switched off and on through the data profile of its
++ * IMS PDN (WDS): with the profile's APN disabled the modem's IMS has no
++ * PDN and de-registers, so a host IMS client (VoWiFi over an ePDG tunnel)
++ * can hold the subscriber's one IMS PDN without the modem taking it back.
++ */
++#define QMI_WDS_PARAM_LIST_PROFILE_TYPE		0x10	/* uint8, request */
++#define QMI_WDS_RESULT_PROFILE_LIST		0x01
++#define QMI_WDS_PARAM_APN_DISABLED		0x2f	/* uint8 */
++
++/*
++ * The indexes of the 3GPP profiles in a Get Profile List answer: per
++ * profile its type, index and a name with a one-byte length. At most max
++ * go into indexes; -1 for a list that runs past its TLV.
++ */
++static inline int qmi_imsa_profile_indexes(const uint8_t *list, uint16_t len,
++						uint8_t *indexes, int max)
++{
++	uint16_t off = 1;
++	uint8_t count;
++	int n = 0;
++
++	if (!list || len < 1)
++		return -1;
++
++	for (count = list[0]; count; count--) {
++		uint8_t type, index, name_len;
++
++		if (len - off < 3)
++			return -1;
++
++		type = list[off];
++		index = list[off + 1];
++		name_len = list[off + 2];
++		off += 3;
++
++		if (len - off < name_len)
++			return -1;
++
++		off += name_len;
++
++		/* QMI_WDS_PROFILE_TYPE_3GPP */
++		if (type == 0x00 && n < max)
++			indexes[n++] = index;
++	}
++
++	return n;
++}
++
++/*
++ * The IMS PDN's APN: the IMS well-known APN of TS 23.003, "IMS", in any
++ * case, alone or with its operator identifier after a dot.
++ */
++static inline bool qmi_imsa_is_ims_apn(const char *apn)
++{
++	if (!apn)
++		return false;
++
++	return !strcasecmp(apn, "ims") || !strncasecmp(apn, "ims.", 4);
++}
++
+ #endif /* __OFONO_QMIMODEM_IMSA_H */
+diff --git a/plugins/gobi.c b/plugins/gobi.c
+index dfc9527..9116a57 100644
+--- a/plugins/gobi.c
++++ b/plugins/gobi.c
+@@ -1274,10 +1274,15 @@ static void gobi_post_online(struct ofono_modem *modem)
+ 						qmi_service_clone(data->voice));
+ 	}
+ 
+-	/* The modem's own IMS registration, such as for VoLTE */
++	/*
++	 * The modem's own IMS registration, such as for VoLTE; WDS and NAS
++	 * switch it off and on
++	 */
+ 	if (data->features & GOBI_IMSA)
+ 		ofono_ims_create(modem, 0, "qmimodem",
+-						qmi_service_clone(data->imsa));
++				qmi_service_clone(data->imsa),
++				data->wds ? qmi_service_clone(data->wds) : NULL,
++				data->nas ? qmi_service_clone(data->nas) : NULL);
+ }
+ 
+ static struct ofono_modem_driver gobi_driver = {
+diff --git a/unit/test-qmimodem-imsa.c b/unit/test-qmimodem-imsa.c
+index b27ac58..0e3d280 100644
+--- a/unit/test-qmimodem-imsa.c
++++ b/unit/test-qmimodem-imsa.c
+@@ -81,6 +81,70 @@ static void test_technology(void)
+ 			OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN);
+ }
+ 
++/* A Get Profile List answer: count, then type, index, name length, name */
++static void test_profile_indexes(void)
++{
++	/* the EG25-G's three, with a 3GPP2 one between them */
++	static const uint8_t list[] = {
++		4,
++		0x00, 1, 0,
++		0x00, 2, 3, 'i', 'm', 's',
++		0x01, 7, 4, 'c', 'd', 'm', 'a',
++		0x00, 3, 3, 's', 'o', 's',
++	};
++	uint8_t idx[8];
++
++	g_assert_cmpint(qmi_imsa_profile_indexes(list, sizeof(list), idx, 8),
++									==, 3);
++	g_assert_cmpuint(idx[0], ==, 1);
++	g_assert_cmpuint(idx[1], ==, 2);
++	g_assert_cmpuint(idx[2], ==, 3);
++
++	/* no more than there is room for, but the list is still walked */
++	g_assert_cmpint(qmi_imsa_profile_indexes(list, sizeof(list), idx, 2),
++									==, 2);
++	g_assert_cmpuint(idx[1], ==, 2);
++}
++
++static void test_profile_indexes_malformed(void)
++{
++	static const uint8_t empty[] = { 0 };
++	/* two announced, one there */
++	static const uint8_t short_count[] = { 2, 0x00, 1, 0 };
++	/* a name longer than the TLV */
++	static const uint8_t long_name[] = { 1, 0x00, 1, 5, 'i', 'm', 's' };
++	/* an entry cut inside its header */
++	static const uint8_t cut[] = { 1, 0x00, 1 };
++	uint8_t idx[4];
++
++	g_assert_cmpint(qmi_imsa_profile_indexes(empty, sizeof(empty), idx, 4),
++									==, 0);
++	g_assert_cmpint(qmi_imsa_profile_indexes(short_count,
++					sizeof(short_count), idx, 4), ==, -1);
++	g_assert_cmpint(qmi_imsa_profile_indexes(long_name,
++					sizeof(long_name), idx, 4), ==, -1);
++	g_assert_cmpint(qmi_imsa_profile_indexes(cut, sizeof(cut), idx, 4),
++									==, -1);
++	g_assert_cmpint(qmi_imsa_profile_indexes(NULL, 0, idx, 4), ==, -1);
++	g_assert_cmpint(qmi_imsa_profile_indexes(empty, 0, idx, 4), ==, -1);
++}
++
++static void test_ims_apn(void)
++{
++	g_assert_true(qmi_imsa_is_ims_apn("ims"));
++	g_assert_true(qmi_imsa_is_ims_apn("IMS"));
++	g_assert_true(qmi_imsa_is_ims_apn("Ims"));
++	g_assert_true(qmi_imsa_is_ims_apn("ims.mnc016.mcc204.gprs"));
++
++	g_assert_false(qmi_imsa_is_ims_apn(NULL));
++	g_assert_false(qmi_imsa_is_ims_apn(""));
++	g_assert_false(qmi_imsa_is_ims_apn("im"));
++	g_assert_false(qmi_imsa_is_ims_apn("internet"));
++	g_assert_false(qmi_imsa_is_ims_apn("imsi"));
++	g_assert_false(qmi_imsa_is_ims_apn("sos"));
++	g_assert_false(qmi_imsa_is_ims_apn("xcap.ims"));
++}
++
+ int main(int argc, char **argv)
+ {
+ 	g_test_init(&argc, &argv, NULL);
+@@ -88,6 +152,10 @@ int main(int argc, char **argv)
+ 	g_test_add_func("/qmimodem imsa/registration", test_reg_info);
+ 	g_test_add_func("/qmimodem imsa/services", test_ext_info);
+ 	g_test_add_func("/qmimodem imsa/technology", test_technology);
++	g_test_add_func("/qmimodem imsa/profile list", test_profile_indexes);
++	g_test_add_func("/qmimodem imsa/profile list malformed",
++					test_profile_indexes_malformed);
++	g_test_add_func("/qmimodem imsa/IMS APN", test_ims_apn);
+ 
+ 	return g_test_run();
+ }
