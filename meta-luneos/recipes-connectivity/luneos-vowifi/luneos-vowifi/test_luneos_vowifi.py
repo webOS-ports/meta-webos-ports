@@ -59,6 +59,7 @@ class Harness(unittest.TestCase):
             mock.patch.object(vw, "PRIVATE", os.path.join(self.tmp.name, "charon")),
             mock.patch.object(vw, "SIMAKA_CONF", os.path.join(self.tmp.name, "charon", "simaka.conf")),
             mock.patch.object(vw, "HOLD", os.path.join(self.tmp.name, "hold")),
+            mock.patch.object(vw, "HANDOVER", os.path.join(self.tmp.name, "handover")),
             mock.patch.object(vw, "PENDING", os.path.join(self.tmp.name, "pending")),
             mock.patch.object(vw, "RESTART", os.path.join(self.tmp.name, "restart")),
             mock.patch.object(vw, "ENV", os.path.join(self.tmp.name, "ims.env")),
@@ -532,6 +533,14 @@ class ModemConf(unittest.TestCase):
         self.assertIn("vips = 2607:fb90:1:2::3\n", c)
         self.assertNotIn("0.0.0.0,", c)
 
+    def test_handover_addresses_left_out(self):
+        with open(vw.HANDOVER, "w") as f:
+            f.write("VOWIFI_HO_VIP6=2607:fb90:1:2::3\n")
+        self.assertEqual(vw.write_conf("001010123456789", "001", "01", ["192.0.2.1"], True,
+                                       keep=False), "0.0.0.0,::")
+        with open(vw.CONF) as f:
+            self.assertIn("vips = 0.0.0.0,::\n", f.read())
+
     def test_returns_vips(self):
         self.assertEqual(vw.write_conf("001010123456789", "001", "01", ["192.0.2.1"], True),
                          "0.0.0.0,::")
@@ -543,53 +552,63 @@ class ModemConf(unittest.TestCase):
                          "0.0.0.0")
 
 
-# swanctl --initiate --loglevel 2 of a handover the ePDG refused; the
-# parsed/generating lines are the tester's (bluejay, 7 Dec 2026)
-REFUSED = """[IKE] building INTERNAL_IP6_ADDRESS attribute
+# swanctl --initiate --loglevel 2, the message lines charon logged on the
+# tester's Pixel 6a (T-Mobile US, 7 Dec 2026, round 15): a handover the ePDG
+# refused, and a tunnel with new addresses
+REFUSED = """[ENC] generating IKE_SA_INIT request 0 [ SA KE No N(NATD_S_IP) N(NATD_D_IP) N(FRAG_SUP) N(HASH_ALG) N(REDIR_SUP) ]
+[ENC] parsed IKE_SA_INIT response 0 [ SA KE No N(NATD_S_IP) N(NATD_D_IP) ]
 [IKE] building INTERNAL_IP6_DNS attribute
 [IKE] building P_CSCF_IP6_ADDRESS attribute
 [ENC] generating IKE_AUTH request 1 [ IDi N(INIT_CONTACT) IDr CPRQ(ADDR6 DNS6 PCSCF6) SA TSi TSr N(EAP_ONLY) N(MSG_ID_SYN_SUP) ]
+[ENC] parsed IKE_AUTH response 1 [ IDr EAP/REQ/AKA ]
+[ENC] generating IKE_AUTH request 2 [ EAP/RES/AKA ]
 [ENC] parsed IKE_AUTH response 2 [ EAP/SUCC ]
-[ENC] parsed INFORMATIONAL request 0 [ D ]
+[ENC] generating IKE_AUTH request 3 [ AUTH ]
 [ENC] parsed IKE_AUTH response 3 [ N(INT_ADDR_FAIL) ]
 [IKE] AUTH payload missing
 [ENC] generating INFORMATIONAL request 4 [ N(AUTH_FAILED) ]
 """
 
-UP = """[IKE] building INTERNAL_IP4_ADDRESS attribute
-[IKE] building INTERNAL_IP6_ADDRESS attribute
-[ENC] parsed IKE_AUTH response 3 [ AUTH CPRP(ADDR6 DNS6 DNS6 PCSCF6) SA TSi TSr ]
-[IKE] processing INTERNAL_IP6_ADDRESS attribute
-[IKE] processing INTERNAL_IP6_DNS attribute
-[IKE] processing INTERNAL_IP6_DNS attribute
-[IKE] processing P_CSCF_IP6_ADDRESS attribute
+UP = """[ENC] generating IKE_SA_INIT request 0 [ SA KE No N(NATD_S_IP) N(NATD_D_IP) N(FRAG_SUP) N(HASH_ALG) N(REDIR_SUP) ]
+[ENC] parsed IKE_SA_INIT response 0 [ SA KE No N(NATD_S_IP) N(NATD_D_IP) ]
+[ENC] generating IKE_AUTH request 1 [ IDi N(INIT_CONTACT) IDr CPRQ(ADDR ADDR6 DNS DNS6 PCSCF4 PCSCF6) SA TSi TSr N(EAP_ONLY) N(MSG_ID_SYN_SUP) ]
+[ENC] parsed IKE_AUTH response 1 [ IDr EAP/REQ/AKA ]
+[ENC] generating IKE_AUTH request 2 [ EAP/RES/AKA ]
+[ENC] parsed IKE_AUTH response 2 [ EAP/SUCC ]
+[ENC] generating IKE_AUTH request 3 [ AUTH ]
+[ENC] parsed IKE_AUTH response 3 [ AUTH CPRP(ADDR6 DNS6 DNS6 PCSCF6 PCSCF6 PCSCF6) SA TSi TSr ]
 """
 
 
 class Report(unittest.TestCase):
     def test_refused_handover(self):
-        r = vw.ike_report(REFUSED)
-        self.assertEqual(r[0], "asked for INTERNAL_IP6_ADDRESS INTERNAL_IP6_DNS P_CSCF_IP6_ADDRESS")
-        self.assertEqual(r[1], "got no attributes")
-        self.assertIn("ePDG sent N(INT_ADDR_FAIL) in IKE_AUTH 3: it could not assign the inner "
-                      "address asked for", r)
-        # our own AUTH_FAILED is not the ePDG's
-        self.assertFalse(any("AUTH_FAILED" in l for l in r), r)
+        self.assertEqual(vw.ike_report(REFUSED), [
+            "asked for ADDR6 DNS6 PCSCF6",
+            "got no attributes",
+            "ePDG sent N(INT_ADDR_FAIL) in IKE_AUTH 3: it could not assign the inner "
+            "address asked for"])
+        # neither the NAT detection status nor our own AUTH_FAILED
 
     def test_up(self):
-        r = vw.ike_report(UP)
-        self.assertEqual(r[0], "asked for INTERNAL_IP4_ADDRESS INTERNAL_IP6_ADDRESS")
-        self.assertEqual(r[1], "got INTERNAL_IP6_ADDRESS INTERNAL_IP6_DNS P_CSCF_IP6_ADDRESS")
-        self.assertEqual(len(r), 2)
+        self.assertEqual(vw.ike_report(UP), [
+            "asked for ADDR ADDR6 DNS DNS6 PCSCF4 PCSCF6",
+            "got ADDR6 DNS6 DNS6 PCSCF6 PCSCF6 PCSCF6"])
 
-    def test_attributes_once(self):
-        # charon builds the request again for the next of the ePDG's addresses
-        r = vw.ike_report(REFUSED + REFUSED)
-        self.assertEqual(r[0], "asked for INTERNAL_IP6_ADDRESS INTERNAL_IP6_DNS P_CSCF_IP6_ADDRESS")
+    def test_first_request_is_what_was_asked(self):
+        # charon goes on to the next of the ePDG's addresses: the same CPRQ
+        self.assertEqual(vw.ike_report(REFUSED + UP)[0], "asked for ADDR6 DNS6 PCSCF6")
+
+    def test_error_without_meaning(self):
+        r = vw.ike_report("[ENC] parsed IKE_AUTH response 3 [ N(TEMP_FAIL) ]\n")
+        self.assertEqual(r, ["got no attributes", "ePDG sent N(TEMP_FAIL) in IKE_AUTH 3"])
+
+    def test_status_notify_left_out(self):
+        r = vw.ike_report("[ENC] parsed IKE_AUTH response 3 [ N(MOBIKE_SUP) N(ADD_6_ADDR) ]\n")
+        self.assertEqual(r, ["got no attributes"])
 
     def test_3gpp_notify_kept_as_is(self):
-        r = vw.ike_report("[ENC] parsed IKE_AUTH response 1 [ N(41041) ]\n")
-        self.assertEqual(r, ["got no attributes", "ePDG sent N(41041) in IKE_AUTH 1"])
+        r = vw.ike_report("[ENC] parsed IKE_AUTH response 1 [ N((41041)) ]\n")
+        self.assertEqual(r, ["got no attributes", "ePDG sent N((41041)) in IKE_AUTH 1"])
 
     def test_describe_vips(self):
         self.assertEqual(vw.describe_vips("0.0.0.0,::"), "any IPv4 address, any IPv6 address")
@@ -675,11 +694,77 @@ class ModemTunnel(Harness):
         self.assertEqual(init[-2:], ("--loglevel", "2"))
         self.assertIn("initiating the ePDG tunnel to epdg.epc.mnc001.mcc001.pub.3gppnetwork.org "
                       "over wlan0, asking for IPv6 2607:fb90:1:2::3 (kept from LTE)", self.logs)
-        self.assertIn("  asked for INTERNAL_IP6_ADDRESS INTERNAL_IP6_DNS P_CSCF_IP6_ADDRESS",
+        self.assertIn("  asked for ADDR6 DNS6 PCSCF6",
                       self.logs)
         self.assertIn("  ePDG sent N(INT_ADDR_FAIL) in IKE_AUTH 3: it could not assign the inner "
                       "address asked for", self.logs)
         self.assertIsNone(self.v.up_key)
+
+    def handover_attempt(self, answers, ho=(None, "2607:fb90:1:2::3")):
+        """A new attempt while ofonod's handover file holds ho; answers: the
+        swanctl --initiate results in turn. Returns the keep= of each
+        write_conf."""
+        self.v.down("test")
+        self.cmds.clear()
+        self.logs.clear()
+        self.now += vw.MIN_INTERVAL
+        self.now = max(self.now, self.v.next_try)
+        answers = list(answers)
+        keeps = []
+
+        def run(*cmd, quiet=False):
+            self.cmds.append(cmd)
+            if cmd[:2] == ("swanctl", "--initiate"):
+                return answers.pop(0)
+            if cmd[:2] == ("swanctl", "--list-sas"):
+                return Proc(0, "ESTABLISHED INSTALLED")
+            return Proc(0)
+
+        def write_conf(imsi, mcc, mnc, addrs, modem=False, keep=True):
+            keeps.append(keep)
+            return ho[1] if keep and ho[1] else "0.0.0.0,::"
+
+        with mock.patch.object(vw, "run", run), \
+                mock.patch.object(vw, "write_conf", write_conf), \
+                mock.patch.object(vw, "handover_vips", lambda: ho):
+            self.v.tick()
+        self.assertEqual(answers, [], "not every answer was used")
+        return keeps
+
+    def test_refused_handover_gets_new_addresses(self):
+        keeps = self.handover_attempt([Proc(1, REFUSED), Proc(0, UP)])
+        self.assertEqual(keeps, [True, False])
+        self.assertIn("the ePDG did not keep the LTE address: asking for new ones", self.logs)
+        self.assertIn("initiating the ePDG tunnel to epdg.epc.mnc001.mcc001.pub.3gppnetwork.org "
+                      "over wlan0, asking for any IPv4 address, any IPv6 address", self.logs)
+        self.assertIsNotNone(self.v.up_key)
+        # the refused IKE SA is gone before the next one
+        term = [i for i, c in enumerate(self.cmds) if c[:2] == ("swanctl", "--terminate")]
+        init = [i for i, c in enumerate(self.cmds) if c[:2] == ("swanctl", "--initiate")]
+        self.assertLess(term[0], init[1])
+
+    def test_refused_addresses_not_asked_again(self):
+        self.assertEqual(self.handover_attempt([Proc(1, REFUSED), Proc(1, REFUSED)]),
+                         [True, False])
+        self.assertIsNone(self.v.up_key)
+        # refused again with new addresses: one try, no more
+        self.assertEqual(self.handover_attempt([Proc(1, REFUSED)]), [False])
+        self.assertIsNone(self.v.up_key)
+        self.assertEqual(self.handover_attempt([Proc(0, UP)]), [False])
+        self.assertIsNotNone(self.v.up_key)
+
+    def test_a_new_handover_asks_again(self):
+        self.handover_attempt([Proc(1, REFUSED), Proc(1, REFUSED)])
+        self.assertEqual(self.handover_attempt([Proc(0, UP)], ho=(None, "2607:fb90:1:2::4")),
+                         [True])
+
+    def test_other_refusal_no_new_addresses(self):
+        auth = REFUSED.replace("N(INT_ADDR_FAIL)", "N(AUTH_FAILED)")
+        self.assertEqual(self.handover_attempt([Proc(1, auth)]), [True])
+        self.assertIsNone(self.v.up_key)
+
+    def test_no_handover_no_second_try(self):
+        self.assertEqual(self.handover_attempt([Proc(1, REFUSED)], ho=(None, None)), [True])
 
     def test_xfrm_interface_follows_the_wifi(self):
         self.cmds.clear()

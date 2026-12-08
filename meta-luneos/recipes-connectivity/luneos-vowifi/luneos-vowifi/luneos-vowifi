@@ -39,12 +39,13 @@
 #   handover from LTE it first writes /run/luneos-vowifi/handover with the
 #   LTE IMS PDN's addresses, and the ePDG is asked for those and for no
 #   other family (TS 24.302 7.2.2: an IP address the UE asks for keeps the
-#   PDN). A T-Mobile US ePDG refused the handover of an IPv6-only IMS PDN
-#   asked for both families with INTERNAL_ADDRESS_FAILURE (7 Dec 2026);
-#   whether the IPv4 request was why is not known yet.
+#   PDN). An ePDG that will not keep them answers INTERNAL_ADDRESS_FAILURE
+#   (T-Mobile US, 7 Dec 2026, whether or not IPv4 was asked for as well);
+#   the tunnel is then tried at once with new addresses, and ofonod's IMS
+#   registers again over it. Those addresses are not asked for again.
 # - Each attempt logs what it asks the ePDG for, and a failed one which
-#   configuration attributes went out and came back and the notify the ePDG
-#   answered with, from swanctl's log at level 2.
+#   configuration attributes went out and came back and the error notifies
+#   the ePDG answered with, from swanctl's log at level 2.
 #
 # /run/luneos-vowifi is root:radio 1770: ofonod runs as radio (uid 1001,
 # binder.conf Identity) and writes its hold and handover files there and
@@ -340,35 +341,52 @@ def describe_vips(vips):
     return ", ".join(out)
 
 
+# charon's short names of the RFC 7296 error notifies (types below 16384);
+# the others are status (NATD_S_IP, ...) and say nothing went wrong
+NOTIFY_ERRORS = frozenset((
+    "CRIT", "INVAL_IKE_SPI", "INVAL_MAJOR", "INVAL_SYN", "INVAL_MID", "INVAL_SPI",
+    "ATTR_UNSUP", "NO_PROP", "PLD_MAL", "INVAL_KE", "INVAL_ID", "INVAL_CERTEN",
+    "INVAL_CERT", "CERT_UNSUP", "INVAL_CA", "INVAL_HASH", "AUTH_FAILED",
+    "SINGLE_PAIR", "NO_ADD_SAS", "INT_ADDR_FAIL", "FAIL_CP_REQ", "TS_UNACCEPT",
+    "INVAL_SEL", "UNACCEPT_ADDR", "UNEXPECT_NAT", "TEMP_FAIL", "NO_CHILD_SA",
+    "NO_STATE", "MAX_QUEUE", "ME_CONN_FAIL"))
+
+
 def ike_report(text):
-    """From swanctl --loglevel 2: the attributes sent and received, and the
-    notifies the ePDG answered with, as lines for the log."""
-    sent, got, lines = [], [], []
+    """From swanctl --loglevel 2: the configuration attributes asked for and
+    received (charon's short names, from the CPRQ and CPRP payloads), and the
+    error notifies the ePDG sent, as lines for the log. 3GPP's own notifies
+    charon prints as numbers; they are all kept."""
+    sent = got = None
+    errors = []
     for line in text.splitlines():
-        m = re.search(r"building (\S+) attribute", line)
-        if m and m.group(1) not in sent:
-            sent.append(m.group(1))
-        m = re.search(r"processing (\S+) attribute", line)
-        if m and m.group(1) not in got:
-            got.append(m.group(1))
-        m = re.search(r"parsed (\S+) (?:response|request) (\d+) \[(.*)\]", line)
-        if m:
-            for n in re.findall(r"N\(([^)]+)\)", m.group(3)):
-                meaning = NOTIFY_MEANING.get(n)
-                lines.append("ePDG sent N(%s) in %s %s%s" % (
-                    n, m.group(1), m.group(2), ": " + meaning if meaning else ""))
-    if sent:
-        lines.insert(0, "asked for %s" % " ".join(sent))
-    lines.insert(1 if sent else 0, "got %s" % (" ".join(got) or "no attributes"))
-    return lines
+        m = re.search(r"(generating|parsed) (\S+) (?:response|request) (\d+) \[(.*)\]", line)
+        if not m:
+            continue
+        payloads = m.group(4)
+        cp = re.search(r"CPR([QP])\(([^)]*)\)", payloads)
+        if cp and cp.group(1) == "Q" and m.group(1) == "generating" and sent is None:
+            sent = cp.group(2).split()
+        elif cp and m.group(1) == "parsed":
+            got = cp.group(2).split()
+        if m.group(1) == "parsed":
+            for n in re.findall(r"N\((\(\d+\)|[^()]+)\)", payloads):
+                if n in NOTIFY_ERRORS or n.startswith("("):
+                    meaning = NOTIFY_MEANING.get(n)
+                    errors.append("ePDG sent N(%s) in %s %s%s" % (
+                        n, m.group(2), m.group(3), ": " + meaning if meaning else ""))
+    lines = ["asked for %s" % " ".join(sent)] if sent else []
+    lines.append("got %s" % (" ".join(got) if got else "no attributes"))
+    return lines + errors
 
 
-def write_conf(imsi, mcc, mnc, epdg_addrs, modem=False):
-    """Write the connection; returns the vips line's value."""
+def write_conf(imsi, mcc, mnc, epdg_addrs, modem=False, keep=True):
+    """Write the connection; returns the vips line's value. keep: ask for
+    the handover file's addresses, if there is one."""
     mnc3 = mnc.zfill(3)
     nai = "0%s@nai.epc.mnc%s.mcc%s.3gppnetwork.org" % (imsi, mnc3, mcc)
     if modem:
-        v4, v6 = handover_vips()
+        v4, v6 = handover_vips() if keep else (None, None)
         if v4 or v6:
             # a handover: only the LTE PDN's own families
             vips = ",".join(a for a in (v4, v6) if a)
@@ -482,6 +500,7 @@ class VoWiFi:
         self.restarted_at = None    # the last restart luneos-imsd asked for
         self.xfrm_dev = None        # modem mode: the Wi-Fi ipsec42 is on
         self.usim_waiting = False   # logged that oFono has no USIM to run AKA on yet
+        self.ho_refused = None      # handover addresses the ePDG would not keep
 
     def set_pending(self, on):
         """Tell luneos-imsd that the tunnel would come up but for its hold."""
@@ -652,12 +671,38 @@ class VoWiFi:
                 self.fail(0)
                 return
             self.write_access(iface)
-        vips = write_conf(imsi, mcc, mnc, addrs, modem)
         if write_simaka_conf(modem_path):
             run("swanctl", "--reload-settings")
-        if run("swanctl", "--load-conns", "--file", CONF).returncode:
+        ho = handover_vips() if modem else (None, None)
+        if ho != self.ho_refused:
+            self.ho_refused = None
+        ok, out = self.initiate(imsi, mcc, mnc, addrs, modem, fqdn, iface,
+                                keep=self.ho_refused is None)
+        if ok is None:
             self.fail(0)
             return
+        if not ok and any(ho) and self.ho_refused is None and "N(INT_ADDR_FAIL)" in out:
+            # The ePDG will not keep LTE's addresses: new ones, and ofonod's
+            # IMS registers again over the tunnel, inside its handover time
+            self.ho_refused = ho
+            log("the ePDG did not keep the LTE address: asking for new ones")
+            ok, out = self.initiate(imsi, mcc, mnc, addrs, modem, fqdn, iface, keep=False)
+            if ok is None:
+                self.fail(0)
+                return
+        if ok:
+            self.up_key = key
+            self.backoff = BACKOFF_MIN
+            return
+        self.drop_routes()
+        self.fail(backoff_from_log(out))
+
+    def initiate(self, imsi, mcc, mnc, addrs, modem, fqdn, iface, keep):
+        """One IKE attempt: (True, log) up, (False, log) refused, (None, "")
+        when the connection could not be loaded."""
+        vips = write_conf(imsi, mcc, mnc, addrs, modem, keep)
+        if run("swanctl", "--load-conns", "--file", CONF).returncode:
+            return None, ""
         log("initiating the ePDG tunnel to %s over %s%s" % (
             fqdn, iface, ", asking for " + describe_vips(vips) if vips else ""))
         # Level 2: the configuration attributes, for the reports below
@@ -670,16 +715,13 @@ class VoWiFi:
             for line in ike_report(out):
                 if line.startswith("got "):
                     log("  " + line)
-            self.up_key = key
-            self.backoff = BACKOFF_MIN
-            return
+            return True, out
         reason = [l for l in out.splitlines() if "AUTH" in l or "failed" in l or "notify" in l]
         log("ePDG tunnel failed: %s" % ("; ".join(reason[-3:]) or "see charon's log"))
         for line in ike_report(out):
             log("  " + line)
         run("swanctl", "--terminate", "--ike", CONN, "--timeout", "5", quiet=True)
-        self.drop_routes()
-        self.fail(backoff_from_log(out))
+        return False, out
 
     def restart_later(self):
         """Down for a restart: up again after restart_wait, whatever MIN_INTERVAL says."""

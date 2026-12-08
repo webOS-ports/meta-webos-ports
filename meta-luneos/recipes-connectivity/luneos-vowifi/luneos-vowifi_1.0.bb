@@ -24,7 +24,7 @@ S = "${UNPACKDIR}"
 
 inherit systemd allarch
 
-PR = "r11"
+PR = "r12"
 
 # fips-prf: eap-aka derives its keys with the FIPS 186 PRF, and without the
 # plugin charon cannot create the method at all - it answers the ePDG's
