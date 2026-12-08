@@ -133,6 +133,7 @@ SRC_URI:append = " \
   file://0188-qmimodem-report-when-the-far-end-holds-a-call-or-mak.patch \
   file://0189-qmimodem-switch-the-modem-s-IMS-off-and-on.patch \
   file://0190-ims-let-WfcPreference-be-set-where-the-modem-has-non.patch \
+  file://0191-voicecall-show-calls-of-an-IMS-client-on-the-host-be.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data

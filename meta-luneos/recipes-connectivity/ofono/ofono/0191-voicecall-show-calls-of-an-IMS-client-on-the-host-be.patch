@@ -1,0 +1,2330 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] voicecall: show calls of an IMS client on the host beside the modem's
+
+A phone can do IMS itself, next to the modem: luneos-imsd registers over
+Wi-Fi through an ePDG tunnel and makes and takes calls there. Where the
+modem is driven by ofono-binder-plugin, its extension API shows those
+calls to oFono; with other modems, such as a Quectel EG25-G on
+qmimodem, the voicecall atom has only the modem's calls, and calls over
+Wi-Fi never reach the phone's UI.
+
+A voicecall extension can now register with the voicecall core
+(ofono_voicecall_ext_register). It is offered each voicecall atom, with
+the atom driver's name, and may stay away from one. Where it is, its
+calls are reported with ofono_voicecall_ext_notify() and shown beside
+the modem's, and the atom sends each request to whoever has the call:
+
+ - a request about one call (Hangup, Answer, Deflect, PrivateChat,
+   release of one call) to that call's owner;
+ - the rest to the extension while it has calls, else to the modem;
+ - a dial to the extension while it has calls, or when it takes the
+   number (dial_here) while the modem has none. Emergency numbers are
+   never offered to it, and it may dial while the modem is offline
+   (airplane mode with Wi-Fi on). SIM toolkit calls stay the modem's.
+
+Its calls take ids from the top (31 down): qmimodem numbers its calls
+with the modem's own ids from 1. When the extension goes, or the atom,
+its calls end.
+
+A modem call and one of the extension at the same time are each asked
+about their own call, but requests about all calls (HoldAndAnswer,
+SwapCalls, HangupAll, ...) then go to the extension alone.
+
+modem.c's call id bits now shift an unsigned 1: id 31 shifted a signed
+one into the sign bit.
+
+unit/test-voicecall-ext runs the real voicecall core with a fake modem
+driver and a fake extension.
+test-emulator-multimodem, which links voicecall.c with its own modem
+stubs, gets one for __ofono_modem_callid_is_held().
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am                     |    9 +
+ include/voicecall.h             |   37 +
+ src/modem.c                     |   11 +-
+ src/ofono.h                     |    1 +
+ src/voicecall.c                 |  439 +++++++++---
+ unit/test-emulator-multimodem.c |    5 +
+ unit/test-voicecall-ext.c       | 1176 +++++++++++++++++++++++++++++++
+ 7 files changed, 1574 insertions(+), 104 deletions(-)
+ create mode 100644 unit/test-voicecall-ext.c
+
+diff --git a/Makefile.am b/Makefile.am
+index de885cb..58a1435 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -1092,6 +1092,15 @@ unit_test_ims_LDADD = gdbus/libgdbus-internal.la @GLIB_LIBS@ \
+ 				@DBUS_LIBS@ $(ell_ldadd)
+ unit_objects += $(unit_test_ims_OBJECTS)
+ 
++unit_tests += unit/test-voicecall-ext
++
++unit_test_voicecall_ext_SOURCES = unit/test-voicecall-ext.c \
++				unit/test-dbus.c unit/test-dbus.h \
++				src/voicecall.c src/dbus.c src/common.c
++unit_test_voicecall_ext_LDADD = gdbus/libgdbus-internal.la @GLIB_LIBS@ \
++				@DBUS_LIBS@ $(ell_ldadd)
++unit_objects += $(unit_test_voicecall_ext_OBJECTS)
++
+ unit_tests += unit/test-sim-phonebook
+ 
+ unit_test_sim_phonebook_SOURCES = unit/test-sim-phonebook.c \
+diff --git a/include/voicecall.h b/include/voicecall.h
+index f34c7f4..925d572 100644
+--- a/include/voicecall.h
++++ b/include/voicecall.h
+@@ -185,6 +185,43 @@ void ofono_voicecall_set_offline_dial_check(struct ofono_voicecall *vc,
+ 				ofono_voicecall_offline_dial_check_func check);
+ int ofono_voicecall_get_next_callid(struct ofono_voicecall *vc);
+ 
++/*
++ * Voice calls from outside the modem: an IMS client on the host (such as
++ * luneos-imsd over Wi-Fi) that registers with the network itself. Its calls
++ * are shown in the modem's voicecall atom beside the modem's own; requests
++ * about them go to it, and so do all requests while it has calls. One
++ * extension at a time, attached to each voicecall atom it accepts.
++ *
++ * It reports its calls with ofono_voicecall_ext_notify(), with ids from
++ * ofono_voicecall_ext_next_callid(), and their end with
++ * ofono_voicecall_disconnected(). A dial it takes has to report its call
++ * (dialing) before it answers the dial.
++ */
++#define OFONO_VOICECALL_EXT_MAX_CALLID 31
++
++struct ofono_voicecall_ext {
++	const char *name;
++	/* driver: the atom's driver; < 0 to stay away from this atom */
++	int (*probe)(struct ofono_voicecall *vc, const char *driver);
++	void (*remove)(struct ofono_voicecall *vc);
++	/* Whether to dial this over the extension, while the modem has no
++	 * call (while the extension has calls, it dials them all). Never
++	 * asked about emergency numbers. */
++	ofono_bool_t (*dial_here)(struct ofono_voicecall *vc,
++					const struct ofono_phone_number *ph);
++	/* The requests, as a driver's; probe, probev and remove unused */
++	const struct ofono_voicecall_driver *ops;
++};
++
++int ofono_voicecall_ext_register(const struct ofono_voicecall_ext *ext);
++void ofono_voicecall_ext_unregister(const struct ofono_voicecall_ext *ext);
++void ofono_voicecall_ext_set_data(struct ofono_voicecall *vc, void *data);
++void *ofono_voicecall_ext_get_data(struct ofono_voicecall *vc);
++int ofono_voicecall_ext_next_callid(struct ofono_voicecall *vc);
++void ofono_voicecall_ext_notify(struct ofono_voicecall *vc,
++				const struct ofono_call *call,
++				enum ofono_voicecall_bearer bearer);
++
+ void ofono_voicecall_ssn_mo_notify(struct ofono_voicecall *vc, unsigned int id,
+ 					int code, int index);
+ void ofono_voicecall_ssn_mt_notify(struct ofono_voicecall *vc, unsigned int id,
+diff --git a/src/modem.c b/src/modem.c
+index 4ec2570..5ae663a 100644
+--- a/src/modem.c
++++ b/src/modem.c
+@@ -171,7 +171,7 @@ unsigned int __ofono_modem_callid_next(struct ofono_modem *modem)
+ 	unsigned int i;
+ 
+ 	for (i = 1; i < sizeof(modem->call_ids) * 8; i++) {
+-		if (modem->call_ids & (1 << i))
++		if (modem->call_ids & (1u << i))
+ 			continue;
+ 
+ 		return i;
+@@ -182,12 +182,17 @@ unsigned int __ofono_modem_callid_next(struct ofono_modem *modem)
+ 
+ void __ofono_modem_callid_hold(struct ofono_modem *modem, int id)
+ {
+-	modem->call_ids |= (1 << id);
++	modem->call_ids |= (1u << id);
+ }
+ 
+ void __ofono_modem_callid_release(struct ofono_modem *modem, int id)
+ {
+-	modem->call_ids &= ~(1 << id);
++	modem->call_ids &= ~(1u << id);
++}
++
++bool __ofono_modem_callid_is_held(struct ofono_modem *modem, int id)
++{
++	return (modem->call_ids & (1u << id)) != 0;
+ }
+ 
+ void ofono_modem_set_data(struct ofono_modem *modem, void *data)
+diff --git a/src/ofono.h b/src/ofono.h
+index f90362e..d22209c 100644
+--- a/src/ofono.h
++++ b/src/ofono.h
+@@ -116,6 +116,7 @@ void __ofono_modem_foreach(ofono_modem_foreach_func cb, void *userdata);
+ unsigned int __ofono_modem_callid_next(struct ofono_modem *modem);
+ void __ofono_modem_callid_hold(struct ofono_modem *modem, int id);
+ void __ofono_modem_callid_release(struct ofono_modem *modem, int id);
++bool __ofono_modem_callid_is_held(struct ofono_modem *modem, int id);
+ void __ofono_modem_append_properties(struct ofono_modem *modem,
+ 						DBusMessageIter *dict);
+ 
+diff --git a/src/voicecall.c b/src/voicecall.c
+index cdda5fc..4f392ce 100644
+--- a/src/voicecall.c
++++ b/src/voicecall.c
+@@ -63,6 +63,14 @@ struct ofono_voicecall {
+ 	ofono_voicecall_cb_t release_queue_done_cb;
+ 	struct ofono_emulator *pending_em;
+ 	unsigned int pending_id;
++	char *driver_name;
++	/* the voicecall extension attached here, and its data */
++	const struct ofono_voicecall_ext *ext;
++	void *ext_data;
++	/* the last dial went to the extension; set by every dial */
++	gboolean dialing_ext;
++	/* notifying a call of the extension */
++	gboolean notifying_ext;
+ };
+ 
+ struct voicecall {
+@@ -77,6 +85,8 @@ struct voicecall {
+ 	ofono_bool_t remote_held;
+ 	ofono_bool_t remote_multiparty;
+ 	enum ofono_voicecall_bearer bearer;
++	/* a call of the voicecall extension, not of the modem */
++	gboolean ext;
+ };
+ 
+ static const char *voicecall_bearer_name[] = {
+@@ -133,6 +143,76 @@ static gint call_compare_by_id(gconstpointer a, gconstpointer b)
+ 	return 0;
+ }
+ 
++/*
++ * The voicecall extension (see ofono_voicecall_ext in voicecall.h) and the
++ * atoms it can attach to. Requests about the extension's calls go to it,
++ * the rest to the modem's driver.
++ */
++static const struct ofono_voicecall_ext *voicecall_ext;
++static GSList *voicecall_atoms;
++
++static void voicecall_ext_attach(struct ofono_voicecall *vc);
++static void voicecall_ext_detach(struct ofono_voicecall *vc);
++
++static gboolean voicecalls_have_ext(const struct ofono_voicecall *vc,
++							gboolean ext)
++{
++	const GSList *l;
++
++	for (l = vc->call_list; l; l = l->next) {
++		const struct voicecall *v = l->data;
++
++		if (v->ext == ext)
++			return TRUE;
++	}
++
++	return FALSE;
++}
++
++/* While the extension has calls, the requests for all calls are its own */
++static const struct ofono_voicecall_driver *vc_ops(struct ofono_voicecall *vc)
++{
++	if (vc->ext && voicecalls_have_ext(vc, TRUE))
++		return vc->ext->ops;
++
++	return vc->driver;
++}
++
++/* For one call: whoever has it */
++static const struct ofono_voicecall_driver *vc_ops_id(
++				struct ofono_voicecall *vc, unsigned int id)
++{
++	const GSList *l = g_slist_find_custom(vc->call_list,
++						GUINT_TO_POINTER(id),
++						call_compare_by_id);
++	const struct voicecall *v = l ? l->data : NULL;
++
++	if (v && v->ext && vc->ext)
++		return vc->ext->ops;
++
++	if (v)
++		return vc->driver;
++
++	return vc_ops(vc);
++}
++
++/* For the incoming or waiting call: whoever has it */
++static const struct ofono_voicecall_driver *vc_ops_incoming(
++						struct ofono_voicecall *vc)
++{
++	const GSList *l;
++
++	for (l = vc->call_list; l; l = l->next) {
++		const struct voicecall *v = l->data;
++
++		if (v->call->status == CALL_STATUS_INCOMING ||
++				v->call->status == CALL_STATUS_WAITING)
++			return vc_ops_id(vc, v->call->id);
++	}
++
++	return vc_ops(vc);
++}
++
+ static gint call_compare(gconstpointer a, gconstpointer b)
+ {
+ 	const struct voicecall *ca = a;
+@@ -504,7 +584,7 @@ static DBusMessage *voicecall_deflect(DBusConnection *conn,
+ 			call->status != CALL_STATUS_WAITING)
+ 		return __ofono_error_failed(msg);
+ 
+-	if (vc->driver->deflect == NULL)
++	if (vc_ops_incoming(vc)->deflect == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	if (vc->pending || vc->dial_req || vc->pending_em)
+@@ -518,7 +598,7 @@ static DBusMessage *voicecall_deflect(DBusConnection *conn,
+ 		return __ofono_error_invalid_format(msg);
+ 
+ 	vc->pending = dbus_message_ref(msg);
+-	vc->driver->deflect(vc, &ph, generic_callback, vc);
++	vc_ops_incoming(vc)->deflect(vc, &ph, generic_callback, vc);
+ 
+ 	return NULL;
+ }
+@@ -530,6 +610,8 @@ static DBusMessage *voicecall_hangup(DBusConnection *conn,
+ 	struct ofono_voicecall *vc = v->vc;
+ 	struct ofono_call *call = v->call;
+ 	gboolean single_call = vc->call_list->next == 0;
++	/* the modem's or the extension's, whichever has the call */
++	const struct ofono_voicecall_driver *ops = vc_ops_id(vc, call->id);
+ 
+ 	if (vc->pending || vc->pending_em)
+ 		return __ofono_error_busy(msg);
+@@ -542,34 +624,34 @@ static DBusMessage *voicecall_hangup(DBusConnection *conn,
+ 		return __ofono_error_failed(msg);
+ 
+ 	case CALL_STATUS_INCOMING:
+-		if (vc->driver->hangup_all == NULL &&
+-				vc->driver->hangup_active == NULL)
++		if (ops->hangup_all == NULL &&
++				ops->hangup_active == NULL)
+ 			return __ofono_error_not_implemented(msg);
+ 
+ 		vc->pending = dbus_message_ref(msg);
+ 
+-		if (vc->driver->hangup_all)
+-			vc->driver->hangup_all(vc, generic_callback, vc);
++		if (ops->hangup_all)
++			ops->hangup_all(vc, generic_callback, vc);
+ 		else
+-			vc->driver->hangup_active(vc, generic_callback, vc);
++			ops->hangup_active(vc, generic_callback, vc);
+ 
+ 		return NULL;
+ 
+ 	case CALL_STATUS_WAITING:
+-		if (vc->driver->set_udub == NULL)
++		if (ops->set_udub == NULL)
+ 			return __ofono_error_not_implemented(msg);
+ 
+ 		vc->pending = dbus_message_ref(msg);
+-		vc->driver->set_udub(vc, generic_callback, vc);
++		ops->set_udub(vc, generic_callback, vc);
+ 
+ 		return NULL;
+ 
+ 	case CALL_STATUS_HELD:
+-		if (vc->driver->release_all_held &&
++		if (ops->release_all_held &&
+ 				voicecalls_num_held(vc) == 1 &&
+ 				voicecalls_have_waiting(vc) == FALSE) {
+ 			vc->pending = dbus_message_ref(msg);
+-			vc->driver->release_all_held(vc, generic_callback, vc);
++			ops->release_all_held(vc, generic_callback, vc);
+ 
+ 			return NULL;
+ 		}
+@@ -578,9 +660,9 @@ static DBusMessage *voicecall_hangup(DBusConnection *conn,
+ 
+ 	case CALL_STATUS_DIALING:
+ 	case CALL_STATUS_ALERTING:
+-		if (vc->driver->hangup_active != NULL) {
++		if (ops->hangup_active != NULL) {
+ 			vc->pending = dbus_message_ref(msg);
+-			vc->driver->hangup_active(vc, generic_callback, vc);
++			ops->hangup_active(vc, generic_callback, vc);
+ 
+ 			return NULL;
+ 		}
+@@ -592,17 +674,17 @@ static DBusMessage *voicecall_hangup(DBusConnection *conn,
+ 
+ 		/* fall through */
+ 	case CALL_STATUS_ACTIVE:
+-		if (single_call == TRUE && vc->driver->hangup_all != NULL) {
++		if (single_call == TRUE && ops->hangup_all != NULL) {
+ 			vc->pending = dbus_message_ref(msg);
+-			vc->driver->hangup_all(vc, generic_callback, vc);
++			ops->hangup_all(vc, generic_callback, vc);
+ 
+ 			return NULL;
+ 		}
+ 
+ 		if (voicecalls_num_active(vc) == 1 &&
+-				vc->driver->hangup_active != NULL) {
++				ops->hangup_active != NULL) {
+ 			vc->pending = dbus_message_ref(msg);
+-			vc->driver->hangup_active(vc, generic_callback, vc);
++			ops->hangup_active(vc, generic_callback, vc);
+ 
+ 			return NULL;
+ 		}
+@@ -610,11 +692,11 @@ static DBusMessage *voicecall_hangup(DBusConnection *conn,
+ 		break;
+ 	}
+ 
+-	if (vc->driver->release_specific == NULL)
++	if (ops->release_specific == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	vc->pending = dbus_message_ref(msg);
+-	vc->driver->release_specific(vc, call->id,
++	ops->release_specific(vc, call->id,
+ 					generic_callback, vc);
+ 
+ 	return NULL;
+@@ -630,7 +712,7 @@ static DBusMessage *voicecall_answer(DBusConnection *conn,
+ 	if (call->status != CALL_STATUS_INCOMING)
+ 		return __ofono_error_failed(msg);
+ 
+-	if (vc->driver->answer == NULL)
++	if (vc_ops_incoming(vc)->answer == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	if (vc->pending || vc->dial_req || vc->pending_em)
+@@ -638,7 +720,7 @@ static DBusMessage *voicecall_answer(DBusConnection *conn,
+ 
+ 	vc->pending = dbus_message_ref(msg);
+ 
+-	vc->driver->answer(vc, generic_callback, vc);
++	vc_ops_incoming(vc)->answer(vc, generic_callback, vc);
+ 
+ 	return NULL;
+ }
+@@ -1301,24 +1383,24 @@ static void voicecalls_release_next(struct ofono_voicecall *vc)
+ 
+ 	vc->release_list = g_slist_remove(vc->release_list, call);
+ 
+-	if (vc->driver->hangup_active == NULL)
++	if (vc_ops(vc)->hangup_active == NULL)
+ 		goto fallback;
+ 
+ 	if (call->call->status == CALL_STATUS_ACTIVE &&
+ 					voicecalls_num_active(vc) == 1) {
+-		vc->driver->hangup_active(vc, multirelease_callback, vc);
++		vc_ops(vc)->hangup_active(vc, multirelease_callback, vc);
+ 		return;
+ 	}
+ 
+ 	if (call->call->status == CALL_STATUS_ALERTING ||
+ 		call->call->status == CALL_STATUS_DIALING ||
+ 			call->call->status == CALL_STATUS_INCOMING) {
+-		vc->driver->hangup_active(vc, multirelease_callback, vc);
++		vc_ops(vc)->hangup_active(vc, multirelease_callback, vc);
+ 		return;
+ 	}
+ 
+ fallback:
+-	vc->driver->release_specific(vc, call->call->id,
++	vc_ops_id(vc, call->call->id)->release_specific(vc, call->call->id,
+ 					multirelease_callback, vc);
+ }
+ 
+@@ -1394,7 +1476,11 @@ static struct voicecall *synthesize_outgoing_call(struct ofono_voicecall *vc,
+ 	struct voicecall *v;
+ 	unsigned int id;
+ 
+-	id = __ofono_modem_callid_next(modem);
++	if (vc->dialing_ext)
++		id = (unsigned int) ofono_voicecall_ext_next_callid(vc);
++	else
++		id = __ofono_modem_callid_next(modem);
++
+ 	if (!id) {
+ 		ofono_error("Failed to alloc callid, too many calls");
+ 		return NULL;
+@@ -1412,6 +1498,7 @@ static struct voicecall *synthesize_outgoing_call(struct ofono_voicecall *vc,
+ 
+ 	v = voicecall_create(vc, call);
+ 	v->detect_time = time(NULL);
++	v->ext = vc->dialing_ext;
+ 
+ 	DBG("Registering new call: %d", call->id);
+ 	if (!voicecall_dbus_register(v)) {
+@@ -1526,6 +1613,8 @@ static int voicecall_dial(struct ofono_voicecall *vc, const char *number,
+ {
+ 	struct ofono_modem *modem = __ofono_atom_get_modem(vc->atom);
+ 	struct ofono_phone_number ph;
++	const struct ofono_voicecall_driver *ops;
++	gboolean ext;
+ 
+ 	if (g_slist_length(vc->call_list) >= MAX_VOICE_CALLS)
+ 		return -EPERM;
+@@ -1536,13 +1625,26 @@ static int voicecall_dial(struct ofono_voicecall *vc, const char *number,
+ 	if (!valid_long_phone_number_format(number))
+ 		return -EINVAL;
+ 
++	__string_to_phone_number(number, &ph);
++
++	/*
++	 * To the extension while it has calls; otherwise when it takes this
++	 * one and the modem has none. Emergency calls stay with the modem.
++	 */
++	ext = vc->ext && vc->ext->ops->dial &&
++		!is_emergency_number(vc, number) &&
++		(voicecalls_have_ext(vc, TRUE) ||
++			(!voicecalls_have_ext(vc, FALSE) && vc->ext->dial_here &&
++				vc->ext->dial_here(vc, &ph)));
++	ops = ext ? vc->ext->ops : vc->driver;
++
+ 	/* Offline, only if the driver can; an emergency call needs the radio */
+-	if (!voicecall_can_dial(vc) ||
++	if (!ext && (!voicecall_can_dial(vc) ||
+ 			(!ofono_modem_get_online(modem) &&
+-				is_emergency_number(vc, number)))
++				is_emergency_number(vc, number))))
+ 		return -ENETDOWN;
+ 
+-	if (vc->driver->dial == NULL)
++	if (ops->dial == NULL)
+ 		return -ENOTSUP;
+ 
+ 	if (voicecalls_have_incoming(vc))
+@@ -1558,15 +1660,14 @@ static int voicecall_dial(struct ofono_voicecall *vc, const char *number,
+ 	if (is_emergency_number(vc, number) == TRUE)
+ 		__ofono_modem_inc_emergency_mode(modem);
+ 
+-	__string_to_phone_number(number, &ph);
+-
+ 	if (vc->settings) {
+ 		g_key_file_set_string(vc->settings, SETTINGS_GROUP,
+ 					"Number", number);
+ 		storage_sync(vc->imsi, SETTINGS_STORE, vc->settings);
+ 	}
+ 
+-	vc->driver->dial(vc, &ph, clir, cb, vc);
++	vc->dialing_ext = ext;
++	ops->dial(vc, &ph, clir, cb, vc);
+ 
+ 	return 0;
+ }
+@@ -1667,15 +1768,15 @@ static int voicecall_dial_hfp(struct ofono_voicecall *vc, unsigned int position,
+ 
+ 	/* when position is not given we dial the last called number */
+ 	if (position == 0) {
+-		if (vc->driver->dial_last == NULL)
++		if (vc_ops(vc)->dial_last == NULL)
+ 			return -ENOTSUP;
+ 
+-		vc->driver->dial_last(vc, cb, vc);
++		vc_ops(vc)->dial_last(vc, cb, vc);
+ 	} else {
+-		if (vc->driver->dial_memory == NULL )
++		if (vc_ops(vc)->dial_memory == NULL )
+ 			return -ENOTSUP;
+ 
+-		vc->driver->dial_memory(vc, position, cb, vc);
++		vc_ops(vc)->dial_memory(vc, position, cb, vc);
+        }
+ 
+ 	return 0;
+@@ -1776,12 +1877,12 @@ static DBusMessage *manager_transfer(DBusConnection *conn,
+ 	if (numactive != 1 || numheld != 1)
+ 		return __ofono_error_failed(msg);
+ 
+-	if (vc->driver->transfer == NULL)
++	if (vc_ops(vc)->transfer == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	vc->pending = dbus_message_ref(msg);
+ 
+-	vc->driver->transfer(vc, generic_callback, vc);
++	vc_ops(vc)->transfer(vc, generic_callback, vc);
+ 
+ 	return NULL;
+ }
+@@ -1802,7 +1903,7 @@ static DBusMessage *manager_swap_without_accept(DBusConnection *conn,
+ 	else
+ 		cb = generic_callback;
+ 
+-	vc->driver->swap_without_accept(vc, cb, vc);
++	vc_ops(vc)->swap_without_accept(vc, cb, vc);
+ 
+ 	return NULL;
+ }
+@@ -1814,7 +1915,7 @@ static DBusMessage *manager_swap_calls(DBusConnection *conn,
+ 	struct ofono_voicecall *vc = data;
+ 	ofono_voicecall_cb_t cb;
+ 
+-	if (vc->driver->swap_without_accept)
++	if (vc_ops(vc)->swap_without_accept)
+ 		return manager_swap_without_accept(conn, msg, data);
+ 
+ 	if (vc->pending || vc->dial_req || vc->pending_em)
+@@ -1823,7 +1924,7 @@ static DBusMessage *manager_swap_calls(DBusConnection *conn,
+ 	if (voicecalls_have_waiting(vc))
+ 		return __ofono_error_failed(msg);
+ 
+-	if (vc->driver->hold_all_active == NULL)
++	if (vc_ops(vc)->hold_all_active == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	vc->pending = dbus_message_ref(msg);
+@@ -1833,7 +1934,7 @@ static DBusMessage *manager_swap_calls(DBusConnection *conn,
+ 	else
+ 		cb = generic_callback;
+ 
+-	vc->driver->hold_all_active(vc, cb, vc);
++	vc_ops(vc)->hold_all_active(vc, cb, vc);
+ 
+ 	return NULL;
+ }
+@@ -1849,12 +1950,12 @@ static DBusMessage *manager_release_and_answer(DBusConnection *conn,
+ 	if (!voicecalls_have_waiting(vc))
+ 		return __ofono_error_failed(msg);
+ 
+-	if (vc->driver->release_all_active == NULL)
++	if (vc_ops(vc)->release_all_active == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	vc->pending = dbus_message_ref(msg);
+ 
+-	vc->driver->release_all_active(vc, generic_callback, vc);
++	vc_ops(vc)->release_all_active(vc, generic_callback, vc);
+ 
+ 	return NULL;
+ }
+@@ -1870,12 +1971,12 @@ static DBusMessage *manager_release_and_swap(DBusConnection *conn,
+ 	if (voicecalls_have_waiting(vc))
+ 		return __ofono_error_failed(msg);
+ 
+-	if (vc->driver->release_all_active == NULL)
++	if (vc_ops(vc)->release_all_active == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	vc->pending = dbus_message_ref(msg);
+ 
+-	vc->driver->release_all_active(vc, generic_callback, vc);
++	vc_ops(vc)->release_all_active(vc, generic_callback, vc);
+ 
+ 	return NULL;
+ }
+@@ -1898,12 +1999,12 @@ static DBusMessage *manager_hold_and_answer(DBusConnection *conn,
+ 	if (voicecalls_have_active(vc) && voicecalls_have_held(vc))
+ 		return __ofono_error_failed(msg);
+ 
+-	if (vc->driver->hold_all_active == NULL)
++	if (vc_ops(vc)->hold_all_active == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	vc->pending = dbus_message_ref(msg);
+ 
+-	vc->driver->hold_all_active(vc, generic_callback, vc);
++	vc_ops(vc)->hold_all_active(vc, generic_callback, vc);
+ 
+ 	return NULL;
+ }
+@@ -1919,9 +2020,9 @@ static DBusMessage *manager_hangup_all(DBusConnection *conn,
+ 	if (vc->dial_req && vc->dial_req->call == NULL)
+ 		return __ofono_error_busy(msg);
+ 
+-	if (vc->driver->hangup_all == NULL &&
+-		(vc->driver->release_specific == NULL ||
+-			vc->driver->hangup_active == NULL))
++	if (vc_ops(vc)->hangup_all == NULL &&
++		(vc_ops(vc)->release_specific == NULL ||
++			vc_ops(vc)->hangup_active == NULL))
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	if (vc->call_list == NULL) {
+@@ -1931,15 +2032,15 @@ static DBusMessage *manager_hangup_all(DBusConnection *conn,
+ 
+ 	vc->pending = dbus_message_ref(msg);
+ 
+-	if (vc->driver->hangup_all) {
+-		vc->driver->hangup_all(vc, generic_callback, vc);
++	if (vc_ops(vc)->hangup_all) {
++		vc_ops(vc)->hangup_all(vc, generic_callback, vc);
+ 		return NULL;
+ 	}
+ 
+ 	if (voicecalls_num_held(vc) > 0)
+-		vc->driver->hangup_active(vc, hangup_all_active, vc);
++		vc_ops(vc)->hangup_active(vc, hangup_all_active, vc);
+ 	else
+-		vc->driver->hangup_active(vc, generic_callback, vc);
++		vc_ops(vc)->hangup_active(vc, generic_callback, vc);
+ 
+ 	return NULL;
+ }
+@@ -2060,12 +2161,12 @@ static DBusMessage *multiparty_private_chat(DBusConnection *conn,
+ 	if (voicecalls_have_held(vc))
+ 		return __ofono_error_failed(msg);
+ 
+-	if (vc->driver->private_chat == NULL)
++	if (vc_ops_id(vc, id)->private_chat == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	vc->pending = dbus_message_ref(msg);
+ 
+-	vc->driver->private_chat(vc, id, private_chat_callback, vc);
++	vc_ops_id(vc, id)->private_chat(vc, id, private_chat_callback, vc);
+ 
+ 	return NULL;
+ }
+@@ -2129,12 +2230,12 @@ static DBusMessage *multiparty_create(DBusConnection *conn,
+ 	if (!voicecalls_have_held(vc) || !voicecalls_have_active(vc))
+ 		return __ofono_error_failed(msg);
+ 
+-	if (vc->driver->create_multiparty == NULL)
++	if (vc_ops(vc)->create_multiparty == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	vc->pending = dbus_message_ref(msg);
+ 
+-	vc->driver->create_multiparty(vc, multiparty_create_callback, vc);
++	vc_ops(vc)->create_multiparty(vc, multiparty_create_callback, vc);
+ 
+ 	return NULL;
+ }
+@@ -2147,13 +2248,13 @@ static DBusMessage *multiparty_hangup(DBusConnection *conn,
+ 	if (vc->pending || vc->dial_req || vc->pending_em)
+ 		return __ofono_error_busy(msg);
+ 
+-	if (vc->driver->release_specific == NULL)
++	if (vc_ops(vc)->release_specific == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+-	if (vc->driver->release_all_held == NULL)
++	if (vc_ops(vc)->release_all_held == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+-	if (vc->driver->release_all_active == NULL)
++	if (vc_ops(vc)->release_all_active == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	if (vc->multiparty_list == NULL) {
+@@ -2168,7 +2269,7 @@ static DBusMessage *multiparty_hangup(DBusConnection *conn,
+ 		struct voicecall *v = vc->multiparty_list->data;
+ 
+ 		if (v->call->status == CALL_STATUS_HELD) {
+-			vc->driver->release_all_held(vc, generic_callback,
++			vc_ops(vc)->release_all_held(vc, generic_callback,
+ 							vc);
+ 			goto out;
+ 		}
+@@ -2179,7 +2280,7 @@ static DBusMessage *multiparty_hangup(DBusConnection *conn,
+ 		 * has the side-effect of activating held calls
+ 		 */
+ 		if (!voicecalls_have_held(vc)) {
+-			vc->driver->release_all_active(vc, generic_callback,
++			vc_ops(vc)->release_all_active(vc, generic_callback,
+ 								vc);
+ 			goto out;
+ 		}
+@@ -2218,7 +2319,7 @@ static DBusMessage *manager_tone(DBusConnection *conn,
+ 	if (vc->pending)
+ 		return __ofono_error_busy(msg);
+ 
+-	if (vc->driver->send_tones == NULL)
++	if (vc_ops(vc)->send_tones == NULL)
+ 		return __ofono_error_not_implemented(msg);
+ 
+ 	/* Send DTMFs only if we have at least one connected call */
+@@ -2462,6 +2563,7 @@ void ofono_voicecall_notify_with_bearer(struct ofono_voicecall *vc,
+ 	newcall = l_memdup(call, sizeof(struct ofono_call));
+ 	newcall->ims = call->ims ? TRUE : FALSE;
+ 	v = voicecall_create(vc, newcall);
++	v->ext = vc->notifying_ext;
+ 	voicecall_set_bearer(v, bearer, false);
+ 
+ 	if (vc->flags & VOICECALL_FLAG_STK_MODEM_CALLSETUP) {
+@@ -2610,7 +2712,7 @@ static void hangup_all_active(const struct ofono_error *error, void *data)
+ 	 * for held calls.  In that case the waiting call and held calls will
+ 	 * remain.
+ 	 */
+-	if (vc->driver->release_all_held == NULL ||
++	if (vc_ops(vc)->release_all_held == NULL ||
+ 			voicecalls_have_waiting(vc)) {
+ 		GSList *held = voicecalls_held_list(vc);
+ 
+@@ -2620,7 +2722,7 @@ static void hangup_all_active(const struct ofono_error *error, void *data)
+ 
+ 		g_slist_free(held);
+ 	} else
+-		vc->driver->release_all_held(vc, generic_callback, vc);
++		vc_ops(vc)->release_all_held(vc, generic_callback, vc);
+ }
+ 
+ static void multirelease_callback(const struct ofono_error *error, void *data)
+@@ -2898,6 +3000,9 @@ static void voicecall_unregister(struct ofono_atom *atom)
+ 
+ 	emulator_hfp_unregister(atom);
+ 
++	voicecall_ext_detach(vc);
++	voicecall_atoms = g_slist_remove(voicecall_atoms, vc);
++
+ 	voicecall_close_settings(vc);
+ 
+ 	if (vc->sim_state_watch) {
+@@ -2963,11 +3068,13 @@ static void voicecall_remove(struct ofono_atom *atom)
+ 		g_queue_free(vc->toneq);
+ 	}
+ 
++	l_free(vc->driver_name);
+ 	g_free(vc);
+ }
+ 
+ OFONO_DEFINE_ATOM_CREATE(voicecall, OFONO_ATOM_TYPE_VOICECALL, {
+ 	atom->toneq = g_queue_new();
++	atom->driver_name = l_strdup(driver);
+ })
+ 
+ static void read_sim_ecc_numbers(int id, void *userdata)
+@@ -3210,11 +3317,11 @@ static void emulator_ata_cb(struct ofono_emulator *em,
+ 		if (!voicecalls_have_incoming(vc))
+ 			goto fail;
+ 
+-		if (vc->driver->answer == NULL)
++		if (vc_ops_incoming(vc)->answer == NULL)
+ 			goto fail;
+ 
+ 		vc->pending_em = em;
+-		vc->driver->answer(vc, emulator_generic_cb, vc);
++		vc_ops_incoming(vc)->answer(vc, emulator_generic_cb, vc);
+ 		break;
+ 
+ 	default:
+@@ -3241,13 +3348,13 @@ static void emulator_chup_cb(struct ofono_emulator *em,
+ 		if (vc->dial_req && vc->dial_req->call == NULL)
+ 			goto fail;
+ 
+-		if (vc->driver->release_specific == NULL &&
+-				vc->driver->hangup_active == NULL)
++		if (vc_ops(vc)->release_specific == NULL &&
++				vc_ops(vc)->hangup_active == NULL)
+ 			goto fail;
+ 
+-		if (vc->driver->hangup_active) {
++		if (vc_ops(vc)->hangup_active) {
+ 			vc->pending_em = em;
+-			vc->driver->hangup_active(vc, emulator_generic_cb, vc);
++			vc_ops(vc)->hangup_active(vc, emulator_generic_cb, vc);
+ 			goto done;
+ 		}
+ 
+@@ -3379,33 +3486,33 @@ static void emulator_chld_cb(struct ofono_emulator *em,
+ 
+ 		switch (chld) {
+ 		case 0:
+-			if (vc->driver->set_udub == NULL)
++			if (vc_ops_incoming(vc)->set_udub == NULL)
+ 				goto fail;
+ 
+-			if (vc->driver->release_all_held == NULL)
++			if (vc_ops(vc)->release_all_held == NULL)
+ 				goto fail;
+ 
+ 			vc->pending_em = em;
+ 
+ 			if (voicecalls_have_waiting(vc)) {
+-				vc->driver->set_udub(vc,
++				vc_ops_incoming(vc)->set_udub(vc,
+ 						emulator_generic_cb, vc);
+ 				return;
+ 			}
+ 
+-			vc->driver->release_all_held(vc,
++			vc_ops(vc)->release_all_held(vc,
+ 					emulator_generic_cb, vc);
+ 			return;
+ 		case 1:
+-			if (vc->driver->release_all_active == NULL)
++			if (vc_ops(vc)->release_all_active == NULL)
+ 				goto fail;
+ 
+ 			vc->pending_em = em;
+-			vc->driver->release_all_active(vc,
++			vc_ops(vc)->release_all_active(vc,
+ 					emulator_generic_cb, vc);
+ 			return;
+ 		case 2:
+-			if (vc->driver->hold_all_active == NULL)
++			if (vc_ops(vc)->hold_all_active == NULL)
+ 				goto fail;
+ 
+ 			if (voicecalls_have_active(vc) &&
+@@ -3415,10 +3522,10 @@ static void emulator_chld_cb(struct ofono_emulator *em,
+ 				cb = emulator_generic_cb;
+ 
+ 			vc->pending_em = em;
+-			vc->driver->hold_all_active(vc, cb, vc);
++			vc_ops(vc)->hold_all_active(vc, cb, vc);
+ 			return;
+ 		case 3:
+-			if (vc->driver->create_multiparty == NULL)
++			if (vc_ops(vc)->create_multiparty == NULL)
+ 				goto fail;
+ 
+ 			if (!voicecalls_have_held(vc) ||
+@@ -3426,15 +3533,15 @@ static void emulator_chld_cb(struct ofono_emulator *em,
+ 				goto fail;
+ 
+ 			vc->pending_em = em;
+-			vc->driver->create_multiparty(vc,
++			vc_ops(vc)->create_multiparty(vc,
+ 					emulator_mpty_join_cb, vc);
+ 			return;
+ 		case 4:
+-			if (vc->driver->transfer == NULL)
++			if (vc_ops(vc)->transfer == NULL)
+ 				goto fail;
+ 
+ 			vc->pending_em = em;
+-			vc->driver->transfer(vc,
++			vc_ops(vc)->transfer(vc,
+ 					emulator_generic_cb, vc);
+ 			return;
+ 		default:
+@@ -3442,11 +3549,11 @@ static void emulator_chld_cb(struct ofono_emulator *em,
+ 		}
+ 
+ 		if (chld >= 11 && chld <= 17) {
+-			if (vc->driver->release_specific == NULL)
++			if (vc_ops_id(vc, chld - 10)->release_specific == NULL)
+ 				goto fail;
+ 
+ 			vc->pending_em = em;
+-			vc->driver->release_specific(vc, chld - 10,
++			vc_ops_id(vc, chld - 10)->release_specific(vc, chld - 10,
+ 						emulator_generic_cb, vc);
+ 			return;
+ 		}
+@@ -3455,7 +3562,7 @@ static void emulator_chld_cb(struct ofono_emulator *em,
+ 			GSList *l;
+ 			unsigned int id = chld - 20;
+ 
+-			if (vc->driver->private_chat == NULL)
++			if (vc_ops_id(vc, id)->private_chat == NULL)
+ 				goto fail;
+ 
+ 			for (l = vc->multiparty_list; l; l = l->next) {
+@@ -3473,7 +3580,7 @@ static void emulator_chld_cb(struct ofono_emulator *em,
+ 			vc->pending_em = em;
+ 			vc->pending_id = id;
+ 
+-			vc->driver->private_chat(vc, id,
++			vc_ops_id(vc, id)->private_chat(vc, id,
+ 					emulator_mpty_private_chat_cb, vc);
+ 			return;
+ 		}
+@@ -3484,14 +3591,14 @@ static void emulator_chld_cb(struct ofono_emulator *em,
+ 		memcpy(buf, "+CHLD: (", 8);
+ 		info = buf + 8;
+ 
+-		ADD_CHLD_SUPPORT(vc->driver->release_all_held &&
+-					vc->driver->set_udub, "0")
+-		ADD_CHLD_SUPPORT(vc->driver->release_all_active, "1")
+-		ADD_CHLD_SUPPORT(vc->driver->release_specific, "1x")
+-		ADD_CHLD_SUPPORT(vc->driver->hold_all_active, "2")
+-		ADD_CHLD_SUPPORT(vc->driver->private_chat, "2x")
+-		ADD_CHLD_SUPPORT(vc->driver->create_multiparty, "3")
+-		ADD_CHLD_SUPPORT(vc->driver->transfer, "4")
++		ADD_CHLD_SUPPORT(vc_ops(vc)->release_all_held &&
++					vc_ops(vc)->set_udub, "0")
++		ADD_CHLD_SUPPORT(vc_ops(vc)->release_all_active, "1")
++		ADD_CHLD_SUPPORT(vc_ops(vc)->release_specific, "1x")
++		ADD_CHLD_SUPPORT(vc_ops(vc)->hold_all_active, "2")
++		ADD_CHLD_SUPPORT(vc_ops(vc)->private_chat, "2x")
++		ADD_CHLD_SUPPORT(vc_ops(vc)->create_multiparty, "3")
++		ADD_CHLD_SUPPORT(vc_ops(vc)->transfer, "4")
+ 
+ 		*info++ = ')';
+ 		*info++ = '\0';
+@@ -3793,6 +3900,9 @@ void ofono_voicecall_register(struct ofono_voicecall *vc)
+ 	vc->hfp_watch = __ofono_modem_add_atom_watch(modem,
+ 					OFONO_ATOM_TYPE_EMULATOR_HFP,
+ 					emulator_hfp_watch, vc, NULL);
++
++	voicecall_atoms = g_slist_prepend(voicecall_atoms, vc);
++	voicecall_ext_attach(vc);
+ }
+ 
+ void ofono_voicecall_remove(struct ofono_voicecall *vc)
+@@ -3911,6 +4021,8 @@ static void dial_request(struct ofono_voicecall *vc)
+ 		__ofono_modem_inc_emergency_mode(modem);
+ 	}
+ 
++	/* SIM toolkit calls are the modem's */
++	vc->dialing_ext = FALSE;
+ 	vc->driver->dial(vc, &vc->dial_req->ph, OFONO_CLIR_OPTION_DEFAULT,
+ 				dial_request_cb, vc);
+ }
+@@ -3947,7 +4059,7 @@ int __ofono_voicecall_dial(struct ofono_voicecall *vc,
+ 		return -ENOSYS;
+ 
+ 	if (interaction == OFONO_VOICECALL_INTERACTION_DISCONNECT &&
+-			vc->driver->release_all_active == NULL)
++			vc_ops(vc)->release_all_active == NULL)
+ 		return -ENOSYS;
+ 
+ 	if (__ofono_voicecall_is_busy(vc, interaction) == TRUE)
+@@ -3986,7 +4098,7 @@ int __ofono_voicecall_dial(struct ofono_voicecall *vc,
+ 
+ 	case OFONO_VOICECALL_INTERACTION_DISCONNECT:
+ 		if (voicecalls_have_active(vc))
+-			vc->driver->release_all_active(vc,
++			vc_ops(vc)->release_all_active(vc,
+ 						dial_req_disconnect_cb, vc);
+ 		else
+ 			dial_request(vc);
+@@ -4070,7 +4182,7 @@ static gboolean tone_request_run(gpointer user_data)
+ 		final = entry->left[len];
+ 		entry->left[len] = '\0';
+ 
+-		vc->driver->send_tones(vc, entry->left, tone_request_cb, vc);
++		vc_ops(vc)->send_tones(vc, entry->left, tone_request_cb, vc);
+ 
+ 		entry->left += len;
+ 		entry->left[0] = final;
+@@ -4084,7 +4196,7 @@ int __ofono_voicecall_tone_send(struct ofono_voicecall *vc,
+ 				const char *tone_str,
+ 				ofono_voicecall_tone_cb_t cb, void *user_data)
+ {
+-	if (vc->driver->send_tones == NULL)
++	if (vc_ops(vc)->send_tones == NULL)
+ 		return -ENOSYS;
+ 
+ 	/* Send DTMFs only if we have at least one connected call */
+@@ -4329,3 +4441,128 @@ void ofono_voicecall_ringback_tone_notify(struct ofono_voicecall *vc,
+ 	 */
+ 	DBG("%p %d (no agent registered)", vc, playTone);
+ }
++
++/* The extension, on an atom that has none, if it wants to be there */
++static void voicecall_ext_attach(struct ofono_voicecall *vc)
++{
++	if (!voicecall_ext || vc->ext)
++		return;
++
++	vc->ext = voicecall_ext;
++	vc->ext_data = NULL;
++
++	if (voicecall_ext->probe &&
++			voicecall_ext->probe(vc, vc->driver_name) < 0) {
++		vc->ext = NULL;
++		vc->ext_data = NULL;
++		return;
++	}
++
++	DBG("%s on %s", voicecall_ext->name, __ofono_atom_get_path(vc->atom));
++}
++
++/* The extension away from an atom: its calls end there */
++static void voicecall_ext_detach(struct ofono_voicecall *vc)
++{
++	const struct ofono_voicecall_ext *ext = vc->ext;
++	GSList *ids = NULL;
++	GSList *l;
++
++	if (!ext)
++		return;
++
++	for (l = vc->call_list; l; l = l->next) {
++		const struct voicecall *v = l->data;
++
++		if (v->ext)
++			ids = g_slist_prepend(ids,
++					GINT_TO_POINTER((int) v->call->id));
++	}
++
++	for (l = ids; l; l = l->next)
++		ofono_voicecall_disconnected(vc, GPOINTER_TO_INT(l->data),
++					OFONO_DISCONNECT_REASON_ERROR, NULL);
++
++	g_slist_free(ids);
++
++	if (ext->remove)
++		ext->remove(vc);
++
++	vc->ext = NULL;
++	vc->ext_data = NULL;
++	vc->dialing_ext = FALSE;
++}
++
++int ofono_voicecall_ext_register(const struct ofono_voicecall_ext *ext)
++{
++	GSList *l;
++
++	if (!ext || !ext->ops)
++		return -EINVAL;
++
++	if (voicecall_ext)
++		return -EBUSY;
++
++	DBG("%s", ext->name);
++	voicecall_ext = ext;
++
++	for (l = voicecall_atoms; l; l = l->next)
++		voicecall_ext_attach(l->data);
++
++	return 0;
++}
++
++void ofono_voicecall_ext_unregister(const struct ofono_voicecall_ext *ext)
++{
++	GSList *l;
++
++	if (!ext || voicecall_ext != ext)
++		return;
++
++	DBG("%s", ext->name);
++
++	for (l = voicecall_atoms; l; l = l->next)
++		voicecall_ext_detach(l->data);
++
++	voicecall_ext = NULL;
++}
++
++void ofono_voicecall_ext_set_data(struct ofono_voicecall *vc, void *data)
++{
++	vc->ext_data = data;
++}
++
++void *ofono_voicecall_ext_get_data(struct ofono_voicecall *vc)
++{
++	return vc->ext_data;
++}
++
++/*
++ * From the top of the ids, as the modem's own drivers number their calls
++ * from 1 (qmimodem uses the modem's call ids as they are)
++ */
++int ofono_voicecall_ext_next_callid(struct ofono_voicecall *vc)
++{
++	struct ofono_modem *modem = __ofono_atom_get_modem(vc->atom);
++	int id;
++
++	for (id = OFONO_VOICECALL_EXT_MAX_CALLID;
++			id > OFONO_VOICECALL_EXT_MAX_CALLID - MAX_VOICE_CALLS; id--) {
++		if (!__ofono_modem_callid_is_held(modem, id))
++			return id;
++	}
++
++	return 0;
++}
++
++void ofono_voicecall_ext_notify(struct ofono_voicecall *vc,
++				const struct ofono_call *call,
++				enum ofono_voicecall_bearer bearer)
++{
++	if (!vc->ext)
++		return;
++
++	vc->notifying_ext = TRUE;
++	ofono_voicecall_notify_with_bearer(vc, call, bearer);
++	vc->notifying_ext = FALSE;
++}
+diff --git a/unit/test-emulator-multimodem.c b/unit/test-emulator-multimodem.c
+index 5242a62..ab48dd2 100644
+--- a/unit/test-emulator-multimodem.c
++++ b/unit/test-emulator-multimodem.c
+@@ -332,6 +332,11 @@ void __ofono_modem_callid_release(struct ofono_modem *modem, int id)
+ 	modem->callids &= ~(1u << id);
+ }
+ 
++bool __ofono_modem_callid_is_held(struct ofono_modem *modem, int id)
++{
++	return (modem->callids & (1u << id)) != 0;
++}
++
+ void __ofono_modem_inc_emergency_mode(struct ofono_modem *modem)
+ {
+ }
+diff --git a/unit/test-voicecall-ext.c b/unit/test-voicecall-ext.c
+new file mode 100644
+index 0000000..cd775d2
+--- /dev/null
++++ b/unit/test-voicecall-ext.c
+@@ -0,0 +1,1176 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ */
++
++/*
++ * The voicecall extension of src/voicecall.c: calls from an IMS client on
++ * the host shown beside the modem's own, and which of the two each request
++ * goes to. The real src/voicecall.c over a private bus, with a fake modem
++ * driver and a fake extension that record what they are asked.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdarg.h>
++
++#include <glib.h>
++#include <gdbus.h>
++
++#include "ofono.h"
++#include "common.h"
++#include "storage.h"
++#include "test-dbus.h"
++
++#define MODEM_PATH "/test_0"
++#define MANAGER OFONO_VOICECALL_MANAGER_INTERFACE
++#define CALL OFONO_VOICECALL_INTERFACE
++
++/* ---- logging ------------------------------------------------------------ */
++
++static void vlog(const char *format, va_list ap)
++{
++	if (g_test_verbose()) {
++		vfprintf(stderr, format, ap);
++		fputc('\n', stderr);
++	}
++}
++
++void ofono_debug(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_info(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_warn(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_error(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++/* ---- the modem and atom layer that src/voicecall.c uses ----------------- */
++
++struct ofono_modem {
++	struct ofono_atom *atom;
++	unsigned int call_ids;
++	int emergency;
++};
++
++struct ofono_atom {
++	void (*destruct)(struct ofono_atom *atom);
++	void (*unregister)(struct ofono_atom *atom);
++	void *data;
++	struct ofono_modem *modem;
++};
++
++struct ofono_atom *__ofono_modem_add_atom(struct ofono_modem *modem,
++					enum ofono_atom_type type,
++					void (*destruct)(struct ofono_atom *),
++					void *data)
++{
++	struct ofono_atom *atom = g_new0(struct ofono_atom, 1);
++
++	g_assert_null(modem->atom);
++	g_assert_cmpint(type, ==, OFONO_ATOM_TYPE_VOICECALL);
++	atom->destruct = destruct;
++	atom->data = data;
++	atom->modem = modem;
++	modem->atom = atom;
++
++	return atom;
++}
++
++void *__ofono_atom_get_data(struct ofono_atom *atom)
++{
++	return atom->data;
++}
++
++const char *__ofono_atom_get_path(struct ofono_atom *atom)
++{
++	return MODEM_PATH;
++}
++
++struct ofono_modem *__ofono_atom_get_modem(struct ofono_atom *atom)
++{
++	return atom->modem;
++}
++
++void __ofono_atom_register(struct ofono_atom *atom,
++				void (*unregister)(struct ofono_atom *))
++{
++	atom->unregister = unregister;
++}
++
++void __ofono_atom_free(struct ofono_atom *atom)
++{
++	atom->modem->atom = NULL;
++
++	if (atom->unregister)
++		atom->unregister(atom);
++
++	if (atom->destruct)
++		atom->destruct(atom);
++
++	g_free(atom);
++}
++
++struct ofono_atom *__ofono_modem_find_atom(struct ofono_modem *modem,
++						enum ofono_atom_type type)
++{
++	return type == OFONO_ATOM_TYPE_VOICECALL ? modem->atom : NULL;
++}
++
++unsigned int __ofono_modem_add_atom_watch(struct ofono_modem *modem,
++					enum ofono_atom_type type,
++					ofono_atom_watch_func notify,
++					void *data, ofono_destroy_func destroy)
++{
++	return 1;
++}
++
++gboolean __ofono_modem_remove_atom_watch(struct ofono_modem *modem,
++						unsigned int id)
++{
++	return TRUE;
++}
++
++void __ofono_modem_foreach_registered_atom(struct ofono_modem *modem,
++						enum ofono_atom_type type,
++						ofono_atom_func callback,
++						void *data)
++{
++}
++
++/* as src/modem.c's */
++unsigned int __ofono_modem_callid_next(struct ofono_modem *modem)
++{
++	unsigned int i;
++
++	for (i = 1; i < sizeof(modem->call_ids) * 8; i++) {
++		if (modem->call_ids & (1u << i))
++			continue;
++
++		return i;
++	}
++
++	return 0;
++}
++
++void __ofono_modem_callid_hold(struct ofono_modem *modem, int id)
++{
++	modem->call_ids |= (1u << id);
++}
++
++void __ofono_modem_callid_release(struct ofono_modem *modem, int id)
++{
++	modem->call_ids &= ~(1u << id);
++}
++
++bool __ofono_modem_callid_is_held(struct ofono_modem *modem, int id)
++{
++	return (modem->call_ids & (1u << id)) != 0;
++}
++
++void __ofono_modem_inc_emergency_mode(struct ofono_modem *modem)
++{
++	modem->emergency++;
++}
++
++void __ofono_modem_dec_emergency_mode(struct ofono_modem *modem)
++{
++	modem->emergency--;
++}
++
++static gboolean offline;
++
++ofono_bool_t ofono_modem_get_online(struct ofono_modem *modem)
++{
++	return !offline;
++}
++
++void ofono_modem_add_interface(struct ofono_modem *modem,
++				const char *interface)
++{
++}
++
++void ofono_modem_remove_interface(struct ofono_modem *modem,
++				const char *interface)
++{
++}
++
++const void *__ofono_driver_find(const char *type, const char *name,
++				const struct ofono_driver_desc *start,
++				const struct ofono_driver_desc *stop)
++{
++	const struct ofono_driver_desc *d;
++
++	for (d = start; d < stop; d++)
++		if (!strcmp(d->name, name))
++			return d->driver;
++
++	return NULL;
++}
++
++int __ofono_driver_register(const char *type, const char *name,
++				const void *driver)
++{
++	return 0;
++}
++
++void __ofono_driver_unregister(const char *type, const void *driver)
++{
++}
++
++/* ---- what is never reached without a SIM, an HFP emulator or history --- */
++
++unsigned int ofono_sim_add_file_watch(struct ofono_sim_context *context,
++				int id, ofono_sim_file_changed_cb_t cb,
++				void *userdata, ofono_destroy_func destroy)
++{
++	g_assert_not_reached();
++	return 0;
++}
++
++unsigned int ofono_sim_add_state_watch(struct ofono_sim *sim,
++				ofono_sim_state_event_cb_t cb,
++				void *data, ofono_destroy_func destroy)
++{
++	g_assert_not_reached();
++	return 0;
++}
++
++struct ofono_sim_context *ofono_sim_context_create(struct ofono_sim *sim)
++{
++	g_assert_not_reached();
++	return NULL;
++}
++
++void ofono_sim_context_free(struct ofono_sim_context *context)
++{
++}
++
++const char *ofono_sim_get_imsi(struct ofono_sim *sim)
++{
++	g_assert_not_reached();
++	return NULL;
++}
++
++enum ofono_sim_state ofono_sim_get_state(struct ofono_sim *sim)
++{
++	g_assert_not_reached();
++	return OFONO_SIM_STATE_NOT_PRESENT;
++}
++
++int ofono_sim_read(struct ofono_sim_context *context, int id,
++			enum ofono_sim_file_structure expected,
++			ofono_sim_file_read_cb_t cb, void *data)
++{
++	g_assert_not_reached();
++	return -1;
++}
++
++void ofono_sim_remove_file_watch(struct ofono_sim_context *context,
++					unsigned int id)
++{
++}
++
++void ofono_sim_remove_state_watch(struct ofono_sim *sim, unsigned int id)
++{
++}
++
++const char *ofono_emulator_request_get_raw(struct ofono_emulator_request *req)
++{
++	g_assert_not_reached();
++	return NULL;
++}
++
++enum ofono_emulator_request_type ofono_emulator_request_get_type(
++					struct ofono_emulator_request *req)
++{
++	g_assert_not_reached();
++	return OFONO_EMULATOR_REQUEST_TYPE_COMMAND_ONLY;
++}
++
++ofono_bool_t ofono_emulator_request_next_number(
++					struct ofono_emulator_request *req,
++					int *number)
++{
++	g_assert_not_reached();
++	return FALSE;
++}
++
++void ofono_emulator_send_final(struct ofono_emulator *em,
++				const struct ofono_error *final)
++{
++	g_assert_not_reached();
++}
++
++void ofono_emulator_send_info(struct ofono_emulator *em, const char *line,
++				ofono_bool_t last)
++{
++	g_assert_not_reached();
++}
++
++ofono_bool_t __ofono_emulator_add_atom_handler(struct ofono_atom *atom,
++				const char *prefix,
++				ofono_emulator_request_cb_t cb,
++				void *data, ofono_destroy_func destroy)
++{
++	return TRUE;
++}
++
++void __ofono_emulator_remove_atom_handler(struct ofono_atom *atom,
++						const char *prefix)
++{
++}
++
++void __ofono_emulator_foreach_modem(struct ofono_emulator *em,
++					ofono_modem_foreach_func cb,
++					void *data)
++{
++}
++
++void __ofono_emulator_set_atom_indicator(struct ofono_atom *atom,
++						const char *name, int value)
++{
++}
++
++void __ofono_emulator_set_indicator_forced(struct ofono_emulator *em,
++						const char *name, int value)
++{
++}
++
++void __ofono_emulator_slc_condition(struct ofono_emulator *em,
++				enum ofono_emulator_slc_condition cond)
++{
++}
++
++void __ofono_history_call_ended(struct ofono_modem *modem,
++				const struct ofono_call *call,
++				time_t start, time_t end)
++{
++}
++
++void __ofono_history_call_missed(struct ofono_modem *modem,
++				const struct ofono_call *call, time_t when)
++{
++}
++
++const struct ofono_phone_number *__ofono_message_waiting_get_mbdn(
++					struct ofono_message_waiting *mw,
++					unsigned int index)
++{
++	return NULL;
++}
++
++void extract_bcd_number(const unsigned char *buf, size_t len, char *out)
++{
++	g_assert_not_reached();
++}
++
++char *encode_hex_own_buf(const unsigned char *in, long len,
++				unsigned char terminator, char *buf)
++{
++	g_assert_not_reached();
++	return NULL;
++}
++
++GKeyFile *storage_open(const char *imsi, const char *store)
++{
++	g_assert_not_reached();
++	return NULL;
++}
++
++void storage_sync(const char *imsi, const char *store, GKeyFile *keyfile)
++{
++	g_assert_not_reached();
++}
++
++void storage_close(const char *imsi, const char *store, GKeyFile *keyfile,
++			gboolean save)
++{
++	g_assert_not_reached();
++}
++
++/* ---- the fake modem driver and extension -------------------------------- */
++
++static struct ofono_modem modem;
++static struct ofono_voicecall *vc;
++
++/* "modem:op" and "ext:op", in order */
++static GString *asked;
++
++/* the extension: whether it attaches, takes dials, and what it saw */
++static gboolean ext_declines;
++static gboolean ext_dials;
++static gboolean ext_reports_dial = TRUE;
++static int ext_dial_asked;
++static int ext_removed;
++static char *ext_driver;
++static int ext_data;
++
++/* the modem reports its dials with this id, as qmimodem does */
++static unsigned int modem_dial_id = 1;
++static gboolean modem_reports_dial = TRUE;
++
++static void ask(const char *who, const char *op)
++{
++	g_string_append_printf(asked, "%s%s:%s", asked->len ? " " : "",
++				who, op);
++}
++
++static void check_asked(const char *expected)
++{
++	g_assert_cmpstr(asked->str, ==, expected);
++	g_string_truncate(asked, 0);
++}
++
++static void ok(ofono_voicecall_cb_t cb, void *data)
++{
++	struct ofono_error error = { .type = OFONO_ERROR_TYPE_NO_ERROR };
++
++	cb(&error, data);
++}
++
++static void notify(gboolean ext, unsigned int id, int status, int direction,
++							const char *number)
++{
++	struct ofono_call call;
++
++	ofono_call_init(&call);
++	call.id = id;
++	call.status = status;
++	call.direction = direction;
++	call.clip_validity = CLIP_VALIDITY_VALID;
++	strcpy(call.phone_number.number, number);
++
++	if (ext)
++		ofono_voicecall_ext_notify(vc, &call,
++					OFONO_VOICECALL_BEARER_IWLAN);
++	else
++		ofono_voicecall_notify(vc, &call);
++}
++
++#define FAKE_OPS(who)							\
++static void who ## _dial(struct ofono_voicecall *vc,			\
++			const struct ofono_phone_number *ph,		\
++			enum ofono_clir_option clir,			\
++			ofono_voicecall_cb_t cb, void *data)		\
++{									\
++	ask(#who, "dial");						\
++	who ## _dialed(ph);						\
++	ok(cb, data);							\
++}									\
++static void who ## _answer(struct ofono_voicecall *vc,			\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "answer"); ok(cb, data); }					\
++static void who ## _hangup_active(struct ofono_voicecall *vc,		\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "hangup_active"); ok(cb, data); }				\
++static void who ## _hangup_all(struct ofono_voicecall *vc,		\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "hangup_all"); ok(cb, data); }				\
++static void who ## _hold_all_active(struct ofono_voicecall *vc,		\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "hold_all_active"); ok(cb, data); }				\
++static void who ## _release_all_held(struct ofono_voicecall *vc,	\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "release_all_held"); ok(cb, data); }			\
++static void who ## _set_udub(struct ofono_voicecall *vc,		\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "set_udub"); ok(cb, data); }				\
++static void who ## _release_all_active(struct ofono_voicecall *vc,	\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "release_all_active"); ok(cb, data); }			\
++static void who ## _release_specific(struct ofono_voicecall *vc,	\
++			int id, ofono_voicecall_cb_t cb, void *data)	\
++{									\
++	char op[32];							\
++	snprintf(op, sizeof(op), "release_specific(%d)", id);		\
++	ask(#who, op);							\
++	ok(cb, data);							\
++}									\
++static void who ## _create_multiparty(struct ofono_voicecall *vc,	\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "create_multiparty"); ok(cb, data); }			\
++static void who ## _swap_without_accept(struct ofono_voicecall *vc,	\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "swap_without_accept"); ok(cb, data); }			\
++static void who ## _send_tones(struct ofono_voicecall *vc,		\
++			const char *tones,				\
++			ofono_voicecall_cb_t cb, void *data)		\
++{ ask(#who, "send_tones"); ok(cb, data); }
++
++static void modem_dialed(const struct ofono_phone_number *ph)
++{
++	if (!modem_reports_dial)
++		return;
++
++	notify(FALSE, modem_dial_id, CALL_STATUS_DIALING,
++				CALL_DIRECTION_MOBILE_ORIGINATED, ph->number);
++}
++
++static void ext_dialed(const struct ofono_phone_number *ph)
++{
++	int id;
++
++	/* reported before the dial is answered, as the API asks */
++	if (!ext_reports_dial)
++		return;
++
++	id = ofono_voicecall_ext_next_callid(vc);
++	g_assert_cmpint(id, >, 0);
++	notify(TRUE, id, CALL_STATUS_DIALING,
++				CALL_DIRECTION_MOBILE_ORIGINATED, ph->number);
++}
++
++FAKE_OPS(modem)
++FAKE_OPS(ext)
++
++#define OPS(who) {							\
++	.dial = who ## _dial,						\
++	.answer = who ## _answer,					\
++	.hangup_active = who ## _hangup_active,				\
++	.hangup_all = who ## _hangup_all,				\
++	.hold_all_active = who ## _hold_all_active,			\
++	.release_all_held = who ## _release_all_held,			\
++	.set_udub = who ## _set_udub,					\
++	.release_all_active = who ## _release_all_active,		\
++	.release_specific = who ## _release_specific,			\
++	.create_multiparty = who ## _create_multiparty,			\
++	.swap_without_accept = who ## _swap_without_accept,		\
++	.send_tones = who ## _send_tones,				\
++}
++
++static int modem_probe(struct ofono_voicecall *vc, unsigned int vendor,
++				void *data)
++{
++	return 0;
++}
++
++static const struct ofono_voicecall_driver modem_driver = {
++	.probe = modem_probe,
++	.dial = modem_dial,
++	.answer = modem_answer,
++	.hangup_active = modem_hangup_active,
++	.hangup_all = modem_hangup_all,
++	.hold_all_active = modem_hold_all_active,
++	.release_all_held = modem_release_all_held,
++	.set_udub = modem_set_udub,
++	.release_all_active = modem_release_all_active,
++	.release_specific = modem_release_specific,
++	.create_multiparty = modem_create_multiparty,
++	.swap_without_accept = modem_swap_without_accept,
++	.send_tones = modem_send_tones,
++};
++
++OFONO_ATOM_DRIVER_BUILTIN(voicecall, testmodem, &modem_driver)
++
++static const struct ofono_voicecall_driver ext_ops = OPS(ext);
++
++static int ext_probe(struct ofono_voicecall *vc, const char *driver)
++{
++	g_free(ext_driver);
++	ext_driver = g_strdup(driver);
++
++	if (ext_declines)
++		return -1;
++
++	ofono_voicecall_ext_set_data(vc, &ext_data);
++	return 0;
++}
++
++static void ext_remove(struct ofono_voicecall *vc)
++{
++	g_assert_true(ofono_voicecall_ext_get_data(vc) == &ext_data);
++	ext_removed++;
++}
++
++static ofono_bool_t ext_dial_here(struct ofono_voicecall *vc,
++					const struct ofono_phone_number *ph)
++{
++	ext_dial_asked++;
++	return ext_dials;
++}
++
++static const struct ofono_voicecall_ext ext = {
++	.name = "test",
++	.probe = ext_probe,
++	.remove = ext_remove,
++	.dial_here = ext_dial_here,
++	.ops = &ext_ops,
++};
++
++/* ---- the client end ----------------------------------------------------- */
++
++static struct test_dbus_context dbus;
++static guint timeout_id;
++
++static gboolean test_timeout(gpointer data)
++{
++	g_assert_not_reached();
++	return G_SOURCE_REMOVE;
++}
++
++struct reply {
++	gboolean done;
++	DBusMessage *msg;
++};
++
++static void on_reply(DBusPendingCall *pending, void *data)
++{
++	struct reply *reply = data;
++
++	reply->msg = dbus_pending_call_steal_reply(pending);
++	reply->done = TRUE;
++	dbus_pending_call_unref(pending);
++}
++
++static DBusMessage *send(DBusMessage *msg)
++{
++	struct reply reply = { FALSE, NULL };
++
++	test_dbus_send(&dbus, msg, on_reply, &reply);
++
++	while (!reply.done)
++		g_main_context_iteration(NULL, TRUE);
++
++	return reply.msg;
++}
++
++/* A method without arguments; NULL when it worked, else the error's name */
++static char *call(const char *path, const char *iface, const char *method)
++{
++	DBusMessage *reply = send(test_dbus_new_call(&dbus, path, iface,
++								method));
++	char *error = NULL;
++
++	if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_ERROR)
++		error = g_strdup(dbus_message_get_error_name(reply));
++
++	dbus_message_unref(reply);
++	return error;
++}
++
++static void check_call(const char *path, const char *iface,
++				const char *method)
++{
++	char *error = call(path, iface, method);
++
++	g_assert_cmpstr(error, ==, NULL);
++}
++
++/* Dial: the call's path, or the error's name */
++static char *dial(const char *number)
++{
++	DBusMessage *msg = test_dbus_new_call(&dbus, MODEM_PATH, MANAGER,
++								"Dial");
++	const char *hide = "";
++	const char *path;
++	DBusMessage *reply;
++	char *result;
++
++	dbus_message_append_args(msg, DBUS_TYPE_STRING, &number,
++					DBUS_TYPE_STRING, &hide,
++					DBUS_TYPE_INVALID);
++	reply = send(msg);
++
++	if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_ERROR)
++		result = g_strdup(dbus_message_get_error_name(reply));
++	else {
++		g_assert_true(dbus_message_get_args(reply, NULL,
++					DBUS_TYPE_OBJECT_PATH, &path,
++					DBUS_TYPE_INVALID));
++		result = g_strdup(path);
++	}
++
++	dbus_message_unref(reply);
++	return result;
++}
++
++static void check_dial(const char *number, const char *expected)
++{
++	char *result = dial(number);
++
++	g_assert_cmpstr(result, ==, expected);
++	g_free(result);
++}
++
++/* The calls' paths, in GetCalls' order, separated by spaces */
++static char *calls(void)
++{
++	DBusMessage *reply = send(test_dbus_new_call(&dbus, MODEM_PATH,
++							MANAGER, "GetCalls"));
++	DBusMessageIter iter, array, entry;
++	GString *s = g_string_new(NULL);
++	const char *path;
++
++	g_assert_cmpint(dbus_message_get_type(reply), ==,
++					DBUS_MESSAGE_TYPE_METHOD_RETURN);
++	dbus_message_iter_init(reply, &iter);
++	dbus_message_iter_recurse(&iter, &array);
++
++	while (dbus_message_iter_get_arg_type(&array) == DBUS_TYPE_STRUCT) {
++		dbus_message_iter_recurse(&array, &entry);
++		dbus_message_iter_get_basic(&entry, &path);
++		g_string_append_printf(s, "%s%s", s->len ? " " : "", path);
++		dbus_message_iter_next(&array);
++	}
++
++	dbus_message_unref(reply);
++	return g_string_free(s, FALSE);
++}
++
++static void check_calls(const char *expected)
++{
++	char *got = calls();
++
++	g_assert_cmpstr(got, ==, expected);
++	g_free(got);
++}
++
++static void flush(void)
++{
++	g_free(call("/", "org.freedesktop.DBus.Peer", "Ping"));
++
++	while (dbus_connection_dispatch(dbus.client_connection) ==
++						DBUS_DISPATCH_DATA_REMAINS)
++		;
++}
++
++/* register_ext: the extension is there before the atom */
++static void test_start_with(gboolean register_ext)
++{
++	memset(&modem, 0, sizeof(modem));
++	offline = FALSE;
++	ext_dials = FALSE;
++	ext_dial_asked = 0;
++	ext_removed = 0;
++	modem_dial_id = 1;
++	if (asked == NULL)
++		asked = g_string_new(NULL);
++	g_string_truncate(asked, 0);
++
++	timeout_id = g_timeout_add_seconds(10, test_timeout, NULL);
++	test_dbus_setup(&dbus);
++
++	if (register_ext)
++		g_assert_cmpint(ofono_voicecall_ext_register(&ext), ==, 0);
++
++	vc = ofono_voicecall_create(&modem, 0, "testmodem", (void *) NULL);
++	g_assert_nonnull(vc);
++	ofono_voicecall_register(vc);
++
++	if (!register_ext)
++		g_assert_cmpint(ofono_voicecall_ext_register(&ext), ==, 0);
++
++	flush();
++}
++
++static void test_start(void)
++{
++	test_start_with(FALSE);
++}
++
++static void test_end(void)
++{
++	ofono_voicecall_ext_unregister(&ext);
++	ofono_voicecall_remove(vc);
++	vc = NULL;
++	g_assert_null(modem.atom);
++	flush();
++
++	test_dbus_shutdown(&dbus);
++	g_source_remove(timeout_id);
++	g_clear_pointer(&ext_driver, g_free);
++	ext_declines = FALSE;
++	ext_reports_dial = TRUE;
++	modem_reports_dial = TRUE;
++}
++
++#define DIALING CALL_STATUS_DIALING
++#define ACTIVE CALL_STATUS_ACTIVE
++#define INCOMING CALL_STATUS_INCOMING
++#define WAITING CALL_STATUS_WAITING
++#define MO CALL_DIRECTION_MOBILE_ORIGINATED
++#define MT CALL_DIRECTION_MOBILE_TERMINATED
++
++/* ---- tests -------------------------------------------------------------- */
++
++/* Asked with the atom's driver, whichever comes first */
++static void test_attach(void)
++{
++	test_start();
++	g_assert_cmpstr(ext_driver, ==, "testmodem");
++	g_assert_true(ofono_voicecall_ext_get_data(vc) == &ext_data);
++	/* one at a time */
++	g_assert_cmpint(ofono_voicecall_ext_register(&ext), ==, -EBUSY);
++	test_end();
++	g_assert_cmpint(ext_removed, ==, 1);
++
++	test_start_with(TRUE);
++	g_assert_cmpstr(ext_driver, ==, "testmodem");
++	g_assert_true(ofono_voicecall_ext_get_data(vc) == &ext_data);
++	test_end();
++	g_assert_cmpint(ext_removed, ==, 1);
++}
++
++/* An atom it stays away from: everything is the modem's */
++static void test_declined(void)
++{
++	ext_declines = TRUE;
++	test_start();
++	g_assert_cmpstr(ext_driver, ==, "testmodem");
++	g_assert_null(ofono_voicecall_ext_get_data(vc));
++	ext_dials = TRUE;
++	check_dial("0612345678", MODEM_PATH "/voicecall01");
++	check_asked("modem:dial");
++	g_assert_cmpint(ext_dial_asked, ==, 0);
++	test_end();
++	g_assert_cmpint(ext_removed, ==, 0);
++}
++
++/* A dial it takes: its call, numbered from the top, over Wi-Fi */
++static void test_dial_ext(void)
++{
++	test_start();
++	ext_dials = TRUE;
++	check_dial("0612345678", MODEM_PATH "/voicecall31");
++	check_asked("ext:dial");
++	g_assert_cmpint(ext_dial_asked, ==, 1);
++	check_calls(MODEM_PATH "/voicecall31");
++
++	/* its call's requests are its own */
++	check_call(MODEM_PATH "/voicecall31", CALL, "Hangup");
++	g_assert_cmpstr(asked->str, !=, "");
++	g_assert_null(strstr(asked->str, "modem:"));
++	g_string_truncate(asked, 0);
++
++	ofono_voicecall_disconnected(vc, 31,
++				OFONO_DISCONNECT_REASON_LOCAL_HANGUP, NULL);
++	check_calls("");
++	g_assert_false(__ofono_modem_callid_is_held(&modem, 31));
++	test_end();
++}
++
++/* One it does not take: the modem's */
++static void test_dial_modem(void)
++{
++	test_start();
++	check_dial("0612345678", MODEM_PATH "/voicecall01");
++	check_asked("modem:dial");
++	g_assert_cmpint(ext_dial_asked, ==, 1);
++	test_end();
++}
++
++/* Emergency calls are the modem's; the extension is not asked */
++static void test_emergency(void)
++{
++	test_start();
++	ext_dials = TRUE;
++	check_dial("112", MODEM_PATH "/voicecall01");
++	check_asked("modem:dial");
++	g_assert_cmpint(ext_dial_asked, ==, 0);
++	test_end();
++}
++
++/* While the modem has a call, a new one is the modem's too */
++static void test_modem_busy(void)
++{
++	test_start();
++	ext_dials = TRUE;
++	/* incoming: an outgoing active call would be taken for the dial's */
++	notify(FALSE, 1, ACTIVE, MT, "0611111111");
++	modem_dial_id = 2;
++	check_dial("0622222222", MODEM_PATH "/voicecall02");
++	g_assert_cmpint(ext_dial_asked, ==, 0);
++	g_assert_null(strstr(asked->str, "ext:"));
++	test_end();
++}
++
++/* While the extension has calls, it dials and is asked everything */
++static void test_ext_busy(void)
++{
++	test_start();
++	notify(TRUE, ofono_voicecall_ext_next_callid(vc), ACTIVE, MT,
++							"0611111111");
++	check_calls(MODEM_PATH "/voicecall31");
++	check_call(MODEM_PATH, MANAGER, "SwapCalls");
++	check_call(MODEM_PATH, MANAGER, "HangupAll");
++	g_assert_null(strstr(asked->str, "modem:"));
++	g_assert_nonnull(strstr(asked->str, "ext:"));
++	g_string_truncate(asked, 0);
++
++	/* not asked: it has a call, so it dials */
++	check_dial("0622222222", MODEM_PATH "/voicecall30");
++	g_assert_cmpint(ext_dial_asked, ==, 0);
++	check_asked("ext:dial");
++	test_end();
++}
++
++/* A modem call and one of the extension: each call to its own */
++static void test_mixed(void)
++{
++	test_start();
++	notify(FALSE, 1, ACTIVE, MO, "0611111111");
++	notify(TRUE, ofono_voicecall_ext_next_callid(vc), WAITING, MT,
++							"0622222222");
++	check_calls(MODEM_PATH "/voicecall01 " MODEM_PATH "/voicecall31");
++
++	/* the waiting call is the extension's: it takes and rejects it */
++	check_call(MODEM_PATH, MANAGER, "HoldAndAnswer");
++	check_asked("ext:hold_all_active");
++	check_call(MODEM_PATH "/voicecall31", CALL, "Hangup");
++	check_asked("ext:set_udub");
++
++	/* the modem's call, by id, to the modem */
++	notify(TRUE, 31, CALL_STATUS_HELD, MT, "0622222222");
++	check_call(MODEM_PATH "/voicecall01", CALL, "Hangup");
++	g_assert_null(strstr(asked->str, "ext:"));
++	g_assert_nonnull(strstr(asked->str, "modem:"));
++	g_string_truncate(asked, 0);
++	test_end();
++}
++
++/* An incoming call of the modem is the modem's to answer, also while the
++ * extension holds one */
++static void test_answer_modem(void)
++{
++	test_start();
++	notify(FALSE, 1, INCOMING, MT, "0611111111");
++	check_call(MODEM_PATH "/voicecall01", CALL, "Answer");
++	check_asked("modem:answer");
++	ofono_voicecall_disconnected(vc, 1,
++				OFONO_DISCONNECT_REASON_REMOTE_HANGUP, NULL);
++
++	notify(TRUE, 31, CALL_STATUS_HELD, MT, "0622222222");
++	notify(FALSE, 1, INCOMING, MT, "0611111111");
++	check_call(MODEM_PATH "/voicecall01", CALL, "Answer");
++	check_asked("modem:answer");
++	test_end();
++}
++
++/* Offline (airplane mode, Wi-Fi on): only what the extension takes */
++static void test_offline(void)
++{
++	test_start();
++	offline = TRUE;
++	check_dial("0612345678", "org.ofono.Error.NotAvailable");
++	check_asked("");
++	ext_dials = TRUE;
++	check_dial("0612345678", MODEM_PATH "/voicecall31");
++	check_asked("ext:dial");
++	ofono_voicecall_disconnected(vc, 31,
++				OFONO_DISCONNECT_REASON_REMOTE_HANGUP, NULL);
++	/* emergency calls need the radio */
++	check_dial("112", "org.ofono.Error.NotAvailable");
++	test_end();
++}
++
++/* A dial answered before its call was reported: still the extension's */
++static void test_synthesized(void)
++{
++	test_start();
++	ext_dials = TRUE;
++	ext_reports_dial = FALSE;
++	check_dial("0612345678", MODEM_PATH "/voicecall31");
++	check_asked("ext:dial");
++	check_call(MODEM_PATH, MANAGER, "HangupAll");
++	g_assert_null(strstr(asked->str, "modem:"));
++	g_string_truncate(asked, 0);
++
++	/* and the next modem dial is the modem's again */
++	ofono_voicecall_disconnected(vc, 31,
++				OFONO_DISCONNECT_REASON_LOCAL_HANGUP, NULL);
++	ext_dials = FALSE;
++	check_dial("0612345678", MODEM_PATH "/voicecall01");
++	check_asked("modem:dial");
++	test_end();
++}
++
++/* A failed dial leaves no extension dial behind */
++static void ext_fail_dial(struct ofono_voicecall *vc,
++			const struct ofono_phone_number *ph,
++			enum ofono_clir_option clir,
++			ofono_voicecall_cb_t cb, void *data)
++{
++	struct ofono_error error = { .type = OFONO_ERROR_TYPE_FAILURE };
++
++	ask("ext", "dial");
++	cb(&error, data);
++}
++
++static void test_dial_fails(void)
++{
++	struct ofono_voicecall_driver failing = ext_ops;
++	struct ofono_voicecall_ext failing_ext = ext;
++
++	failing.dial = ext_fail_dial;
++	failing_ext.ops = &failing;
++
++	memset(&modem, 0, sizeof(modem));
++	test_start_with(FALSE);
++	ofono_voicecall_ext_unregister(&ext);
++	g_assert_cmpint(ofono_voicecall_ext_register(&failing_ext), ==, 0);
++	ext_dials = TRUE;
++	check_dial("0612345678", "org.ofono.Error.Failed");
++	check_asked("ext:dial");
++	check_calls("");
++
++	/* a modem call reported now is the modem's */
++	ext_dials = FALSE;
++	check_dial("0612345678", MODEM_PATH "/voicecall01");
++	check_asked("modem:dial");
++	check_call(MODEM_PATH, MANAGER, "HangupAll");
++	g_assert_null(strstr(asked->str, "ext:"));
++	g_string_truncate(asked, 0);
++	ofono_voicecall_ext_unregister(&failing_ext);
++	test_end();
++}
++
++static void stk_dialed(struct ofono_call *call, void *data)
++{
++	*(int *) data = call ? (int) call->id : -1;
++}
++
++/* A SIM toolkit dial after one of the extension: the modem's */
++static void test_stk_after_ext(void)
++{
++	int id = 0;
++
++	test_start();
++	ext_dials = TRUE;
++	check_dial("0612345678", MODEM_PATH "/voicecall31");
++	ofono_voicecall_disconnected(vc, 31,
++				OFONO_DISCONNECT_REASON_LOCAL_HANGUP, NULL);
++	g_string_truncate(asked, 0);
++
++	/* answered before the modem reports the call: one is made up */
++	modem_reports_dial = FALSE;
++	g_assert_cmpint(__ofono_voicecall_dial(vc, "0612345678", 129, NULL, 0,
++				OFONO_VOICECALL_INTERACTION_NONE,
++				stk_dialed, &id), ==, 0);
++	check_asked("modem:dial");
++	check_calls(MODEM_PATH "/voicecall01");
++	check_call(MODEM_PATH, MANAGER, "HangupAll");
++	check_asked("modem:hangup_all");
++	test_end();
++	g_assert_cmpint(id, ==, 1);
++}
++
++/* Ids from the top, past those held; the modem's from the bottom */
++static void test_ids(void)
++{
++	test_start();
++	g_assert_cmpint(ofono_voicecall_ext_next_callid(vc), ==, 31);
++	notify(TRUE, 31, ACTIVE, MT, "0611111111");
++	g_assert_cmpint(ofono_voicecall_ext_next_callid(vc), ==, 30);
++	g_assert_cmpint(ofono_voicecall_get_next_callid(vc), ==, 1);
++	notify(FALSE, 1, ACTIVE, MO, "0622222222");
++	check_calls(MODEM_PATH "/voicecall01 " MODEM_PATH "/voicecall31");
++	test_end();
++}
++
++/* Gone: its calls end, the modem's stay */
++static void test_unregister(void)
++{
++	test_start();
++	notify(FALSE, 1, ACTIVE, MO, "0611111111");
++	notify(TRUE, 31, CALL_STATUS_HELD, MT, "0622222222");
++	ofono_voicecall_ext_unregister(&ext);
++	g_assert_cmpint(ext_removed, ==, 1);
++	check_calls(MODEM_PATH "/voicecall01");
++	g_assert_false(__ofono_modem_callid_is_held(&modem, 31));
++
++	/* a report after it went is not shown */
++	notify(TRUE, 31, ACTIVE, MT, "0622222222");
++	check_calls(MODEM_PATH "/voicecall01");
++
++	/* and requests are the modem's */
++	check_call(MODEM_PATH, MANAGER, "HangupAll");
++	g_assert_null(strstr(asked->str, "ext:"));
++	g_string_truncate(asked, 0);
++	test_end();
++	g_assert_cmpint(ext_removed, ==, 1);
++}
++
++/* The atom goes: the extension is told, and its calls end */
++static void test_atom_removed(void)
++{
++	test_start();
++	notify(TRUE, 31, ACTIVE, MT, "0611111111");
++	ofono_voicecall_remove(vc);
++	g_assert_cmpint(ext_removed, ==, 1);
++
++	/* a new atom: attached again */
++	vc = ofono_voicecall_create(&modem, 0, "testmodem", (void *) NULL);
++	ofono_voicecall_register(vc);
++	g_assert_true(ofono_voicecall_ext_get_data(vc) == &ext_data);
++	test_end();
++	g_assert_cmpint(ext_removed, ==, 2);
++}
++
++int main(int argc, char **argv)
++{
++	test_dbus_require_bus();
++
++	g_test_init(&argc, &argv, NULL);
++
++#define T(name) g_test_add_func("/voicecall-ext/" #name, test_ ## name)
++	T(attach);
++	T(declined);
++	T(dial_ext);
++	T(dial_modem);
++	T(emergency);
++	T(modem_busy);
++	T(ext_busy);
++	T(mixed);
++	T(answer_modem);
++	T(offline);
++	T(synthesized);
++	T(dial_fails);
++	T(stk_after_ext);
++	T(ids);
++	T(unregister);
++	T(atom_removed);
++#undef T
++
++	return g_test_run();
++}
