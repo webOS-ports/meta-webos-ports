@@ -48,10 +48,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0034-ofono-binder-Read-Radio-1.6-data-call-addresses-as-L.patch \
            file://0035-ofono-binder-Take-the-system-state-from-luna-service.patch \
            file://0036-ofono-binder-Keep-ActiveCardSlot-in-step-with-the-sl.patch \
+           file://0037-ofono-binder-Log-the-card-slots-and-ask-again-after-.patch \
 "
 
 PV = "1.1.44"
-PR = "r28"
+PR = "r29"
 SRCREV = "89e78ff2faec474510c995301dd4e6b0717d6613"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
