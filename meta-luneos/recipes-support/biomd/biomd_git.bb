@@ -31,6 +31,7 @@ SRC_URI = " \
     file://0001-fingerprint-read-and-write-AIDL-parcelables-with-libgbinder-s-helpers.patch \
     file://0002-fingerprint-enrol-with-a-token-for-the-HAL-s-challenge-on-AIDL.patch \
     file://0003-fingerprint-log-the-AIDL-HAL-s-version-and-full-sensor-properties.patch \
+    file://0004-fingerprint-use-the-HIDL-Gatekeeper-on-AIDL-fingerprint-HALs-that-have-no-AIDL-one.patch \
 "
 
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
