@@ -14,7 +14,7 @@ DEPENDS = "tzdata python3-pytz-native"
 
 SRCREV = "24eb8b39876af44f642c0d85abca7fd1b4f09b4c"
 
-PR = "r24"
+PR = "r25"
 
 inherit webos_arch_indep
 inherit webos_ports_ose_repo
@@ -24,6 +24,8 @@ inherit python3native
 PV = "2.0.1-12"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
+# open .ipk packages in Preware 2: sent to the repository as a pull request, drop once merged
+SRC_URI += "file://0001-command-resource-handlers-open-.ipk-packages-in-Prew.patch"
 
 do_install:append() {
     # Expand fonts tarball
