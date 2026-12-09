@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mishael Stephenson <Starkka15@gmail.com>
+Date: Tue, 8 Dec 2026 20:52:34 -0500
+Subject: [PATCH 4/7] call: local ringback and keypad tones
+
+On a 180 Ringing without authorized early media (TS 24.628) play the
+ringing tone locally, and play each keypad key's DTMF tone locally
+next to its RFC 4733 event. Both go to the call's playback device.
+Upstream-Status: Pending
+Signed-off-by: Mishael Stephenson <Starkka15@gmail.com>
+---
+ meson.build       |   2 +-
+ src/call.c        |  15 +++++
+ src/imsd.h        |   5 ++
+ src/tones.c       | 145 ++++++++++++++++++++++++++++++++++++++++++++++
+ tests/test-call.c |   5 ++
+ 5 files changed, 171 insertions(+), 1 deletion(-)
+ create mode 100644 src/tones.c
+
+diff --git a/meson.build b/meson.build
+index 1dc442b..c9f568c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -37,7 +37,7 @@ core = static_library('imsdcore', 'src/addr.c', 'src/auth.c', 'src/env.c', 'src/
+ 
+ executable('luneos-imsd',
+   'src/main.c', 'src/dhcp6.c', 'src/ofono.c', 'src/pdn.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
+-  'src/call.c', 'src/media.c', 'src/audiod.c', 'src/modemims.c',
++  'src/call.c', 'src/media.c', 'src/audiod.c', 'src/modemims.c', 'src/tones.c',
+   c_args : with_plugin ? ['-DIMSD_OFONO_PLUGIN=1'] : [],
+   link_with : [core, aec],
+   dependencies : [glib, gio, giounix, osip, gst, ls2],
+diff --git a/src/call.c b/src/call.c
+index 66bef03..e76ef88 100644
+--- a/src/call.c
++++ b/src/call.c
+@@ -413,6 +413,8 @@ static void set_state(Call *c, ImsCallState s)
+     g_message("%s %u: %s -> %s", c->is_conf ? "conference" : "call", c->id,
+               ims_call_state_name(c->state), ims_call_state_name(s));
+     c->state = s;
++    if (s != IMS_CALL_ALERTING)
++        ims_tones_ringback(FALSE);
+     if (c->is_conf && (s == IMS_CALL_ACTIVE || s == IMS_CALL_HELD)) {
+         /* the parties go with it */
+         for (GList *l = c->calls->calls; l; l = l->next) {
+@@ -504,6 +506,9 @@ static void end_call(Call *c, ImsCallEnd why)
+     /* out of the list first: a failed merge's undo must not find it */
+     merge_call_gone(calls, c);
+     call_free(c);                     /* fails a request still in flight */
++    ims_tones_ringback(FALSE);
++    if (!calls->calls)
++        ims_tones_stop();
+     if (conf) {
+         /* the parties were the conference */
+         GList *l = calls->calls;
+@@ -1522,6 +1527,14 @@ static void mo_response(Call *c, osip_message_t *msg)
+             send_prack(c, msg, (guint32)strtoul(rseq, NULL, 10));
+         if (code == 180 || code == 183)
+             set_state(c, IMS_CALL_ALERTING);
++        if (code == 180) {
++            /* 3GPP TS 24.628: the UE plays the ringing tone itself on a
++             * 180 unless the network authorizes early media */
++            g_autofree char *pem = hdr(msg, "p-early-media", 0);
++
++            if (!pem || (!strstr(pem, "sendrecv") && !strstr(pem, "sendonly")))
++                ims_tones_ringback(TRUE);
++        }
+         return;
+     }
+     if (code >= 200 && code < 300) {
+@@ -2389,6 +2402,7 @@ static gboolean dtmf_step(gpointer data)
+     }
+     if (calls->dtmf_down) {
+         ims_media_dtmf(c->media, 0, FALSE);
++        ims_tones_dtmf(0, FALSE);
+         calls->dtmf_down = FALSE;
+         if (calls->dtmf_queue->len)
+             calls->dtmf_timer = g_timeout_add(DTMF_GAP_MS, dtmf_step, calls);
+@@ -2400,6 +2414,7 @@ static gboolean dtmf_step(gpointer data)
+         g_string_erase(calls->dtmf_queue, 0, 1);
+         if (ims_media_dtmf(c->media, key, TRUE)) {
+             g_message("call %u: DTMF %c", c->id, key);
++            ims_tones_dtmf(key, TRUE);
+             calls->dtmf_down = TRUE;
+             calls->dtmf_timer = g_timeout_add(DTMF_TONE_MS, dtmf_step, calls);
+             break;
+diff --git a/src/imsd.h b/src/imsd.h
+index 6fe70c1..058bdf9 100644
+--- a/src/imsd.h
++++ b/src/imsd.h
+@@ -484,6 +484,11 @@ void ims_media_stop(ImsMedia *m);
+ void ims_media_rx_stats(ImsMedia *m, guint *received, guint64 *played);
+ void ims_media_free(ImsMedia *m);
+ 
++/* tones.c: ringback and keypad tones played on the phone itself */
++void ims_tones_ringback(gboolean on);
++void ims_tones_dtmf(char key, gboolean start);
++void ims_tones_stop(void);
++
+ /* Voice calls */
+ typedef enum {
+     IMS_CALL_DIALING,
+diff --git a/src/tones.c b/src/tones.c
+new file mode 100644
+index 0000000..c2266f7
+--- /dev/null
++++ b/src/tones.c
+@@ -0,0 +1,145 @@
++/*
++ * Local call tones: ringback and keypad (DTMF) feedback
++ *
++ * A VoLTE phone plays these itself. Ringback: on a 180 Ringing the UE
++ * generates the ringing tone unless the network authorizes early media
++ * (3GPP TS 24.628 / 24.229, P-Early-Media); AT&T sends a plain 180. Keypad:
++ * the keys go out as RFC 4733 events only, which the caller never hears.
++ * On a circuit-switched call the modem played both; here they are ours.
++ *
++ * Both play into the call's playback device (voipcall), which audiod
++ * routes to the earpiece or the loudspeaker with the call itself.
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#include "imsd.h"
++
++#include <gst/gst.h>
++#include <string.h>
++
++#define TONE_DEVICE "voipcall"
++/* North American ringback: 440 + 480 Hz, 2 s on, 4 s off */
++#define RINGBACK_ON_MS 2000
++#define RINGBACK_OFF_MS 4000
++
++static GstElement *ringback, *keypad;
++static guint ringback_timer;
++static gboolean ringback_sounding;
++
++static GstElement *tone_pipeline(const char *desc)
++{
++    GError *e = NULL;
++    GstElement *p = gst_parse_launch(desc, &e);
++
++    if (!p || e) {
++        g_warning("tones: %s", e ? e->message : "no pipeline");
++        g_clear_error(&e);
++        if (p)
++            gst_object_unref(p);
++        return NULL;
++    }
++    return p;
++}
++
++static gboolean ringback_cadence(gpointer data)
++{
++    GstElement *gate;
++
++    (void)data;
++    if (!ringback) {
++        ringback_timer = 0;
++        return G_SOURCE_REMOVE;
++    }
++    ringback_sounding = !ringback_sounding;
++    gate = gst_bin_get_by_name(GST_BIN(ringback), "gate");
++    if (gate) {
++        g_object_set(gate, "mute", !ringback_sounding, NULL);
++        gst_object_unref(gate);
++    }
++    ringback_timer = g_timeout_add(ringback_sounding ? RINGBACK_ON_MS : RINGBACK_OFF_MS,
++                                   ringback_cadence, NULL);
++    return G_SOURCE_REMOVE;
++}
++
++void ims_tones_ringback(gboolean on)
++{
++    if (on == (ringback != NULL))
++        return;
++    if (!on) {
++        if (ringback_timer)
++            g_source_remove(ringback_timer);
++        ringback_timer = 0;
++        gst_element_set_state(ringback, GST_STATE_NULL);
++        gst_object_unref(ringback);
++        ringback = NULL;
++        g_message("tones: ringback off");
++        return;
++    }
++    ringback = tone_pipeline(
++        "audiomixer name=mix ! volume name=gate ! audioconvert ! audioresample ! "
++        "pulsesink device=" TONE_DEVICE " "
++        "audiotestsrc is-live=true wave=sine freq=440 volume=0.12 ! "
++        "audio/x-raw,rate=16000,channels=1 ! mix. "
++        "audiotestsrc is-live=true wave=sine freq=480 volume=0.12 ! "
++        "audio/x-raw,rate=16000,channels=1 ! mix.");
++    if (!ringback)
++        return;
++    ringback_sounding = TRUE;
++    gst_element_set_state(ringback, GST_STATE_PLAYING);
++    ringback_timer = g_timeout_add(RINGBACK_ON_MS, ringback_cadence, NULL);
++    g_message("tones: ringback on");
++}
++
++/* The keypad tone for one key, start or stop (as ims_media_dtmf) */
++void ims_tones_dtmf(char key, gboolean start)
++{
++    static const char keys[] = "0123456789*#ABCD";
++    const char *k = key ? strchr(keys, g_ascii_toupper(key)) : NULL;
++    GstElement *src;
++    GstPad *pad;
++    GstStructure *s;
++
++    if (start && !k)
++        return;
++    if (!keypad) {
++        if (!start)
++            return;
++        keypad = tone_pipeline("dtmfsrc name=dtmf ! audio/x-raw,rate=16000,channels=1 ! "
++                               "audioconvert ! audioresample ! "
++                               "pulsesink device=" TONE_DEVICE);
++        if (!keypad)
++            return;
++        gst_element_set_state(keypad, GST_STATE_PLAYING);
++    }
++    if (start)
++        /* volume is dB below full scale (0-36) */
++        s = gst_structure_new("dtmf-event", "type", G_TYPE_INT, 1,
++                              "number", G_TYPE_INT, (int)(k - keys),
++                              "volume", G_TYPE_INT, 18,
++                              "start", G_TYPE_BOOLEAN, TRUE, NULL);
++    else
++        s = gst_structure_new("dtmf-event", "type", G_TYPE_INT, 1,
++                              "start", G_TYPE_BOOLEAN, FALSE, NULL);
++    /* on the source pad, as for rtpdtmfsrc in media.c */
++    src = gst_bin_get_by_name(GST_BIN(keypad), "dtmf");
++    pad = src ? gst_element_get_static_pad(src, "src") : NULL;
++    if (src)
++        gst_object_unref(src);
++    if (!pad) {
++        gst_structure_free(s);
++        return;
++    }
++    gst_pad_send_event(pad, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM, s));
++    gst_object_unref(pad);
++}
++
++/* No call left: drop both pipelines (the keypad one stays up during a call) */
++void ims_tones_stop(void)
++{
++    ims_tones_ringback(FALSE);
++    if (keypad) {
++        gst_element_set_state(keypad, GST_STATE_NULL);
++        gst_object_unref(keypad);
++        keypad = NULL;
++    }
++}
+diff --git a/tests/test-call.c b/tests/test-call.c
+index f197303..d3ad1cc 100644
+--- a/tests/test-call.c
++++ b/tests/test-call.c
+@@ -103,6 +103,11 @@ void ims_media_stop(ImsMedia *m)
+     g_string_append(events, "media-stop ");
+ }
+ void ims_media_free(ImsMedia *m) { (void)m; }
++
++/* the local tones (tones.c) play through GStreamer: no-ops here */
++void ims_tones_ringback(gboolean on) { (void)on; }
++void ims_tones_dtmf(char key, gboolean start) { (void)key; (void)start; }
++void ims_tones_stop(void) { }
+ void ims_audiod_report(const char *lines_json) { (void)lines_json; }
+ 
+ /* --------------------------------------------------------- the calls */

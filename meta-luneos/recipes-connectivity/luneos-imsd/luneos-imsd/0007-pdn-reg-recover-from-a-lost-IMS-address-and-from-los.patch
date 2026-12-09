@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mishael Stephenson <Starkka15@gmail.com>
+Date: Wed, 9 Dec 2026 16:16:17 -0500
+Subject: [PATCH 7/7] pdn, reg: recover from a lost IMS address and from losing
+ coverage
+
+Two ways a registration stayed down until imsd was restarted, both seen
+on a Lumia 950 (qmimodem, AT&T) in a day of use:
+
+- Right after boot the modem gave the IMS bearer a new IPv6 address two
+  seconds after the first, and the modem side swapped it on the
+  interface, while the context still showed the old one. Every REGISTER
+  then failed with "no sockets" (EADDRNOTAVAIL). The PDN now checks that
+  its address is still on the interface each round; when it is gone,
+  outside a call, the context is deactivated and comes back with the
+  new address.
+
+- A registration that failed while out of coverage waited out its
+  backoff, up to an hour, after LTE was back. Getting back on LTE now
+  retries at once from the shortest backoff, as a usable modem already
+  did.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+Signed-off-by: Mishael Stephenson <Starkka15@gmail.com>
+---
+ src/imsd.h       |  6 ++++++
+ src/main.c       |  9 +++++++--
+ src/netcfg.c     | 30 ++++++++++++++++++++++++++++++
+ src/pdn.c        | 14 ++++++++++++++
+ src/reg.c        | 13 ++++++++-----
+ tests/test-pdn.c | 37 +++++++++++++++++++++++++++++++++++++
+ tests/test-reg.c | 24 ++++++++++++++++++++++++
+ 7 files changed, 126 insertions(+), 7 deletions(-)
+
+diff --git a/src/imsd.h b/src/imsd.h
+index 7085da5..d8ff9fa 100644
+--- a/src/imsd.h
++++ b/src/imsd.h
+@@ -73,6 +73,9 @@ gboolean ims_sip_host_is(const char *host, const char *addr);
+  * undone */
+ gboolean ims_netcfg_up(ImsEnv *env, GError **error);
+ void ims_netcfg_down(const ImsEnv *env);
++/* the PDN's address (vip) still on its interface: the modem may hand the
++ * bearer a new one, and whoever owns the interface swaps it under us */
++gboolean ims_netcfg_addr_present(const ImsEnv *env);
+ /* the rtnetlink requests, IPv4 or IPv6 by the addresses, exposed for the
+  * tests; 0 if they do not fit or the addresses are not of one family */
+ gsize ims_rtnl_link_up(guint8 *buf, gsize size, int ifindex);
+@@ -395,6 +398,9 @@ void ims_reg_stop(ImsReg *reg, GCallback done, gpointer user_data);
+ /* register over env instead: when registered over a bearer that is still
+  * there (old_reachable), de-register over it first, then register anew */
+ void ims_reg_switch(ImsReg *reg, const ImsEnv *env, gboolean old_reachable);
++/* the network is back (LTE regained): a registration waiting out its
++ * backoff tries again now, from the shortest backoff */
++void ims_reg_retry_now(ImsReg *reg, const char *why);
+ /* the tunnel went away: drop the registration without a de-REGISTER */
+ void ims_reg_abandon(ImsReg *reg);
+ ImsRegState ims_reg_state(ImsReg *reg);
+diff --git a/src/main.c b/src/main.c
+index e3351d1..c628685 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -641,8 +641,13 @@ static void choose_bearer(Imsd *d)
+ /* attached on LTE or not, the context up or down */
+ static void lte_ready_changed(ImsPdn *pdn, gpointer data)
+ {
+-    (void)pdn;
+-    choose_bearer(data);
++    Imsd *d = data;
++
++    /* back on LTE after a loss of coverage: a registration that failed
++     * meanwhile need not wait out its backoff (up to an hour) */
++    if (ims_pdn_lte_ready(pdn) && ims_pdn_active(pdn))
++        ims_reg_retry_now(d->reg, "on LTE again");
++    choose_bearer(d);
+ }
+ 
+ static void pdn_changed(ImsPdn *pdn, const ImsEnv *env, gpointer data)
+diff --git a/src/netcfg.c b/src/netcfg.c
+index ca3732a..4940c22 100644
+--- a/src/netcfg.c
++++ b/src/netcfg.c
+@@ -19,6 +19,7 @@
+ #include <linux/fib_rules.h>
+ #include <linux/netlink.h>
+ #include <linux/rtnetlink.h>
++#include <ifaddrs.h>
+ #include <net/if.h>
+ #include <string.h>
+ #include <sys/socket.h>
+@@ -270,6 +271,35 @@ gboolean ims_netcfg_up(ImsEnv *env, GError **error)
+ }
+ 
+ /* undone as far as it goes; the interface itself is oFono's */
++gboolean ims_netcfg_addr_present(const ImsEnv *env)
++{
++    struct ifaddrs *list, *a;
++    union {
++        struct in_addr v4;
++        struct in6_addr v6;
++    } want, have;
++    int family;
++    gboolean found = FALSE;
++
++    if (!env->iface || !env->vip)
++        return TRUE;
++    family = strchr(env->vip, ':') ? AF_INET6 : AF_INET;
++    if (inet_pton(family, env->vip, &want) != 1 || getifaddrs(&list) < 0)
++        return TRUE;                /* cannot tell: assume it is there */
++    for (a = list; a && !found; a = a->ifa_next) {
++        if (!a->ifa_addr || a->ifa_addr->sa_family != family ||
++            g_strcmp0(a->ifa_name, env->iface))
++            continue;
++        if (family == AF_INET6)
++            have.v6 = ((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr;
++        else
++            have.v4 = ((struct sockaddr_in *)a->ifa_addr)->sin_addr;
++        found = !memcmp(&have, &want, family == AF_INET6 ? sizeof(want.v6) : sizeof(want.v4));
++    }
++    freeifaddrs(list);
++    return found;
++}
++
+ void ims_netcfg_down(const ImsEnv *env)
+ {
+     guint8 buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO)));
+diff --git a/src/pdn.c b/src/pdn.c
+index b6ffddf..17b0b07 100644
+--- a/src/pdn.c
++++ b/src/pdn.c
+@@ -396,6 +396,20 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
+             g_message("IMS PDN not usable: %s", e->message);
+         }
+         g_clear_error(&e);
++        /* set up before, and its address gone from the interface since: the
++         * modem gave the bearer a new one (seen at boot, 2026-12-09) while the
++         * context still shows the old. Down and up again for the new one. */
++        if (env && pdn->env && ims_env_equal(env, pdn->env) && !pdn->in_call &&
++            !pdn->frozen && !pdn->deactivating && !ims_netcfg_addr_present(env)) {
++            g_message("IMS address %s gone from %s: renewing the IMS context", env->vip,
++                      env->iface);
++            ims_env_free(env);
++            env = NULL;
++            pdn->deactivating = TRUE;
++            call(pdn, path, "org.ofono.ConnectionContext", "SetProperty",
++                 g_variant_new("(sv)", "Active", g_variant_new_boolean(FALSE)), NULL,
++                 deactivate_done);
++        }
+     }
+     pdn->ctx_active = active;
+     if (!active)
+diff --git a/src/reg.c b/src/reg.c
+index 8475432..d4c561d 100644
+--- a/src/reg.c
++++ b/src/reg.c
+@@ -209,18 +209,21 @@ static gboolean retry_cb(gpointer data)
+  * a registration waiting out its backoff tries again now, from the
+  * shortest backoff. One rejected too often has no retry timer: it waits
+  * for a new tunnel. */
+-static void modem_usable(gpointer data)
++void ims_reg_retry_now(ImsReg *reg, const char *why)
+ {
+-    ImsReg *reg = data;
+-
+-    if (reg->state != IMS_REG_FAILED || !reg->timer)
++    if (!reg || reg->state != IMS_REG_FAILED || !reg->timer)
+         return;
+-    g_message("modem or SIM usable: retrying now");
++    g_message("%s: retrying now", why);
+     clear_timer(&reg->timer);
+     reg->backoff = BACKOFF_MIN_S;
+     reg->timer = g_timeout_add(MODEM_KICK_MS, retry_cb, reg);
+ }
+ 
++static void modem_usable(gpointer data)
++{
++    ims_reg_retry_now(data, "modem or SIM usable");
++}
++
+ static void fail(ImsReg *reg, gboolean rejection, const char *why)
+ {
+     clear_timer(&reg->timeout);
+diff --git a/tests/test-pdn.c b/tests/test-pdn.c
+index 3fb3b9c..e303e48 100644
+--- a/tests/test-pdn.c
++++ b/tests/test-pdn.c
+@@ -311,6 +311,14 @@ gboolean ims_netcfg_up(ImsEnv *env, GError **error)
+     return TRUE;
+ }
+ 
++static gboolean addr_gone;
++
++gboolean ims_netcfg_addr_present(const ImsEnv *env)
++{
++    (void)env;
++    return !addr_gone;
++}
++
+ void ims_netcfg_down(const ImsEnv *env)
+ {
+     (void)env;
+@@ -1101,6 +1109,34 @@ static void test_release_refused(void)
+     stop(pdn);
+ }
+ 
++/* the address taken off the interface under us (the modem gave the bearer
++ * a new one): the PDN goes down and the context is deactivated, to come
++ * back with the new address; while it is there, nothing happens */
++static void test_addr_gone(void)
++{
++    ImsPdn *pdn;
++    guint before = count(&ctx.deactivations);
++
++    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
++    pdn = start(NULL);
++    run_until(changes_reach, 1);
++    g_assert_nonnull(last);
++    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
++    settle();
++    drain();
++    g_assert_nonnull(last);
++    g_assert_cmpuint(count(&ctx.deactivations), ==, before);
++
++    addr_gone = TRUE;
++    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
++    settle();
++    drain();
++    addr_gone = FALSE;
++    g_assert_null(last);
++    g_assert_cmpuint(count(&ctx.deactivations), ==, before + 1);
++    stop(pdn);
++}
++
+ int main(int argc, char **argv)
+ {
+     int r;
+@@ -1115,6 +1151,7 @@ int main(int argc, char **argv)
+     g_mutex_unlock(&lock);
+ 
+     g_test_add_func("/pdn/own-pcscf", test_own_pcscf);
++    g_test_add_func("/pdn/addr-gone", test_addr_gone);
+     g_test_add_func("/pdn/dhcp6-pcscf", test_dhcp6_pcscf);
+     g_test_add_func("/pdn/dhcp6-silent", test_dhcp6_silent);
+     g_test_add_func("/pdn/dhcp6-nothing", test_dhcp6_nothing);
+diff --git a/tests/test-reg.c b/tests/test-reg.c
+index ce914b4..d66f8a0 100644
+--- a/tests/test-reg.c
++++ b/tests/test-reg.c
+@@ -356,6 +356,29 @@ static void test_usable_retries_now(void)
+     teardown_reg(reg);
+ }
+ 
++/* back on LTE after losing coverage: a failed registration retries now,
++ * and only a failed one */
++static void test_retry_now(void)
++{
++    ImsReg *reg = setup(NULL);
++    ImsEnv *env = tunnel();
++
++    ims_reg_retry_now(reg, "on LTE again");          /* idle: nothing */
++    g_assert_null(strstr(logged->str, "on LTE again"));
++    ims_reg_start(reg, env);
++    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
++    run_until_reads(2, 600);
++    g_assert_cmpuint(sim_reads, ==, 1);
++    sim_ok = TRUE;
++    ims_reg_retry_now(reg, "on LTE again");
++    run_until_reads(2, 3000);
++    g_assert_cmpuint(sim_reads, ==, 2);
++    g_assert_nonnull(strstr(logged->str, "on LTE again: retrying now"));
++
++    ims_env_free(env);
++    teardown_reg(reg);
++}
++
+ /* A burst of changes is one retry, and the backoff starts over */
+ static void test_usable_resets_backoff(void)
+ {
+@@ -1123,6 +1146,7 @@ int main(int argc, char **argv)
+                       log_handler, NULL);
+     g_test_add_func("/reg/watch-lifetime", test_watch_lifetime);
+     g_test_add_func("/reg/usable-retries-now", test_usable_retries_now);
++    g_test_add_func("/reg/retry-now", test_retry_now);
+     g_test_add_func("/reg/usable-resets-backoff", test_usable_resets_backoff);
+     g_test_add_func("/reg/usable-without-tunnel", test_usable_without_tunnel);
+     g_test_add_func("/reg/usable-while-registering", test_usable_while_registering);
