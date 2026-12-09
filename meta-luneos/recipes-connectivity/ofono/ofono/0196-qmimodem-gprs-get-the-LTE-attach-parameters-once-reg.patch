@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mishael Stephenson <Starkka15@gmail.com>
+Date: Tue, 1 Dec 2026 20:19:09 -0500
+Subject: [PATCH 194/201] qmimodem: gprs: get the LTE attach parameters once
+ registered
+
+The default bearer of an LTE attach is learned from
+GET_LTE_ATTACH_PARAMETERS, which is asked when the data system status
+reports LTE. Some modems (Lumia 950, MPSS.BO.2.5) report that while they
+are still searching and answer "information unavailable" (74) until the
+default bearer is up. oFono then never learns of it: no automatic context,
+Attached stays false on LTE, and connman never connects. At boot this
+happens most of the time.
+
+Ask again when the serving system shows registration on LTE, and while
+registered on LTE retry an "information unavailable" answer every 2
+seconds, up to 30 times. Never have two queries outstanding.
+
+Upstream-Status: Pending
+Signed-off-by: Mishael Stephenson <Starkka15@gmail.com>
+---
+ drivers/qmimodem/gprs.c | 65 ++++++++++++++++++++++++++++++++++++++++-
+ drivers/qmimodem/qmi.h  |  1 +
+ 2 files changed, 65 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/qmimodem/gprs.c b/drivers/qmimodem/gprs.c
+index 4925923..848615b 100644
+--- a/drivers/qmimodem/gprs.c
++++ b/drivers/qmimodem/gprs.c
+@@ -9,6 +9,8 @@
+ #include <config.h>
+ #endif
+ 
++#include <ell/ell.h>
++
+ #include <ofono/log.h>
+ #include <ofono/modem.h>
+ #include <ofono/gprs.h>
+@@ -24,8 +26,33 @@ struct gprs_data {
+ 	struct qmi_service *nas;
+ 	struct qmi_service *wds;
+ 	unsigned int default_profile;
++	bool lte_registered;
++	bool lte_attach_pending;
++	struct l_timeout *lte_attach_retry;
++	unsigned int lte_attach_retries;
+ };
+ 
++/*
++ * Some modems answer GET_LTE_ATTACH_PARAMETERS with "information unavailable"
++ * until the default bearer is up, which can be well after they report LTE.
++ */
++#define LTE_ATTACH_RETRY_INTERVAL	2	/* seconds */
++#define LTE_ATTACH_RETRY_MAX		30
++
++static void get_lte_attach_params(struct ofono_gprs *gprs);
++
++static void lte_attach_retry_cb(struct l_timeout *timeout, void *user_data)
++{
++	struct ofono_gprs *gprs = user_data;
++	struct gprs_data *data = ofono_gprs_get_data(gprs);
++
++	l_timeout_remove(data->lte_attach_retry);
++	data->lte_attach_retry = NULL;
++
++	if (data->lte_registered)
++		get_lte_attach_params(gprs);
++}
++
+ static bool extract_ss_info(struct qmi_result *result, int *status, int *tech)
+ {
+ 	const struct qmi_nas_serving_system *ss;
+@@ -63,11 +90,26 @@ static void get_lte_attach_param_cb(struct qmi_result *result, void *user_data)
+ 
+ 	DBG("");
+ 
++	data->lte_attach_pending = false;
++
+ 	if (qmi_result_set_error(result, &error)) {
++		if (error == QMI_ERROR_INFORMATION_UNAVAILABLE &&
++				data->lte_registered &&
++				data->lte_attach_retries < LTE_ATTACH_RETRY_MAX) {
++			DBG("attach parameters not available yet");
++			data->lte_attach_retries++;
++			data->lte_attach_retry = l_timeout_create(
++						LTE_ATTACH_RETRY_INTERVAL,
++						lte_attach_retry_cb, gprs, NULL);
++			return;
++		}
++
+ 		ofono_error("get_lte_attach_param_cb: %hd", error);
+ 		goto noapn;
+ 	}
+ 
++	data->lte_attach_retries = 0;
++
+ 	/* APN */
+ 	apn = qmi_result_get_string(result, PARAM_APN);
+ 	if (!apn) {
+@@ -95,13 +137,18 @@ static void get_lte_attach_params(struct ofono_gprs* gprs)
+ 
+ 	DBG("");
+ 
++	if (data->lte_attach_pending || data->lte_attach_retry)
++		return;
++
+ 	if (qmi_service_send(data->wds, QMI_WDS_GET_LTE_ATTACH_PARAMETERS,
+ 				NULL, get_lte_attach_param_cb, gprs, NULL) > 0)
+-		return;
++		data->lte_attach_pending = true;
+ }
+ 
+ static int handle_ss_info(struct qmi_result *result, struct ofono_gprs *gprs)
+ {
++	struct gprs_data *data = ofono_gprs_get_data(gprs);
++	bool lte_registered;
+ 	int status;
+ 	int tech;
+ 
+@@ -110,6 +157,21 @@ static int handle_ss_info(struct qmi_result *result, struct ofono_gprs *gprs)
+ 	if (!extract_ss_info(result, &status, &tech))
+ 		return -1;
+ 
++	/*
++	 * The data system status that normally triggers the query can come
++	 * while the modem is still searching; ask again once it is registered
++	 * on LTE, where the default bearer comes with the attach.
++	 */
++	lte_registered = status == NETWORK_REGISTRATION_STATUS_REGISTERED &&
++					tech == ACCESS_TECHNOLOGY_EUTRAN;
++	if (lte_registered && !data->lte_registered) {
++		data->lte_registered = true;
++		data->lte_attach_retries = 0;
++		get_lte_attach_params(gprs);
++	} else if (!lte_registered) {
++		data->lte_registered = false;
++	}
++
+ 	return status;
+ }
+ 
+@@ -462,6 +524,7 @@ static void qmi_gprs_remove(struct ofono_gprs *gprs)
+ 
+ 	ofono_gprs_set_data(gprs, NULL);
+ 
++	l_timeout_remove(data->lte_attach_retry);
+ 	qmi_service_free(data->wds);
+ 	qmi_service_free(data->nas);
+ 	l_free(data);
+diff --git a/drivers/qmimodem/qmi.h b/drivers/qmimodem/qmi.h
+index 719c473..037e912 100644
+--- a/drivers/qmimodem/qmi.h
++++ b/drivers/qmimodem/qmi.h
+@@ -55,6 +55,7 @@ enum qmi_data_endpoint_type {
+ 
+ enum qmi_error {
+ 	QMI_ERROR_INVALID_QMI_COMMAND				= 71,
++	QMI_ERROR_INFORMATION_UNAVAILABLE			= 74,
+ };
+ 
+ /**

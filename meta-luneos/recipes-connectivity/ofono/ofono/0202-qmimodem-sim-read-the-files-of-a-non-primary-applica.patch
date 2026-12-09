@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mishael Stephenson <Starkka15@gmail.com>
+Date: Wed, 9 Dec 2026 16:28:18 -0500
+Subject: [PATCH 200/201] qmimodem: sim: read the files of a non-primary
+ application
+
+oFono reads the ISIM (EF_IMPI, and through it ImsPrivateIdentity) with
+session_read_info/binary/record on a logical channel, which this driver
+did not implement, so an ISIM was listed and never read.
+
+Keep the AID each logical channel was opened on (as long as the card
+gives it, as open_channel2 selects it), and read through a
+non-provisioning session on that AID: QMI selects the ADF itself, so
+the files are addressed under 3F00 7FFF as on the primary application.
+
+Upstream-Status: Pending
+Signed-off-by: Mishael Stephenson <Starkka15@gmail.com>
+---
+ drivers/qmimodem/sim.c | 230 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 230 insertions(+)
+
+diff --git a/drivers/qmimodem/sim.c b/drivers/qmimodem/sim.c
+index 522b9c0..3d58468 100644
+--- a/drivers/qmimodem/sim.c
++++ b/drivers/qmimodem/sim.c
+@@ -56,6 +56,14 @@ struct sim_data {
+ 	uint32_t retry_count;
+ 	struct l_timeout *retry_timer;
+ 	bool subscription_ok_sent;
++	/* the AID behind each logical channel, for the session reads */
++	struct {
++		int id;
++		uint8_t aid_len;
++		uint8_t aid[16];
++	} channels[4];
++	uint8_t pending_aid[16];
++	uint8_t pending_aid_len;
+ };
+ 
+ static int create_fileid_data(uint8_t app_type, int fileid,
+@@ -297,6 +305,188 @@ error:
+ 	l_free(cbd);
+ }
+ 
++/*
++ * Files of an application other than the provisioning one (the ISIM, for
++ * IMS) are read through a non-provisioning session on that application's
++ * AID. oFono asks for them by logical channel; the channel is only how the
++ * core keeps the application selected, so look up the AID it was opened
++ * on and let the modem select the ADF itself.
++ */
++static int session_param(struct sim_data *data, int session_id,
++				unsigned char *sess)
++{
++	unsigned int i;
++
++	for (i = 0; i < L_ARRAY_SIZE(data->channels); i++) {
++		if (data->channels[i].aid_len == 0 ||
++				data->channels[i].id != session_id)
++			continue;
++
++		sess[0] = QMI_UIM_SESSION_TYPE_NPS1;
++		sess[1] = data->channels[i].aid_len;
++		memcpy(sess + 2, data->channels[i].aid, sess[1]);
++		return 2 + sess[1];
++	}
++
++	return -1;
++}
++
++/* EFs of an application are under its ADF: 3F00 7FFF, low byte first */
++static int session_fileid_data(int fileid, const unsigned char *path,
++				unsigned int path_len,
++				unsigned char *fileid_data)
++{
++	static const unsigned char adf[] = { 0x3f, 0x00, 0x7f, 0xff };
++	unsigned int i;
++
++	if (path_len == 0) {
++		path = adf;
++		path_len = sizeof(adf);
++	}
++
++	if (path_len > 6 || path_len % 2)
++		return -1;
++
++	fileid_data[0] = fileid & 0xff;
++	fileid_data[1] = (fileid & 0xff00) >> 8;
++	fileid_data[2] = path_len;
++
++	for (i = 0; i < path_len; i += 2) {
++		fileid_data[3 + i] = path[i + 1];
++		fileid_data[4 + i] = path[i];
++	}
++
++	return path_len + 3;
++}
++
++static void session_info_cb(struct qmi_result *result, void *user_data)
++{
++	struct cb_data *cbd = user_data;
++	ofono_sim_file_info_cb_t cb = cbd->cb;
++	const struct qmi_uim_file_attributes *attr;
++	uint16_t len;
++	int flen, rlen, str;
++	unsigned char access[3];
++
++	if (qmi_result_set_error(result, NULL))
++		goto error;
++
++	attr = qmi_result_get(result, 0x11, &len);
++	if (!attr)
++		goto error;
++
++	/* every application with an AID is a 3G one (USIM, ISIM, CSIM) */
++	if (!sim_parse_3g_get_response(attr->raw_value,
++					L_LE16_TO_CPU(attr->raw_len),
++					&flen, &rlen, &str, access, NULL))
++		goto error;
++
++	CALLBACK_WITH_SUCCESS(cb, flen, str, rlen, access, EF_STATUS_VALID,
++				cbd->data);
++	return;
++
++error:
++	CALLBACK_WITH_FAILURE(cb, -1, -1, -1, NULL, EF_STATUS_INVALIDATED,
++				cbd->data);
++}
++
++static void qmi_session_read_info(struct ofono_sim *sim, int session_id,
++				int fileid, const unsigned char *path,
++				unsigned int path_len,
++				ofono_sim_file_info_cb_t cb, void *user_data)
++{
++	struct sim_data *data = ofono_sim_get_data(sim);
++	struct cb_data *cbd = cb_data_new(cb, user_data);
++	unsigned char sess[2 + 16];
++	unsigned char fileid_data[9];
++	int sess_len, fileid_len;
++	struct qmi_param *param;
++
++	DBG("session %d file id 0x%04x", session_id, fileid);
++
++	sess_len = session_param(data, session_id, sess);
++	fileid_len = session_fileid_data(fileid, path, path_len, fileid_data);
++	if (sess_len < 0 || fileid_len < 0)
++		goto error;
++
++	param = qmi_param_new();
++	qmi_param_append(param, 0x01, sess_len, sess);
++	qmi_param_append(param, 0x02, fileid_len, fileid_data);
++
++	if (qmi_service_send(data->uim, QMI_UIM_GET_FILE_ATTRIBUTES, param,
++				session_info_cb, cbd, l_free) > 0)
++		return;
++
++	qmi_param_free(param);
++
++error:
++	CALLBACK_WITH_FAILURE(cb, -1, -1, -1, NULL, EF_STATUS_INVALIDATED,
++				user_data);
++	l_free(cbd);
++}
++
++static void session_read(struct ofono_sim *sim, int session_id,
++				uint16_t message, int fileid, int start,
++				int length, const unsigned char *path,
++				unsigned int path_len, ofono_sim_read_cb_t cb,
++				void *user_data)
++{
++	struct sim_data *data = ofono_sim_get_data(sim);
++	struct cb_data *cbd = cb_data_new(cb, user_data);
++	unsigned char sess[2 + 16];
++	unsigned char fileid_data[9];
++	unsigned char read_data[4];
++	int sess_len, fileid_len;
++	struct qmi_param *param;
++
++	DBG("session %d file id 0x%04x", session_id, fileid);
++
++	sess_len = session_param(data, session_id, sess);
++	fileid_len = session_fileid_data(fileid, path, path_len, fileid_data);
++	if (sess_len < 0 || fileid_len < 0)
++		goto error;
++
++	read_data[0] = start & 0xff;
++	read_data[1] = (start & 0xff00) >> 8;
++	read_data[2] = length & 0xff;
++	read_data[3] = (length & 0xff00) >> 8;
++
++	param = qmi_param_new();
++	qmi_param_append(param, 0x01, sess_len, sess);
++	qmi_param_append(param, 0x02, fileid_len, fileid_data);
++	qmi_param_append(param, 0x03, sizeof(read_data), read_data);
++
++	if (qmi_service_send(data->uim, message, param,
++				read_generic_cb, cbd, l_free) > 0)
++		return;
++
++	qmi_param_free(param);
++
++error:
++	CALLBACK_WITH_FAILURE(cb, NULL, 0, user_data);
++	l_free(cbd);
++}
++
++static void qmi_session_read_binary(struct ofono_sim *sim, int session_id,
++				int fileid, int start, int length,
++				const unsigned char *path,
++				unsigned int path_len,
++				ofono_sim_read_cb_t cb, void *user_data)
++{
++	session_read(sim, session_id, QMI_UIM_READ_TRANSPARENT, fileid,
++			start, length, path, path_len, cb, user_data);
++}
++
++static void qmi_session_read_record(struct ofono_sim *sim, int session_id,
++				int fileid, int record, int length,
++				const unsigned char *path,
++				unsigned int path_len,
++				ofono_sim_read_cb_t cb, void *user_data)
++{
++	session_read(sim, session_id, QMI_UIM_READ_RECORD, fileid,
++			record, length, path, path_len, cb, user_data);
++}
++
+ static void write_generic_cb(struct qmi_result *result, void *user_data)
+ {
+ 	struct cb_data *cbd = user_data;
+@@ -1212,6 +1402,36 @@ static void qmi_list_apps(struct ofono_sim *sim,
+ 	l_free(cbd);
+ }
+ 
++static void remember_channel(struct sim_data *data, int session_id)
++{
++	unsigned int i;
++
++	if (!data)
++		return;
++
++	for (i = 0; i < L_ARRAY_SIZE(data->channels); i++) {
++		if (data->channels[i].aid_len &&
++				data->channels[i].id != session_id)
++			continue;
++
++		data->channels[i].id = session_id;
++		data->channels[i].aid_len = data->pending_aid_len;
++		memcpy(data->channels[i].aid, data->pending_aid,
++						data->pending_aid_len);
++		return;
++	}
++}
++
++static void forget_channel(struct sim_data *data, int session_id)
++{
++	unsigned int i;
++
++	for (i = 0; i < L_ARRAY_SIZE(data->channels); i++)
++		if (data->channels[i].aid_len &&
++				data->channels[i].id == session_id)
++			data->channels[i].aid_len = 0;
++}
++
+ static void qmi_open_channel_cb(struct qmi_result *result, void *user_data)
+ {
+ 	struct cb_data *cbd = user_data;
+@@ -1231,6 +1451,8 @@ static void qmi_open_channel_cb(struct qmi_result *result, void *user_data)
+ 		return;
+ 	}
+ 
++	remember_channel(cbd->user, session_id);
++
+ 	CALLBACK_WITH_SUCCESS(cb, session_id, cbd->data);
+ }
+ 
+@@ -1260,6 +1482,9 @@ static void qmi_open_channel2(struct ofono_sim *sim, const unsigned char *aid,
+ 	/* uint8 length prefix followed by the AID itself */
+ 	aid_data[0] = aid_len;
+ 	memcpy(aid_data + 1, aid, aid_len);
++	memcpy(data->pending_aid, aid, aid_len);
++	data->pending_aid_len = aid_len;
++	cbd->user = data;
+ 
+ 	param = qmi_param_new();
+ 
+@@ -1300,6 +1525,8 @@ static void qmi_close_channel(struct ofono_sim *sim, int session_id,
+ 
+ 	DBG("session %d", session_id);
+ 
++	forget_channel(data, session_id);
++
+ 	param = qmi_param_new();
+ 
+ 	qmi_param_append_uint8(param, QMI_UIM_PARAM_LOGICAL_CHANNEL_SLOT,
+@@ -1474,6 +1701,9 @@ static const struct ofono_sim_driver driver = {
+ 	.open_channel2		= qmi_open_channel2,
+ 	.close_channel		= qmi_close_channel,
+ 	.logical_access		= qmi_logical_access,
++	.session_read_info	= qmi_session_read_info,
++	.session_read_binary	= qmi_session_read_binary,
++	.session_read_record	= qmi_session_read_record,
+ };
+ 
+ OFONO_ATOM_DRIVER_BUILTIN(sim, qmimodem, &driver)

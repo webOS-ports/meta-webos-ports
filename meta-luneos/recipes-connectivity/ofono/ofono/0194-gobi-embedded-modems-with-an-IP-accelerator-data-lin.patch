@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mishael Stephenson <Starkka15@gmail.com>
+Date: Tue, 1 Dec 2026 20:18:33 -0500
+Subject: [PATCH 192/201] gobi: embedded modems with an IP accelerator data
+ link
+
+The modem built into msm8992/msm8994 (and later SoCs with IPA v2) reaches
+its telephony services over QMUX on the rpmsg wwan port, as on msm8916, but
+its data goes through the IP accelerator: one netdev (rmnet_ipa0) carrying
+QMAP for every context, not one BAM-DMUX channel per mux id.
+
+Accept 'ipa' and 'ipa2-lite' as the network driver of an embedded gobi
+modem. For such a link, set the data format of the embedded data port
+(interface 1) to raw IP with QMAP up and down and no checksum offload,
+which IPA v2 does not do, and create the rmnet interfaces on it with no
+MAPv5 checksum flags. The downlink aggregation can be limited through
+QmapDlMaxDatagrams and QmapDlMaxSize.
+
+The accelerator's netdev hangs off its own platform device, not the
+modem's, so udevng cannot group it with the QMI port by its parents. Let
+the platform name the modem device it belongs to with the
+OFONO_EMBEDDED_MODEM udev property, e.g.
+
+  SUBSYSTEM=="net", KERNEL=="rmnet_ipa0", \
+    ENV{OFONO_EMBEDDED_MODEM}="/sys/devices/platform/fc880000.remoteproc"
+
+rmnet_get_interfaces_full() takes the checksum mode; rmnet_get_interfaces()
+keeps creating MAPv5 links.
+
+Tested on the Lumia 950 (msm8992): registration, SIM, data on AT&T LTE.
+
+Upstream-Status: Pending
+Signed-off-by: Mishael Stephenson <Starkka15@gmail.com>
+---
+ plugins/gobi.c   | 87 ++++++++++++++++++++++++++++++++++++++++++++++--
+ plugins/udevng.c | 17 ++++++++++
+ src/rmnet.c      | 23 ++++++++++---
+ src/rmnet.h      | 10 ++++++
+ 4 files changed, 131 insertions(+), 6 deletions(-)
+
+diff --git a/plugins/gobi.c b/plugins/gobi.c
+index 9116a57..b375ad8 100644
+--- a/plugins/gobi.c
++++ b/plugins/gobi.c
+@@ -116,6 +116,7 @@ struct gobi_data {
+ 	uint8_t off_opmode;
+ 	bool no_pass_through : 1;
+ 	bool qmi_wwan : 1;
++	bool qmap_embedded : 1;
+ };
+ 
+ static void gobi_debug(const char *str, void *user_data)
+@@ -220,6 +221,15 @@ static int qmi_wwan_set_pass_through(const char *interface, char value)
+  *   built into an older Qualcomm SoC (msm8916 and relatives), reached over
+  *   QMUX on an rpmsg wwan port, with 'bam-dmux' as the network driver.
+  *   InterfaceNumber is not used for an embedded modem.
++ *
++ *   An embedded modem can also have an IP accelerator for its data ('ipa'
++ *   or 'ipa2-lite', the netdev rmnet_ipa0): one QMAP link carrying every
++ *   context.  Its data format is set to QMAP without checksum offload on the
++ *   embedded data port, and rmnet interfaces are created on it.  The
++ *   downlink aggregation may be limited with:
++ *
++ * QmapDlMaxDatagrams, QmapDlMaxSize
++ *   The most datagrams and bytes per downlink aggregate (default: 1, 2048)
+  */
+ static int gobi_probe(struct ofono_modem *modem)
+ {
+@@ -254,7 +264,7 @@ static int gobi_probe(struct ofono_modem *modem)
+ 		 * BAM-DMUX netdevs are raw-IP channels already, one per mux
+ 		 * id: no qmi_wwan sysfs knobs, no QMAP, no USB interface.
+ 		 */
+-		if (!L_IN_STRSET(if_driver, "bam-dmux"))
++		if (!L_IN_STRSET(if_driver, "bam-dmux", "ipa", "ipa2-lite"))
+ 			return -ENOTSUP;
+ 
+ 		interface_number = 0;
+@@ -295,6 +305,7 @@ static int gobi_probe(struct ofono_modem *modem)
+ 	data->interface_number = interface_number;
+ 	data->no_pass_through = no_pass_through;
+ 	data->qmi_wwan = L_IN_STRSET(if_driver, "qmi_wwan");
++	data->qmap_embedded = L_IN_STRSET(if_driver, "ipa", "ipa2-lite");
+ 	/* See drivers/net/ethernet/qualcomm/rmnet/rmnet_private.h */
+ 	data->max_aggregation_size = 16384;
+ 	data->off_opmode = off_opmode;
+@@ -799,6 +810,72 @@ error:
+ 	shutdown_device(modem);
+ }
+ 
++static void embedded_set_data_format_cb(struct qmi_result *result,
++						void *user_data)
++{
++	struct ofono_modem *modem = user_data;
++	struct gobi_data *data = ofono_modem_get_data(modem);
++	uint16_t error;
++
++	if (qmi_result_set_error(result, &error)) {
++		ofono_error("Unable to set the data format: %u", error);
++		goto error;
++	}
++
++	data->rmnet_id = rmnet_get_interfaces_full(data->main_net_ifindex,
++						MAX_CONTEXTS,
++						RMNET_MAP_CHECKSUM_NONE,
++						rmnet_get_interfaces_cb,
++						modem, NULL);
++	if (data->rmnet_id > 0)
++		return;
++
++	ofono_error("Unable to request RMNet interfaces");
++error:
++	shutdown_device(modem);
++}
++
++static void embedded_create_wda_cb(struct qmi_service *service,
++					void *user_data)
++{
++	struct ofono_modem *modem = user_data;
++	struct gobi_data *data = ofono_modem_get_data(modem);
++	struct qmi_endpoint_info endpoint_info = {
++		.endpoint_type = QMI_DATA_ENDPOINT_TYPE_EMBEDDED,
++		.interface_number = 0x01,
++	};
++	struct qmi_wda_data_format format = {
++		.ll_protocol = QMI_WDA_DATA_LINK_PROTOCOL_RAW_IP,
++		.ul_aggregation_protocol = QMI_WDA_AGGREGATION_PROTOCOL_QMAP,
++		.dl_aggregation_protocol = QMI_WDA_AGGREGATION_PROTOCOL_QMAP,
++		.dl_max_datagrams = 1,
++		.dl_max_size = 2048,
++	};
++	int v;
++
++	DBG("");
++
++	if (!service)
++		goto error;
++
++	data->wda = service;
++
++	v = ofono_modem_get_integer(modem, "QmapDlMaxDatagrams");
++	if (v > 0)
++		format.dl_max_datagrams = v;
++
++	v = ofono_modem_get_integer(modem, "QmapDlMaxSize");
++	if (v > 0)
++		format.dl_max_size = v;
++
++	if (qmi_wda_set_data_format(data->wda, &endpoint_info, &format,
++					embedded_set_data_format_cb,
++					modem, NULL) > 0)
++		return;
++error:
++	shutdown_device(modem);
++}
++
+ static void discover_cb(void *user_data)
+ {
+ 	struct ofono_modem *modem = user_data;
+@@ -864,7 +941,13 @@ static void discover_cb(void *user_data)
+ 	 * The data format negotiation below drives qmi_wwan and names a USB
+ 	 * endpoint; it has no meaning for a BAM-DMUX channel.
+ 	 */
+-	if ((data->features & GOBI_WDA) && data->qmi_wwan) {
++	if (data->qmap_embedded) {
++		if ((data->features & GOBI_WDA) &&
++				qmi_qmux_device_create_client(data->device,
++					QMI_SERVICE_WDA, embedded_create_wda_cb,
++					modem, NULL))
++			return;
++	} else if ((data->features & GOBI_WDA) && data->qmi_wwan) {
+ 		if (qmi_qmux_device_create_client(data->device,
+ 				QMI_SERVICE_WDA, create_wda_cb, modem, NULL))
+ 			return;
+diff --git a/plugins/udevng.c b/plugins/udevng.c
+index 0d65b39..3511963 100644
+--- a/plugins/udevng.c
++++ b/plugins/udevng.c
+@@ -2516,6 +2516,7 @@ static void check_mhi_device(struct udev_device *device)
+ static void check_net_device(struct udev_device *device)
+ {
+ 	char path[32];
++	const char *modem_path;
+ 	const char *name;
+ 	const char *iflink;
+ 	struct udev_device *parent;
+@@ -2545,6 +2546,22 @@ static void check_net_device(struct udev_device *device)
+ 		return;
+ 	}
+ 
++	/*
++	 * The data link of an embedded modem on its own device, e.g. the IP
++	 * accelerator's rmnet_ipa0: the platform names the modem device the
++	 * link belongs to (OFONO_EMBEDDED_MODEM, its sysfs path), so that it
++	 * joins the QMI port grouped there.
++	 */
++	modem_path = udev_device_get_property_value(device,
++							"OFONO_EMBEDDED_MODEM");
++	if (modem_path) {
++		add_device(modem_path, NULL, "gobi", NULL, NULL,
++				MODEM_TYPE_EMBEDDED, device,
++				udev_device_get_driver(
++					udev_device_get_parent(device)));
++		return;
++	}
++
+ 	name = udev_device_get_sysname(device);
+ 	if (l_str_has_prefix(name, "phonet")) {
+ 		add_serial_device(device);
+diff --git a/src/rmnet.c b/src/rmnet.c
+index 9a7f52f..66583e2 100644
+--- a/src/rmnet.c
++++ b/src/rmnet.c
+@@ -48,6 +48,7 @@ struct rmnet_request {
+ 	uint16_t request_type;
+ 	uint8_t current;
+ 	uint8_t n_interfaces;
++	enum rmnet_map_checksum checksum;
+ 	struct rmnet_ifinfo infos[];
+ };
+ 
+@@ -133,6 +134,7 @@ static int rmnet_link_del(uint32_t ifindex, l_netlink_command_func_t cb,
+ 
+ static int rmnet_link_new(uint32_t parent_ifindex, uint8_t mux_id,
+ 				const char ifname[static IF_NAMESIZE],
++				enum rmnet_map_checksum checksum,
+ 				l_netlink_command_func_t cb,
+ 				void *userdata,
+ 				l_netlink_destroy_func_t destroy,
+@@ -158,9 +160,10 @@ static int rmnet_link_new(uint32_t parent_ifindex, uint8_t mux_id,
+ 	l_netlink_message_append_string(nlm, IFLA_INFO_KIND, RMNET_TYPE);
+ 	l_netlink_message_enter_nested(nlm, IFLA_INFO_DATA);
+ 	l_netlink_message_append_u16(nlm, IFLA_RMNET_MUX_ID, mux_id);
+-	flags.flags = RMNET_FLAGS_INGRESS_DEAGGREGATION |
+-			RMNET_FLAGS_INGRESS_MAP_CKSUMV5 |
+-			RMNET_FLAGS_EGRESS_MAP_CKSUMV5;
++	flags.flags = RMNET_FLAGS_INGRESS_DEAGGREGATION;
++	if (checksum == RMNET_MAP_CHECKSUM_V5)
++		flags.flags |= RMNET_FLAGS_INGRESS_MAP_CKSUMV5 |
++				RMNET_FLAGS_EGRESS_MAP_CKSUMV5;
+ 	flags.mask = RMNET_FLAGS_EGRESS_MAP_CKSUMV4 |
+ 			RMNET_FLAGS_INGRESS_MAP_CKSUMV4 |
+ 			RMNET_FLAGS_EGRESS_MAP_CKSUMV5 |
+@@ -305,7 +308,7 @@ static void rmnet_start_next_request(void)
+ 	sprintf(info->ifname, RMNET_TYPE"%u", mux_id - 1);
+ 
+ 	L_WARN_ON(rmnet_link_new(req->parent_ifindex, mux_id, info->ifname,
+-					rmnet_new_link_cb, NULL, NULL,
++					req->checksum, rmnet_new_link_cb, NULL, NULL,
+ 					&req->netlink_id) < 0);
+ 
+ 	DBG("Start NEWLINK: parent: %u, interface: %u/%u, request: %u",
+@@ -316,6 +319,17 @@ static void rmnet_start_next_request(void)
+ int rmnet_get_interfaces(uint32_t parent_ifindex, unsigned int n_interfaces,
+ 				rmnet_new_interfaces_func_t cb,
+ 				void *user_data, rmnet_destroy_func_t destroy)
++{
++	return rmnet_get_interfaces_full(parent_ifindex, n_interfaces,
++					RMNET_MAP_CHECKSUM_V5, cb,
++					user_data, destroy);
++}
++
++int rmnet_get_interfaces_full(uint32_t parent_ifindex,
++				unsigned int n_interfaces,
++				enum rmnet_map_checksum checksum,
++				rmnet_new_interfaces_func_t cb,
++				void *user_data, rmnet_destroy_func_t destroy)
+ {
+ 	struct rmnet_request *req;
+ 
+@@ -337,6 +351,7 @@ int rmnet_get_interfaces(uint32_t parent_ifindex, unsigned int n_interfaces,
+ 	req->netlink_id = 0;
+ 	req->current = 0;
+ 	req->n_interfaces = n_interfaces;
++	req->checksum = checksum;
+ 	memset(req->infos, 0, sizeof(struct rmnet_ifinfo) * n_interfaces);
+ 
+ 	if (next_request_id < 0)
+diff --git a/src/rmnet.h b/src/rmnet.h
+index dc416e0..fa21b32 100644
+--- a/src/rmnet.h
++++ b/src/rmnet.h
+@@ -17,9 +17,19 @@ typedef void (*rmnet_new_interfaces_func_t)(int error,
+ 					void *user_data);
+ typedef void (*rmnet_destroy_func_t)(void *user_data);
+ 
++enum rmnet_map_checksum {
++	RMNET_MAP_CHECKSUM_V5,
++	RMNET_MAP_CHECKSUM_NONE,
++};
++
+ int rmnet_get_interfaces(uint32_t parent_ifindex, unsigned int n_interfaces,
+ 				rmnet_new_interfaces_func_t cb,
+ 				void *user_data, rmnet_destroy_func_t destroy);
++int rmnet_get_interfaces_full(uint32_t parent_ifindex,
++				unsigned int n_interfaces,
++				enum rmnet_map_checksum checksum,
++				rmnet_new_interfaces_func_t cb,
++				void *user_data, rmnet_destroy_func_t destroy);
+ int rmnet_del_interfaces(unsigned int n_interfaces,
+ 					const struct rmnet_ifinfo *interfaces);
+ int rmnet_cancel(int id);

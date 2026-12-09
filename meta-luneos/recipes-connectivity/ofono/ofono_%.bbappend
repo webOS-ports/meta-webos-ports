@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # oe-core's ofono_2.19.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r21"
+PR = "r22"
 
 # The modem stack differs per machine class. The default is the mainline
 # kernel stack; a Halium device instead drives its modem through
@@ -136,6 +136,23 @@ SRC_URI:append = " \
   file://0191-voicecall-show-calls-of-an-IMS-client-on-the-host-be.patch \
   file://0192-hfp_ag_bluez5-take-the-HUP-watch-out-of-epoll-before.patch \
   file://0193-unit-test-hfp-ag-bluez5-drops-the-HUP-watch-from-epo.patch \
+"
+
+# Embedded QMUX modems whose data goes through an IP accelerator (MSM8992/MSM8994,
+# IPA v2): their data link, the IMS bearer the modem raises only for an IMS data
+# connection manager on the AP (VoLTE through luneos-imsd), and the ISIM read
+# through a logical channel. Found bringing up the Lumia 950 (talkman).
+SRC_URI:append = " \
+  file://0194-gobi-embedded-modems-with-an-IP-accelerator-data-lin.patch \
+  file://0195-qmimodem-sim-confirm-a-halted-subscription.patch \
+  file://0196-qmimodem-gprs-get-the-LTE-attach-parameters-once-reg.patch \
+  file://0197-gprs-store-the-APN-of-an-automatic-context.patch \
+  file://0198-gprs-ignore-the-attach-status-until-the-atom-is-regi.patch \
+  file://0199-gprs-report-the-P-CSCF-addresses-in-a-context-s-sett.patch \
+  file://0200-qmimodem-gprs-set-a-context-id-range.patch \
+  file://0201-qmimodem-IMS-bearer-for-VoLTE-through-an-AP-hosted-I.patch \
+  file://0202-qmimodem-sim-read-the-files-of-a-non-primary-applica.patch \
+  file://0203-sim-publish-the-ISIM-home-domain-and-public-identiti.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
