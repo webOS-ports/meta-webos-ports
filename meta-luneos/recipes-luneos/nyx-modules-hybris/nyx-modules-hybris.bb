@@ -32,9 +32,7 @@ COMPATIBLE_MACHINE = "^halium$"
 
 PV = "0.1.0-2+git"
 PR = "r17"
-SRCREV = "2f38ff26bfe5310c797918b764b28166dd170ae7"
-# 2f38ff26 is on herrie/gnss-aidl (the AIDL GNSS backend), not yet merged into master; back to master once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/gnss-aidl"
+SRCREV = "89f6a8caedaf5ccd41931ee743b87e77a1adea16"
 
 inherit webos_ports_repo
 inherit webos_cmake

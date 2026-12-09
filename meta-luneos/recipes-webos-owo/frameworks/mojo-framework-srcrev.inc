@@ -8,8 +8,8 @@
 # pin needs that file uploaded to the release, with its SHA-256 and size below, before
 # mojo-framework-installer is any use; legacy-fetch refuses a file that does not match both.
 #
-MOJO_FRAMEWORK_SRCREV = "4d658db919ffe7244e032390ece5ebc176c441d8"
-MOJO_FRAMEWORK_SHA256 = "a34674acd4579eb9ac81c7d7a8caa3b627cfc35a63c7c512d5ab913c3e455990"
-MOJO_FRAMEWORK_SIZE = "1219292"
+MOJO_FRAMEWORK_SRCREV = "7c3a6282b195a13270ca6208bbc64853529bcca1"
+MOJO_FRAMEWORK_SHA256 = "8f0a59104ff4560563cef0f80f8cd8ad13f8ee71ac5f5b29e6f5877ace58a732"
+MOJO_FRAMEWORK_SIZE = "1219348"
 
 LEGACY_COMPAT_RELEASE ?= "https://github.com/webOS-ports/legacy-compat/releases/download/20261203"

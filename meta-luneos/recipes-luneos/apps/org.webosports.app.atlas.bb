@@ -19,7 +19,7 @@ PR = "r3"
 
 # master, which has pull requests #14 (lock in landscape), #16 (its own page on a
 # load error), #17 (leave address editing on blur) and #18 (help.luneos.org).
-SRCREV = "e747f8a288e89a73fa21d2d052056ad2e0690138"
+SRCREV = "cd11d219408d69ccf76a76c6fd4b0ef05c5c397f"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 

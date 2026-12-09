@@ -18,7 +18,7 @@ WEBRUNTIME_REPO_VERSION = "158"
 # tarball carries third_party/litert's prebuilt binaries as Git LFS pointers
 # with no objects behind them, and nothing here uses them.
 SRC_URI = "git://github.com/webos-ports/chromium158.git;protocol=https;branch=main;name=chromium;lfs=0"
-SRCREV = "fbe6244b4a3668fe9dc216150580901049677de6"
+SRCREV = "2bc6bfa90897ca6d6099b1000051cbe75fba63b9"
 
 # The prebuilt toolchains below are too big for GitHub (100 MiB per file), so
 # they stay out of the repo and come from the release tarball of the same
