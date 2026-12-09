@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mishael Stephenson <Starkka15@gmail.com>
+Date: Tue, 8 Dec 2026 20:52:34 -0500
+Subject: [PATCH 1/7] netcfg: main-table P-CSCF route fallback without policy
+ routing
+
+On kernels built without CONFIG_IPV6_MULTIPLE_TABLES (e.g. the LuneOS
+talkman/MSM8992 defconfig) RTM_NEWRULE returns EOPNOTSUPP, so imsd cannot
+install its source-based rule into table 1771 and ims_netcfg_up() fails,
+leaving SIP unable to reach the P-CSCF. Fall back to installing a host
+route to each P-CSCF in the main routing table, sourced from the IMS
+address, which needs no policy routing.
+Upstream-Status: Pending
+Signed-off-by: Mishael Stephenson <Starkka15@gmail.com>
+---
+ src/netcfg.c | 43 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/src/netcfg.c b/src/netcfg.c
+index f40059f..ca3732a 100644
+--- a/src/netcfg.c
++++ b/src/netcfg.c
+@@ -189,6 +189,28 @@ static gboolean talk_invalid(const char *addr, GError **error)
+ #define IMS_RT_TABLE 1771               /* imsd's own; any unused number */
+ #define IMS_RULE_PRIORITY 1771
+ 
++/* a host route to one address on this PDN, in the main table, sourced from
++ * our IMS address: the fallback when the kernel lacks source-based policy
++ * routing (CONFIG_IPV6_MULTIPLE_TABLES off), so SIP still reaches it. */
++static gsize ims_rtnl_host_route(guint8 *buf, gsize size, gboolean add, int ifindex,
++                                 const char *dst, const char *gateway, const char *src)
++{
++    int fam = ims_addr_family(dst);
++    struct rtmsg h = { .rtm_family = (guint8)fam, .rtm_dst_len = (guint8)host_len(fam),
++                       .rtm_table = RT_TABLE_MAIN, .rtm_protocol = RTPROT_STATIC,
++                       .rtm_type = RTN_UNICAST, .rtm_scope = RT_SCOPE_UNIVERSE };
++    Msg m;
++
++    if (!fam || !start(&m, buf, size, add ? RTM_NEWROUTE : RTM_DELROUTE,
++                       add ? NLM_F_CREATE | NLM_F_REPLACE : 0, &h, sizeof(h)) ||
++        !attr_ip(&m, RTA_DST, fam, dst) ||
++        !attr_u32(&m, RTA_OIF, (guint32)ifindex) ||
++        !attr_ip(&m, RTA_PREFSRC, fam, src) ||
++        (gateway && !attr_ip(&m, RTA_GATEWAY, fam, gateway)))
++        return 0;
++    return m.nh->nlmsg_len;
++}
++
+ gboolean ims_netcfg_up(ImsEnv *env, GError **error)
+ {
+     guint8 buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO)));
+@@ -225,7 +247,26 @@ gboolean ims_netcfg_up(ImsEnv *env, GError **error)
+     if (!n || !talk(buf, n, 0, error))
+         return FALSE;
+     n = ims_rtnl_rule(buf, sizeof(buf), TRUE, env->vip, IMS_RT_TABLE, IMS_RULE_PRIORITY);
+-    return n && talk(buf, n, EEXIST, error);
++    if (n) {
++        GError *re = NULL;
++
++        if (talk(buf, n, EEXIST, &re))
++            return TRUE;        /* source-based policy routing is in place */
++        if (!g_error_matches(re, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED)) {
++            g_propagate_error(error, re);
++            return FALSE;
++        }
++        /* no CONFIG_IPV6_MULTIPLE_TABLES: route each P-CSCF in the main
++         * table instead, sourced from our IMS address */
++        g_clear_error(&re);
++    }
++    for (int i = 0; i < env->n_pcscf; i++) {
++        n = ims_rtnl_host_route(buf, sizeof(buf), TRUE, idx, env->pcscf[i],
++                                env->gateway, env->vip);
++        if (n && !talk(buf, n, EEXIST, error))
++            return FALSE;
++    }
++    return TRUE;
+ }
+ 
+ /* undone as far as it goes; the interface itself is oFono's */
