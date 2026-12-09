@@ -17,7 +17,9 @@ RDEPENDS:${PN} += " \
 PE = "7"
 PV = "0.6-0+git"
 
-SRCREV = "4308b918e87e7e9e4042ac393d19297fa2000740"
+SRCREV = "8c53f86b886af8940cbb7aecba4ecc9036fb9597"
+# 8c53f86b is on herrie/pending-prs (master + luna-next-cardshell PRs #538 and #539), not yet merged into master; back to that branch once both are.
+WEBOS_GIT_PARAM_BRANCH = "herrie/pending-prs"
 PR = "r1"
 
 inherit webos_ports_repo

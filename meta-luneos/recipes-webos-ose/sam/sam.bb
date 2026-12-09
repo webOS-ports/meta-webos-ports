@@ -16,11 +16,13 @@ RDEPENDS:${PN} += "${VIRTUAL-RUNTIME_webos-customization}"
 
 VIRTUAL-RUNTIME_webos-customization ?= ""
 
-SRCREV = "334f483a72114f35dfb4ad3c9060b3497613dce8"
+SRCREV = "ce13e2aeb9f4211d8ce6c1db494a873ddcecb6ff"
+# ce13e2ae is on herrie/unified-settings (sam PR #18), not yet merged into webOS-ports/webOS-OSE; back to that branch once it is.
+WEBOS_GIT_PARAM_BRANCH = "herrie/unified-settings"
 
 PV = "2.0.0-81"
 
-PR = "r49"
+PR = "r50"
 
 inherit webos_component
 inherit webos_cmake

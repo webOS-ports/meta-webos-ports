@@ -3,7 +3,7 @@ SECTION = "webos/apps"
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
-DEPENDS = "qtbase qtdeclarative qtdeclarative-native"
+DEPENDS = "qtbase qtdeclarative qtdeclarative-native python3-native"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths
@@ -15,14 +15,25 @@ inherit pkgconfig
 
 PE = "6"
 PV = "0.4.0-1+git"
-SRCREV = "2155a6a9081c223f0b7a38455a31a226123fdb88"
-
-# This app is developed on qml-based, not master.
-WEBOS_GIT_PARAM_BRANCH = "qml-based"
-
 WEBOS_REPO_NAME = "org.webosports.app.settings"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
+SRCREV = "5def2b276d451f4821273587d7591006ef72ea9a"
+# 5def2b27 is on herrie/unified (org.webosports.app.settings PR #192: the unified app, light list and
+# deep search, and the Circle Search category), not yet merged into qml-based; back to that branch once it is.
+WEBOS_GIT_PARAM_BRANCH = "herrie/unified"
+
+# Regenerate the unified app's search index from the current page sources
+# before the build, so a setting that was renamed or added is searchable (and
+# can be jumped to) without anyone remembering to run the generator by hand.
+# It writes src/qml/SettingsIndex.js, which do_install then packages with the
+# rest of the qml tree. Guarded so branches that predate the script (qml-based
+# before PR #192) still build.
+do_configure:prepend() {
+    if [ -f ${S}/tools/gen-settings-index.py ]; then
+        python3 ${S}/tools/gen-settings-index.py
+    fi
+}
 
 # We don't provide android-property-service on non-Android devices, so remove it in these cases to avoid LS2 warnings/errors
 
@@ -51,7 +62,9 @@ do_install:append() {
 
 FILES:${PN} += "${webos_sysconfdir}/db \
                 ${webos_applicationsdir}/org.webosports.app.settings-common \
+                ${webos_applicationsdir}/org.webosports.app.settings \
                 ${webos_applicationsdir}/org.webosports.app.settings.accessibility \
+                ${webos_applicationsdir}/org.webosports.app.settings.circlesearch \
                 ${webos_applicationsdir}/org.webosports.app.settings.appearance \
                 ${webos_applicationsdir}/org.webosports.app.settings.applications \
                 ${webos_applicationsdir}/org.webosports.app.settings.backup \
