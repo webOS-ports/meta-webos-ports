@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 20:59:11 +0100
+Subject: [PATCH] technology: TetheringSecurity, to offer WPA3 on the hotspot
+
+0017 made the hotspot plain WPA2-PSK because MediaTek's AP firmware
+refuses stations that pick SAE. That is right as a default, but phones
+whose firmware can do it should be able to offer WPA3, as Android's
+hotspot settings do ("WPA3-Personal", "WPA2/WPA3-Personal").
+
+Adds TetheringSecurity to the WiFi technology: "wpa2" (the default,
+unchanged), "wpa2-wpa3" (WPA-PSK and SAE, PMF optional) or "wpa3" (SAE
+only, PMF required). It is saved with the other tethering settings,
+other values are refused, and it applies the next time tethering is
+switched on. The WiFi plugin passes it to gsupplicant as the access
+point's AKMs.
+
+doc/technology-api.txt documents it; unit/test-gsupplicant-security
+covers the network block for each value.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ doc/technology-api.txt           | 13 ++++++
+ gsupplicant/supplicant.c         | 17 ++++++-
+ include/technology.h             |  2 +
+ plugins/wifi.c                   | 13 ++++++
+ src/technology.c                 | 76 ++++++++++++++++++++++++++++++++
+ unit/test-gsupplicant-security.c | 19 +++++++-
+ 6 files changed, 137 insertions(+), 3 deletions(-)
+
+diff --git a/doc/technology-api.txt b/doc/technology-api.txt
+index cdf3039..c7b8465 100644
+--- a/doc/technology-api.txt
++++ b/doc/technology-api.txt
+@@ -101,6 +101,19 @@ Properties	boolean Powered [readwrite]
+ 			and is then mapped to the WPA pre-shared key clients
+ 			will have to use in order to establish a connection.
+ 
++		string TetheringSecurity [readwrite]
++
++			What the tethering access point offers when it has a
++			passphrase: "wpa2" (WPA2-PSK, the default),
++			"wpa2-wpa3" (WPA2-PSK and WPA3-SAE, PMF optional) or
++			"wpa3" (WPA3-SAE only, PMF required).
++
++			A change takes effect the next time tethering is
++			switched on. Not every driver can offer SAE in AP
++			mode, which is why WPA2 is the default.
++
++			This property is only valid for the WiFi technology.
++
+ 		int TetheringFreq [readwrite]
+ 
+ 			The tethering access point frequency
+diff --git a/gsupplicant/supplicant.c b/gsupplicant/supplicant.c
+index 1f6e89d..20c22c7 100644
+--- a/gsupplicant/supplicant.c
++++ b/gsupplicant/supplicant.c
+@@ -5388,7 +5388,22 @@ static void add_network_security(DBusMessageIter *dict, GSupplicantSSID *ssid,
+ 		 * so no client could join the hotspot at all.
+ 		 */
+ 		if (ssid->mode == G_SUPPLICANT_MODE_MASTER) {
+-			key_mgmt = "WPA-PSK";
++			/*
++			 * WPA3 only when asked for (TetheringSecurity):
++			 * SAE only needs PMF, transition mode offers it.
++			 */
++			if (!(ssid->keymgmt & G_SUPPLICANT_KEYMGMT_SAE)) {
++				key_mgmt = "WPA-PSK";
++			} else if (ssid->keymgmt &
++					G_SUPPLICANT_KEYMGMT_WPA_PSK) {
++				key_mgmt = "WPA-PSK SAE";
++				ieee80211w = G_SUPPLICANT_MFP_OPTIONAL;
++				add_network_ieee80211w(dict, ssid, ieee80211w);
++			} else {
++				key_mgmt = "SAE";
++				ieee80211w = G_SUPPLICANT_MFP_REQUIRED;
++				add_network_ieee80211w(dict, ssid, ieee80211w);
++			}
+ 		} else {
+ 			/*
+ 			 * SAE-EXT-KEY (AKM 24, Wi-Fi 7 and 6 GHz) is only
+diff --git a/include/technology.h b/include/technology.h
+index 5b0a5b5..efda123 100644
+--- a/include/technology.h
++++ b/include/technology.h
+@@ -48,6 +48,8 @@ enum connman_service_type connman_technology_get_type
+ 
+ bool connman_technology_get_wifi_tethering(const struct connman_technology *technology,
+ 					const char **ssid, const char **psk, int *freq);
++const char *connman_technology_get_wifi_tethering_security(
++				const struct connman_technology *technology);
+ 
+ bool connman_technology_is_tethering_allowed(enum connman_service_type type);
+ 
+diff --git a/plugins/wifi.c b/plugins/wifi.c
+index 8a9c949..e650859 100644
+--- a/plugins/wifi.c
++++ b/plugins/wifi.c
+@@ -3996,11 +3996,24 @@ static GSupplicantSSID *ssid_ap_init(const struct connman_technology *technology
+ 		ap->security = G_SUPPLICANT_SECURITY_NONE;
+ 		ap->passphrase = NULL;
+ 	} else {
++		const char *security =
++			connman_technology_get_wifi_tethering_security(
++								technology);
++
+ 		ap->security = G_SUPPLICANT_SECURITY_PSK;
+ 		ap->protocol = G_SUPPLICANT_PROTO_RSN;
+ 		ap->pairwise_cipher = G_SUPPLICANT_PAIRWISE_CCMP;
+ 		ap->group_cipher = G_SUPPLICANT_GROUP_CCMP;
+ 		ap->passphrase = g_strdup(passphrase);
++
++		/* The AKMs the hotspot offers, see TetheringSecurity */
++		if (g_str_equal(security, "wpa3"))
++			ap->keymgmt = G_SUPPLICANT_KEYMGMT_SAE;
++		else if (g_str_equal(security, "wpa2-wpa3"))
++			ap->keymgmt = G_SUPPLICANT_KEYMGMT_WPA_PSK |
++						G_SUPPLICANT_KEYMGMT_SAE;
++		else
++			ap->keymgmt = G_SUPPLICANT_KEYMGMT_WPA_PSK;
+ 	}
+ 
+ 	return ap;
+diff --git a/src/technology.c b/src/technology.c
+index 2d17505..957a067 100644
+--- a/src/technology.c
++++ b/src/technology.c
+@@ -70,6 +70,8 @@ struct connman_technology {
+ 					      */
+ 	char *tethering_ident;
+ 	char *tethering_passphrase;
++	/* "wpa2", "wpa2-wpa3" or "wpa3"; NULL is wpa2 */
++	char *tethering_security;
+ 	int tethering_freq;
+ 	char *tethering_ipaddress;
+ 
+@@ -161,6 +163,13 @@ static const char *get_name(enum connman_service_type type)
+ 	return NULL;
+ }
+ 
++static bool tethering_security_valid(const char *security)
++{
++	return g_str_equal(security, "wpa2") ||
++		g_str_equal(security, "wpa2-wpa3") ||
++		g_str_equal(security, "wpa3");
++}
++
+ static void technology_save(struct connman_technology *technology)
+ {
+ 	GKeyFile *keyfile;
+@@ -198,6 +207,14 @@ static void technology_save(struct connman_technology *technology)
+ 		g_free(enc);
+ 	}
+ 
++	if (technology->tethering_security)
++		g_key_file_set_string(keyfile, identifier,
++					"Tethering.Security",
++					technology->tethering_security);
++	else
++		g_key_file_remove_key(keyfile, identifier,
++					"Tethering.Security", NULL);
++
+ 	if (technology->tethering_freq == 0)
+ 		technology->tethering_freq = 2412;
+ 
+@@ -441,6 +458,20 @@ bool connman_technology_get_wifi_tethering(const struct connman_technology *tech
+ 	return true;
+ }
+ 
++/*
++ * What the hotspot offers: "wpa2" (WPA2-PSK, the default), "wpa2-wpa3"
++ * (WPA2-PSK and SAE) or "wpa3" (SAE only). WPA2 stays the default because
++ * not every phone's AP firmware can do SAE.
++ */
++const char *connman_technology_get_wifi_tethering_security(
++				const struct connman_technology *technology)
++{
++	if (!technology || !technology->tethering_security)
++		return "wpa2";
++
++	return technology->tethering_security;
++}
++
+ static void free_rfkill(gpointer data)
+ {
+ 	struct connman_rfkill *rfkill = data;
+@@ -515,6 +546,15 @@ static void technology_load(struct connman_technology *technology)
+ 	technology->tethering_freq = g_key_file_get_integer(keyfile,
+ 				identifier, "Tethering.Freq", NULL);
+ 
++	technology->tethering_security = g_key_file_get_string(keyfile,
++				identifier, "Tethering.Security", NULL);
++	if (technology->tethering_security &&
++			!tethering_security_valid(
++					technology->tethering_security)) {
++		g_free(technology->tethering_security);
++		technology->tethering_security = NULL;
++	}
++
+ 	technology->tethering_ipaddress = g_key_file_get_string(keyfile,
+ 				identifier, "Tethering.IP", NULL);
+ 
+@@ -695,6 +735,15 @@ static void append_properties(DBusMessageIter *iter,
+ 					DBUS_TYPE_STRING,
+ 					&technology->tethering_passphrase);
+ 
++	if (technology->type == CONNMAN_SERVICE_TYPE_WIFI) {
++		const char *security =
++			connman_technology_get_wifi_tethering_security(
++								technology);
++
++		connman_dbus_dict_append_basic(&dict, "TetheringSecurity",
++					DBUS_TYPE_STRING, &security);
++	}
++
+ 	connman_dbus_dict_append_basic(&dict, "TetheringFreq",
+ 				DBUS_TYPE_INT32,
+ 				&technology->tethering_freq);
+@@ -1130,6 +1179,32 @@ static DBusMessage *set_property(DBusConnection *conn,
+ 					DBUS_TYPE_STRING,
+ 					&technology->tethering_passphrase);
+ 		}
++	} else if (g_str_equal(name, "TetheringSecurity")) {
++		const char *str;
++
++		if (type != DBUS_TYPE_STRING)
++			return __connman_error_invalid_arguments(msg);
++
++		if (technology->type != CONNMAN_SERVICE_TYPE_WIFI)
++			return __connman_error_not_supported(msg);
++
++		dbus_message_iter_get_basic(&value, &str);
++
++		if (!tethering_security_valid(str))
++			return __connman_error_invalid_arguments(msg);
++
++		/* Takes effect the next time tethering is switched on. */
++		if (g_strcmp0(connman_technology_get_wifi_tethering_security(
++						technology), str) != 0) {
++			g_free(technology->tethering_security);
++			technology->tethering_security = g_strdup(str);
++			technology_save(technology);
++
++			connman_dbus_property_changed_basic(technology->path,
++					CONNMAN_TECHNOLOGY_INTERFACE,
++					"TetheringSecurity",
++					DBUS_TYPE_STRING, &str);
++		}
+ 	} else if (g_str_equal(name, "TetheringFreq")) {
+ 		dbus_int32_t freq;
+ 
+@@ -1503,6 +1578,7 @@ static void technology_put(struct connman_technology *technology)
+ 	g_free(technology->regdom);
+ 	g_free(technology->tethering_ident);
+ 	g_free(technology->tethering_passphrase);
++	g_free(technology->tethering_security);
+ 	g_free(technology->tethering_ipaddress);
+ 	g_free(technology);
+ }
+diff --git a/unit/test-gsupplicant-security.c b/unit/test-gsupplicant-security.c
+index de3cf59..665fa74 100644
+--- a/unit/test-gsupplicant-security.c
++++ b/unit/test-gsupplicant-security.c
+@@ -342,7 +342,7 @@ static void test_join_suite_b_192(void)
+ 	g_hash_table_destroy(t);
+ }
+ 
+-static void test_hotspot_stays_wpa2(void)
++static void test_hotspot(void)
+ {
+ 	GSupplicantSSID ssid;
+ 	GHashTable *t;
+@@ -354,8 +354,23 @@ static void test_hotspot_stays_wpa2(void)
+ 	ssid.group_cipher = G_SUPPLICANT_GROUP_CCMP;
+ 	t = network_block(&ssid, G_SUPPLICANT_KEYMGMT_SAE);
+ 	assert_value(t, "key_mgmt", "WPA-PSK");
++	assert_value(t, "ieee80211w", NULL);
+ 	assert_value(t, "sae_pwe", NULL);
+ 	g_hash_table_destroy(t);
++
++	/* TetheringSecurity wpa2-wpa3 */
++	ssid.keymgmt = G_SUPPLICANT_KEYMGMT_WPA_PSK | G_SUPPLICANT_KEYMGMT_SAE;
++	t = network_block(&ssid, 0);
++	assert_value(t, "key_mgmt", "WPA-PSK SAE");
++	assert_value(t, "ieee80211w", "1");
++	g_hash_table_destroy(t);
++
++	/* TetheringSecurity wpa3 */
++	ssid.keymgmt = G_SUPPLICANT_KEYMGMT_SAE;
++	t = network_block(&ssid, 0);
++	assert_value(t, "key_mgmt", "SAE");
++	assert_value(t, "ieee80211w", "2");
++	g_hash_table_destroy(t);
+ }
+ 
+ static void test_join_eap_methods(void)
+@@ -483,7 +498,7 @@ int main(int argc, char *argv[])
+ 	g_test_add_func("/gsupplicant/join/enterprise", test_join_enterprise);
+ 	g_test_add_func("/gsupplicant/join/suite-b-192",
+ 					test_join_suite_b_192);
+-	g_test_add_func("/gsupplicant/join/hotspot", test_hotspot_stays_wpa2);
++	g_test_add_func("/gsupplicant/join/hotspot", test_hotspot);
+ 	g_test_add_func("/gsupplicant/join/eap-methods",
+ 					test_join_eap_methods);
+ 	g_test_add_func("/gsupplicant/network/keymgmt-union",
+-- 
+2.53.0
+

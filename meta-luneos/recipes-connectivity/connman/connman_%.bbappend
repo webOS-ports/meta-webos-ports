@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 # oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r3"
+PR = "r4"
 
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
@@ -149,6 +149,25 @@ SRC_URI += " \
     file://0029-iptables-move-jumps-back-when-entries-before-their-t.patch \
     file://0030-iptables-forget-the-table-when-the-kernel-refuses-a-.patch \
     file://0031-unit-test-iptables-against-a-kernel-that-holds-and-c.patch \
+"
+
+# Wi-Fi security as other phones have it now. connman joined WPA3-Personal
+# only, called an Enhanced Open (OWE) network WEP, and could not join one
+# that offers only WPA3-Enterprise 192-bit: wpa_supplicant's newer AKMs were
+# not in its table. Now WPA2/WPA3 transition networks are joined with SAE
+# where the access point has it, 802.1X networks with PMF where it is on
+# offer, Suite-B-only ones with GCMP-256, OWE ones with OWE (0032).
+# 802.1X: EAP-PWD, OCSP, and PEAP/TTLS without a Phase2 (0033). The AKMs a
+# network offers as the service's KeyManagement, so Settings can say WPA3
+# (0034). TetheringSecurity, for a WPA2/WPA3 or WPA3 hotspot (0035). EAP-TLS
+# with an unencrypted key, a PEM with the key in it, or a PKCS#12 file
+# (0036). With their unit tests, in unit/test-gsupplicant-security.
+SRC_URI += " \
+    file://0032-gsupplicant-join-WPA3-Enterprise-192-bit-and-Enhance.patch \
+    file://0033-802.1X-EAP-PWD-OCSP-and-PEAP-TTLS-without-a-Phase2.patch \
+    file://0034-service-publish-the-key-management-a-WiFi-network-of.patch \
+    file://0035-technology-TetheringSecurity-to-offer-WPA3-on-the-ho.patch \
+    file://0036-gsupplicant-EAP-TLS-with-an-unencrypted-key-or-a-PKC.patch \
 "
 
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's

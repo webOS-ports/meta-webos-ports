@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 20:55:55 +0100
+Subject: [PATCH] 802.1X: EAP-PWD, OCSP, and PEAP/TTLS without a Phase2
+
+Three things the enterprise networks Android joins need that connman
+could not express:
+
+- EAP-PWD (EAP = pwd): a password-only method that authenticates both
+  ends without certificates. wpa_supplicant gets eap PWD, the identity
+  and the password.
+- OCSP: a provisioning file can now say whether the authentication
+  server's certificate status is checked, as Android's "Online
+  certificate status": none, request, require or require-all, sent as
+  wpa_supplicant's ocsp. Other values are warned about and ignored.
+- PEAP and TTLS without a Phase2 were given an eap method and an
+  identity but no password, since the password was only added together
+  with the phase2 string, so the network could only fail to
+  authenticate. Leaving phase2 out is valid; wpa_supplicant then tries
+  its inner methods in turn.
+
+doc/config-format.txt documents the new values, and
+unit/test-gsupplicant-security covers what is sent.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ doc/config-format.txt            |  8 ++++++-
+ gsupplicant/gsupplicant.h        |  2 ++
+ gsupplicant/supplicant.c         | 36 +++++++++++++++++++++++++++-----
+ plugins/wifi.c                   | 14 +++++++++++++
+ src/config.c                     | 32 ++++++++++++++++++++++++++++
+ src/network.c                    |  7 +++++++
+ src/service.c                    | 12 +++++++++++
+ unit/test-gsupplicant-security.c | 34 ++++++++++++++++++++++++++++++
+ 8 files changed, 139 insertions(+), 6 deletions(-)
+
+diff --git a/doc/config-format.txt b/doc/config-format.txt
+index cdde9cb..8988bc6 100644
+--- a/doc/config-format.txt
++++ b/doc/config-format.txt
+@@ -80,7 +80,7 @@ The following options are valid if Type is "wifi"
+ - SSID: A hexadecimal representation of an 802.11 SSID. Use this format to
+   encode special characters including starting or ending spaces. If the SSID
+   field is omitted, the Name field is used instead.
+-- EAP: EAP type. We currently only support tls, ttls or peap.
++- EAP: EAP type. We currently only support tls, ttls, peap or pwd.
+ - CACertFile: File path to CA certificate file (PEM/DER).
+ - ClientCertFile: File path to client certificate file (PEM/DER).
+ - PrivateKeyFile: File path to client private key file (PEM/DER/PFX).
+@@ -100,9 +100,15 @@ The following options are valid if Type is "wifi"
+   for EAP.
+ - DomainMatch: This FQDN is used as a full match requirement for the
+   authentication server certificate for EAP.
++- OCSP: Whether the status of the authentication server certificate is checked
++  with OCSP stapling: 'none' (the default), 'request' (ask for it, accept the
++  certificate without), 'require' (the server certificate must have a good
++  status) or 'require-all' (every certificate in its chain must).
+ - Phase2: Phase2 (inner authentication with TLS tunnel) authentication method.
+   Prefix the value with "EAP-" to indicate the usage of an EAP-based inner
+   authentication method (should only be used with EAP = TTLS).
++  When not set for peap or ttls, wpa_supplicant tries the inner methods it
++  supports in turn.
+ - Passphrase: RSN/WPA/WPA2 Passphrase
+ - Security: The security type of the network. Possible values are 'psk'
+   (WPA/WPA2 PSK), 'ieee8021x' (WPA EAP), 'none' and 'wep'. When not set, the
+diff --git a/gsupplicant/gsupplicant.h b/gsupplicant/gsupplicant.h
+index b73f5dc..d1d66e0 100644
+--- a/gsupplicant/gsupplicant.h
++++ b/gsupplicant/gsupplicant.h
+@@ -166,6 +166,8 @@ struct _GSupplicantSSID {
+ 	const char *altsubject_match;
+ 	const char *domain_suffix_match;
+ 	const char *domain_match;
++	/* wpa_supplicant's ocsp: 0 none, 1 request, 2 require, 3 all */
++	unsigned int ocsp;
+ 	const char *client_cert_path;
+ 	const char *private_key_path;
+ 	const char *private_key_passphrase;
+diff --git a/gsupplicant/supplicant.c b/gsupplicant/supplicant.c
+index 67001af..6bb10d2 100644
+--- a/gsupplicant/supplicant.c
++++ b/gsupplicant/supplicant.c
+@@ -5043,9 +5043,6 @@ static void add_network_security_peap(DBusMessageIter *dict,
+ 	if (!ssid->passphrase)
+ 		return;
+ 
+-	if (!ssid->phase2_auth)
+-		return;
+-
+ 	if (ssid->client_cert_path) {
+ 		if (!ssid->private_key_path)
+ 			return;
+@@ -5067,7 +5064,15 @@ static void add_network_security_peap(DBusMessageIter *dict,
+ 
+ 	}
+ 
+-	if(g_strcmp0(ssid->phase2_auth, "GTC") == 0 && g_strcmp0(ssid->eap, "ttls") == 0)
++	/*
++	 * Without a Phase2 the network was given no password at all, so it
++	 * could only fail. wpa_supplicant tries its inner methods in turn
++	 * when phase2 is left out, which is what an unset Phase2 should do.
++	 */
++	if (!ssid->phase2_auth)
++		phase2_auth = NULL;
++	else if (g_strcmp0(ssid->phase2_auth, "GTC") == 0 &&
++					g_strcmp0(ssid->eap, "ttls") == 0)
+ 		phase2_auth = g_strdup_printf("autheap=%s", ssid->phase2_auth);
+ 	else if (g_str_has_prefix(ssid->phase2_auth, "EAP-")) {
+ 		phase2_auth = g_strdup_printf("autheap=%s",
+@@ -5084,13 +5089,28 @@ static void add_network_security_peap(DBusMessageIter *dict,
+ 						DBUS_TYPE_STRING,
+ 						&ssid->ca_cert_path);
+ 
+-	supplicant_dbus_dict_append_basic(dict, "phase2",
++	if (phase2_auth)
++		supplicant_dbus_dict_append_basic(dict, "phase2",
+ 						DBUS_TYPE_STRING,
+ 						&phase2_auth);
+ 
+ 	g_free(phase2_auth);
+ }
+ 
++/*
++ * EAP-PWD: a password only, authenticated both ways without certificates.
++ */
++static void add_network_security_pwd(DBusMessageIter *dict,
++					GSupplicantSSID *ssid)
++{
++	if (!ssid->passphrase)
++		return;
++
++	supplicant_dbus_dict_append_basic(dict, "password",
++						DBUS_TYPE_STRING,
++						&ssid->passphrase);
++}
++
+ static void add_network_security_eap(DBusMessageIter *dict,
+ 					GSupplicantSSID *ssid)
+ {
+@@ -5104,6 +5124,8 @@ static void add_network_security_eap(DBusMessageIter *dict,
+ 	} else if (g_strcmp0(ssid->eap, "peap") == 0 ||
+ 				g_strcmp0(ssid->eap, "ttls") == 0) {
+ 		add_network_security_peap(dict, ssid);
++	} else if (g_strcmp0(ssid->eap, "pwd") == 0) {
++		add_network_security_pwd(dict, ssid);
+ 	} else
+ 		return;
+ 
+@@ -5140,6 +5162,10 @@ static void add_network_security_eap(DBusMessageIter *dict,
+ 						     DBUS_TYPE_STRING,
+ 						     &ssid->domain_match);
+ 
++	if (ssid->ocsp)
++		supplicant_dbus_dict_append_basic(dict, "ocsp",
++						DBUS_TYPE_UINT32, &ssid->ocsp);
++
+ 	g_free(eap_value);
+ }
+ 
+diff --git a/plugins/wifi.c b/plugins/wifi.c
+index 72d7b14..06572cf 100644
+--- a/plugins/wifi.c
++++ b/plugins/wifi.c
+@@ -2634,6 +2634,18 @@ static GSupplicantSecurity network_security(const char *security)
+ 	return G_SUPPLICANT_SECURITY_UNKNOWN;
+ }
+ 
++/* OCSP as config.c accepts it, as wpa_supplicant's number. */
++static unsigned int ocsp_value(const char *ocsp)
++{
++	if (g_strcmp0(ocsp, "request") == 0)
++		return 1;
++	if (g_strcmp0(ocsp, "require") == 0)
++		return 2;
++	if (g_strcmp0(ocsp, "require-all") == 0)
++		return 3;
++	return 0;
++}
++
+ static void ssid_init(GSupplicantSSID *ssid, struct connman_network *network)
+ {
+ 	struct wifi_network *network_data = connman_network_get_data(network);
+@@ -2691,6 +2703,8 @@ static void ssid_init(GSupplicantSSID *ssid, struct connman_network *network)
+ 		connman_network_get_string(network, "WiFi.DomainSuffixMatch"));
+ 	ssid->domain_match = g_strdup(
+ 		connman_network_get_string(network, "WiFi.DomainMatch"));
++	ssid->ocsp = ocsp_value(
++		connman_network_get_string(network, "WiFi.OCSP"));
+ 	ssid->client_cert_path = g_strdup(
+ 		connman_network_get_string(network, "WiFi.ClientCertFile"));
+ 	ssid->private_key_path = g_strdup(
+diff --git a/src/config.c b/src/config.c
+index d283218..b9e4f10 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -51,6 +51,7 @@ struct connman_config_service {
+ 	char *altsubject_match;
+ 	char *domain_suffix_match;
+ 	char *domain_match;
++	char *ocsp;
+ 	char *client_cert_file;
+ 	char *private_key_file;
+ 	char *private_key_passphrase;
+@@ -110,6 +111,7 @@ static bool cleanup = false;
+ #define SERVICE_KEY_ALT_SUBJECT_MATCH  "AltSubjectMatch"
+ #define SERVICE_KEY_DOMAIN_SUFF_MATCH  "DomainSuffixMatch"
+ #define SERVICE_KEY_DOMAIN_MATCH       "DomainMatch"
++#define SERVICE_KEY_OCSP               "OCSP"
+ #define SERVICE_KEY_PHASE2             "Phase2"
+ #define SERVICE_KEY_PASSPHRASE         "Passphrase"
+ #define SERVICE_KEY_SECURITY           "Security"
+@@ -148,6 +150,7 @@ static const char *service_possible_keys[] = {
+ 	SERVICE_KEY_ALT_SUBJECT_MATCH,
+ 	SERVICE_KEY_DOMAIN_SUFF_MATCH,
+ 	SERVICE_KEY_DOMAIN_MATCH,
++	SERVICE_KEY_OCSP,
+ 	SERVICE_KEY_PHASE2,
+ 	SERVICE_KEY_PASSPHRASE,
+ 	SERVICE_KEY_SECURITY,
+@@ -165,6 +168,18 @@ static const char *service_possible_keys[] = {
+ 	NULL,
+ };
+ 
++/*
++ * OCSP: whether the RADIUS server's certificate status is asked for, as in
++ * wpa_supplicant's ocsp: "none" (0), "request" (1), "require" (2) or
++ * "require-all" (3, every certificate in the chain).
++ */
++static bool ocsp_valid(const char *value)
++{
++	return g_str_equal(value, "none") || g_str_equal(value, "request") ||
++		g_str_equal(value, "require") ||
++		g_str_equal(value, "require-all");
++}
++
+ static void unregister_config(gpointer data)
+ {
+ 	struct connman_config *config = data;
+@@ -247,6 +262,7 @@ free_only:
+ 	g_free(config_service->altsubject_match);
+ 	g_free(config_service->domain_suffix_match);
+ 	g_free(config_service->domain_match);
++	g_free(config_service->ocsp);
+ 	g_free(config_service->client_cert_file);
+ 	g_free(config_service->private_key_file);
+ 	g_free(config_service->private_key_passphrase);
+@@ -727,6 +743,19 @@ static bool load_service(GKeyFile *keyfile, const char *group,
+ 		service->domain_match = str;
+ 	}
+ 
++	str = __connman_config_get_string(keyfile, group,
++					SERVICE_KEY_OCSP, NULL);
++	if (str) {
++		if (!ocsp_valid(str)) {
++			connman_warn("Invalid %s \"%s\" in %s, ignored",
++					SERVICE_KEY_OCSP, str, group);
++			g_free(str);
++		} else {
++			g_free(service->ocsp);
++			service->ocsp = str;
++		}
++	}
++
+ 	str = __connman_config_get_string(keyfile, group, SERVICE_KEY_PHASE2, NULL);
+ 	if (str) {
+ 		g_free(service->phase2);
+@@ -1142,6 +1171,9 @@ static void provision_service_wifi(struct connman_config_service *config,
+ 		__connman_service_set_string(service, "DomainMatch",
+ 							config->domain_match);
+ 
++	if (config->ocsp)
++		__connman_service_set_string(service, "OCSP", config->ocsp);
++
+ 	if (config->client_cert_file)
+ 		__connman_service_set_string(service, "ClientCertFile",
+ 						config->client_cert_file);
+diff --git a/src/network.c b/src/network.c
+index 927efbf..24cd17a 100644
+--- a/src/network.c
++++ b/src/network.c
+@@ -101,6 +101,7 @@ struct connman_network {
+ 		char *altsubject_match;
+ 		char *domain_suffix_match;
+ 		char *domain_match;
++		char *ocsp;
+ 		char *client_cert_path;
+ 		char *private_key_path;
+ 		char *private_key_passphrase;
+@@ -1243,6 +1244,7 @@ static void network_destruct(struct connman_network *network)
+ 	g_free(network->wifi.altsubject_match);
+ 	g_free(network->wifi.domain_suffix_match);
+ 	g_free(network->wifi.domain_match);
++	g_free(network->wifi.ocsp);
+ 	g_free(network->wifi.client_cert_path);
+ 	g_free(network->wifi.private_key_path);
+ 	g_free(network->wifi.private_key_passphrase);
+@@ -2215,6 +2217,9 @@ int connman_network_set_string(struct connman_network *network,
+ 	} else if (g_str_equal(key, "WiFi.DomainMatch")) {
+ 		g_free(network->wifi.domain_match);
+ 		network->wifi.domain_match = g_strdup(value);
++	} else if (g_str_equal(key, "WiFi.OCSP")) {
++		g_free(network->wifi.ocsp);
++		network->wifi.ocsp = g_strdup(value);
+ 	} else if (g_str_equal(key, "WiFi.ClientCertFile")) {
+ 		g_free(network->wifi.client_cert_path);
+ 		network->wifi.client_cert_path = g_strdup(value);
+@@ -2281,6 +2286,8 @@ const char *connman_network_get_string(struct connman_network *network,
+ 		return network->wifi.domain_suffix_match;
+ 	else if (g_str_equal(key, "WiFi.DomainMatch"))
+ 		return network->wifi.domain_match;
++	else if (g_str_equal(key, "WiFi.OCSP"))
++		return network->wifi.ocsp;
+ 	else if (g_str_equal(key, "WiFi.ClientCertFile"))
+ 		return network->wifi.client_cert_path;
+ 	else if (g_str_equal(key, "WiFi.PrivateKeyFile"))
+diff --git a/src/service.c b/src/service.c
+index cb04384..a8dd9f3 100644
+--- a/src/service.c
++++ b/src/service.c
+@@ -188,6 +188,7 @@ struct connman_service {
+ 	char *altsubject_match;
+ 	char *domain_suffix_match;
+ 	char *domain_match;
++	char *ocsp;
+ 	char *client_cert_file;
+ 	char *private_key_file;
+ 	char *private_key_passphrase;
+@@ -7656,6 +7657,9 @@ bool __connman_service_remove(struct connman_service *service)
+ 	g_free(service->domain_match);
+ 	service->domain_match = NULL;
+ 
++	g_free(service->ocsp);
++	service->ocsp = NULL;
++
+ 	g_free(service->agent_identity);
+ 	service->agent_identity = NULL;
+ 
+@@ -8306,6 +8310,7 @@ static void service_free(gpointer user_data)
+ 	g_free(service->altsubject_match);
+ 	g_free(service->domain_suffix_match);
+ 	g_free(service->domain_match);
++	g_free(service->ocsp);
+ 	g_free(service->client_cert_file);
+ 	g_free(service->private_key_file);
+ 	g_free(service->private_key_passphrase);
+@@ -9119,6 +9124,9 @@ void __connman_service_set_string(struct connman_service *service,
+ 	} else if (g_str_equal(key, "DomainMatch")) {
+ 		g_free(service->domain_match);
+ 		service->domain_match = g_strdup(value);
++	} else if (g_str_equal(key, "OCSP")) {
++		g_free(service->ocsp);
++		service->ocsp = g_strdup(value);
+ 	} else if (g_str_equal(key, "ClientCertFile")) {
+ 		g_free(service->client_cert_file);
+ 		service->client_cert_file = g_strdup(value);
+@@ -10010,6 +10018,10 @@ static void prepare_8021x(struct connman_service *service)
+ 		connman_network_set_string(service->network, "WiFi.DomainMatch",
+ 							service->domain_match);
+ 
++	if (service->ocsp)
++		connman_network_set_string(service->network, "WiFi.OCSP",
++							service->ocsp);
++
+ 	if (service->client_cert_file)
+ 		connman_network_set_string(service->network,
+ 						"WiFi.ClientCertFile",
+diff --git a/unit/test-gsupplicant-security.c b/unit/test-gsupplicant-security.c
+index 506801c..a273368 100644
+--- a/unit/test-gsupplicant-security.c
++++ b/unit/test-gsupplicant-security.c
+@@ -358,6 +358,38 @@ static void test_hotspot_stays_wpa2(void)
+ 	g_hash_table_destroy(t);
+ }
+ 
++static void test_join_eap_methods(void)
++{
++	GSupplicantSSID ssid;
++	GHashTable *t;
++
++	/* PEAP with no Phase2: the password still goes, phase2 does not */
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_IEEE8021X,
++					G_SUPPLICANT_KEYMGMT_WPA_EAP);
++	ssid.phase2_auth = NULL;
++	t = network_block(&ssid, 0);
++	assert_value(t, "eap", "PEAP");
++	assert_value(t, "password", "correct horse");
++	assert_value(t, "phase2", NULL);
++	g_hash_table_destroy(t);
++
++	ssid.phase2_auth = "MSCHAPV2";
++	t = network_block(&ssid, 0);
++	assert_value(t, "phase2", "auth=MSCHAPV2");
++	assert_value(t, "ocsp", NULL);
++	g_hash_table_destroy(t);
++
++	ssid.eap = "pwd";
++	ssid.ocsp = 2;
++	t = network_block(&ssid, 0);
++	assert_value(t, "eap", "PWD");
++	assert_value(t, "identity", "user");
++	assert_value(t, "password", "correct horse");
++	assert_value(t, "phase2", NULL);
++	assert_value(t, "ocsp", "2");
++	g_hash_table_destroy(t);
++}
++
+ /* --- a network offers what any of its access points offers -------------- */
+ 
+ static GString *changes;
+@@ -425,6 +457,8 @@ int main(int argc, char *argv[])
+ 	g_test_add_func("/gsupplicant/join/suite-b-192",
+ 					test_join_suite_b_192);
+ 	g_test_add_func("/gsupplicant/join/hotspot", test_hotspot_stays_wpa2);
++	g_test_add_func("/gsupplicant/join/eap-methods",
++					test_join_eap_methods);
+ 	g_test_add_func("/gsupplicant/network/keymgmt-union",
+ 					test_network_keymgmt_union);
+ 
+-- 
+2.53.0
+

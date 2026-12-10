@@ -1,0 +1,859 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 20:53:39 +0100
+Subject: [PATCH] gsupplicant: join WPA3-Enterprise, 192-bit and Enhanced Open
+ networks
+
+What gsupplicant asked wpa_supplicant for left out most of WPA3:
+
+- 802.1X networks got key_mgmt WPA-EAP and no ieee80211w, which is
+  wpa_supplicant's default of no PMF. An access point in WPA3-Enterprise
+  only mode requires PMF, so it could not be joined. Now WPA-EAP and
+  WPA-EAP-SHA256 with PMF optional, as Android asks for.
+- An access point offering only WPA3-Enterprise 192-bit (Suite B) was
+  not recognised as 802.1X at all. It is now, and joined with
+  WPA-EAP-SUITE-B-192, GCMP-256, BIP-GMAC-256 and PMF required.
+- Enhanced Open (OWE) networks were taken for WEP: their RSN element
+  sets Privacy and "owe" was not a known AKM. They are open networks to
+  the user and are now joined with key_mgmt OWE. An open access point in
+  OWE transition mode (the OWE transition vendor element) is joined the
+  same way when the driver reports OWE; wpa_supplicant then looks for
+  the OWE BSS and falls back to the open one.
+- An access point that offers only SAE-EXT-KEY (Wi-Fi 7) gets it asked
+  for.
+
+A network's AKMs were those of the BSS it was created from. They are
+now those of all its access points, kept up to date as access points
+come, change and go, and the WiFi plugin follows them through a new
+"KeyMgmt" network-changed notification, so what a connect asks for
+matches what is in range.
+
+While here: the IE loop stopped at ie + ie[1] + 1, one byte short of
+the element's end, so the last data byte of a truncated element was read
+from past the array.
+
+The hotspot is unchanged: still plain WPA2-PSK.
+
+With its unit test, unit/test-gsupplicant-security.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am                      |  12 +
+ gsupplicant/gsupplicant.h        |  11 +
+ gsupplicant/supplicant.c         | 181 ++++++++++++-
+ plugins/wifi.c                   |  12 +
+ unit/test-gsupplicant-security.c | 432 +++++++++++++++++++++++++++++++
+ 5 files changed, 639 insertions(+), 9 deletions(-)
+ create mode 100644 unit/test-gsupplicant-security.c
+
+diff --git a/Makefile.am b/Makefile.am
+index 8487296..006d13d 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -649,3 +649,15 @@ unit_test_rfkill_LDADD = gdbus/libgdbus-internal.la \
+ 				@GLIB_LIBS@ @DBUS_LIBS@ -ldl
+ 
+ TESTS += unit/test-rfkill
++
++# gsupplicant compiled into its test: what an access point's security is
++# taken for, and what joining it asks wpa_supplicant for.
++noinst_PROGRAMS += unit/test-gsupplicant-security
++
++unit_test_gsupplicant_security_SOURCES = gsupplicant/gsupplicant.h \
++				gsupplicant/dbus.h gsupplicant/dbus.c \
++				unit/test-gsupplicant-security.c
++unit_test_gsupplicant_security_LDADD = gdbus/libgdbus-internal.la \
++				@GLIB_LIBS@ @DBUS_LIBS@
++
++TESTS += unit/test-gsupplicant-security
+diff --git a/gsupplicant/gsupplicant.h b/gsupplicant/gsupplicant.h
+index a99c628..b73f5dc 100644
+--- a/gsupplicant/gsupplicant.h
++++ b/gsupplicant/gsupplicant.h
+@@ -62,6 +62,17 @@ extern "C" {
+ #define G_SUPPLICANT_KEYMGMT_WPA_EAP_256	(1 << 8)
+ #define G_SUPPLICANT_KEYMGMT_WPS		(1 << 9)
+ #define G_SUPPLICANT_KEYMGMT_SAE		(1 << 10)
++#define G_SUPPLICANT_KEYMGMT_WPA_EAP_SUITE_B_192	(1 << 11)
++#define G_SUPPLICANT_KEYMGMT_WPA_EAP_SHA384	(1 << 12)
++#define G_SUPPLICANT_KEYMGMT_FT_SAE		(1 << 13)
++#define G_SUPPLICANT_KEYMGMT_SAE_EXT_KEY	(1 << 14)
++#define G_SUPPLICANT_KEYMGMT_FT_SAE_EXT_KEY	(1 << 15)
++#define G_SUPPLICANT_KEYMGMT_OWE		(1 << 16)
++/*
++ * Not an AKM: an open BSS that carries the OWE transition element, pointing
++ * at the Enhanced Open BSS that serves the same network.
++ */
++#define G_SUPPLICANT_KEYMGMT_OWE_TRANSITION	(1 << 17)
+ 
+ #define G_SUPPLICANT_PROTO_WPA		(1 << 0)
+ #define G_SUPPLICANT_PROTO_RSN		(1 << 1)
+diff --git a/gsupplicant/supplicant.c b/gsupplicant/supplicant.c
+index cc0efb0..67001af 100644
+--- a/gsupplicant/supplicant.c
++++ b/gsupplicant/supplicant.c
+@@ -93,6 +93,12 @@ static struct strvalmap keymgmt_map[] = {
+ 	{ "wpa-eap-sha256",	G_SUPPLICANT_KEYMGMT_WPA_EAP_256	},
+ 	{ "wps",		G_SUPPLICANT_KEYMGMT_WPS		},
+ 	{ "sae",		G_SUPPLICANT_KEYMGMT_SAE		},
++	{ "wpa-eap-suite-b-192",	G_SUPPLICANT_KEYMGMT_WPA_EAP_SUITE_B_192 },
++	{ "wpa-eap-sha384",	G_SUPPLICANT_KEYMGMT_WPA_EAP_SHA384	},
++	{ "ft-sae",		G_SUPPLICANT_KEYMGMT_FT_SAE		},
++	{ "sae-ext-key",	G_SUPPLICANT_KEYMGMT_SAE_EXT_KEY	},
++	{ "ft-sae-ext-key",	G_SUPPLICANT_KEYMGMT_FT_SAE_EXT_KEY	},
++	{ "owe",		G_SUPPLICANT_KEYMGMT_OWE		},
+ 	{ }
+ };
+ 
+@@ -1836,6 +1842,8 @@ static char *create_group(struct g_supplicant_bss *bss)
+ 	return g_string_free(str, FALSE);
+ }
+ 
++static void update_network_keymgmt(GSupplicantNetwork *network);
++
+ static int add_or_replace_bss_to_network(struct g_supplicant_bss *bss)
+ {
+ 	GSupplicantInterface *interface = bss->interface;
+@@ -1923,6 +1931,8 @@ done:
+ 	g_hash_table_replace(bss_mapping, bss->path, interface);
+ 	g_hash_table_replace(network->bss_table, bss->path, bss);
+ 
++	update_network_keymgmt(network);
++
+ 	return 0;
+ }
+ 
+@@ -2071,6 +2081,9 @@ static void bss_process_ies(DBusMessageIter *iter, void *user_data)
+ {
+ 	struct g_supplicant_bss *bss = user_data;
+ 	const unsigned char WPS_OUI[] = { 0x00, 0x50, 0xf2, 0x04 };
++	/* Wi-Fi Alliance OUI, OWE transition mode element type */
++	const unsigned char OWE_TRANSITION_OUI_TYPE[] = {
++		0x50, 0x6f, 0x9a, 0x1c };
+ 	unsigned char *ie, *ie_end;
+ 	DBusMessageIter array;
+ 	unsigned int value;
+@@ -2096,9 +2109,26 @@ static void bss_process_ies(DBusMessageIter *iter, void *user_data)
+ 	bss->wps_capabilities = 0;
+ 	bss->keymgmt = 0;
+ 
+-	for (ie_end = ie + ie_len; ie < ie_end && ie + ie[1] + 1 <= ie_end;
++	/*
++	 * An element is its ID, its length and length bytes of data, so it
++	 * ends at ie + ie[1] + 2: stopping at + 1 let the last data byte of a
++	 * truncated element be read from past the array.
++	 */
++	for (ie_end = ie + ie_len; ie + 2 <= ie_end && ie + ie[1] + 2 <= ie_end;
+ 							ie += ie[1] + 2) {
+ 
++		/*
++		 * An open BSS in OWE transition mode names the Enhanced Open
++		 * BSS behind it in a vendor element of its own.
++		 */
++		if (ie[0] == WMM_WPA1_WPS_INFO &&
++				ie[1] >= sizeof(OWE_TRANSITION_OUI_TYPE) &&
++				memcmp(ie + 2, OWE_TRANSITION_OUI_TYPE,
++				       sizeof(OWE_TRANSITION_OUI_TYPE)) == 0) {
++			bss->keymgmt |= G_SUPPLICANT_KEYMGMT_OWE_TRANSITION;
++			continue;
++		}
++
+ 		if (ie[0] != WMM_WPA1_WPS_INFO || ie[1] < WPS_INFO_MIN_LEN ||
+ 			memcmp(ie+2, WPS_OUI, sizeof(WPS_OUI)) != 0)
+ 			continue;
+@@ -2148,21 +2178,31 @@ static void bss_compute_security(struct g_supplicant_bss *bss)
+ 	if (bss->keymgmt &
+ 			(G_SUPPLICANT_KEYMGMT_WPA_EAP |
+ 				G_SUPPLICANT_KEYMGMT_WPA_FT_EAP |
+-				G_SUPPLICANT_KEYMGMT_WPA_EAP_256))
++				G_SUPPLICANT_KEYMGMT_WPA_EAP_256 |
++				G_SUPPLICANT_KEYMGMT_WPA_EAP_SUITE_B_192 |
++				G_SUPPLICANT_KEYMGMT_WPA_EAP_SHA384))
+ 		bss->ieee8021x = TRUE;
+ 
+ 	if (bss->keymgmt &
+ 			(G_SUPPLICANT_KEYMGMT_WPA_PSK |
+ 				G_SUPPLICANT_KEYMGMT_WPA_FT_PSK |
+ 				G_SUPPLICANT_KEYMGMT_WPA_PSK_256 |
+-				G_SUPPLICANT_KEYMGMT_SAE))
++				G_SUPPLICANT_KEYMGMT_SAE |
++				G_SUPPLICANT_KEYMGMT_FT_SAE |
++				G_SUPPLICANT_KEYMGMT_SAE_EXT_KEY |
++				G_SUPPLICANT_KEYMGMT_FT_SAE_EXT_KEY))
+ 		bss->psk = TRUE;
+ 
+ 	if (bss->ieee8021x)
+ 		bss->security = G_SUPPLICANT_SECURITY_IEEE8021X;
+ 	else if (bss->psk)
+ 		bss->security = G_SUPPLICANT_SECURITY_PSK;
+-	else if (bss->privacy)
++	/*
++	 * Enhanced Open (OWE): encrypted, but nothing to enter, so it is an
++	 * open network to the user. Its RSN element sets Privacy, and
++	 * without the OWE check it was taken for WEP.
++	 */
++	else if (bss->privacy && !(bss->keymgmt & G_SUPPLICANT_KEYMGMT_OWE))
+ 		bss->security = G_SUPPLICANT_SECURITY_WEP;
+ 	else
+ 		bss->security = G_SUPPLICANT_SECURITY_NONE;
+@@ -2362,6 +2402,36 @@ static void update_signal(gpointer key, gpointer value,
+ 	}
+ }
+ 
++static void add_bss_keymgmt(gpointer key, gpointer value, gpointer user_data)
++{
++	struct g_supplicant_bss *bss = value;
++	unsigned int *keymgmt = user_data;
++
++	*keymgmt |= bss->keymgmt;
++}
++
++/*
++ * A network offers every AKM any of its access points offers. It used to keep
++ * those of the BSS it was created from, so a WPA3 access point that came into
++ * range next to a WPA2 one of the same network went unnoticed, and a BSS that
++ * changed or went away left its AKMs behind.
++ */
++static void update_network_keymgmt(GSupplicantNetwork *network)
++{
++	unsigned int keymgmt = 0;
++
++	g_hash_table_foreach(network->bss_table, add_bss_keymgmt, &keymgmt);
++
++	if (keymgmt == network->keymgmt)
++		return;
++
++	SUPPLICANT_DBG("New network keymgmt 0x%x for %s", keymgmt,
++							network->name);
++
++	network->keymgmt = keymgmt;
++	callback_network_changed(network, "KeyMgmt");
++}
++
+ static void update_network_signal(GSupplicantNetwork *network)
+ {
+ 	if (g_hash_table_size(network->bss_table) <= 1 && network->best_bss)
+@@ -2485,6 +2555,8 @@ static void interface_bss_removed(DBusMessageIter *iter, void *user_data)
+ 	if (g_hash_table_size(network->bss_table) == 0) {
+ 		g_hash_table_remove(interface->network_table, network->group);
+ 	} else {
++		update_network_keymgmt(network);
++
+ 		if (is_current_network_bss && network->best_bss)
+ 			callback_network_changed(network, "");
+ 	}
+@@ -3135,6 +3207,8 @@ static void signal_bss_changed(const char *path, DBusMessageIter *iter)
+ 		if (g_hash_table_size(network->bss_table) == 0)
+ 			g_hash_table_remove(interface->network_table,
+ 					    network->group);
++		else
++			update_network_keymgmt(network);
+ 
+ 		if (add_or_replace_bss_to_network(new_bss) < 0) {
+ 			/*
+@@ -3157,6 +3231,8 @@ static void signal_bss_changed(const char *path, DBusMessageIter *iter)
+ 		callback_network_changed(network, "WPSCapabilities");
+ 	}
+ 
++	update_network_keymgmt(network);
++
+ 	/* Consider only property changes of the connected BSS */
+ 	if (network == interface->current_network && bss != network->best_bss)
+ 		return;
+@@ -5166,14 +5242,63 @@ static void add_network_ieee80211w(DBusMessageIter *dict, GSupplicantSSID *ssid,
+ 					  &ieee80211w);
+ }
+ 
+-static void add_network_security(DBusMessageIter *dict, GSupplicantSSID *ssid)
++static void add_network_string(DBusMessageIter *dict, const char *key,
++							const char *value)
++{
++	supplicant_dbus_dict_append_basic(dict, key, DBUS_TYPE_STRING, &value);
++}
++
++/*
++ * Enhanced Open (OWE) for an open network whose access points offer it,
++ * either on their own or behind an open BSS in transition mode. With
++ * key_mgmt OWE and owe_only unset, wpa_supplicant looks for the OWE BSS a
++ * few times and then joins the open one, so a transition network still
++ * works where the OWE BSS is not found. A driver that does not report OWE
++ * is not asked to use it for a transition network, which it can join open;
++ * an OWE-only network cannot be joined any other way, so it is tried.
++ */
++static bool use_owe(GSupplicantSSID *ssid, unsigned int keymgmt_capa)
++{
++	if (ssid->mode == G_SUPPLICANT_MODE_MASTER)
++		return false;
++
++	if (ssid->keymgmt & G_SUPPLICANT_KEYMGMT_OWE)
++		return true;
++
++	return (ssid->keymgmt & G_SUPPLICANT_KEYMGMT_OWE_TRANSITION) &&
++			(keymgmt_capa & G_SUPPLICANT_KEYMGMT_OWE);
++}
++
++/*
++ * WPA3-Enterprise 192-bit: an access point that offers only the Suite B
++ * 192-bit AKM wants GCMP-256 and BIP-GMAC-256 with PMF required, and
++ * wpa_supplicant's default ciphers do not include them.
++ */
++static bool use_suite_b_192(GSupplicantSSID *ssid)
++{
++	const unsigned int other_eap = G_SUPPLICANT_KEYMGMT_WPA_EAP |
++				G_SUPPLICANT_KEYMGMT_WPA_FT_EAP |
++				G_SUPPLICANT_KEYMGMT_WPA_EAP_256;
++
++	return (ssid->keymgmt & G_SUPPLICANT_KEYMGMT_WPA_EAP_SUITE_B_192) &&
++			!(ssid->keymgmt & other_eap);
++}
++
++static void add_network_security(DBusMessageIter *dict, GSupplicantSSID *ssid,
++						unsigned int keymgmt_capa)
+ {
+ 	GSupplicantMfpOptions ieee80211w;
+ 	char *key_mgmt;
+ 
+ 	switch (ssid->security) {
+ 	case G_SUPPLICANT_SECURITY_NONE:
+-		key_mgmt = "NONE";
++		if (use_owe(ssid, keymgmt_capa)) {
++			key_mgmt = "OWE";
++			ieee80211w = G_SUPPLICANT_MFP_OPTIONAL;
++			add_network_ieee80211w(dict, ssid, ieee80211w);
++		} else {
++			key_mgmt = "NONE";
++		}
+ 		add_network_security_none(dict);
+ 		add_network_security_ciphers(dict, ssid);
+ 		break;
+@@ -5194,16 +5319,54 @@ static void add_network_security(DBusMessageIter *dict, GSupplicantSSID *ssid)
+ 		if (ssid->mode == G_SUPPLICANT_MODE_MASTER) {
+ 			key_mgmt = "WPA-PSK";
+ 		} else {
+-			key_mgmt = "SAE WPA-PSK WPA-PSK-SHA256";
++			/*
++			 * SAE-EXT-KEY (AKM 24, Wi-Fi 7 and 6 GHz) is only
++			 * asked for where the network offers nothing else
++			 * we could use, as not every driver can do it.
++			 */
++			if ((ssid->keymgmt & G_SUPPLICANT_KEYMGMT_SAE_EXT_KEY) &&
++					!(ssid->keymgmt &
++					  (G_SUPPLICANT_KEYMGMT_SAE |
++					   G_SUPPLICANT_KEYMGMT_WPA_PSK |
++					   G_SUPPLICANT_KEYMGMT_WPA_PSK_256)))
++				key_mgmt = "SAE-EXT-KEY SAE WPA-PSK WPA-PSK-SHA256";
++			else
++				key_mgmt = "SAE WPA-PSK WPA-PSK-SHA256";
+ 			ieee80211w = G_SUPPLICANT_MFP_OPTIONAL;
+ 			add_network_ieee80211w(dict, ssid, ieee80211w);
++			/*
++			 * No sae_pwe here: in wpa_supplicant 2.11 it is a
++			 * global setting, not a network one, and AddNetwork
++			 * refuses a network block that carries it.
++			 */
+ 		}
+ 		add_network_security_psk(dict, ssid);
+ 		add_network_security_ciphers(dict, ssid);
+ 		add_network_security_proto(dict, ssid);
+ 		break;
+ 	case G_SUPPLICANT_SECURITY_IEEE8021X:
+-		key_mgmt = "WPA-EAP";
++		if (use_suite_b_192(ssid)) {
++			key_mgmt = "WPA-EAP-SUITE-B-192";
++			ieee80211w = G_SUPPLICANT_MFP_REQUIRED;
++			add_network_ieee80211w(dict, ssid, ieee80211w);
++			add_network_string(dict, "pairwise", "GCMP-256");
++			add_network_string(dict, "group", "GCMP-256");
++			add_network_string(dict, "group_mgmt", "BIP-GMAC-256");
++			add_network_security_eap(dict, ssid);
++			add_network_security_proto(dict, ssid);
++			break;
++		}
++
++		/*
++		 * WPA3-Enterprise: WPA-EAP-SHA256 next to WPA-EAP, and PMF
++		 * when the access point offers it. Without ieee80211w the
++		 * network got wpa_supplicant's default of no PMF, and an
++		 * access point that requires it (WPA3-Enterprise only mode)
++		 * could not be joined.
++		 */
++		key_mgmt = "WPA-EAP WPA-EAP-SHA256";
++		ieee80211w = G_SUPPLICANT_MFP_OPTIONAL;
++		add_network_ieee80211w(dict, ssid, ieee80211w);
+ 		add_network_security_eap(dict, ssid);
+ 		add_network_security_ciphers(dict, ssid);
+ 		add_network_security_proto(dict, ssid);
+@@ -5281,7 +5444,7 @@ static void interface_add_network_params(DBusMessageIter *iter, void *user_data)
+ 
+ 	add_network_mac_addr(&dict, ssid);
+ 
+-	add_network_security(&dict, ssid);
++	add_network_security(&dict, ssid, data->interface->keymgmt_capa);
+ 
+ 	supplicant_dbus_dict_append_fixed_array(&dict, "ssid",
+ 					DBUS_TYPE_BYTE, &ssid->ssid,
+diff --git a/plugins/wifi.c b/plugins/wifi.c
+index 89f4b95..72d7b14 100644
+--- a/plugins/wifi.c
++++ b/plugins/wifi.c
+@@ -3583,6 +3583,18 @@ static void network_changed(GSupplicantNetwork *network, const char *property)
+ 		connman_network_set_strength(connman_network,
+ 					calculate_strength(network));
+ 		update_needed = true;
++	} else if (g_str_equal(property, "KeyMgmt")) {
++		struct wifi_network *network_data =
++				connman_network_get_data(connman_network);
++
++		/*
++		 * What the next connect asks wpa_supplicant for (WPA3, OWE)
++		 * follows the AKMs the network's access points offer now.
++		 */
++		if (network_data)
++			network_data->keymgmt =
++				g_supplicant_network_get_keymgmt(network);
++		update_needed = false;
+ 	} else
+ 		update_needed = false;
+ 
+diff --git a/unit/test-gsupplicant-security.c b/unit/test-gsupplicant-security.c
+new file mode 100644
+index 0000000..506801c
+--- /dev/null
++++ b/unit/test-gsupplicant-security.c
+@@ -0,0 +1,432 @@
++/*
++ *
++ *  Connection Manager
++ *
++ *  Copyright (C) 2026  Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program; if not, write to the Free Software
++ *  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
++ *
++ */
++
++/*
++ * What gsupplicant makes of an access point's security, and what it asks
++ * wpa_supplicant for when joining it: WPA3-Personal and -Enterprise,
++ * WPA3-Enterprise 192-bit, Enhanced Open (OWE) and OWE transition mode.
++ *
++ * gsupplicant/supplicant.c is compiled into this test as it is, so its
++ * statics can be reached. Scan results are fed in as wpa_supplicant sends
++ * them (the IEs as a byte array); the network block that would go to
++ * AddNetwork is built into a D-Bus message and read back as a table.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include "../gsupplicant/supplicant.c"
++
++/* --- helpers ------------------------------------------------------------ */
++
++static void feed_ies(struct g_supplicant_bss *bss, const unsigned char *ies,
++								int len)
++{
++	DBusMessage *msg;
++	DBusMessageIter iter, array;
++
++	msg = dbus_message_new_method_call("fi.w1.wpa_supplicant1", "/",
++					"fi.w1.wpa_supplicant1", "Test");
++	g_assert(msg);
++
++	dbus_message_iter_init_append(msg, &iter);
++	dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY,
++					DBUS_TYPE_BYTE_AS_STRING, &array);
++	dbus_message_iter_append_fixed_array(&array, DBUS_TYPE_BYTE,
++					&ies, len);
++	dbus_message_iter_close_container(&iter, &array);
++
++	dbus_message_iter_init(msg, &iter);
++	bss_process_ies(&iter, bss);
++
++	dbus_message_unref(msg);
++}
++
++/* The network block, every value as a string. */
++static GHashTable *network_block(GSupplicantSSID *ssid,
++						unsigned int keymgmt_capa)
++{
++	GHashTable *table;
++	DBusMessage *msg;
++	DBusMessageIter iter, dict, entry, value;
++
++	msg = dbus_message_new_method_call("fi.w1.wpa_supplicant1", "/",
++					"fi.w1.wpa_supplicant1", "AddNetwork");
++	g_assert(msg);
++
++	dbus_message_iter_init_append(msg, &iter);
++	supplicant_dbus_dict_open(&iter, &dict);
++	add_network_security(&dict, ssid, keymgmt_capa);
++	supplicant_dbus_dict_close(&iter, &dict);
++
++	table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
++
++	dbus_message_iter_init(msg, &iter);
++	dbus_message_iter_recurse(&iter, &dict);
++	while (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
++		const char *key, *str;
++		dbus_uint32_t u32;
++
++		dbus_message_iter_recurse(&dict, &entry);
++		dbus_message_iter_get_basic(&entry, &key);
++		dbus_message_iter_next(&entry);
++		dbus_message_iter_recurse(&entry, &value);
++
++		switch (dbus_message_iter_get_arg_type(&value)) {
++		case DBUS_TYPE_STRING:
++			dbus_message_iter_get_basic(&value, &str);
++			g_hash_table_insert(table, g_strdup(key),
++							g_strdup(str));
++			break;
++		case DBUS_TYPE_UINT32:
++			dbus_message_iter_get_basic(&value, &u32);
++			g_hash_table_insert(table, g_strdup(key),
++						g_strdup_printf("%u", u32));
++			break;
++		default:
++			g_hash_table_insert(table, g_strdup(key),
++							g_strdup("?"));
++		}
++
++		dbus_message_iter_next(&dict);
++	}
++
++	dbus_message_unref(msg);
++	return table;
++}
++
++#define assert_value(table, key, expected) \
++	g_assert_cmpstr(g_hash_table_lookup(table, key), ==, expected)
++
++static void ssid_infra(GSupplicantSSID *ssid, GSupplicantSecurity security,
++							unsigned int keymgmt)
++{
++	memset(ssid, 0, sizeof(*ssid));
++	ssid->mode = G_SUPPLICANT_MODE_INFRA;
++	ssid->security = security;
++	ssid->keymgmt = keymgmt;
++	ssid->passphrase = "correct horse";
++	ssid->eap = "peap";
++	ssid->identity = "user";
++	ssid->phase2_auth = "MSCHAPV2";
++}
++
++/* --- what a scan result says -------------------------------------------- */
++
++static const unsigned char OWE_TRANSITION_IE[] = {
++	221, 4 + 6 + 1 + 3, 0x50, 0x6f, 0x9a, 0x1c,
++	0x02, 0x11, 0x22, 0x33, 0x44, 0x55,	/* BSSID of the OWE BSS */
++	3, 'o', 'w', 'e',			/* its SSID */
++};
++
++static void test_owe_transition_element(void)
++{
++	struct g_supplicant_bss bss = { 0 };
++	unsigned char ies[64];
++	int len = 0;
++
++	/* SSID element first, as access points send it */
++	ies[len++] = 0;
++	ies[len++] = 4;
++	memcpy(ies + len, "open", 4);
++	len += 4;
++	memcpy(ies + len, OWE_TRANSITION_IE, sizeof(OWE_TRANSITION_IE));
++	len += sizeof(OWE_TRANSITION_IE);
++
++	feed_ies(&bss, ies, len);
++	g_assert(bss.keymgmt & G_SUPPLICANT_KEYMGMT_OWE_TRANSITION);
++
++	bss_compute_security(&bss);
++	g_assert_cmpint(bss.security, ==, G_SUPPLICANT_SECURITY_NONE);
++}
++
++/*
++ * The last element claims one byte more than the array holds. It must be
++ * dropped, not read: the old loop bound let its last byte be taken from
++ * past the end.
++ */
++static void test_truncated_element(void)
++{
++	struct g_supplicant_bss bss = { 0 };
++	unsigned char ies[sizeof(OWE_TRANSITION_IE) + 1];
++
++	memcpy(ies, OWE_TRANSITION_IE, sizeof(OWE_TRANSITION_IE));
++	ies[1] = sizeof(OWE_TRANSITION_IE) - 1;	/* one more than is there */
++
++	feed_ies(&bss, ies, sizeof(OWE_TRANSITION_IE));
++	g_assert_false(bss.keymgmt & G_SUPPLICANT_KEYMGMT_OWE_TRANSITION);
++}
++
++static void test_owe_is_open_not_wep(void)
++{
++	struct g_supplicant_bss bss = { 0 };
++
++	bss.rsn_keymgmt = G_SUPPLICANT_KEYMGMT_OWE;
++	bss.privacy = TRUE;
++	bss_compute_security(&bss);
++
++	g_assert_cmpint(bss.security, ==, G_SUPPLICANT_SECURITY_NONE);
++}
++
++static void test_wpa3_akms_classified(void)
++{
++	struct g_supplicant_bss bss = { 0 };
++
++	bss.privacy = TRUE;
++
++	bss.rsn_keymgmt = G_SUPPLICANT_KEYMGMT_WPA_EAP_SUITE_B_192;
++	bss_compute_security(&bss);
++	g_assert_cmpint(bss.security, ==, G_SUPPLICANT_SECURITY_IEEE8021X);
++
++	bss.keymgmt = 0;
++	bss.rsn_keymgmt = G_SUPPLICANT_KEYMGMT_SAE_EXT_KEY;
++	bss_compute_security(&bss);
++	g_assert_cmpint(bss.security, ==, G_SUPPLICANT_SECURITY_PSK);
++
++	bss.keymgmt = 0;
++	bss.rsn_keymgmt = G_SUPPLICANT_KEYMGMT_SAE;
++	bss_compute_security(&bss);
++	g_assert_cmpint(bss.security, ==, G_SUPPLICANT_SECURITY_PSK);
++}
++
++static void test_akm_names(void)
++{
++	static const struct {
++		const char *name;
++		unsigned int bit;
++	} names[] = {
++		{ "sae", G_SUPPLICANT_KEYMGMT_SAE },
++		{ "owe", G_SUPPLICANT_KEYMGMT_OWE },
++		{ "wpa-eap-suite-b-192",
++				G_SUPPLICANT_KEYMGMT_WPA_EAP_SUITE_B_192 },
++		{ "sae-ext-key", G_SUPPLICANT_KEYMGMT_SAE_EXT_KEY },
++		{ "ft-sae", G_SUPPLICANT_KEYMGMT_FT_SAE },
++		{ "wpa-eap-sha384", G_SUPPLICANT_KEYMGMT_WPA_EAP_SHA384 },
++	};
++	unsigned int i, j;
++
++	for (i = 0; i < G_N_ELEMENTS(names); i++) {
++		unsigned int found = 0;
++
++		for (j = 0; keymgmt_map[j].str; j++)
++			if (g_str_equal(keymgmt_map[j].str, names[i].name))
++				found = keymgmt_map[j].val;
++
++		g_assert_cmpuint(found, ==, names[i].bit);
++	}
++}
++
++/* --- what joining asks wpa_supplicant for ------------------------------- */
++
++static void test_join_open(void)
++{
++	GSupplicantSSID ssid;
++	GHashTable *t;
++
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_NONE, 0);
++	t = network_block(&ssid, G_SUPPLICANT_KEYMGMT_OWE);
++	assert_value(t, "key_mgmt", "NONE");
++	assert_value(t, "ieee80211w", NULL);
++	g_hash_table_destroy(t);
++}
++
++static void test_join_owe(void)
++{
++	GSupplicantSSID ssid;
++	GHashTable *t;
++
++	/* An OWE-only network, whatever the driver reports */
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_NONE,
++					G_SUPPLICANT_KEYMGMT_OWE);
++	t = network_block(&ssid, 0);
++	assert_value(t, "key_mgmt", "OWE");
++	assert_value(t, "ieee80211w", "1");
++	g_hash_table_destroy(t);
++}
++
++static void test_join_owe_transition(void)
++{
++	GSupplicantSSID ssid;
++	GHashTable *t;
++
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_NONE,
++				G_SUPPLICANT_KEYMGMT_OWE_TRANSITION);
++
++	t = network_block(&ssid, G_SUPPLICANT_KEYMGMT_OWE);
++	assert_value(t, "key_mgmt", "OWE");
++	g_hash_table_destroy(t);
++
++	/* A driver without OWE joins the open BSS */
++	t = network_block(&ssid, G_SUPPLICANT_KEYMGMT_WPA_PSK);
++	assert_value(t, "key_mgmt", "NONE");
++	g_hash_table_destroy(t);
++}
++
++static void test_join_psk(void)
++{
++	GSupplicantSSID ssid;
++	GHashTable *t;
++
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_PSK,
++		G_SUPPLICANT_KEYMGMT_WPA_PSK | G_SUPPLICANT_KEYMGMT_SAE);
++	t = network_block(&ssid, 0);
++	assert_value(t, "key_mgmt", "SAE WPA-PSK WPA-PSK-SHA256");
++	assert_value(t, "ieee80211w", "1");
++	assert_value(t, "sae_pwe", NULL);
++	g_hash_table_destroy(t);
++
++	/* Wi-Fi 7: SAE-EXT-KEY only */
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_PSK,
++				G_SUPPLICANT_KEYMGMT_SAE_EXT_KEY);
++	t = network_block(&ssid, 0);
++	assert_value(t, "key_mgmt", "SAE-EXT-KEY SAE WPA-PSK WPA-PSK-SHA256");
++	g_hash_table_destroy(t);
++}
++
++static void test_join_enterprise(void)
++{
++	GSupplicantSSID ssid;
++	GHashTable *t;
++
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_IEEE8021X,
++		G_SUPPLICANT_KEYMGMT_WPA_EAP | G_SUPPLICANT_KEYMGMT_WPA_EAP_256);
++	t = network_block(&ssid, 0);
++	assert_value(t, "key_mgmt", "WPA-EAP WPA-EAP-SHA256");
++	assert_value(t, "ieee80211w", "1");
++	assert_value(t, "eap", "PEAP");
++	assert_value(t, "group_mgmt", NULL);
++	g_hash_table_destroy(t);
++
++	/* 192-bit next to an ordinary AKM: the ordinary one */
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_IEEE8021X,
++			G_SUPPLICANT_KEYMGMT_WPA_EAP |
++			G_SUPPLICANT_KEYMGMT_WPA_EAP_SUITE_B_192);
++	t = network_block(&ssid, 0);
++	assert_value(t, "key_mgmt", "WPA-EAP WPA-EAP-SHA256");
++	g_hash_table_destroy(t);
++}
++
++static void test_join_suite_b_192(void)
++{
++	GSupplicantSSID ssid;
++	GHashTable *t;
++
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_IEEE8021X,
++			G_SUPPLICANT_KEYMGMT_WPA_EAP_SUITE_B_192);
++	ssid.eap = "tls";
++	t = network_block(&ssid, 0);
++	assert_value(t, "key_mgmt", "WPA-EAP-SUITE-B-192");
++	assert_value(t, "ieee80211w", "2");
++	assert_value(t, "pairwise", "GCMP-256");
++	assert_value(t, "group", "GCMP-256");
++	assert_value(t, "group_mgmt", "BIP-GMAC-256");
++	g_hash_table_destroy(t);
++}
++
++static void test_hotspot_stays_wpa2(void)
++{
++	GSupplicantSSID ssid;
++	GHashTable *t;
++
++	ssid_infra(&ssid, G_SUPPLICANT_SECURITY_PSK, 0);
++	ssid.mode = G_SUPPLICANT_MODE_MASTER;
++	ssid.protocol = G_SUPPLICANT_PROTO_RSN;
++	ssid.pairwise_cipher = G_SUPPLICANT_PAIRWISE_CCMP;
++	ssid.group_cipher = G_SUPPLICANT_GROUP_CCMP;
++	t = network_block(&ssid, G_SUPPLICANT_KEYMGMT_SAE);
++	assert_value(t, "key_mgmt", "WPA-PSK");
++	assert_value(t, "sae_pwe", NULL);
++	g_hash_table_destroy(t);
++}
++
++/* --- a network offers what any of its access points offers -------------- */
++
++static GString *changes;
++
++static void record_network_changed(GSupplicantNetwork *network,
++						const char *property)
++{
++	g_string_append_printf(changes, "%s;", property);
++}
++
++static const GSupplicantCallbacks test_callbacks = {
++	.network_changed = record_network_changed,
++};
++
++static void test_network_keymgmt_union(void)
++{
++	struct g_supplicant_bss wpa2 = { .keymgmt = G_SUPPLICANT_KEYMGMT_WPA_PSK };
++	struct g_supplicant_bss wpa3 = { .keymgmt = G_SUPPLICANT_KEYMGMT_SAE };
++	GSupplicantNetwork network = { .name = "net" };
++
++	changes = g_string_new(NULL);
++	callbacks_pointer = &test_callbacks;
++
++	network.bss_table = g_hash_table_new(g_str_hash, g_str_equal);
++	network.keymgmt = wpa2.keymgmt;
++	g_hash_table_insert(network.bss_table, "/bss/0", &wpa2);
++
++	update_network_keymgmt(&network);
++	g_assert_cmpstr(changes->str, ==, "");
++
++	g_hash_table_insert(network.bss_table, "/bss/1", &wpa3);
++	update_network_keymgmt(&network);
++	g_assert_cmpuint(network.keymgmt, ==,
++		G_SUPPLICANT_KEYMGMT_WPA_PSK | G_SUPPLICANT_KEYMGMT_SAE);
++	g_assert_cmpstr(changes->str, ==, "KeyMgmt;");
++
++	g_hash_table_remove(network.bss_table, "/bss/0");
++	update_network_keymgmt(&network);
++	g_assert_cmpuint(network.keymgmt, ==, G_SUPPLICANT_KEYMGMT_SAE);
++	g_assert_cmpstr(changes->str, ==, "KeyMgmt;KeyMgmt;");
++
++	g_hash_table_destroy(network.bss_table);
++	g_string_free(changes, TRUE);
++	callbacks_pointer = NULL;
++}
++
++int main(int argc, char *argv[])
++{
++	g_test_init(&argc, &argv, NULL);
++
++	g_test_add_func("/gsupplicant/ies/owe-transition",
++					test_owe_transition_element);
++	g_test_add_func("/gsupplicant/ies/truncated", test_truncated_element);
++	g_test_add_func("/gsupplicant/security/owe-is-open",
++					test_owe_is_open_not_wep);
++	g_test_add_func("/gsupplicant/security/wpa3-akms",
++					test_wpa3_akms_classified);
++	g_test_add_func("/gsupplicant/security/akm-names", test_akm_names);
++	g_test_add_func("/gsupplicant/join/open", test_join_open);
++	g_test_add_func("/gsupplicant/join/owe", test_join_owe);
++	g_test_add_func("/gsupplicant/join/owe-transition",
++					test_join_owe_transition);
++	g_test_add_func("/gsupplicant/join/psk", test_join_psk);
++	g_test_add_func("/gsupplicant/join/enterprise", test_join_enterprise);
++	g_test_add_func("/gsupplicant/join/suite-b-192",
++					test_join_suite_b_192);
++	g_test_add_func("/gsupplicant/join/hotspot", test_hotspot_stays_wpa2);
++	g_test_add_func("/gsupplicant/network/keymgmt-union",
++					test_network_keymgmt_union);
++
++	return g_test_run();
++}
+-- 
+2.53.0
+
