@@ -138,6 +138,19 @@ SRC_URI += "file://0027-rfkill-BluetoothRfkillAdaptersOnly-for-chips-powered.pat
 # With its unit tests, in unit/test-ofono.
 SRC_URI += "file://0028-ofono-a-static-IPv4-without-an-address-is-no-IPv4.patch"
 
+# The hotspot failed with "Not supported" ("Cannot enable NAT -40/Too many
+# levels of symbolic links") once MediaTek's IMS daemon had put its own nat
+# chain behind connman's: flushing or deleting connman's chain left the
+# vendor's jump pointing between two entries, and the kernel refused the
+# table with ELOOP (0029). A refused commit also stayed in connman's copy of
+# the table, so its view and the kernel's drifted apart (0030). With their
+# unit tests, in unit/test-iptables (0031).
+SRC_URI += " \
+    file://0029-iptables-move-jumps-back-when-entries-before-their-t.patch \
+    file://0030-iptables-forget-the-table-when-the-kernel-refuses-a-.patch \
+    file://0031-unit-test-iptables-against-a-kernel-that-holds-and-c.patch \
+"
+
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's
 # CapabilityBoundingSet on connman-vpn.service is missing CAP_SYS_ADMIN and
 # CAP_DAC_OVERRIDE, which the l2tp plugin's client-side pppd needs to open

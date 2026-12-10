@@ -4,7 +4,7 @@ connman is upstream code with our patches on top, so the tests live in two
 places:
 
 - **Unit tests** are in connman itself, in `unit/`, added by patches
-  0021-0028 next to upstream's `test-ippool` and `test-iptables`.
+  0021-0031 next to upstream's `test-ippool` and `test-iptables`.
   Each one covers one of our fixes and fails without it. They are
   `noinst_PROGRAMS`, so every bitbake build compiles and links them for
   the target.
@@ -94,6 +94,8 @@ Over adb, through connmanctl only (nothing is tapped on screen):
 | 0020 tethering: client table walk | `test-tethering /tethering/disable-drops-clients` | `tether` (journal check) |
 | PreferredTechnologies (connman-conf) | none | `restart` |
 | 0025 technology: leaving offline mode | `test-offlinemode` | `offline` (Wi-Fi off case) |
+| 0029 iptables: jumps after a flushed or deleted chain | `test-iptables /iptables/test_remove_chain_before_jumped_chain`, `/iptables/test_flush_and_delete_chain_one_by_one` | `tether` |
+| 0030 iptables: forget a refused commit | `test-iptables /iptables/test_refused_commit_is_forgotten` | none |
 
 Every unit test above was checked against the code before its fix and
 fails there.
