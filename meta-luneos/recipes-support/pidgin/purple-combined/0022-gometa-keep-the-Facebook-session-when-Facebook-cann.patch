@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 04:49:36 +0100
+Subject: [PATCH] gometa: keep the Facebook session when Facebook cannot be
+ reached
+
+A Facebook connection that failed for any reason was reported as an
+authentication failure, which takes the account offline for good. When
+loading the messages page failed, the cached session was deleted as
+well. A network drop therefore left the account offline, and the next
+log-in had to use the password again, with two-factor authentication.
+
+Tell the cases apart:
+
+- Loading the messages page: delete the session and stay offline only
+  when Facebook refused it (the errors mautrix-meta's connector treats
+  as bad credentials). Otherwise keep it and report the connection as
+  lost, so that it is made again later.
+- Connecting the socket, and a socket that gives up
+  (PermanentErrorEvent): report the connection as lost. Connecting
+  again loads the session anew, so a session Facebook refused is
+  still noticed, there, as mautrix-meta does with a full reconnect.
+- Logging in with the password: retry only when Facebook could not be
+  reached. A refused password, a failed second factor or an approval
+  that did not come stay final, so the log-in is not asked again and
+  again.
+
+A lost connection is reported to libpurple as a network error, which is
+connected again; the other errors stay as they were.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending [for https://github.com/hoehermann/purple-gowhatsapp/pull/316]
+---
+ gometa.go                | 58 ++++++++++++++++++++++++++--
+ gometa_receive_test.go   | 10 ++++-
+ gometa_reconnect_test.go | 81 ++++++++++++++++++++++++++++++++++++++++
+ gometa_sink.go           |  2 +
+ gometabridge.c           |  7 +++-
+ gometabridge.h           |  9 ++++-
+ 6 files changed, 160 insertions(+), 7 deletions(-)
+ create mode 100644 gometa_reconnect_test.go
+
+diff --git a/gometa.go b/gometa.go
+index d63517d..f491d74 100644
+--- a/gometa.go
++++ b/gometa.go
+@@ -22,6 +22,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"net"
+ 	"os"
+ 	"path/filepath"
+ 	"strconv"
+@@ -33,6 +34,8 @@ import (
+ 	"github.com/rs/zerolog"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
++	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
++	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+@@ -249,7 +252,9 @@ func (h *gometaHandler) eventHandler(ctx context.Context, rawEvt any) {
+ 	case *messagix.TransientDisconnectEvent:
+ 		h.logger.Warn().Err(evt.Err).Int("attempts", evt.ConnectionAttempts).Msg("socket error")
+ 	case *messagix.PermanentErrorEvent:
+-		h.notifyError(fmt.Sprintf("Facebook connection failed: %v", evt.Err), true)
++		// The socket gave up, unauthorized close included. Connect again from the start, which
++		// loads the session anew: if Facebook refused it, that is where it is reported.
++		h.notifyLost(fmt.Sprintf("Facebook connection failed: %v", evt.Err))
+ 	case *table.LSTable:
+ 		h.parseTable(evt)
+ 	default:
+@@ -440,6 +445,44 @@ func (h *gometaHandler) notifyError(text string, fatal bool) {
+ 	h.out().failed(text, fatal)
+ }
+ 
++// notifyLost reports that Facebook could not be reached or dropped the connection. The session is
++// kept and the connection is made again later, from the start (as mautrix-meta's full reconnect).
++func (h *gometaHandler) notifyLost(text string) {
++	h.out().lost(text)
++}
++
++func gometaReportLost(account *PurpleAccount, text string) {
++	msg := C.gometa_message_t{account: account, msgtype: C.char(C.gometa_message_type_error), text: C.CString(text)}
++	msg.fatal = C.GOMETA_ERROR_CONNECTION_LOST
++	C.gometa_process_message(msg)
++}
++
++// gometaSessionRefused tells whether Facebook refused the session itself, so that only logging in
++// again can help: the errors mautrix-meta's connector reports as bad credentials. Anything else (no
++// network, a timeout, a dropped socket, a server error) leaves the session as it was.
++func gometaSessionRefused(err error) bool {
++	if errors.Is(err, httpclient.ErrTokenInvalidated) || errors.Is(err, httpclient.ErrUserIDIsZero) ||
++		errors.Is(err, httpclient.ErrChallengeRequired) || errors.Is(err, httpclient.ErrAccountSuspended) ||
++		errors.Is(err, httpclient.ErrCheckpointRequired) || errors.Is(err, httpclient.ErrConsentRequired) {
++		return true
++	}
++	var lsErr *types.ErrorResponse
++	return errors.As(err, &lsErr) && lsErr.ErrorCode == 1357053
++}
++
++// gometaUnreachable tells whether a request failed because Facebook could not be reached at all,
++// as opposed to Facebook answering with a refusal.
++func gometaUnreachable(err error) bool {
++	// context.DeadlineExceeded is a net.Error too, but an expired context here is the log-in's own
++	// limit (an approval nobody gave): retrying that would only ask again and again.
++	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
++		return false
++	}
++	var netErr net.Error
++	return errors.Is(err, httpclient.ErrRequestFailed) || errors.Is(err, httpclient.ErrResponseReadFailed) ||
++		errors.Is(err, httpclient.ErrMaxRetriesReached) || errors.Is(err, dgw.ErrDial) || errors.As(err, &netErr)
++}
++
+ func gometaReportError(account *PurpleAccount, text string, fatal bool) {
+ 	msg := C.gometa_message_t{account: account, msgtype: C.char(C.gometa_message_type_error), text: C.CString(text)}
+ 	if fatal {
+@@ -765,6 +808,10 @@ func (h *gometaHandler) login(email, password string) {
+ 	ctx, logger, account := h.ctx, h.logger, h.account
+ 	ck, err := h.obtainCookies(email, password)
+ 	if err != nil {
++		if gometaUnreachable(err) {
++			h.notifyLost(fmt.Sprintf("Facebook could not be reached to log in: %v", err))
++			return
++		}
+ 		h.notifyError(fmt.Sprintf("Facebook login failed: %v", err), true)
+ 		return
+ 	}
+@@ -777,7 +824,12 @@ func (h *gometaHandler) login(email, password string) {
+ 	user, tbl, err := client.LoadMessagesPage(loadCtx)
+ 	loadCancel()
+ 	if err != nil {
+-		// cached cookies may have expired — drop them so the next attempt re-does credentials
++		if !gometaSessionRefused(err) {
++			// Facebook was not reached, or failed: the session may well be good. Keep it.
++			h.notifyLost(fmt.Sprintf("Facebook load failed: %v", err))
++			return
++		}
++		// the cached cookies were refused — drop them so the next attempt re-does credentials
+ 		gometaSetSetting(account, gometaSessionSetting, "")
+ 		h.notifyError(fmt.Sprintf("Facebook load failed (session may have expired, try again): %v", err), true)
+ 		return
+@@ -789,7 +841,7 @@ func (h *gometaHandler) login(email, password string) {
+ 	// the realtime publish stream (see parseTable + eventHandler).
+ 	h.parseTable(tbl)
+ 	if err := client.Connect(ctx); err != nil {
+-		h.notifyError(fmt.Sprintf("Facebook connect failed: %v", err), true)
++		h.notifyLost(fmt.Sprintf("Facebook connect failed: %v", err))
+ 		return
+ 	}
+ 	// Bring up the E2EE (whatsmeow) transport so encrypted threads can send/receive.
+diff --git a/gometa_receive_test.go b/gometa_receive_test.go
+index 7ea2a37..d824a49 100644
+--- a/gometa_receive_test.go
++++ b/gometa_receive_test.go
+@@ -76,6 +76,8 @@ type gmRecorder struct {
+ 	failNext  error
+ 
+ 	failures []string    // errors shown to the user
++	fatals   []string    // of those, the ones that keep the account offline
++	losts    []string    // connection lost: connect again later
+ 	outbox   [][2]string // {id, text} handed to the transport
+ 	sentFB   []gmSentFB  // encrypted sends
+ 	sendErr  error       // what an encrypted send returns
+@@ -101,7 +103,13 @@ func (r *gmRecorder) typing(who string, on bool) {
+ 	r.typings = append(r.typings, gmTyping{who, on})
+ }
+ 
+-func (r *gmRecorder) failed(text string, _ bool) { r.failures = append(r.failures, text) }
++func (r *gmRecorder) failed(text string, fatal bool) {
++	r.failures = append(r.failures, text)
++	if fatal {
++		r.fatals = append(r.fatals, text)
++	}
++}
++func (r *gmRecorder) lost(text string) { r.losts = append(r.losts, text) }
+ 
+ type gmChat struct {
+ 	key  int64
+diff --git a/gometa_reconnect_test.go b/gometa_reconnect_test.go
+new file mode 100644
+index 0000000..9e971fa
+--- /dev/null
++++ b/gometa_reconnect_test.go
+@@ -0,0 +1,81 @@
++//go:build gometa
++
++package main
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"testing"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix"
++	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
++	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
++	"go.mau.fi/mautrix-meta/pkg/messagix/types"
++)
++
++// Only a refusal of the session itself may drop it; a network failure must keep it.
++func TestGometaSessionRefused(t *testing.T) {
++	cases := []struct {
++		name string
++		err  error
++		want bool
++	}{
++		{"token invalidated", fmt.Errorf("load: %w", httpclient.ErrTokenInvalidated), true},
++		{"token invalidated by redirect", httpclient.ErrTokenInvalidatedRedirect, true},
++		{"user id zero", httpclient.ErrUserIDIsZero, true},
++		{"challenge", httpclient.ErrChallengeRequired, true},
++		{"checkpoint", httpclient.ErrCheckpointRequired, true},
++		{"consent", httpclient.ErrConsentRequired, true},
++		{"suspended", httpclient.ErrAccountSuspended, true},
++		{"lightspeed 1357053", fmt.Errorf("sync: %w", &types.ErrorResponse{ErrorCode: 1357053}), true},
++		{"lightspeed other code", &types.ErrorResponse{ErrorCode: 1}, false},
++		{"request failed", fmt.Errorf("%w: dial tcp: no route to host", httpclient.ErrRequestFailed), false},
++		{"timeout", context.DeadlineExceeded, false},
++		{"server error", httpclient.ErrPageInternalServerError, false},
++		{"plain error", errors.New("something else"), false},
++	}
++	for _, c := range cases {
++		if got := gometaSessionRefused(c.err); got != c.want {
++			t.Errorf("%s: gometaSessionRefused = %v, want %v", c.name, got, c.want)
++		}
++	}
++}
++
++// Only a failure to reach Facebook may retry a password log-in; a refusal must not.
++func TestGometaUnreachable(t *testing.T) {
++	cases := []struct {
++		name string
++		err  error
++		want bool
++	}{
++		{"request failed", fmt.Errorf("%w: eof", httpclient.ErrRequestFailed), true},
++		{"response read failed", httpclient.ErrResponseReadFailed, true},
++		{"retries exhausted", httpclient.ErrMaxRetriesReached, true},
++		{"socket dial", fmt.Errorf("connect: %w", dgw.ErrDial), true},
++		{"net error", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("network is unreachable")}, true},
++		{"wrong password", errors.New("incorrect password"), false},
++		{"token invalidated", httpclient.ErrTokenInvalidated, false},
++		{"approval timed out", context.DeadlineExceeded, false},
++		{"approval timed out, wrapped", fmt.Errorf("login: %w", context.DeadlineExceeded), false},
++		{"cancelled", context.Canceled, false},
++	}
++	for _, c := range cases {
++		if got := gometaUnreachable(c.err); got != c.want {
++			t.Errorf("%s: gometaUnreachable = %v, want %v", c.name, got, c.want)
++		}
++	}
++}
++
++// A socket that gives up must ask for a new connection, not take the account offline for good.
++func TestGometaPermanentErrorReconnects(t *testing.T) {
++	h, r := newTestGometa(t)
++	h.eventHandler(context.Background(), &messagix.PermanentErrorEvent{Err: dgw.ErrUnauthorized})
++	if len(r.losts) != 1 {
++		t.Fatalf("losts = %q, want one", r.losts)
++	}
++	if len(r.fatals) != 0 {
++		t.Fatalf("fatals = %q, want none", r.fatals)
++	}
++}
+diff --git a/gometa_sink.go b/gometa_sink.go
+index f380491..c0cc6c1 100644
+--- a/gometa_sink.go
++++ b/gometa_sink.go
+@@ -40,6 +40,7 @@ type gometaSink interface {
+ 	remove(id string)     // the message stored under id was deleted for everyone
+ 	typing(who string, on bool)
+ 	failed(text string, fatal bool)                          // an error the user is shown
++	lost(text string)                                        // Facebook unreachable: connect again later
+ 	outboxID(id, text string)                                // the id a message we sent from here is stored under
+ 	notice(conv string, isGroup bool, text string, ts int64) // a line in a chat that nobody wrote
+ 	members(conv string, fbids []int64)                      // who is in a group chat besides us
+@@ -55,6 +56,7 @@ func (s gometaPurpleSink) message(m gometaIncoming)       { gometaNotifyMessage(
+ func (s gometaPurpleSink) edit(id, text string)           { purple_handle_message_edit(s.account, id, text) }
+ func (s gometaPurpleSink) remove(id string)               { purple_handle_message_delete(s.account, id) }
+ func (s gometaPurpleSink) failed(text string, fatal bool) { gometaReportError(s.account, text, fatal) }
++func (s gometaPurpleSink) lost(text string)               { gometaReportLost(s.account, text) }
+ func (s gometaPurpleSink) outboxID(id, text string)       { purple_handle_outbox_id(s.account, id, text) }
+ func (s gometaPurpleSink) chat(threadKey int64, name string) {
+ 	gometaNotifyChat(s.account, threadKey, name)
+diff --git a/gometabridge.c b/gometabridge.c
+index 32e1294..1c13f98 100644
+--- a/gometabridge.c
++++ b/gometabridge.c
+@@ -199,7 +199,12 @@ static gboolean gometa_dispatch(gpointer data) {
+                 purple_connection_set_state(pc, PURPLE_DISCONNECTED);
+                 break;
+             case gometa_message_type_error:
+-                if (m->fatal) {
++                if (m->fatal == GOMETA_ERROR_CONNECTION_LOST) {
++                    // Facebook could not be reached, or dropped the connection: nothing says the
++                    // session is bad, so report a network error, which is connected again later.
++                    purple_connection_error_reason(pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR,
++                        m->text ? m->text : "Connection lost");
++                } else if (m->fatal) {
+                     // A fatal error means "stop, this won't succeed on its own" (e.g. login/2FA
+                     // failed, session expired). Report it with a reason libpurple considers FATAL
+                     // (AUTHENTICATION_FAILED) so the account is taken offline and does NOT
+diff --git a/gometabridge.h b/gometabridge.h
+index 019eb40..0874973 100644
+--- a/gometabridge.h
++++ b/gometabridge.h
+@@ -10,7 +10,7 @@
+ #define GOMETA_AUTHOR         "webOS Synergy Revival"
+ 
+ enum gometa_message_type {
+-    gometa_message_type_error,        // text = error; fatal = connection-fatal
++    gometa_message_type_error,        // text = error; fatal = GOMETA_ERROR_*
+     gometa_message_type_connected,
+     gometa_message_type_disconnected,
+     gometa_message_type_text,         // incoming message (see fields below)
+@@ -21,6 +21,11 @@ enum gometa_message_type {
+     gometa_message_type_members,      // webOS: who is in a group besides us: conv, text = "\x1f"-joined fbids
+ };
+ 
++// What a gometa_message_type_error does to the connection.
++#define GOMETA_ERROR_SHOWN 0           // nothing: it is only reported
++#define GOMETA_ERROR_CREDENTIALS 1     // the session or the credentials were refused: stay offline
++#define GOMETA_ERROR_CONNECTION_LOST 2 // Facebook could not be reached: connect again later
++
+ typedef struct gometa_message {
+     PurpleAccount *account;
+     char *who;   // for text: sender fbid; for buddy: contact fbid
+@@ -35,7 +40,7 @@ typedef struct gometa_message {
+     char msgtype;
+     char isGroup;
+     char isOutgoing;
+-    char fatal;
++    char fatal; // GOMETA_ERROR_SHOWN, _CREDENTIALS or _CONNECTION_LOST
+ } gometa_message_t;
+ 
+ // Go -> purple; C glue owns/free()s the strings and marshals onto the glib main thread.
