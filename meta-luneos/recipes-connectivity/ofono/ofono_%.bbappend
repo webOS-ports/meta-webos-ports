@@ -134,6 +134,8 @@ SRC_URI:append = " \
   file://0189-qmimodem-switch-the-modem-s-IMS-off-and-on.patch \
   file://0190-ims-let-WfcPreference-be-set-where-the-modem-has-non.patch \
   file://0191-voicecall-show-calls-of-an-IMS-client-on-the-host-be.patch \
+  file://0192-hfp_ag_bluez5-take-the-HUP-watch-out-of-epoll-before.patch \
+  file://0193-unit-test-hfp-ag-bluez5-drops-the-HUP-watch-from-epo.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data

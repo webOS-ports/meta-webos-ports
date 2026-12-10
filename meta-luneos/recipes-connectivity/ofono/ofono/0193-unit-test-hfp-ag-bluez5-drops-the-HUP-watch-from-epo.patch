@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 05:40:53 +0100
+Subject: [PATCH] unit: test-hfp-ag-bluez5 drops the HUP watch from epoll on
+ disconnection
+
+request-disconnection-socket-still-open connects a headset and has BlueZ
+ask for the disconnection while the emulator still holds the socket, as
+it does until its own hangup handling runs. The watch's fd must be out
+of ell's epoll set (/proc/self/fdinfo of the epoll fd lists every
+registered fd as "tfd:") by the time the connection is gone, and the
+main loop then runs on with the socket hanging up.
+
+Before "hfp_ag_bluez5: take the HUP watch out of epoll before closing
+its fd" the epoll assertion fails. Without that assertion, under
+AddressSanitizer, the main loop reads the freed watch
+(heap-use-after-free in l_main_iterate()), which is the crash seen on
+the phone.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ unit/test-hfp-ag-bluez5.c | 100 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 100 insertions(+)
+
+diff --git a/unit/test-hfp-ag-bluez5.c b/unit/test-hfp-ag-bluez5.c
+index e8fae3dd..f439b15d 100644
+--- a/unit/test-hfp-ag-bluez5.c
++++ b/unit/test-hfp-ag-bluez5.c
+@@ -865,6 +865,104 @@ static void test_request_disconnection(void)
+ 	fake_bluez_stop(bz);
+ }
+ 
++/*
++ * Whether ell's epoll set still has fd registered. A registration lives as
++ * long as the socket under the fd does, not as long as the fd number: it is
++ * listed in the epoll fd's fdinfo ("tfd: N") even after N was closed, while
++ * another fd keeps the socket open.
++ */
++static bool epoll_watches(int fd)
++{
++	char path[64], line[256], *end;
++	bool found = false;
++	FILE *f;
++	long tfd;
++
++	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d",
++						l_main_get_epoll_fd());
++	f = fopen(path, "r");
++	assert(f);
++
++	while (fgets(line, sizeof(line), f)) {
++		if (strncmp(line, "tfd:", 4) != 0)
++			continue;
++
++		tfd = strtol(line + 4, &end, 10);
++		if (end != line + 4 && tfd == fd)
++			found = true;
++	}
++
++	fclose(f);
++	return found;
++}
++
++/*
++ * BlueZ asks to disconnect while the emulator still has the RFCOMM socket,
++ * which is how it goes on a phone: the emulator only lets go once the main
++ * loop has seen the hangup. The watch must leave the epoll set with its
++ * entry. Closing the duplicate fd alone does not take it out while the
++ * emulator's fd keeps the socket open, and the hangup that shutdown() causes
++ * is then reported for a watch ell has already freed: ofonod crashed in
++ * io_callback() each time a headset went away.
++ */
++static void test_request_disconnection_socket_still_open(void)
++{
++	struct fake_bluez *bz;
++	struct ofono_modem *m;
++	struct l_io *io;
++	DBusMessage *msg, *reply;
++	const char *path = HEADSET_PATH;
++	int peer, watch_fd;
++
++	test_setup();
++	bz = fake_bluez_start();
++	assert(hfp_ag_init() == 0);
++
++	m = modem_new(true);
++	modem_add(m);
++	sim_set_state(m, OFONO_SIM_STATE_READY);
++	spin(50);
++
++	reply = headset_connect(&peer);
++	assert(!reply_is_error(reply));
++	dbus_message_unref(reply);
++
++	io = g_hash_table_lookup(connection_hash, HEADSET_PATH);
++	assert(io);
++	watch_fd = l_io_get_fd(io);
++	assert(epoll_watches(watch_fd));
++
++	msg = dbus_message_new_method_call(BLUEZ_SERVICE,
++						HFP_AG_EXT_PROFILE_PATH,
++						BLUEZ_PROFILE_INTERFACE,
++						"RequestDisconnection");
++	dbus_message_append_args(msg, DBUS_TYPE_OBJECT_PATH, &path,
++					DBUS_TYPE_INVALID);
++	dbus_message_set_serial(msg, 2);
++	reply = profile_disconnection(ofono_conn, msg, NULL);
++	assert(!reply_is_error(reply));
++	dbus_message_unref(reply);
++	dbus_message_unref(msg);
++
++	assert(g_hash_table_size(connection_hash) == 0);
++	assert(fcntl(watch_fd, F_GETFD) == -1 && errno == EBADF);
++
++	/* the emulator's fd is still open, so the socket is too */
++	assert(last_em->fd >= 0);
++	assert(!epoll_watches(watch_fd));
++
++	/* the hangup from shutdown() reaches the main loop */
++	spin(100);
++
++	emulator_disconnect(last_em);
++	emulator_free(last_em);
++	close(peer);
++	spin(50);
++
++	test_teardown();
++	fake_bluez_stop(bz);
++}
++
+ int main(int argc, char **argv)
+ {
+ 	int ret;
+@@ -896,6 +994,8 @@ int main(int argc, char **argv)
+ 				test_hangup_closes_watch);
+ 	g_test_add_func("/hfp_ag_bluez5/request-disconnection",
+ 				test_request_disconnection);
++	g_test_add_func("/hfp_ag_bluez5/request-disconnection-socket-still-open",
++				test_request_disconnection_socket_still_open);
+ 
+ 	ret = g_test_run();
+ 	l_main_exit();
