@@ -11,5 +11,5 @@
 # branch only while LuneOS needs that pull request before it is merged. Set it back to main, with
 # LSC_SRCREV on the merge, once it is in.
 #
-LSC_BRANCH = "main"
-LSC_SRCREV = "d50b6a8f9b012781391f51ca590b677c8dad84e2"
+LSC_BRANCH = "herrie/video-youtube"
+LSC_SRCREV = "b827d162ce4186adc39fbdd22baa2b5470e67bf0"
