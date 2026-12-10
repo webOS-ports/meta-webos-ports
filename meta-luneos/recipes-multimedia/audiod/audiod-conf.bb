@@ -41,10 +41,16 @@ SRC_URI:halium = "file://audiod_internal_device_loading_droid.json"
 # pinetab2 has a codec and an HDMI output - one of the machines where the card
 # does have to be named.
 SRC_URI:pinetab2 = "file://audiod_internal_device_loading.json"
+# talkman (Lumia 950): the msm8994 sound card's capture front-end (MultiMedia2, fed
+# by SLIMBUS_0_TX from the WCD9330 bottom mic) is PCM device 2; device 0 is
+# playback-only, so the default config's pcm_input on device 0 never loads and
+# every recording stream stays on its null source.
+SRC_URI:talkman = "file://audiod_internal_device_loading.json"
 
 AUDIOD_DEVICE_CONFIG = "audiod_internal_device_loading_alsa.json"
 AUDIOD_DEVICE_CONFIG:halium = "audiod_internal_device_loading_droid.json"
 AUDIOD_DEVICE_CONFIG:pinetab2 = "audiod_internal_device_loading.json"
+AUDIOD_DEVICE_CONFIG:talkman = "audiod_internal_device_loading.json"
 
 do_install() {
     install -d ${D}${webos_sysconfdir}/audiod
