@@ -153,6 +153,7 @@ SRC_URI:append = " \
   file://0201-qmimodem-IMS-bearer-for-VoLTE-through-an-AP-hosted-I.patch \
   file://0202-qmimodem-sim-read-the-files-of-a-non-primary-applica.patch \
   file://0203-sim-publish-the-ISIM-home-domain-and-public-identiti.patch \
+  file://0204-simfs-read-every-record-of-a-file-read-through-a-ses.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
