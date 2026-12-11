@@ -15,11 +15,11 @@ LIC_FILES_CHKSUM = " \
 # qtbase-native, gated on the wayland DISTRO_FEATURE which LuneOS sets.
 DEPENDS = "qtdeclarative wayland-native qtwayland qtbase-native qt-features-webos pmloglib webos-wayland-extensions glib-2.0 qtwayland-webos"
 
-SRCREV = "545ec3335e2632beedcf274fcf7174d87ea41752"
+SRCREV = "4c2d3a58595165a7761f421322f9daa7167bf631"
 
 PV = "2.0.0-424"
 
-PR = "r95"
+PR = "r96"
 
 inherit webos_qmake6
 inherit pkgconfig

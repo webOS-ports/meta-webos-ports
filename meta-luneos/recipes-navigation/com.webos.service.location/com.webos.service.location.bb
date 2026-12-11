@@ -11,10 +11,10 @@ LIC_FILES_CHKSUM = " \
 
 DEPENDS = "glib-2.0 libpbnjson libxml2 pmloglib luna-service2 luna-prefs loc-utils boost"
 
-SRCREV = "a482f9aa49d3018c334eb40f32f7c969da404603"
+SRCREV = "64580d2e489006fce170976574023c670152bb93"
 
 PV = "1.0.0-109"
-PR = "r4"
+PR = "r5"
 
 inherit webos_ports_ose_repo
 inherit webos_cmake

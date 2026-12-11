@@ -7,15 +7,12 @@ LICENSE = "GPL-3.0-only"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=5b4473596678d62d9d83096273422c8c"
 
 PV = "0.4.0+git"
-SRCREV = "d9983afce3f1b8e5c48451dc593af6855bbd4c35"
+SRCREV = "bd1c51a64b566f864f2a71fa540d2f41ab5c6236"
 
 SERVICE_NAME = "com.palm.stark.files.service"
 
-# d9983af is the Show/Hide control in the sign-in dialog's password field, Herrie82's
-# herrie/password-reveal, open as https://github.com/Starkka15/topaz-explorer-webos/pull/7.
-# Back to Starkka15's main, with SRCREV on the merge, once it is in.
-TOPAZ_GIT_REPO ?= "github.com/Herrie82/topaz-explorer-webos.git"
-TOPAZ_GIT_BRANCH ?= "herrie/password-reveal"
+TOPAZ_GIT_REPO ?= "github.com/Starkka15/topaz-explorer-webos.git"
+TOPAZ_GIT_BRANCH ?= "main"
 SRC_URI = "git://${TOPAZ_GIT_REPO};protocol=https;branch=${TOPAZ_GIT_BRANCH}"
 
 inherit allarch

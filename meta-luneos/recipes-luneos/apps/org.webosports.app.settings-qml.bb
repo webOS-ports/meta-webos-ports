@@ -18,17 +18,16 @@ PV = "0.4.0-1+git"
 WEBOS_REPO_NAME = "org.webosports.app.settings"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
-SRCREV = "5def2b276d451f4821273587d7591006ef72ea9a"
-# 5def2b27 is on herrie/unified (org.webosports.app.settings PR #192: the unified app, light list and
-# deep search, and the Circle Search category), not yet merged into qml-based; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/unified"
+SRCREV = "49fc95a7142e8ab0596928f1d7d1b6ad460e9225"
+# This app is developed on qml-based, not master.
+WEBOS_GIT_PARAM_BRANCH = "qml-based"
 
 # Regenerate the unified app's search index from the current page sources
 # before the build, so a setting that was renamed or added is searchable (and
 # can be jumped to) without anyone remembering to run the generator by hand.
 # It writes src/qml/SettingsIndex.js, which do_install then packages with the
-# rest of the qml tree. Guarded so branches that predate the script (qml-based
-# before PR #192) still build.
+# rest of the qml tree. Guarded so older revisions that predate the script
+# (before PR #192) still build.
 do_configure:prepend() {
     if [ -f ${S}/tools/gen-settings-index.py ]; then
         python3 ${S}/tools/gen-settings-index.py

@@ -38,7 +38,7 @@ RRECOMMENDS:${PN} += "qtbase-plugins qtimageformats-plugins"
 RRECOMMENDS:${PN} += "vosk"
 
 
-SRCREV = "65399ecb079c13a97714fd9c46f77c22700b034e"
+SRCREV = "233af94e3c5592a157110e85c8814993a8978576"
 PE = "2"
 PV = "0.99.2+git"
 PR = "r34"
