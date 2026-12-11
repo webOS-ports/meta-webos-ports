@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mishael Stephenson <Starkka15@gmail.com>
+Date: Tue, 8 Dec 2026 20:50:00 -0500
+Subject: [PATCH 201/201] sim: publish the ISIM home domain and public
+ identities
+
+An IMS client needs the private identity, the home domain and a public
+identity. oFono read only the first (ImsPrivateIdentity); operators
+whose ISIM differs from the IMSI-derived TS 23.003 names (AT&T:
+...@private.att.net, sip:...@one.att.net) cannot register without the
+other two.
+
+Read EF_DOMAIN and EF_IMPU from the ISIM as well and publish them as
+ImsHomeDomain and ImsPublicIdentities. All three now signal
+PropertyChanged when read, since the ISIM is read after the SIM is
+ready and clients may already be looking.
+
+Upstream-Status: Pending
+Signed-off-by: Mishael Stephenson <Starkka15@gmail.com>
+---
+ doc/sim-api.txt | 11 +++++++
+ src/sim.c       | 87 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 96 insertions(+), 2 deletions(-)
+
+diff --git a/doc/sim-api.txt b/doc/sim-api.txt
+index e4faf84..d7bce10 100644
+--- a/doc/sim-api.txt
++++ b/doc/sim-api.txt
+@@ -224,6 +224,17 @@ Properties	boolean Present [readonly]
+ 			Contains the SIM's ImsPrivateIdentity, read from the
+ 			ISIM.
+ 
++		string ImsHomeDomain [readonly, optional]
++
++			The home network domain from the ISIM (EF_DOMAIN),
++			where it has one. IMS clients use it for the
++			registrar instead of the one derived from the IMSI.
++
++		array{string} ImsPublicIdentities [readonly, optional]
++
++			The public user identities from the ISIM (EF_IMPU),
++			the first being the one to register with.
++
+ 		uint32 CardSlotCount [readonly, experimental]
+ 
+ 			Contains the count of number of SIM card slots available.
+diff --git a/src/sim.c b/src/sim.c
+index d74fa98..bc8a6fd 100644
+--- a/src/sim.c
++++ b/src/sim.c
+@@ -125,6 +125,8 @@ struct ofono_sim {
+ 	GSList *aid_sessions;
+ 	GSList *aid_list;
+ 	char *impi;
++	char *ims_domain;
++	char **impus;
+ 	bool language_prefs_update : 1;
+ 	bool fixed_dialing : 1;
+ 	bool barred_dialing : 1;
+@@ -516,6 +518,14 @@ static DBusMessage *sim_get_properties(DBusConnection *conn,
+ 		ofono_dbus_dict_append(&dict, "ImsPrivateIdentity",
+ 					DBUS_TYPE_STRING, &sim->impi);
+ 
++	if (sim->ims_domain)
++		ofono_dbus_dict_append(&dict, "ImsHomeDomain",
++					DBUS_TYPE_STRING, &sim->ims_domain);
++
++	if (sim->impus)
++		ofono_dbus_dict_append_array(&dict, "ImsPublicIdentities",
++					DBUS_TYPE_STRING, &sim->impus);
++
+ 	fdn = sim->fixed_dialing;
+ 	ofono_dbus_dict_append(&dict, "FixedDialing", DBUS_TYPE_BOOLEAN, &fdn);
+ 
+@@ -1950,6 +1960,17 @@ static void sim_set_ready(struct ofono_sim *sim)
+ 	call_state_watches(sim);
+ }
+ 
++static void sim_string_changed(struct ofono_sim *sim, const char *name,
++				const char *value)
++{
++	DBusConnection *conn = ofono_dbus_get_connection();
++	const char *path = __ofono_atom_get_path(sim->atom);
++
++	ofono_dbus_signal_property_changed(conn, path,
++						OFONO_SIM_MANAGER_INTERFACE,
++						name, DBUS_TYPE_STRING, &value);
++}
++
+ static void impi_read_cb(int ok, int total_length, int record,
+ 		const unsigned char *data,
+ 		int record_length, void *userdata)
+@@ -1966,8 +1987,58 @@ static void impi_read_cb(int ok, int total_length, int record,
+ 		return;
+ 	}
+ 
+-	if (validate_utf8_tlv(data))
+-		sim->impi = l_strndup((const char *)data + 2, data[1]);
++	if (!validate_utf8_tlv(data))
++		return;
++
++	sim->impi = l_strndup((const char *)data + 2, data[1]);
++	sim_string_changed(sim, "ImsPrivateIdentity", sim->impi);
++}
++
++/* EF_DOMAIN (TS 31.103 4.2.4): the home network domain, as a URI TLV */
++static void ims_domain_read_cb(int ok, int total_length, int record,
++		const unsigned char *data,
++		int record_length, void *userdata)
++{
++	struct ofono_sim *sim = userdata;
++
++	if (!ok || data[0] != 0x80 || !validate_utf8_tlv(data)) {
++		DBG("no IMS home domain");
++		return;
++	}
++
++	sim->ims_domain = l_strndup((const char *)data + 2, data[1]);
++	sim_string_changed(sim, "ImsHomeDomain", sim->ims_domain);
++}
++
++/* EF_IMPU (TS 31.103 4.2.4): one public identity per record, empty ones FF */
++static void impu_read_cb(int ok, int total_length, int record,
++		const unsigned char *data,
++		int record_length, void *userdata)
++{
++	struct ofono_sim *sim = userdata;
++	DBusConnection *conn = ofono_dbus_get_connection();
++	const char *path = __ofono_atom_get_path(sim->atom);
++	unsigned int n;
++
++	if (!ok)
++		return;
++
++	if (record_length >= 2 && data[0] == 0x80 && data[1] > 0 &&
++			data[1] <= record_length - 2 &&
++			validate_utf8_tlv(data)) {
++		n = sim->impus ? l_strv_length(sim->impus) : 0;
++		sim->impus = l_realloc(sim->impus, (n + 2) * sizeof(char *));
++		sim->impus[n] = l_strndup((const char *)data + 2, data[1]);
++		sim->impus[n + 1] = NULL;
++	}
++
++	if (record * record_length < total_length || !sim->impus)
++		return;
++
++	ofono_dbus_signal_array_property_changed(conn, path,
++						OFONO_SIM_MANAGER_INTERFACE,
++						"ImsPublicIdentities",
++						DBUS_TYPE_STRING, &sim->impus);
+ }
+ 
+ static void discover_apps_cb(const struct ofono_error *error,
+@@ -2008,6 +2079,12 @@ static void discover_apps_cb(const struct ofono_error *error,
+ 			ofono_sim_read_bytes(sim->isim_context,
+ 					SIM_ISIM_EFIMPI_FILEID, 0, 255, NULL,
+ 					0, impi_read_cb, sim);
++			ofono_sim_read_bytes(sim->isim_context,
++					SIM_ISIM_EFDOMAIN_FILEID, 0, 255, NULL,
++					0, ims_domain_read_cb, sim);
++			ofono_sim_read(sim->isim_context, SIM_ISIM_EFIMPU_FILEID,
++					OFONO_SIM_FILE_STRUCTURE_FIXED,
++					impu_read_cb, sim);
+ 		}
+ 
+ 		iter = g_slist_next(iter);
+@@ -3007,6 +3084,12 @@ static void sim_free_main_state(struct ofono_sim *sim)
+ 	l_free(sim->impi);
+ 	sim->impi = NULL;
+ 
++	l_free(sim->ims_domain);
++	sim->ims_domain = NULL;
++
++	l_strv_free(sim->impus);
++	sim->impus = NULL;
++
+ 	if (sim->aid_list) {
+ 		g_slist_free_full(sim->aid_list,
+ 					(GDestroyNotify) sim_app_record_free);

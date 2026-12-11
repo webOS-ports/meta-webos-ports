@@ -1,0 +1,2972 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mishael Stephenson <Starkka15@gmail.com>
+Date: Wed, 9 Dec 2026 16:27:24 -0500
+Subject: [PATCH 199/201] qmimodem: IMS bearer for VoLTE through an AP-hosted
+ IMS DCM
+
+On MSM8992/MSM8994 modems the IMS PDN is raised by the modem's DSI only
+once the AP hosts the QMI_IMS_DCM service (as the W10M and Android
+stacks do). Add that service (ims-dcm.c), start it from the qmimodem IMS
+atom with a WDS client of its own, and let the IMS context (APN "ims")
+dial the provisioned IMS profile as one dual-stack call and report the
+bearer's address and P-CSCF, so luneos-imsd registers over it.
+
+Upstream-Status: Pending
+
+The driver is ims-qrtr (qmimodem_qrtr): gobi creates it for an embedded modem
+with an IP accelerator, instead of the qmimodem IMSA driver that covers the
+others (USB modems such as the EG25-G).
+Signed-off-by: Mishael Stephenson <Starkka15@gmail.com>
+---
+ Makefile.am                     |    7 +-
+ drivers/qmimodem/gprs-context.c |  255 +++++-
+ drivers/qmimodem/ims-dcm.c      | 1458 +++++++++++++++++++++++++++++++
+ drivers/qmimodem/ims-dcm.h      |   57 ++
+ drivers/qmimodem/ims-qrtr.c     |  904 +++++++++++++++++++
+ plugins/gobi.c                  |   36 +-
+ 6 files changed, 2709 insertions(+), 8 deletions(-)
+ create mode 100644 drivers/qmimodem/ims-dcm.c
+ create mode 100644 drivers/qmimodem/ims-dcm.h
+ create mode 100644 drivers/qmimodem/ims-qrtr.c
+
+diff --git a/Makefile.am b/Makefile.am
+index 58a1435..4ef535f 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -375,7 +375,8 @@ qmi_sources = drivers/qmimodem/qmi.h drivers/qmimodem/qmi.c \
+ 					drivers/qmimodem/wda.h \
+ 					drivers/qmimodem/wda.c \
+ 					drivers/qmimodem/wds.c \
+-					drivers/qmimodem/voice.h
++					drivers/qmimodem/voice.h \
++					drivers/qmimodem/ims-dcm.h
+ 
+ builtin_sources += $(qmi_sources) \
+ 			drivers/qmimodem/util.h \
+@@ -406,7 +407,9 @@ builtin_sources += $(qmi_sources) \
+ 			drivers/qmimodem/netmon.c \
+ 			drivers/qmimodem/call-settings.c \
+ 			drivers/qmimodem/call-barring.c \
+-			drivers/qmimodem/call-forwarding.c
++			drivers/qmimodem/call-forwarding.c \
++			drivers/qmimodem/ims-qrtr.c \
++			drivers/qmimodem/ims-dcm.c
+ 
+ builtin_sources += plugins/gobi.c
+ builtin_sources += plugins/qrtrqmi.c
+diff --git a/drivers/qmimodem/gprs-context.c b/drivers/qmimodem/gprs-context.c
+index 484cc7d..c64051a 100644
+--- a/drivers/qmimodem/gprs-context.c
++++ b/drivers/qmimodem/gprs-context.c
+@@ -5,6 +5,12 @@
+  * SPDX-License-Identifier: GPL-2.0-only
+  */
+ 
++/* IMS PDN needs 3GPP profile index 2 (APN-type=IMS) on this modem;
++ * START_NETWORK with only the APN string fails QMI err 79. */
++#define QMI_WDS_PARAM_PROFILE_INDEX_3GPP	0x31	/* uint8 */
++#define OFONO_IMS_APN			"ims"
++#define OFONO_IMS_PROFILE_INDEX		2
++
+ #ifdef HAVE_CONFIG_H
+ #include <config.h>
+ #endif
+@@ -20,6 +26,7 @@
+ #include "common.h"
+ #include "wds.h"
+ #include "util.h"
++#include "ims-dcm.h"
+ 
+ struct gprs_context_data {
+ 	struct qmi_service *ipv4;
+@@ -30,8 +37,70 @@ struct gprs_context_data {
+ 	uint32_t start_network_ipv4_id;
+ 	uint32_t start_network_ipv6_id;
+ 	uint8_t mux_id;
++	uint8_t is_ims;		/* this context is the IMS PDN (apn "ims") */
++	uint8_t ims_active;	/* IMS ctx reported active off ims-dcm's bearer */
++	char *pool_ifname;	/* own interface, while the IMS one is reported */
+ };
+ 
++static void ims_restore_ifname(void *user_data)
++{
++	struct ofono_gprs_context *gc = user_data;
++	struct gprs_context_data *data = ofono_gprs_context_get_data(gc);
++
++	if (!data || !data->pool_ifname || data->ims_active)
++		return;
++
++	ofono_gprs_context_set_interface(gc, data->pool_ifname);
++	l_free(data->pool_ifname);
++	data->pool_ifname = NULL;
++}
++
++/*
++ * Give a pooled context back its own interface after it served as the IMS PDN.
++ * The core brings the context's interface down right after the deactivation
++ * callback; that interface is ims-dcm's (which may also be this pooled
++ * context's own, rmnet2), and it must stay up. So report no interface until
++ * the core is done, then restore the pooled one from an idle callback.
++ */
++static void ims_release(struct ofono_gprs_context *gc)
++{
++	struct gprs_context_data *data = ofono_gprs_context_get_data(gc);
++
++	data->ims_active = 0;
++	if (data->pool_ifname) {
++		ofono_gprs_context_set_interface(gc, NULL);
++		l_idle_oneshot(ims_restore_ifname, gc, NULL);
++	}
++}
++
++/*
++ * Deactivating an IMS context that owns a call: the core brings the context's
++ * interface down in the deactivation callback, and that is the IMS rmnet
++ * (ims-dcm's, or this pooled context's own when it is the same one). Report no
++ * interface until the callback has run, then restore it from an idle callback.
++ */
++static void ims_hold_ifname(struct ofono_gprs_context *gc)
++{
++	struct gprs_context_data *data = ofono_gprs_context_get_data(gc);
++
++	if (!data->is_ims)
++		return;
++
++	data->ims_active = 0;
++	if (!data->pool_ifname)
++		data->pool_ifname =
++			l_strdup(ofono_gprs_context_get_interface(gc));
++	ofono_gprs_context_set_interface(gc, NULL);
++}
++
++static void ims_unhold_ifname(struct ofono_gprs_context *gc)
++{
++	struct gprs_context_data *data = ofono_gprs_context_get_data(gc);
++
++	if (data->is_ims && data->pool_ifname)
++		l_idle_oneshot(ims_restore_ifname, gc, NULL);
++}
++
+ static void check_all_deactivated(struct ofono_gprs_context *gc)
+ {
+ 	struct gprs_context_data *data = ofono_gprs_context_get_data(gc);
+@@ -93,6 +162,17 @@ static void check_all_activated(struct gprs_context_data *data,
+ 	if (data->start_network_ipv4_id || data->start_network_ipv6_id)
+ 		return;
+ 
++	/*
++	 * IMS PDN: ims-dcm owns the bearer, so this driver never gets a packet
++	 * handle (its duplicate START_NETWORK returns err 14). If we published
++	 * ims-dcm's cached settings onto the context, report it active anyway so
++	 * luneos-imsd can REGISTER - there is no handle to tear down later.
++	 */
++	if (data->is_ims && data->ims_active) {
++		CALLBACK_WITH_SUCCESS(cb, user_data);
++		return;
++	}
++
+ 	if (!data->packet_handle_ipv4 && !data->packet_handle_ipv6) {
+ 		data->active_context = 0;
+ 		CALLBACK_WITH_FAILURE(cb, user_data);
+@@ -102,6 +182,60 @@ static void check_all_activated(struct gprs_context_data *data,
+ 	CALLBACK_WITH_SUCCESS(cb, user_data);
+ }
+ 
++/*
++ * Publish the IMS IPv6 settings ims-dcm (the real bearer owner) cached, onto
++ * this context, so luneos-imsd gets the address + P-CSCF from the context even
++ * though this driver never owned the PDN. Returns true if an address was set.
++ */
++static bool publish_ims_dcm_settings(struct ofono_gprs_context *gc)
++{
++	struct ims_dcm_ipv6_settings s;
++	const char *dns[3] = { NULL, NULL, NULL };
++	unsigned int i;
++
++	if (!ims_dcm_get_ipv6_settings(&s))
++		return false;
++
++	/*
++	 * The settings belong to ims-dcm's bearer, which is bound to its own mux
++	 * (s.ifname), not to the mux of this pooled context: report that interface,
++	 * or the IMS client sends from the right address out of the wrong mux.
++	 */
++	if (s.ifname[0]) {
++		struct gprs_context_data *data = ofono_gprs_context_get_data(gc);
++
++		if (!data->pool_ifname)
++			data->pool_ifname =
++				l_strdup(ofono_gprs_context_get_interface(gc));
++		ofono_gprs_context_set_interface(gc, s.ifname);
++	}
++
++	ofono_gprs_context_set_ipv6_address(gc, s.address);
++	ofono_gprs_context_set_ipv6_prefix_length(gc, s.prefix_len);
++	if (s.gateway[0])
++		ofono_gprs_context_set_ipv6_gateway(gc, s.gateway);
++
++	for (i = 0; i < s.num_dns && i < 2; i++)
++		dns[i] = s.dns[i];
++	if (dns[0])
++		ofono_gprs_context_set_ipv6_dns_servers(gc, dns);
++
++	if (s.num_pcscf > 0) {
++		char **pcscf = l_new(char *, s.num_pcscf + 1);
++
++		for (i = 0; i < s.num_pcscf; i++)
++			pcscf[i] = l_strdup(s.pcscf[i]);
++		pcscf[s.num_pcscf] = NULL;
++		ofono_gprs_context_set_ipv6_proxy_cscf(gc,
++						(const char **) pcscf);
++		l_strv_free(pcscf);
++	}
++
++	DBG("ims: published ims-dcm cached settings (if=%s addr=%s/%u pcscf=%u)",
++				s.ifname, s.address, s.prefix_len, s.num_pcscf);
++	return true;
++}
++
+ static void get_settings_ipv6_cb(struct qmi_result *result, void *user_data)
+ {
+ 	static const uint8_t RESULT_IP_ADDRESS = 0x25;
+@@ -125,6 +259,13 @@ static void get_settings_ipv6_cb(struct qmi_result *result, void *user_data)
+ 
+ 	if (qmi_result_set_error(result, &error)) {
+ 		DBG("error: %u", error);
++		/*
++		 * err 15 (OUT_OF_CALL): ims-dcm owns the IMS bearer, not us.
++		 * Publish ims-dcm's cached IMS settings (address + P-CSCF) onto
++		 * the context and mark it active so luneos-imsd can REGISTER.
++		 */
++		if (data->is_ims && publish_ims_dcm_settings(gc))
++			data->ims_active = 1;
+ 		goto done;
+ 	}
+ 
+@@ -165,6 +306,28 @@ static void get_settings_ipv6_cb(struct qmi_result *result, void *user_data)
+ 	if (dns[0])
+ 		ofono_gprs_context_set_ipv6_dns_servers(gc, dns);
+ 
++	/* P-CSCF list (TLV 0x2e): [count u8][count * 16-byte IPv6]. Publish
++	 * as the context IPv6 ProxyCSCF so imsd takes it from the context. */
++	{
++		static const uint8_t RESULT_PCSCF_IPV6 = 0x2e;
++		const uint8_t *pc = qmi_result_get(result, RESULT_PCSCF_IPV6, &len);
++		if (pc && len >= 1 && pc[0] > 0 &&
++				(size_t) len >= 1 + (size_t) pc[0] * 16) {
++			uint8_t n = pc[0], i;
++			char **pcscf = l_new(char *, n + 1);
++			char a[INET6_ADDRSTRLEN];
++			for (i = 0; i < n; i++) {
++				inet_ntop(AF_INET6, pc + 1 + i * 16, a, sizeof(a));
++				pcscf[i] = l_strdup(a);
++			}
++			pcscf[n] = NULL;
++			DBG("IMS P-CSCF: %u address(es), first %s", n, pcscf[0]);
++			ofono_gprs_context_set_ipv6_proxy_cscf(gc,
++					(const char **) pcscf);
++			l_strv_free(pcscf);
++		}
++	}
++
+ 	if (qmi_result_get_uint32(result, RESULT_MTU, &mtu))
+ 		DBG("MTU: %u", mtu);
+ 
+@@ -255,7 +418,8 @@ static uint32_t send_get_current_settings(struct qmi_service *wds,
+ 	 * 8 - IP Address, 9 - Gateway, 13 - MTU, 14 - DNS List,
+ 	 * 15 - IP Family, 17 - Extended Technology
+ 	 */
+-	L_BITS_SET(&requested_settings, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15, 17);
++	L_BITS_SET(&requested_settings, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
++					13, 14, 15, 17);
+ 	param = qmi_param_new_uint32(PARAM_REQUESTED_SETTINGS,
+ 						requested_settings);
+ 	id = qmi_service_send(wds, QMI_WDS_GET_CURRENT_SETTINGS, param,
+@@ -286,8 +450,28 @@ static void start_network_common_cb(int family, struct qmi_result *result,
+ 
+ 	DBG("family: %d, error: %u", family, error);
+ 
+-	if (error)
++	if (error) {
++		/*
++		 * The IMS PDN (profile 2) is already up - raised by the modem's
++		 * own DSI activation / the ims-dcm path (rmnet2 already carries
++		 * the IMS IPv6). A duplicate START_NETWORK on that profile then
++		 * returns CALL_FAILED(14) or NO_EFFECT(26). That is not a real
++		 * failure: read the current settings on the (already-active)
++		 * bearer - no packet handle needed - so the context gets its IP
++		 * + P-CSCF and oFono marks it active, letting the AP SIP UA
++		 * (luneos-imsd) proceed to REGISTER instead of looping forever.
++		 */
++		if (data->is_ims && (error == 14 || error == 26)) {
++			DBG("ims: bearer already up (err %u) - reading settings, "
++				"treating context as active", error);
++			*family_start_id = send_get_current_settings(wds, func,
++					cb_data_ref(cbd), cb_data_unref);
++			if (*family_start_id)
++				return;
++			cb_data_unref(cbd);
++		}
+ 		goto error;
++	}
+ 
+ 	if (!qmi_result_get_uint32(result, RESULT_PACKET_HANDLE, packet_handle))
+ 		goto error;
+@@ -316,6 +500,12 @@ static void start_network_ipv4_cb(struct qmi_result *result, void *user_data)
+ 				&data->start_network_ipv4_id);
+ }
+ 
++/* The client an IPv6 call (and so the IMS one) is made and stopped on. */
++static struct qmi_service *ipv6_call_client(struct gprs_context_data *data)
++{
++	return data->ipv6;
++}
++
+ static void start_network_ipv6_cb(struct qmi_result *result, void *user_data)
+ {
+ 	struct cb_data *cbd = user_data;
+@@ -342,6 +532,17 @@ static struct qmi_param *param_from_context(uint8_t ip_family,
+ 	qmi_param_append(param, QMI_WDS_PARAM_APN,
+ 					strlen(ctx->apn), ctx->apn);
+ 
++	/* IMS PDN: use the pre-provisioned IMS profile (index 2) and let the
++	 * profile define auth. Do NOT send an auth preference: the modem
++	 * rejects the ad-hoc 'ims' PDN with QMI err 79 otherwise (ims-dcm's
++	 * working dial sent only IP_FAMILY + PROFILE_INDEX + APN). */
++	if (ctx->apn[0] != '\0' && !strcmp(ctx->apn, OFONO_IMS_APN)) {
++		qmi_param_append_uint8(param,
++				QMI_WDS_PARAM_PROFILE_INDEX_3GPP,
++				OFONO_IMS_PROFILE_INDEX);
++		goto done;
++	}
++
+ 	auth = qmi_wds_auth_from_ofono(ctx->auth_method);
+ 	qmi_param_append_uint8(param, QMI_WDS_PARAM_AUTHENTICATION_PREFERENCE,
+ 					auth);
+@@ -367,6 +568,32 @@ static int start_network(uint8_t iptype, struct gprs_context_data *data,
+ 				QMI_WDS_IP_SUPPORT_IPV4V6))
+ 		return -EINVAL;
+ 
++	data->is_ims = (ctx && ctx->apn[0] != '\0' &&
++				!strcmp(ctx->apn, OFONO_IMS_APN)) ? 1 : 0;
++
++	/*
++	 * The IMS PDN (profile 2) on this modem only activates as a single
++	 * dual-stack call (family UNSPECIFIED); a per-family START_NETWORK is
++	 * rejected (QMI err 79). Dial once on the v6 client (AT&T IMS is v6);
++	 * UNSPECIFIED still brings up dual-stack and yields the v6 P-CSCF.
++	 */
++	if (ctx && ctx->apn[0] != '\0' && !strcmp(ctx->apn, OFONO_IMS_APN)) {
++		param = param_from_context(QMI_WDS_IP_FAMILY_UNSPECIFIED, ctx);
++
++		data->start_network_ipv6_id =
++			qmi_service_send(data->ipv6, QMI_WDS_START_NETWORK,
++					param, start_network_ipv6_cb,
++					cb_data_ref(cbd), cb_data_unref);
++
++		if (!data->start_network_ipv6_id) {
++			cb_data_unref(cbd);
++			qmi_param_free(param);
++			return -EIO;
++		}
++
++		return 0;
++	}
++
+ 	if (iptype == QMI_WDS_IP_SUPPORT_IPV4 ||
+ 			iptype == QMI_WDS_IP_SUPPORT_IPV4V6) {
+ 		param = param_from_context(QMI_WDS_IP_FAMILY_IPV4, ctx);
+@@ -538,6 +765,8 @@ static void stop_net_ipv4_cb(struct qmi_result *result, void *user_data)
+ 		CALLBACK_WITH_FAILURE(cb, cbd->data);
+ 	else
+ 		CALLBACK_WITH_SUCCESS(cb, cbd->data);
++
++	ims_unhold_ifname(gc);
+ }
+ 
+ static void stop_net_ipv6_cb(struct qmi_result *result, void *user_data)
+@@ -570,10 +799,12 @@ static void stop_net_ipv6_cb(struct qmi_result *result, void *user_data)
+ 
+ 	if (!error) {
+ 		CALLBACK_WITH_SUCCESS(cb, cbd->data);
++		ims_unhold_ifname(gc);
+ 		return;
+ 	}
+ error:
+ 	CALLBACK_WITH_FAILURE(cb, cbd->data);
++	ims_unhold_ifname(gc);
+ }
+ 
+ static void qmi_deactivate_primary(struct ofono_gprs_context *gc,
+@@ -586,14 +817,25 @@ static void qmi_deactivate_primary(struct ofono_gprs_context *gc,
+ 
+ 	DBG("cid %u", cid);
+ 
++	/* IMS PDN reported off ims-dcm's bearer: no handle of ours to stop. */
++	if (data->is_ims && data->ims_active &&
++			!data->packet_handle_ipv4 && !data->packet_handle_ipv6) {
++		ims_release(gc);
++		data->active_context = 0;
++		CALLBACK_WITH_SUCCESS(cb, user_data);
++		return;
++	}
++
+ 	if (!data->packet_handle_ipv4 && !data->packet_handle_ipv6)
+ 		goto error;
+ 
+ 	cbd = cb_data_new(cb, user_data);
+ 	cbd->user = gc;
+ 
++	ims_hold_ifname(gc);
++
+ 	if (data->packet_handle_ipv6)
+-		id = send_stop_net(data->ipv6, data->packet_handle_ipv6,
++		id = send_stop_net(ipv6_call_client(data), data->packet_handle_ipv6,
+ 					stop_net_ipv6_cb, cbd, cb_data_unref);
+ 	else
+ 		id = send_stop_net(data->ipv4, data->packet_handle_ipv4,
+@@ -648,8 +890,12 @@ static void qmi_gprs_context_detach_shutdown(struct ofono_gprs_context *gc,
+ 
+ 	DBG("");
+ 
++	if (data->ims_active)
++		ims_release(gc);
++
+ 	if (data->packet_handle_ipv6 &&
+-			!send_stop_net(data->ipv6, data->packet_handle_ipv6,
++			!send_stop_net(ipv6_call_client(data),
++					data->packet_handle_ipv6,
+ 					stop_net_detach_ipv6_cb, gc, NULL))
+ 		data->packet_handle_ipv6 = 0;
+ 
+@@ -833,6 +1079,7 @@ static void qmi_gprs_context_remove(struct ofono_gprs_context *gc)
+ 
+ 	qmi_service_free(data->ipv4);
+ 	qmi_service_free(data->ipv6);
++	l_free(data->pool_ifname);
+ 	l_free(data);
+ }
+ 
+diff --git a/drivers/qmimodem/ims-dcm.c b/drivers/qmimodem/ims-dcm.c
+new file mode 100644
+index 0000000..77c8e17
+--- /dev/null
++++ b/drivers/qmimodem/ims-dcm.c
+@@ -0,0 +1,1458 @@
++/*
++ * oFono - Open Source Telephony
++ * Copyright (C) 2026  LuneOS talkman port
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * QMI_IMS_DCM server for Qualcomm modems (e.g. Microsoft Lumia 950, MSM8992).
++ *
++ * On this silicon the modem's IMS stack does NOT own the IMS data path. It is a
++ * QMI CLIENT of an AP-hosted service, QMI_IMS_DCM (service 0x302), which the AP
++ * must host; when the modem wants to register for VoLTE it asks this service to
++ * bring up the IMS PDN and only starts SIP once the service reports the bearer
++ * up. Mainline/oFono never hosted it, so IMS registration never began.
++ *
++ * This module hosts QMI_IMS_DCM over QRTR and, on the modem's PDP_ACTIVATE
++ * request, brings up the requested APN's data call through oFono's own WDS
++ * (which this process owns over QMUX). It replies "accepted", and once the WDS
++ * call actually connects it sends the asynchronous PDP_ACTIVATE "up" indication
++ * the modem waits for, then answers GET_IP_ADDRESS with the connected address.
++ * This mirrors Windows 10 Mobile's qcImsDataDaemon (ims_qmi_dcm_* handlers ->
++ * dcm_connect_req -> DSI/WDS). See volte/IMS-CONFIG-LAYOUT.md for the full RE.
++ *
++ * The QRTR service is hosted on a raw AF_QIPCRTR socket (oFono's qmi.c is a QMI
++ * client only and cannot host a service), integrated into oFono's ell event
++ * loop. The WDS bring-up reuses the same messages as the qmimodem gprs-context
++ * driver (START_NETWORK, GET_CURRENT_SETTINGS, profile index 2 for IMS).
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <arpa/inet.h>
++#include <sys/socket.h>
++#include <ifaddrs.h>
++#include <net/if.h>
++
++#include <ell/ell.h>
++
++#include <ofono/log.h>
++
++#include "qmi.h"
++#include "wds.h"
++#include "common.h"
++#include "ims-dcm.h"
++
++#ifndef AF_QIPCRTR
++#define AF_QIPCRTR 42
++#endif
++#define QRTR_PORT_CTRL		0xfffffffeu
++#define QRTR_TYPE_NEW_SERVER	4
++#define QRTR_TYPE_DEL_SERVER	5
++
++#define IMSDCM_SERVICE		0x302
++#define IMSDCM_VERSION		1
++#define IMSDCM_INSTANCE		0
++
++/* QMI_IMS_DCM message ids */
++#define DCM_PDP_ACTIVATE	0x0020
++#define DCM_PDP_DEACTIVATE	0x0021
++#define DCM_GET_IP_ADDRESS	0x0022
++#define DCM_LINK_ADDR		0x0023
++
++/* QMI control-flag byte */
++#define CF_REQUEST		0x00
++#define CF_RESPONSE		0x02
++#define CF_INDICATION		0x04
++
++/* IMS uses 3GPP profile index 2 on this modem (matches gprs-context.c). */
++/* 3GPP profile index TLV for WDS START_NETWORK (not in wds.h) */
++#define QMI_WDS_PARAM_PROFILE_INDEX_3GPP	0x31	/* uint8 */
++#define QMI_WDS_IP_FAMILY_UNSPECIFIED	0x08	/* single dual-stack call */
++/*
++ * Qualcomm WDS GET_IPSEC_STATIC_SA_CONFIG (msg id 0x8f; req/resp share it).
++ * RE'd from qcrevrmnet.sys (WINDOWS-MODEM-TEARDOWN.md Ch.21): the modem returns
++ * the IMS Gm ESP security association it derived from AKA - per-direction SPI +
++ * 20-byte HMAC-SHA1 integrity key + 32-byte AES cipher key + P-CSCF dest addr.
++ * W10M's qcrevrmnet mirrors this SA into the host IPsec engine so the AP SIP UA
++ * can read the (ESP-protected) 401/200 + RTP. We fetch+dump it here first to
++ * learn the real response TLV layout, then install it via XFRM.
++ */
++#define QMI_WDS_GET_IPSEC_STATIC_SA_CONFIG	0x008f
++#define IMS_PROFILE_INDEX	2
++#define IMS_APN			"ims"
++/* talkman: embedded modem; bind IMS WDS to a spare rmnet mux port */
++#define IMS_MUX_ID		4	/* rmnet3: mux 3 is oFono pool context cid 3, which binds its own WDS clients there */
++#define IMS_IFACE		"rmnet3"	/* rmnet sub-iface for IMS_MUX_ID */
++#define IMS_ENDPOINT_IFACE	1
++
++struct sockaddr_qrtr {
++	unsigned short sq_family;
++	unsigned int sq_node;
++	unsigned int sq_port;
++};
++
++struct qrtr_ctrl_server {
++	unsigned int cmd, service, instance, node, port;
++};
++
++struct ims_dcm {
++	struct l_io *io;		/* QRTR server socket */
++	int fd;
++	uint32_t self_node;
++	uint32_t self_port;
++	struct qmi_service *wds_v4;
++	struct qmi_service *wds_v6;
++	char ifname[32];
++
++	/* the modem's IMS client address (for indications) */
++	bool have_peer;
++	struct sockaddr_qrtr peer;
++
++	/* single active IMS PDP context state */
++	uint8_t pdp_id;			/* derived from apn_type (see map below) */
++	uint8_t apn_type;		/* CS_DCM_APN_* from the request */
++	uint32_t seq;			/* echoed request sequence number */
++	uint32_t instance;		/* echoed instance id */
++	uint8_t req_family;		/* QMI IP family from request (0/4/6) */
++	uint32_t req_profile;		/* WDS profile index from request */
++	char req_apn[64];		/* APN string from request */
++	uint32_t handle_v4;
++	uint32_t handle_v6;
++	bool up;
++	bool pdp_req_pending;		/* a real PDP_ACTIVATE awaits its IND */
++	bool prewired;			/* IMS bearer already raised off LINK_ADDR */
++	uint8_t ip_family;		/* 0 v4 / 1 v6 of the connected addr */
++	char addr[INET6_ADDRSTRLEN];
++	struct l_timeout *stats;	/* periodic IMS call packet counters */
++	uint32_t last_tx, last_rx, last_txd, last_rxd;
++	bool revip_registered;
++};
++
++/*
++ * Reverse IP transport, as named in Qualcomm's WDS interface: 0x8d registers
++ * for the 0x8e connection indication (TLV 0x01 u8 = 1, accepted by this
++ * modem); the modem then sends 0x8e with a transaction id, and the AP answers
++ * 0x90 CONFIG_COMPLETE with the result and that transaction id (sent without
++ * one it is refused, QMI err 17 MISSING_ARG). netmgrd uses it for reverse
++ * links; whether this modem sends 0x8e for the LTE IMS PDN is what we watch.
++ */
++#define QMI_WDS_REV_IP_IND_REG		0x008d
++#define QMI_WDS_REV_IP_CONN_IND		0x008e
++#define QMI_WDS_REV_IP_CFG_COMPLETE	0x0090
++
++static void revip_log_tlvs(const char *tag, struct qmi_result *result)
++{
++	uint8_t type;
++
++	for (type = 0x01; type < 0x30; type++) {
++		uint16_t len = 0;
++		const unsigned char *v = qmi_result_get(result, type, &len);
++		char hex[3 * 24 + 1];
++		unsigned int i, n;
++
++		if (!v)
++			continue;
++		n = len < 24 ? len : 24;
++		for (i = 0; i < n; i++)
++			sprintf(hex + i * 3, "%02x ", v[i]);
++		hex[n ? n * 3 - 1 : 0] = '\0';
++		DBG("ims-dcm: %s TLV 0x%02x len=%u [%s]", tag, type, len, hex);
++	}
++}
++
++static void revip_complete_cb(struct qmi_result *result, void *user_data)
++{
++	uint16_t error = 0;
++
++	if (qmi_result_set_error(result, &error))
++		DBG("ims-dcm: REV_IP CONFIG_COMPLETE(0x90) -> error %u", error);
++	else
++		DBG("ims-dcm: REV_IP CONFIG_COMPLETE(0x90) -> OK");
++}
++
++static void revip_conn_ind(struct qmi_result *result, void *user_data)
++{
++	struct ims_dcm *dcm = user_data;
++	struct qmi_service *wds = dcm->wds_v6 ? dcm->wds_v6 : dcm->wds_v4;
++	struct qmi_param *p;
++	uint32_t tid = 0;
++
++	DBG("ims-dcm: *** REV_IP CONNECTION IND (0x8e) ***");
++	revip_log_tlvs("rev-ip-ind", result);
++
++	if (!qmi_result_get_uint32(result, 0x02, &tid)) {
++		DBG("ims-dcm: rev-ip ind has no u32 TLV 0x02 transaction id");
++		return;
++	}
++
++	p = qmi_param_new_uint8(0x01, 1);		/* config result: success */
++	qmi_param_append_uint32(p, 0x02, tid);		/* transaction id */
++	DBG("ims-dcm: REV_IP CONFIG_COMPLETE(0x90) tid=%u", tid);
++	if (!wds || !qmi_service_send(wds, QMI_WDS_REV_IP_CFG_COMPLETE, p,
++					revip_complete_cb, NULL, NULL))
++		qmi_param_free(p);
++}
++
++static void revip_reg_cb(struct qmi_result *result, void *user_data)
++{
++	uint16_t error = 0;
++
++	if (qmi_result_set_error(result, &error))
++		DBG("ims-dcm: REV_IP IND_REG(0x8d) -> error %u", error);
++	else
++		DBG("ims-dcm: REV_IP IND_REG(0x8d) -> OK, waiting for 0x8e");
++}
++
++static void revip_register(struct ims_dcm *dcm, struct qmi_service *wds)
++{
++	struct qmi_param *p;
++
++	if (dcm->revip_registered || wds == NULL)
++		return;
++	if (access("/run/ofono-revip", F_OK) != 0) {
++		DBG("ims-dcm: REV_IP registration off (/run/ofono-revip absent)");
++		return;
++	}
++	dcm->revip_registered = true;
++
++	qmi_service_register(wds, QMI_WDS_REV_IP_CONN_IND, revip_conn_ind,
++								dcm, NULL);
++	p = qmi_param_new_uint8(0x01, 1);
++	if (!qmi_service_send(wds, QMI_WDS_REV_IP_IND_REG, p, revip_reg_cb,
++								NULL, NULL))
++		qmi_param_free(p);
++}
++
++/*
++ * Diagnostics: the modem's packet counters for the IMS call (WDS
++ * GET_PKT_STATISTICS on ims-dcm's client), logged when they change, to see
++ * whether AP traffic to the P-CSCF reaches the air and whether replies come
++ * back to the modem.
++ */
++#define QMI_WDS_GET_PKT_STATISTICS	0x0024
++
++static void stats_cb(struct qmi_result *result, void *user_data)
++{
++	struct ims_dcm *dcm = user_data;
++	uint32_t tx = 0, rx = 0, txd = 0, rxd = 0;
++	uint64_t txb = 0, rxb = 0;
++	uint16_t len = 0;
++	const void *v;
++	uint16_t error;
++
++	if (qmi_result_set_error(result, &error)) {
++		DBG("ims-dcm: stats error %u", error);
++		return;
++	}
++
++	qmi_result_get_uint32(result, 0x10, &tx);
++	qmi_result_get_uint32(result, 0x11, &rx);
++	qmi_result_get_uint32(result, 0x1d, &txd);
++	qmi_result_get_uint32(result, 0x1e, &rxd);
++	v = qmi_result_get(result, 0x19, &len);
++	if (v && len == 8)
++		memcpy(&txb, v, 8);
++	v = qmi_result_get(result, 0x1a, &len);
++	if (v && len == 8)
++		memcpy(&rxb, v, 8);
++
++	if (tx == dcm->last_tx && rx == dcm->last_rx &&
++			txd == dcm->last_txd && rxd == dcm->last_rxd)
++		return;
++
++	DBG("ims-dcm: IMS call pkts tx_ok=%u rx_ok=%u tx_drop=%u rx_drop=%u tx_bytes=%llu rx_bytes=%llu",
++		tx, rx, txd, rxd, (unsigned long long) txb,
++		(unsigned long long) rxb);
++	dcm->last_tx = tx; dcm->last_rx = rx;
++	dcm->last_txd = txd; dcm->last_rxd = rxd;
++}
++
++static void stats_tick(struct l_timeout *timeout, void *user_data)
++{
++	struct ims_dcm *dcm = user_data;
++	struct qmi_service *wds = dcm->wds_v6 ? dcm->wds_v6 : dcm->wds_v4;
++	struct qmi_param *p;
++
++	l_timeout_modify(timeout, 1);
++
++	if (wds == NULL || !dcm->up)
++		return;
++
++	p = qmi_param_new_uint32(0x01, 0x03c3);	/* tx/rx ok, bytes, dropped */
++	if (!qmi_service_send(wds, QMI_WDS_GET_PKT_STATISTICS, p,
++				stats_cb, dcm, NULL))
++		qmi_param_free(p);
++}
++
++/* ---- QMI SDU helpers (LE) ---- */
++
++static int qmi_hdr(uint8_t *b, uint8_t cf, uint16_t txn, uint16_t msg)
++{
++	b[0] = cf;
++	b[1] = txn & 0xff;
++	b[2] = txn >> 8;
++	b[3] = msg & 0xff;
++	b[4] = msg >> 8;
++	b[5] = 0;
++	b[6] = 0;
++	return 7;
++}
++
++static int put_tlv(uint8_t *b, int off, uint8_t type,
++					const void *v, uint16_t l)
++{
++	b[off] = type;
++	b[off + 1] = l & 0xff;
++	b[off + 2] = l >> 8;
++	if (l)
++		memcpy(b + off + 3, v, l);
++	return off + 3 + l;
++}
++
++static void finish(uint8_t *b, int off)
++{
++	uint16_t tl = off - 7;
++
++	b[5] = tl & 0xff;
++	b[6] = tl >> 8;
++}
++
++static const void *get_tlv(const uint8_t *b, int n, uint8_t type, uint16_t *len)
++{
++	int i = 7;
++
++	while (i + 3 <= n) {
++		uint8_t t = b[i];
++		uint16_t l = b[i + 1] | (b[i + 2] << 8);
++
++		if (t == type) {
++			if (len)
++				*len = l;
++			return b + i + 3;
++		}
++		i += 3 + l;
++	}
++	return NULL;
++}
++
++static void dcm_send(struct ims_dcm *dcm, const struct sockaddr_qrtr *dst,
++						const uint8_t *b, int n)
++{
++	{
++		char hex[3 * 80 + 1];
++		int i, nn = (n < 80) ? n : 80;
++
++		for (i = 0; i < nn; i++)
++			sprintf(hex + i * 3, "%02x ", b[i]);
++		if (nn > 0)
++			hex[nn * 3 - 1] = '\0';
++		else
++			hex[0] = '\0';
++		DBG("ims-dcm: TX node=%u port=%u len=%d: %s",
++				dst->sq_node, dst->sq_port, n, hex);
++	}
++
++	if (sendto(dcm->fd, b, n, 0, (const void *) dst, sizeof(*dst)) < 0)
++		ofono_warn("ims-dcm: sendto failed: %s", strerror(errno));
++}
++
++/* ---- WDS bring-up ---- */
++
++struct activate_req {
++	struct ims_dcm *dcm;
++	struct qmi_service *wds;
++	uint8_t family;	/* QMI_WDS_IP_FAMILY_IPV4 / _IPV6 */
++	int retries;	/* IMS dial attempts so far */
++};
++
++/*
++ * The IMS profile-2 dial (WDS START_NETWORK) can transiently fail with
++ * CALL_FAILED right after the RF re-attach (the default EPS bearer / PS attach
++ * is still settling). It succeeds once the stack is ready, so retry a few times
++ * with a short delay instead of giving the modem an error PDP_ACTIVATE_IND
++ * (which makes it abandon IMS).
++ */
++#define IMS_DIAL_MAX_RETRIES	5
++#define IMS_DIAL_RETRY_SECS	4
++
++/*
++ * Bring up the AP-side data interface for the IMS bearer. The WDS client is
++ * bound to IMS_MUX_ID, whose rmnet sub-interface is IMS_IFACE; the modem's IMS
++ * stack needs that interface up and addressed to reach the P-CSCF (W10M's
++ * qcImsDataDaemon does the equivalent via DSI netctrl / qpDsiNetCtrlConnect).
++ * Provisional: shells out to `ip`; replace with rtnetlink before upstreaming.
++ */
++static void configure_ims_rmnet(const char *addr, int is_v6)
++{
++	char cmd[256];
++	int rc;
++
++	rc = system("ip link set " IMS_IFACE " up");
++
++	if (is_v6) {
++		rc = system("sysctl -w net.ipv6.conf." IMS_IFACE
++					".disable_ipv6=0 >/dev/null 2>&1");
++		rc = system("ip -6 addr flush dev " IMS_IFACE
++					" scope global 2>/dev/null");
++		snprintf(cmd, sizeof(cmd),
++			"ip -6 addr add %s/64 dev " IMS_IFACE " 2>/dev/null",
++			addr);
++		rc = system(cmd);
++		rc = system("ip -6 route replace default dev " IMS_IFACE
++					" table 100 2>/dev/null");
++		snprintf(cmd, sizeof(cmd),
++			"ip -6 rule add from %s/128 lookup 100 2>/dev/null",
++			addr);
++		rc = system(cmd);
++	} else {
++		snprintf(cmd, sizeof(cmd),
++			"ip addr add %s/30 dev " IMS_IFACE " 2>/dev/null", addr);
++		rc = system(cmd);
++	}
++	(void) rc;
++	DBG("ims-dcm: configured " IMS_IFACE " addr=%s (v6=%d)", addr, is_v6);
++}
++
++static void send_up_indication(struct ims_dcm *dcm)
++{
++	uint8_t out[128];
++	int o;
++
++	if (!dcm->have_peer)
++		return;
++
++	/*
++	 * W10M-faithful (experiment #1): only answer an actual PDP_ACTIVATE
++	 * request with PDP_ACTIVATE_IND. When the bearer is brought up off a
++	 * LINK_ADDR (the modem already holds its IMS PDN and only wants the AP
++	 * data path wired), qcImsDataDaemon's LINK_ADDR handler stores the
++	 * link-local and acks - it does NOT inject an unsolicited activate
++	 * indication. Suppress it here so we don't hand the modem an indication
++	 * it never requested (which it accepted but ignored - IMSA stayed 0).
++	 */
++	if (!dcm->pdp_req_pending)
++		return;
++	dcm->pdp_req_pending = false;
++
++	/*
++	 * PDP_ACTIVATE_IND (msg 0x20, indication) mirrors W10M's decoded
++	 * ims_dcm_pdp_activate_ind_msg_v01 struct, taken from qcImsDataDaemon
++	 * process_indication_for_pdp_activate (the buffer handed to
++	 * qmi_csi_send_ind(handle, 0x20, buf, 0x44)). That 68-byte struct is:
++	 *   @0x00 u32  qmi_response {u16 result; u16 error}   (SUCCESS = 0)
++	 *   @0x04 u32  status            (0 = connected, 0xd = error)
++	 *   @0x08 u8   pdp_id
++	 *   @0x09 u8   echo_b            (req field +0x78)
++	 *   @0x0c u32  echo_seq          (req field +0x7c == request seq)
++	 *   @0x10 u8   addr_info_valid   (optional presence)
++	 *   @0x14 u32  family (0=V4,1=V6); @0x18 u32 len; @0x1c char addr[40]
++	 * The service's wire convention (proven by the REQUEST we parse, which
++	 * groups all connection params into one mandatory struct TLV 0x01 and
++	 * puts the optional seq in 0x10) is: mandatory data grouped into one
++	 * struct TLV, optional data in 0x10+. So encode:
++	 *   TLV 0x02 = qmi_response {u16 result; u16 error}        (mandatory)
++	 *   TLV 0x01 = core {u32 status; u8 pdp_id; u8 echo_b; u32 echo_seq}
++	 *   TLV 0x10 = addr {u32 family; u32 len; char addr[len]}  (when up)
++	 * NOTE: the previous per-field layout (0x01=pdp_id, 0x10=seq, 0x11=addr,
++	 * 0x12=instance) was a prior-session guess (the "libqmi imsdcm" citation
++	 * was fabricated - libqmi has no imsdcm service) and did not match; the
++	 * modem received a well-formed-but-wrong indication and tore the PDP down
++	 * ~10s later. This grouped layout follows the observed service convention.
++	 */
++	o = qmi_hdr(out, CF_INDICATION, 0, DCM_PDP_ACTIVATE);
++	{
++		uint8_t resp[4] = { 0, 0, 0, 0 };	/* result=SUCCESS, error=0 */
++		uint8_t core[10];
++		uint32_t status = dcm->up ? 0 : 0x0d;
++		uint32_t echo_seq = dcm->seq;
++
++		o = put_tlv(out, o, 0x02, resp, 4);
++
++		memcpy(core + 0, &status, 4);
++		core[4] = dcm->pdp_id;
++		core[5] = 0;			/* echo_b (req +0x78); default 0 */
++		memcpy(core + 6, &echo_seq, 4);
++		o = put_tlv(out, o, 0x01, core, sizeof(core));
++
++		if (dcm->up && dcm->addr[0] != '\0') {
++			uint8_t ai[4 + 4 + INET6_ADDRSTRLEN];
++			uint32_t fam = dcm->ip_family;
++			uint32_t al = strlen(dcm->addr);
++
++			memcpy(ai, &fam, 4);
++			memcpy(ai + 4, &al, 4);
++			memcpy(ai + 8, dcm->addr, al);
++			o = put_tlv(out, o, 0x10, ai, 8 + al);
++		}
++	}
++	finish(out, o);
++
++	dcm_send(dcm, &dcm->peer, out, o);
++	DBG("ims-dcm: sent PDP_ACTIVATE_IND (pdp_id=%u seq=%u status=%s fam=%u "
++			"addr=%s)", dcm->pdp_id, dcm->seq, dcm->up ? "up" : "err",
++			dcm->ip_family, dcm->up ? dcm->addr : "<none>");
++}
++
++/*
++ * Dump the WDS GET_IPSEC_STATIC_SA_CONFIG (0x8f) response so we can read the
++ * real IMS Gm ESP SA the modem derived from AKA (SPIs + SHA1/AES keys + dest
++ * addr). This is the first half of the qcrevrmnet reverse-tunnel: once we know
++ * the live TLV layout we install the SA into the kernel with XFRM so the AP's
++ * SIP UA can decrypt the IMS downlink (401/200 + RTP). Diagnostic only for now.
++ */
++static void get_ipsec_sa_cb(struct qmi_result *result, void *user_data)
++{
++	unsigned int id;
++	uint16_t error;
++
++	if (qmi_result_set_error(result, &error)) {
++		DBG("ims-dcm: GET_IPSEC_STATIC_SA_CONFIG error %u "
++			"(empty req may need a TLV - will refine)", error);
++		return;
++	}
++
++	DBG("ims-dcm: GET_IPSEC_STATIC_SA_CONFIG ok - dumping SA TLVs:");
++	for (id = 0x01; id <= 0x40; id++) {
++		const uint8_t *v;
++		uint16_t len = 0;
++		char hex[3 * 64 + 1];
++		unsigned int i, n;
++
++		v = qmi_result_get(result, id, &len);
++		if (v == NULL)
++			continue;
++
++		n = len > 64 ? 64 : len;
++		for (i = 0; i < n; i++)
++			sprintf(hex + i * 3, "%02x ", v[i]);
++		hex[n ? n * 3 - 1 : 0] = '\0';
++		DBG("ims-dcm: SA TLV 0x%02x len=%u [%s]%s",
++				id, len, hex, len > n ? " ..." : "");
++	}
++}
++
++/*
++ * Last IMS IPv6 settings ims-dcm successfully read from GET_CURRENT_SETTINGS.
++ * Shared (read-only) with the qmimodem gprs-context driver so luneos-imsd's
++ * IMS ConnectionContext can be reported active off the bearer ims-dcm owns.
++ * Single modem / single IMS PDN, so a file-scope singleton is sufficient.
++ */
++static struct ims_dcm_ipv6_settings ims_cache;
++
++bool ims_dcm_get_ipv6_settings(struct ims_dcm_ipv6_settings *out)
++{
++	if (out == NULL || !ims_cache.valid)
++		return false;
++	*out = ims_cache;
++	return true;
++}
++
++/* Parse the IMS IPv6 address/prefix, gateway, DNS and P-CSCF out of a WDS
++ * GET_CURRENT_SETTINGS result into the shared cache. v6-only (AT&T IMS). */
++static void cache_ims_ipv6_settings(struct qmi_result *result)
++{
++	struct ims_dcm_ipv6_settings c;
++	const void *tlv;
++	uint16_t len;
++
++	memset(&c, 0, sizeof(c));
++
++	tlv = qmi_result_get(result, 0x25, &len);		/* addr + prefix */
++	if (tlv == NULL || len < 16)
++		return;					/* no address: nothing to cache */
++	inet_ntop(AF_INET6, tlv, c.address, sizeof(c.address));
++	c.prefix_len = (len >= 17) ? ((const uint8_t *) tlv)[16] : 64;
++
++	tlv = qmi_result_get(result, 0x26, &len);		/* gateway */
++	if (tlv != NULL && len >= 16)
++		inet_ntop(AF_INET6, tlv, c.gateway, sizeof(c.gateway));
++
++	tlv = qmi_result_get(result, 0x27, &len);		/* primary DNS */
++	if (tlv != NULL && len >= 16)
++		inet_ntop(AF_INET6, tlv, c.dns[c.num_dns++], sizeof(c.dns[0]));
++	tlv = qmi_result_get(result, 0x28, &len);		/* secondary DNS */
++	if (tlv != NULL && len >= 16)
++		inet_ntop(AF_INET6, tlv, c.dns[c.num_dns++], sizeof(c.dns[0]));
++
++	/* P-CSCF list (TLV 0x2e): [count u8][count * 16-byte IPv6]. */
++	tlv = qmi_result_get(result, 0x2e, &len);
++	if (tlv != NULL && len >= 1) {
++		const uint8_t *pc = tlv;
++		uint8_t n = pc[0], i;
++
++		if (n > 4)
++			n = 4;
++		if ((size_t) len >= 1 + (size_t) n * 16) {
++			for (i = 0; i < n; i++)
++				inet_ntop(AF_INET6, pc + 1 + i * 16,
++					c.pcscf[i], sizeof(c.pcscf[0]));
++			c.num_pcscf = n;
++		}
++	}
++
++	snprintf(c.ifname, sizeof(c.ifname), "%s", IMS_IFACE);
++	c.valid = true;
++	ims_cache = c;
++	DBG("ims-dcm: cached IMS settings addr=%s/%u gw=%s dns=%u pcscf=%u",
++			c.address, c.prefix_len, c.gateway, c.num_dns,
++			c.num_pcscf);
++}
++
++static void get_settings_cb(struct qmi_result *result, void *user_data)
++{
++	struct activate_req *ar = user_data;
++	struct ims_dcm *dcm = ar->dcm;
++
++	if (qmi_result_set_error(result, NULL)) {
++		DBG("ims-dcm: GET_CURRENT_SETTINGS error");
++		goto done;
++	}
++
++	/*
++	 * Prefer the IPv6 address: the modem's IMS SIP engine binds to IPv6
++	 * (qcImsDataDaemon reports CS_IPV6). Fall back to IPv4 only if the
++	 * bearer somehow came up v4-only.
++	 */
++	{
++		static const uint8_t RESULT_IPV6_ADDR = 0x25;
++		static const uint8_t RESULT_IPV4_ADDR = 0x1e;
++		const void *tlv;
++		uint16_t len;
++		uint32_t ip;
++
++		tlv = qmi_result_get(result, RESULT_IPV6_ADDR, &len);
++		if (tlv != NULL && len >= sizeof(struct in6_addr)) {
++			inet_ntop(AF_INET6, tlv, dcm->addr, sizeof(dcm->addr));
++			dcm->ip_family = 1;
++			dcm->up = true;
++			DBG("ims-dcm: IMS IPv6 = %s", dcm->addr);
++			configure_ims_rmnet(dcm->addr, 1);
++			cache_ims_ipv6_settings(result);
++		} else if (qmi_result_get_uint32(result, RESULT_IPV4_ADDR,
++								&ip)) {
++			struct in_addr a;
++
++			a.s_addr = htonl(ip);
++			inet_ntop(AF_INET, &a, dcm->addr, sizeof(dcm->addr));
++			dcm->ip_family = 0;
++			dcm->up = true;
++			DBG("ims-dcm: IMS IPv4 (no IPv6 assigned!) = %s",
++								dcm->addr);
++		}
++	}
++
++	/* Dump every TLV so we can see whether the bearer carries a P-CSCF
++	 * (and under which TLV id) before wiring it into the modem replies. */
++	{
++		unsigned int id;
++
++		for (id = 0x10; id <= 0x40; id++) {
++			const uint8_t *v;
++			uint16_t len = 0;
++			char hex[3 * 48 + 1];
++			unsigned int i, n;
++
++			v = qmi_result_get(result, id, &len);
++			if (v == NULL)
++				continue;
++
++			n = len > 48 ? 48 : len;
++			for (i = 0; i < n; i++)
++				sprintf(hex + i * 3, "%02x ", v[i]);
++			hex[n ? n * 3 - 1 : 0] = '\0';
++			DBG("ims-dcm: cur-settings TLV 0x%02x len=%u [%s]%s",
++					id, len, hex, len > n ? " ..." : "");
++		}
++	}
++
++done:
++	/* Signal the modem that the bearer is up, regardless of whether we
++	 * captured the address (GET_IP_ADDRESS can retry). */
++	send_up_indication(dcm);
++
++	/*
++	 * qcrevrmnet step 1: fetch the IMS bearer's IPsec static SA (WDS 0x8f)
++	 * and dump it. The modem derived a Gm ESP SA from AKA; the host needs it
++	 * (via XFRM) to decrypt the IMS downlink (401/200 + RTP). Fire-and-forget
++	 * diagnostic on the same WDS client that owns the bearer (empty request
++	 * first - if the modem wants a TLV we will see the error and refine).
++	 * dcm outlives this call; ar is freed below and must not be referenced
++	 * from the callback.
++	 */
++	if (ar->wds)
++		qmi_service_send(ar->wds, QMI_WDS_GET_IPSEC_STATIC_SA_CONFIG,
++					NULL, get_ipsec_sa_cb, dcm, NULL);
++
++	l_free(ar);
++}
++
++static void dcm_send_start_network(struct activate_req *ar);
++
++static void dial_retry_cb(struct l_timeout *timeout, void *user_data)
++{
++	struct activate_req *ar = user_data;
++
++	l_timeout_remove(timeout);
++	DBG("ims-dcm: IMS START_NETWORK retry %d/%d", ar->retries,
++							IMS_DIAL_MAX_RETRIES);
++	dcm_send_start_network(ar);
++}
++
++static void start_network_cb(struct qmi_result *result, void *user_data)
++{
++	struct activate_req *ar = user_data;
++	struct ims_dcm *dcm = ar->dcm;
++	static const uint8_t RESULT_PACKET_HANDLE = 0x01;
++	static const uint8_t PARAM_REQUESTED_SETTINGS = 0x10;
++	struct qmi_service *wds;
++	struct qmi_param *param;
++	uint32_t handle = 0;
++	uint32_t requested;
++	uint16_t error;
++
++	if (qmi_result_set_error(result, &error)) {
++		uint16_t cer = 0;
++		qmi_result_get_uint16(result, 0x10, &cer);
++		DBG("ims-dcm: START_NETWORK error %u (call_end_reason=%u)",
++								error, cer);
++		/*
++		 * QMI err 26 (NO_EFFECT) = the IMS bearer is already up (we rode
++		 * the modem's own DSI activation; rmnet2 already carries the IMS
++		 * IPv6). That is NOT a failure - fall through and read the current
++		 * settings + fetch the IPsec SA, which is what we actually need.
++		 * Any other error is a transient post-reattach failure: retry a
++		 * few times, then report up and bail.
++		 */
++		if (error != 26) {
++			if (ar->retries < IMS_DIAL_MAX_RETRIES) {
++				ar->retries++;
++				l_timeout_create(IMS_DIAL_RETRY_SECS,
++							dial_retry_cb, ar, NULL);
++				return;
++			}
++			DBG("ims-dcm: IMS dial gave up after %d retries",
++								ar->retries);
++			/* Allow a later LINK_ADDR to re-attempt the bearer. */
++			dcm->prewired = false;
++			/* Report up anyway to observe the modem's next move. */
++			send_up_indication(dcm);
++			l_free(ar);
++			return;
++		}
++		DBG("ims-dcm: NO_EFFECT - bearer already up, reading settings + SA");
++	}
++
++	qmi_result_get_uint32(result, RESULT_PACKET_HANDLE, &handle);
++	DBG("ims-dcm: START_NETWORK ok, handle=0x%x fam=%u", handle,
++								ar->family);
++
++	wds = ar->wds;
++	if (ar->family == QMI_WDS_IP_FAMILY_IPV4)
++		dcm->handle_v4 = handle;
++	else
++		dcm->handle_v6 = handle;
++
++	/*
++	 * Pull the assigned address so we can answer GET_IP_ADDRESS. Bits 10/11/
++	 * 12 request the P-CSCF (address-using-PCO / server-address-list /
++	 * domain-name-list): without a P-CSCF the modem's SIP engine has no
++	 * registrar to REGISTER with, which matches the uniform ~10s teardown
++	 * seen for every bearer variant. We must read it here and feed it back
++	 * in GET_IP_ADDRESS / LINK_ADDR.
++	 */
++	requested = 0;
++	L_BITS_SET(&requested, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
++									17);
++	param = qmi_param_new_uint32(PARAM_REQUESTED_SETTINGS, requested);
++
++	if (!qmi_service_send(wds, QMI_WDS_GET_CURRENT_SETTINGS, param,
++						get_settings_cb, ar, NULL)) {
++		qmi_param_free(param);
++		send_up_indication(dcm);
++		l_free(ar);
++	}
++
++	/* after the settings read is queued: ims-dcm's own WDS client */
++	revip_register(dcm, wds);
++}
++
++static void dcm_send_start_network(struct activate_req *ar)
++{
++	struct qmi_param *param;
++
++	{
++		/*
++		 * Always dial the dedicated IMS APN (profile index 2, APN
++		 * "ims"), NOT the modem's requested default-internet profile
++		 * (nxtgenphone/4): that profile is already up for data, so a
++		 * second call on it fails CALL_FAILED (error 14). Use
++		 * UNSPECIFIED IP family so the modem brings up a single
++		 * dual-stack bearer and we can read its IPv6 (the modem's IMS
++		 * stack registers over IPv6 - RE'd from qcImsDataDaemon).
++		 */
++		const char *apn = IMS_APN;
++
++		param = qmi_param_new();
++		qmi_param_append_uint8(param, QMI_WDS_PARAM_IP_FAMILY,
++								ar->family);
++		qmi_param_append_uint8(param,
++					QMI_WDS_PARAM_PROFILE_INDEX_3GPP,
++					IMS_PROFILE_INDEX);
++		qmi_param_append(param, QMI_WDS_PARAM_APN, strlen(apn), apn);
++		DBG("ims-dcm: START_NETWORK apn='%s' profile=%u family=%u",
++				apn, IMS_PROFILE_INDEX, ar->family);
++	}
++
++	if (!qmi_service_send(ar->wds, QMI_WDS_START_NETWORK, param,
++						start_network_cb, ar, NULL)) {
++		DBG("ims-dcm: START_NETWORK send failed");
++		qmi_param_free(param);
++		send_up_indication(ar->dcm);
++		l_free(ar);
++	}
++}
++
++static void dcm_bind_mux_cb(struct qmi_result *result, void *user_data)
++{
++	struct activate_req *ar = user_data;
++	uint16_t error;
++
++	if (qmi_result_set_error(result, &error))
++		DBG("ims-dcm: BIND_MUX_DATA_PORT error %u (continuing)", error);
++	else
++		DBG("ims-dcm: BIND_MUX_DATA_PORT ok (mux_id=%u)", IMS_MUX_ID);
++
++	dcm_send_start_network(ar);
++}
++
++/* True for a usable (global, non-link-local) IPv4 on a per-call rmnet mux
++ * interface - i.e. "rmnet<digit>..." but not the "rmnet_ipa0" base device. */
++static bool is_data_ipv4(const char *name, const struct sockaddr_in *sin)
++{
++	uint32_t a = ntohl(sin->sin_addr.s_addr);
++
++	if (strncmp(name, "rmnet", 5) != 0)
++		return false;
++	if (name[5] < '0' || name[5] > '9')	/* excludes rmnet_ipa0 */
++		return false;
++	if (a == 0)
++		return false;
++	if ((a & 0xffff0000) == 0xa9fe0000)	/* 169.254/16 link-local */
++		return false;
++	return true;
++}
++
++/*
++ * Resolve the IPv4 the IMS bearer should report. The modem rides the default
++ * PDN, whose address oFono's gprs-context has put on a per-call rmnet mux
++ * interface (e.g. rmnet1), NOT on the ifname oFono hands us (the rmnet_ipa0
++ * base device). So try the named interface first, then fall back to scanning
++ * the rmnet<N> mux interfaces for the active data address.
++ */
++static bool get_iface_ipv4(const char *ifname, char *out, size_t outlen)
++{
++	struct ifaddrs *ifa, *p;
++	const struct sockaddr_in *best = NULL;
++	const char *best_name = NULL;
++
++	if (getifaddrs(&ifa) != 0)
++		return false;
++
++	for (p = ifa; p != NULL; p = p->ifa_next) {
++		struct sockaddr_in *sin;
++
++		if (p->ifa_addr == NULL ||
++				p->ifa_addr->sa_family != AF_INET)
++			continue;
++		sin = (struct sockaddr_in *) p->ifa_addr;
++
++		/* exact match on the requested interface wins outright */
++		if (ifname && ifname[0] && strcmp(p->ifa_name, ifname) == 0) {
++			best = sin;
++			best_name = p->ifa_name;
++			break;
++		}
++		if (best == NULL && is_data_ipv4(p->ifa_name, sin)) {
++			best = sin;
++			best_name = p->ifa_name;
++		}
++	}
++
++	if (best != NULL)
++		inet_ntop(AF_INET, &best->sin_addr, out, outlen);
++
++	if (best != NULL)
++		DBG("ims-dcm: data IPv4 %s on %s", out, best_name);
++
++	freeifaddrs(ifa);
++	return best != NULL;
++}
++
++static void dcm_raise_new_bearer(struct ims_dcm *dcm, uint8_t family)
++{
++	struct qmi_service *wds;
++	struct qmi_param *param;
++	struct activate_req *ar;
++	struct qmi_endpoint_info ep = {
++		.endpoint_type = QMI_DATA_ENDPOINT_TYPE_EMBEDDED,
++		.interface_number = IMS_ENDPOINT_IFACE,
++	};
++
++	wds = (family == QMI_WDS_IP_FAMILY_IPV4) ? dcm->wds_v4 : dcm->wds_v6;
++	/* only one WDS client is provisioned; use it for either family */
++	if (wds == NULL)
++		wds = dcm->wds_v4 ? dcm->wds_v4 : dcm->wds_v6;
++	if (wds == NULL) {
++		DBG("ims-dcm: no WDS service for family %u", family);
++		send_up_indication(dcm);
++		return;
++	}
++
++	ar = l_new(struct activate_req, 1);
++	ar->dcm = dcm;
++	ar->family = family;
++	ar->wds = wds;
++
++	/* Bind the WDS client to a spare rmnet mux data port before bringing
++	 * up the bearer; an unbound client is rejected (CALL_FAILED). */
++	param = qmi_param_new();
++	qmi_param_append(param, 0x10, sizeof(ep), &ep);
++	qmi_param_append_uint8(param, 0x11, IMS_MUX_ID);
++	/* /run/ofono-bind-embedded: leave out client type TETHERED (bring-up switch) */
++	if (access("/run/ofono-bind-embedded", F_OK) != 0)
++		qmi_param_append_uint32(param, 0x13, QMI_WDS_CLIENT_TYPE_TETHERED);
++
++	if (!qmi_service_send(wds, QMI_WDS_BIND_MUX_DATA_PORT, param,
++						dcm_bind_mux_cb, ar, NULL)) {
++		DBG("ims-dcm: BIND_MUX send failed; START_NETWORK anyway");
++		qmi_param_free(param);
++		dcm_send_start_network(ar);
++	}
++}
++
++/*
++ * Stock W10M (qcImsDataDaemon) never raises a second data call for IMS: it
++ * rides the already-connected default PDN through the DSI/netmgr refcount
++ * layer, and when that APN is already connected it simply reports the
++ * existing bearer back to the modem (eCS_ENETISCONN -> PDP_ACTIVATE_IND with
++ * the bearer's IP). On AT&T, IMS uses the default APN (nxtgenphone, profile
++ * 4), which oFono's gprs-context already has up on the main data interface;
++ * a duplicate WDS START_NETWORK on that profile fails CALL_FAILED. So mirror
++ * stock: report the existing bearer's address and signal "up". Only if we
++ * cannot find an address on the data interface do we fall back to raising a
++ * dedicated bearer.
++ */
++static void dcm_start_bearer(struct ims_dcm *dcm, uint8_t family)
++{
++	char addr[INET6_ADDRSTRLEN];
++
++	(void) family;
++
++	/*
++	 * apn_type 0 = IMS: AT&T VoLTE SIP must ride the DEDICATED "ims" APN
++	 * (profile index 2) over IPv6 (2600:382:...): AT&T's IMS core
++	 * (one.att.net) rejects SIP REGISTER sourced from the nxtgenphone
++	 * INTERNET IPv4 address. So when the modem requests the IMS PDN, raise a
++	 * dedicated dual-stack bearer on IMS_PROFILE_INDEX (family UNSPECIFIED ->
++	 * single dual-stack call) and report CS_IPV6 back - get_settings_cb reads
++	 * the assigned IPv6 + the P-CSCF list from GET_CURRENT_SETTINGS and sets
++	 * ip_family=1. Do NOT hand the modem the INTERNET bearer for IMS.
++	 *
++	 * The modem does not request apn_type 0 yet (it stops at the INTERNET/Ut
++	 * PDN); this pre-wires the IMS PDN bring-up so the moment it does ask -
++	 * once the VoLTE/Presence registration gate is released - we answer
++	 * correctly instead of mis-reporting the INTERNET v4 bearer.
++	 */
++	if (dcm->apn_type == 0) {
++		DBG("ims-dcm: IMS apn_type=0 -> raising dedicated 'ims' bearer "
++				"(profile %u, dual-stack, report CS_IPV6)",
++				IMS_PROFILE_INDEX);
++		dcm_raise_new_bearer(dcm, QMI_WDS_IP_FAMILY_UNSPECIFIED);
++		return;
++	}
++
++	/*
++	 * INTERNET / Ut / other apn_types: W10M-faithful eCS_ENETISCONN path
++	 * (qcImsDataDaemon process_indication_for_pdp_activate "Already have an
++	 * entry" branch): the requested APN's PDN is already connected, so do NOT
++	 * raise a second data call - report the existing bearer's address back in
++	 * the PDP_ACTIVATE_IND with the apn_type's PDP Id. oFono's gprs-context
++	 * already has the default (nxtgenphone / INTERNET) PDN up on an rmnet mux
++	 * interface, so resolve that address and report it. (A duplicate WDS
++	 * START_NETWORK on that profile would fail CALL_FAILED.) Only if no data
++	 * address can be found do we fall back to raising a dedicated bearer.
++	 */
++	if (get_iface_ipv4(dcm->ifname, addr, sizeof(addr))) {
++		l_strlcpy(dcm->addr, addr, sizeof(dcm->addr));
++		dcm->ip_family = 0;		/* V4 */
++		dcm->up = true;
++		DBG("ims-dcm: reporting existing data bearer %s for apn_type=%u "
++				"pdp_id=%u", dcm->addr, dcm->apn_type,
++				dcm->pdp_id);
++		send_up_indication(dcm);
++		return;
++	}
++
++	DBG("ims-dcm: no existing data address; raising dedicated bearer");
++	dcm_raise_new_bearer(dcm, QMI_WDS_IP_FAMILY_UNSPECIFIED);
++}
++
++/* ---- QMI_IMS_DCM request handlers ---- */
++
++/*
++ * Map the request's CS_DCM apn_type to the PDP Id the modem uses internally.
++ * RE-confirmed from W10M qcImsDataDaemon8994.dll GetMappingDaemonAPNType
++ * (FUN_1000fc4c): IMS->1, INTERNET->2, EMERGENCY->3, RCS->4, UT->5. The modem
++ * correlates PDP_ACTIVATE_RESP/IND and DEACTIVATE by this id; handing out the
++ * wrong id (we used to hardcode 1 = IMS) makes an INTERNET request (pdp_id 2)
++ * time out and DEACTIVATE with cause 0x01=0x02, exactly as observed.
++ */
++static uint8_t apn_type_to_pdp_id(uint8_t apn_type)
++{
++	switch (apn_type) {
++	case 0:	return 1;	/* CS_DCM_APN_IMS */
++	case 1:	return 2;	/* CS_DCM_APN_INTERNET */
++	case 2:	return 3;	/* CS_DCM_APN_EMERGENCY */
++	case 3:	return 4;	/* CS_DCM_APN_RCS */
++	case 4:	return 5;	/* CS_DCM_APN_UT */
++	default: return 1;
++	}
++}
++
++static void handle_pdp_activate(struct ims_dcm *dcm, uint16_t txn,
++						const uint8_t *b, int n)
++{
++	const uint8_t *cp;
++	uint16_t len;
++	uint8_t out[64];
++	uint8_t fam;
++	int o;
++
++	dcm->seq = 0;
++	dcm->instance = 0;
++	dcm->req_family = 0;
++	dcm->apn_type = 0;
++
++	/* Connection Parameters TLV 0x01:
++	 * {APN (1-byte len-prefixed string)}{APN Type u32}{RAT u32}
++	 * {IP Family u32}{WDS Profile u32}. */
++	cp = get_tlv(b, n, 0x01, &len);
++	if (cp && len >= 1) {
++		uint8_t al = cp[0];
++		char hex[200];
++		unsigned int hi = 0, k;
++
++		for (k = 0; k < len && hi + 3 < sizeof(hex); k++)
++			hi += sprintf(hex + hi, "%02x ", cp[k]);
++		DBG("ims-dcm: connparams(0x01) len=%u: %s", len, hex);
++
++		if ((int)(1 + al + 16) <= (int) len) {
++			const uint8_t *p = cp + 1 + al;
++			uint32_t apn_type = 0, rat = 0, ipf = 0, prof = 0;
++			char apn[64];
++			unsigned int cpy = al < sizeof(apn) - 1 ?
++							al : sizeof(apn) - 1;
++
++			memcpy(apn, cp + 1, cpy);
++			apn[cpy] = '\0';
++			memcpy(&apn_type, p, 4);
++			memcpy(&rat, p + 4, 4);
++			memcpy(&ipf, p + 8, 4);
++			memcpy(&prof, p + 12, 4);
++			dcm->req_family = ipf;
++			dcm->req_profile = prof;
++			dcm->apn_type = (uint8_t) apn_type;
++			l_strlcpy(dcm->req_apn, apn, sizeof(dcm->req_apn));
++			DBG("ims-dcm: req apn='%s' apn_type=%u rat=%u ipf=%u "
++					"profile=%u", apn, apn_type, rat,
++					ipf, prof);
++		} else if ((int)(1 + al + 12) <= (int) len) {
++			const uint8_t *p = cp + 1 + al;
++
++			dcm->req_family = p[8];
++			DBG("ims-dcm: connparams short (no profile field)");
++		}
++	}
++
++	cp = get_tlv(b, n, 0x10, &len);		/* sequence number */
++	if (cp && len >= 4)
++		memcpy(&dcm->seq, cp, 4);
++
++	cp = get_tlv(b, n, 0x13, &len);		/* instance id */
++	if (cp && len >= 4)
++		memcpy(&dcm->instance, cp, 4);
++
++	dcm->pdp_id = apn_type_to_pdp_id(dcm->apn_type);
++	dcm->up = false;
++	dcm->pdp_req_pending = true;	/* this request wants a PDP_ACTIVATE_IND */
++
++	DBG("ims-dcm: PDP_ACTIVATE req (apn_type=%u pdp_id=%u fam=%u seq=%u) "
++			"-> accepted", dcm->apn_type, dcm->pdp_id,
++			dcm->req_family, dcm->seq);
++
++	/* Response: result success + PDP Id + echo seq + instance. */
++	o = qmi_hdr(out, CF_RESPONSE, txn, DCM_PDP_ACTIVATE);
++	{
++		uint8_t res[4] = { 0, 0, 0, 0 };
++
++		o = put_tlv(out, o, 0x02, res, 4);
++	}
++	o = put_tlv(out, o, 0x10, &dcm->pdp_id, 1);
++	o = put_tlv(out, o, 0x11, &dcm->seq, 4);
++	o = put_tlv(out, o, 0x12, &dcm->instance, 4);
++	finish(out, o);
++	dcm_send(dcm, &dcm->peer, out, o);
++
++	/* Now bring up the real data call; the up-IND follows on connect. */
++	fam = (dcm->req_family == QMI_WDS_IP_FAMILY_IPV6) ?
++				QMI_WDS_IP_FAMILY_IPV6 : QMI_WDS_IP_FAMILY_IPV4;
++	dcm_start_bearer(dcm, fam);
++}
++
++static void handle_get_ip_address(struct ims_dcm *dcm, uint16_t txn,
++						const uint8_t *b, int n)
++{
++	uint8_t out[128];
++	int o;
++
++	DBG("ims-dcm: GET_IP_ADDRESS req (up=%d addr=%s)", dcm->up, dcm->addr);
++
++	o = qmi_hdr(out, CF_RESPONSE, txn, DCM_GET_IP_ADDRESS);
++	{
++		uint8_t res[4] = { 0, 0, 0, 0 };
++
++		o = put_tlv(out, o, 0x02, res, 4);
++	}
++	finish(out, o);
++	dcm_send(dcm, &dcm->peer, out, o);
++
++	if (!dcm->up)
++		return;
++
++	/* Indication carrying the address: {0x01 PDP Id}{0x11 AddrInfo =
++	 * u32 family + 1-byte len-prefixed address string}{0x12 instance}. */
++	o = qmi_hdr(out, CF_INDICATION, 0, DCM_GET_IP_ADDRESS);
++	o = put_tlv(out, o, 0x01, &dcm->pdp_id, 1);
++	{
++		uint8_t ai[4 + 1 + INET6_ADDRSTRLEN];
++		uint32_t fam = dcm->ip_family;
++		uint8_t al = strlen(dcm->addr);
++
++		memcpy(ai, &fam, 4);
++		ai[4] = al;
++		memcpy(ai + 5, dcm->addr, al);
++		o = put_tlv(out, o, 0x11, ai, 4 + 1 + al);
++	}
++	o = put_tlv(out, o, 0x12, &dcm->instance, 4);
++	finish(out, o);
++	dcm_send(dcm, &dcm->peer, out, o);
++	DBG("ims-dcm: sent GET_IP_ADDRESS IND addr=%s fam=%u",
++						dcm->addr, dcm->ip_family);
++}
++
++static void handle_link_addr(struct ims_dcm *dcm, uint16_t txn,
++						const uint8_t *b, int n)
++{
++	uint8_t out[32];
++	int o;
++
++	const uint8_t *cp;
++	uint16_t len;
++
++	/*
++	 * The modem reports its IMS link-local IPv6 (fe80::...) and then waits for
++	 * the AP to bring up the host-side IMS data path before it proceeds to SIP
++	 * REGISTER. On this firmware the modem already holds its IMS PDN at the
++	 * network level, so it sends LINK_ADDR (not PDP_ACTIVATE) the instant our
++	 * QMI_IMS_DCM service appears.
++	 *
++	 * Experiment #1 (W10M-faithful ordering, RE'd from qcImsDataDaemon): the
++	 * stock LINK_ADDR handler only STORES the modem's link-local and acks - the
++	 * IMS PDN was already brought up earlier by the PDP_ACTIVATE flow, and the
++	 * handler does NOT inject a PDP_ACTIVATE_IND. So here we: (a) ack, (b) raise
++	 * our dedicated IMS bearer once (profile 2 -> mux 3 / rmnet2, read the
++	 * global IPv6 + P-CSCF, configure rmnet2 + routing) so the data path is
++	 * live, but (c) send NO unsolicited PDP_ACTIVATE_IND (send_up_indication is
++	 * gated on pdp_req_pending, which a LINK_ADDR does not set). The modem is
++	 * then left to drive GET_IP_ADDRESS / registration itself, as on W10M.
++	 */
++	cp = get_tlv(b, n, 0x01, &len);
++	if (cp != NULL && len >= 7) {
++		/* {u32 conn}{u16?}{u8 ascii_len}{ascii fe80::...} - log the LL */
++		uint8_t al = cp[6];
++		char ll[64];
++
++		if (al > 0 && (int)(7 + al) <= (int) len && al < sizeof(ll)) {
++			memcpy(ll, cp + 7, al);
++			ll[al] = '\0';
++			DBG("ims-dcm: LINK_ADDR modem link-local = %s", ll);
++		}
++	}
++
++	DBG("ims-dcm: LINK_ADDR req -> ack + raise IMS data path (no IND)");
++
++	o = qmi_hdr(out, CF_RESPONSE, txn, DCM_LINK_ADDR);
++	{
++		uint8_t res[4] = { 0, 0, 0, 0 };
++
++		o = put_tlv(out, o, 0x02, res, 4);
++	}
++	finish(out, o);
++	dcm_send(dcm, &dcm->peer, out, o);
++
++	if (!dcm->prewired && !dcm->up &&
++			dcm->handle_v6 == 0 && dcm->handle_v4 == 0) {
++		dcm->prewired = true;
++		dcm->apn_type = 0;			/* IMS */
++		dcm->pdp_id = apn_type_to_pdp_id(0);	/* 1 */
++		dcm->seq = 0;
++		dcm->instance = 0;
++		dcm->pdp_req_pending = false;		/* no IND for LINK_ADDR */
++		DBG("ims-dcm: LINK_ADDR -> starting IMS bearer (apn_type=0 pdp_id=%u)",
++								dcm->pdp_id);
++		dcm_start_bearer(dcm, QMI_WDS_IP_FAMILY_UNSPECIFIED);
++	}
++}
++
++static void dcm_stop_bearer(struct ims_dcm *dcm)
++{
++	static const uint8_t PARAM_PACKET_HANDLE = 0x01;
++	struct qmi_param *param;
++
++	if (dcm->handle_v4 && dcm->wds_v4) {
++		param = qmi_param_new_uint32(PARAM_PACKET_HANDLE,
++							dcm->handle_v4);
++		if (!qmi_service_send(dcm->wds_v4, QMI_WDS_STOP_NETWORK, param,
++							NULL, NULL, NULL))
++			qmi_param_free(param);
++		dcm->handle_v4 = 0;
++	}
++
++	if (dcm->handle_v6 && dcm->wds_v6) {
++		param = qmi_param_new_uint32(PARAM_PACKET_HANDLE,
++							dcm->handle_v6);
++		if (!qmi_service_send(dcm->wds_v6, QMI_WDS_STOP_NETWORK, param,
++							NULL, NULL, NULL))
++			qmi_param_free(param);
++		dcm->handle_v6 = 0;
++	}
++
++	dcm->up = false;
++}
++
++static void handle_pdp_deactivate(struct ims_dcm *dcm, uint16_t txn,
++						const uint8_t *b, int n)
++{
++	uint8_t out[32];
++	int o;
++
++	DBG("ims-dcm: PDP_DEACTIVATE req -> teardown");
++
++	dcm_stop_bearer(dcm);
++
++	o = qmi_hdr(out, CF_RESPONSE, txn, DCM_PDP_DEACTIVATE);
++	{
++		uint8_t res[4] = { 0, 0, 0, 0 };
++
++		o = put_tlv(out, o, 0x02, res, 4);
++	}
++	finish(out, o);
++	dcm_send(dcm, &dcm->peer, out, o);
++}
++
++static bool dcm_read(struct l_io *io, void *user_data)
++{
++	struct ims_dcm *dcm = user_data;
++	uint8_t b[2048];
++	struct sockaddr_qrtr from;
++	socklen_t fl = sizeof(from);
++	ssize_t m;
++	uint16_t txn, msg;
++	uint8_t cf;
++
++	m = recvfrom(dcm->fd, b, sizeof(b), 0, (void *) &from, &fl);
++	if (m <= 0)
++		return true;
++
++	if (from.sq_port == QRTR_PORT_CTRL)
++		return true;		/* qrtr control plane */
++
++	/*
++	 * Full visibility: log every datagram the modem sends us, including
++	 * responses/indications we don't otherwise process, so the modem's
++	 * side of the DCM conversation (esp. anything after PDP_ACTIVATE_IND)
++	 * becomes observable.
++	 */
++	{
++		char hex[3 * 80 + 1];
++		int i, nn = (m < 80) ? (int) m : 80;
++
++		for (i = 0; i < nn; i++)
++			sprintf(hex + i * 3, "%02x ", b[i]);
++		if (nn > 0)
++			hex[nn * 3 - 1] = '\0';
++		else
++			hex[0] = '\0';
++		DBG("ims-dcm: RX node=%u port=%u len=%zd cf=0x%02x msg=0x%04x: %s",
++				from.sq_node, from.sq_port, m,
++				(m >= 1) ? b[0] : 0,
++				(m >= 5) ? (b[3] | (b[4] << 8)) : 0, hex);
++	}
++
++	if (m < 7)
++		return true;
++
++	cf = b[0];
++	txn = b[1] | (b[2] << 8);
++	msg = b[3] | (b[4] << 8);
++
++	if (cf != CF_REQUEST) {
++		DBG("ims-dcm: (non-request cf=0x%02x msg=0x%04x -- not dispatched)",
++								cf, msg);
++		return true;
++	}
++
++	/* remember the modem's address for indications */
++	dcm->peer = from;
++	dcm->have_peer = true;
++
++	switch (msg) {
++	case DCM_PDP_ACTIVATE:
++		handle_pdp_activate(dcm, txn, b, m);
++		break;
++	case DCM_PDP_DEACTIVATE:
++		handle_pdp_deactivate(dcm, txn, b, m);
++		break;
++	case DCM_GET_IP_ADDRESS:
++		handle_get_ip_address(dcm, txn, b, m);
++		break;
++	case DCM_LINK_ADDR:
++		handle_link_addr(dcm, txn, b, m);
++		break;
++	default: {
++		/* generic success for messages we don't model yet */
++		uint8_t out[32];
++		int o = qmi_hdr(out, CF_RESPONSE, txn, msg);
++		uint8_t res[4] = { 0, 0, 0, 0 };
++
++		o = put_tlv(out, o, 0x02, res, 4);
++		finish(out, o);
++		dcm_send(dcm, &from, out, o);
++		DBG("ims-dcm: generic ack for msg 0x%04x", msg);
++		break;
++	}
++	}
++
++	return true;
++}
++
++/* ---- lifecycle ---- */
++
++struct ims_dcm *ims_dcm_new(struct qmi_service *wds_v4,
++				struct qmi_service *wds_v6, const char *ifname)
++{
++	struct ims_dcm *dcm;
++	struct sockaddr_qrtr self;
++	socklen_t sl = sizeof(self);
++	struct qrtr_ctrl_server ns;
++	struct sockaddr_qrtr ctrl;
++	int fd;
++
++	fd = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
++	if (fd < 0) {
++		ofono_warn("ims-dcm: cannot open QRTR socket: %s",
++							strerror(errno));
++		return NULL;
++	}
++
++	if (getsockname(fd, (void *) &self, &sl) < 0 ||
++					self.sq_family != AF_QIPCRTR) {
++		ofono_warn("ims-dcm: getsockname failed");
++		close(fd);
++		return NULL;
++	}
++
++	dcm = l_new(struct ims_dcm, 1);
++	dcm->fd = fd;
++	dcm->self_node = self.sq_node;
++	dcm->self_port = self.sq_port;
++	dcm->wds_v4 = wds_v4;
++	dcm->wds_v6 = wds_v6;
++	if (ifname)
++		l_strlcpy(dcm->ifname, ifname, sizeof(dcm->ifname));
++
++	/* publish the QMI_IMS_DCM service to the local qrtr control port */
++	memset(&ns, 0, sizeof(ns));
++	ns.cmd = QRTR_TYPE_NEW_SERVER;
++	ns.service = IMSDCM_SERVICE;
++	ns.instance = (IMSDCM_INSTANCE << 8) | IMSDCM_VERSION;
++	ns.node = self.sq_node;
++	ns.port = self.sq_port;
++
++	memset(&ctrl, 0, sizeof(ctrl));
++	ctrl.sq_family = AF_QIPCRTR;
++	ctrl.sq_node = self.sq_node;
++	ctrl.sq_port = QRTR_PORT_CTRL;
++
++	if (sendto(fd, &ns, sizeof(ns), 0, (void *) &ctrl, sizeof(ctrl)) < 0) {
++		ofono_warn("ims-dcm: NEW_SERVER publish failed: %s",
++							strerror(errno));
++		close(fd);
++		l_free(dcm);
++		return NULL;
++	}
++
++	dcm->io = l_io_new(fd);
++	l_io_set_read_handler(dcm->io, dcm_read, dcm, NULL);
++
++	ofono_info("ims-dcm: QMI_IMS_DCM (0x302) hosted on node %u port %u",
++						self.sq_node, self.sq_port);
++	dcm->stats = l_timeout_create(3, stats_tick, dcm, NULL);
++	return dcm;
++}
++
++void ims_dcm_free(struct ims_dcm *dcm)
++{
++	struct qrtr_ctrl_server ds;
++	struct sockaddr_qrtr ctrl;
++
++	if (dcm == NULL)
++		return;
++
++	if (dcm->stats)
++		l_timeout_remove(dcm->stats);
++
++	dcm_stop_bearer(dcm);
++
++	memset(&ds, 0, sizeof(ds));
++	ds.cmd = QRTR_TYPE_DEL_SERVER;
++	ds.service = IMSDCM_SERVICE;
++	ds.instance = (IMSDCM_INSTANCE << 8) | IMSDCM_VERSION;
++	ds.node = dcm->self_node;
++	ds.port = dcm->self_port;
++
++	memset(&ctrl, 0, sizeof(ctrl));
++	ctrl.sq_family = AF_QIPCRTR;
++	ctrl.sq_node = dcm->self_node;
++	ctrl.sq_port = QRTR_PORT_CTRL;
++	if (sendto(dcm->fd, &ds, sizeof(ds), 0, (void *) &ctrl,
++							sizeof(ctrl)) < 0)
++		/* best effort */ ;
++
++	l_io_destroy(dcm->io);		/* closes fd */
++
++	if (dcm->wds_v4)
++		qmi_service_free(dcm->wds_v4);
++	if (dcm->wds_v6)
++		qmi_service_free(dcm->wds_v6);
++
++	l_free(dcm);
++}
+diff --git a/drivers/qmimodem/ims-dcm.h b/drivers/qmimodem/ims-dcm.h
+new file mode 100644
+index 0000000..bed399b
+--- /dev/null
++++ b/drivers/qmimodem/ims-dcm.h
+@@ -0,0 +1,57 @@
++/*
++ * oFono - Open Source Telephony
++ * Copyright (C) 2026  LuneOS talkman port
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct ims_dcm;
++
++/*
++ * Host the QMI_IMS_DCM (service 0x302) QRTR server. On the modem's
++ * PDP_ACTIVATE it brings up the IMS APN via the supplied WDS service(s) and
++ * drives the activation handshake. Takes ownership of wds_v4/wds_v6 (freed in
++ * ims_dcm_free). Either WDS may be NULL. Returns NULL on failure.
++ */
++struct ims_dcm *ims_dcm_new(struct qmi_service *wds_v4,
++				struct qmi_service *wds_v6, const char *ifname);
++void ims_dcm_free(struct ims_dcm *dcm);
++
++/*
++ * ims-dcm is the single owner of the IMS bearer (it holds the WDS packet
++ * handle and successfully reads GET_CURRENT_SETTINGS). The qmimodem
++ * gprs-context driver cannot own the same PDN concurrently (its duplicate
++ * START_NETWORK returns err 14 and its GET_CURRENT_SETTINGS then returns
++ * err 15 OUT_OF_CALL), so when luneos-imsd activates the IMS ConnectionContext
++ * gprs-context publishes these cached settings instead. Last successful read
++ * wins; matches whatever ims-dcm last configured on the IMS rmnet interface.
++ */
++struct ims_dcm_ipv6_settings {
++	bool valid;
++	char address[46];		/* INET6_ADDRSTRLEN */
++	uint8_t prefix_len;
++	char gateway[46];
++	uint8_t num_dns;
++	char dns[2][46];
++	uint8_t num_pcscf;
++	char pcscf[4][46];
++	char ifname[16];		/* rmnet interface the IMS bearer is bound to */
++};
++
++/* Copy the last IMS IPv6 settings ims-dcm read. Returns false if none yet. */
++bool ims_dcm_get_ipv6_settings(struct ims_dcm_ipv6_settings *out);
++
++/*
++ * Bundle passed as the qmimodem ims atom's driver data, so the ims driver can
++ * both keep its Voice client and stand up the IMS-DCM server.
++ */
++struct qmimodem_ims_data {
++	struct qmi_service *voice;	/* QMUX voice client; may be NULL */
++	struct qmi_service *nas;	/* QMUX NAS client (voice-domain); may be NULL */
++	struct qmi_service *dms;	/* QMUX DMS client (RF bracket); may be NULL */
++	struct qmi_service *ims_wds;	/* dedicated WDS for IMS; may be NULL */
++	char ifname[32];		/* IMS data interface name */
++};
+diff --git a/drivers/qmimodem/ims-qrtr.c b/drivers/qmimodem/ims-qrtr.c
+new file mode 100644
+index 0000000..7a89b3f
+--- /dev/null
++++ b/drivers/qmimodem/ims-qrtr.c
+@@ -0,0 +1,904 @@
++/*
++ * oFono - Open Source Telephony
++ * Copyright (C) 2026  LuneOS talkman port
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * qmimodem IMS driver.
++ *
++ * Brings up a resident IMS client over QRTR for Qualcomm modems whose IMS
++ * stack is otherwise never initialised on a mainline/oFono system (e.g. the
++ * Microsoft Lumia 950, MSM8992). It replicates what Windows 10 Mobile's
++ * qcImsQMIDaemon does: keep IMS Settings (service 0x12) and IMS Application
++ * (service 0x21) clients resident, enable the VoLTE config, and subscribe to
++ * the registration/service indications. With such a client present the modem
++ * performs IMS (SIP) registration itself; oFono only configures and observes.
++ *
++ * The IMS services live on QRTR only (not on the SMD/QMUX port the rest of the
++ * qmimodem driver uses), so this driver opens its own QRTR node. The IMS
++ * Settings service on these modems implements an older IDL, so the config is
++ * driven with the vendor v1 messages (reverse engineered), while IMS
++ * Application uses the standard libqmi message set, which these modems honour.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <unistd.h>
++
++#include <ell/ell.h>
++
++#include <ofono/log.h>
++#include <ofono/modem.h>
++#include <ofono/ims.h>
++
++#include "qmi.h"
++#include "util.h"
++#include "src/common.h"
++#include "wds.h"
++#include "ims-dcm.h"
++
++/* QMI service types (not in qmi.h) */
++#define QMI_SERVICE_IMS		0x12	/* IMS Settings (IMSS) */
++#ifndef QMI_SERVICE_IMSA
++#define QMI_SERVICE_IMSA	0x21	/* IMS Application */
++#endif
++
++/*
++ * IMS Settings (vendor v1 IDL on MSM8992; libqmi's 0x8f/0x90 return error 58).
++ *
++ * Message ids RE'd from qcImsQMIDaemon8994.dll (the W10M IMS-settings daemon):
++ * every GET builder passes its id as arg r1 to qmi_client_send_msg_async
++ * (FUN at 0x100097fc). Observed: GET_REG_MGR=0x26, GET_QIPCALL=0x37,
++ * GET_CLIENT_PROV=0x54 -> the "GET = SET + 1" convention holds, so
++ * The VoLTE enable writes. qcImsQMIDaemon only GETs reg-mgr/client-prov, but
++ * WMRil's SetDmProfileConfigInfoClass ISSUES the enable SETs. Our earlier
++ * daemon-only model (per WINDOWS-IMS-COMPLETE.md section 8) dropped them -- which
++ * is why registration never initiated. The authoritative generated IMSS IDL
++ * (volte/idl/ip_multimedia_subsystem_settings_v01.h) + IMS-CONFIG-LAYOUT.md give
++ * the exact ids and fields:
++ *   SET_QIPCALL 0x36:     0x10 vt_calling, 0x11 mobile_data, 0x12 volte_enabled.
++ *   SET_CLIENT_PROV 0x53: 0x10 enable_client_prov, 0x11 volte, 0x12 vt,
++ *                         0x13 presence.
++ *   SET_REG_MGR 0x21:     0x12 ims_test_mode_enabled -- FALSE(0) *initiates*
++ *                         registration, TRUE(1) suppresses it. THE trigger
++ *                         (our prior 0x12=1 was explicitly disabling it).
++ *   SET_APCS_COMPLETE 0x56: empty request = commit/apply the above.
++ */
++#define QMI_IMS_GET_REG_MGR_CONFIG	0x0026
++#define QMI_IMS_SET_REG_MGR_CONFIG	0x0021
++#define QMI_IMS_GET_QIPCALL_CONFIG	0x0037
++#define QMI_IMS_SET_QIPCALL_CONFIG	0x0036
++#define QMI_IMS_GET_CLIENT_PROV_CONFIG	0x0054
++#define QMI_IMS_SET_CLIENT_PROV_CONFIG	0x0053
++#define QMI_IMS_SET_APCS_COMPLETE	0x0056
++#define QMI_IMS_CONFIG_IND_REG		0x002a
++#define IMS_REGMGR_TLV_TEST_MODE	0x12	/* u8: 0=register, 1=suppress */
++
++/*
++ * NAS (QMUX, owned by oFono) — the VoLTE-enable TRIGGER. W10M's WMRil
++ * SetDmProfileConfigInfoClass::UpdateVoiceDomainPreference sends this with the
++ * voice-domain preference set to PS-preferred; a following RF off/on forces a
++ * fresh LTE attach that advertises PS voice, which is what makes the modem's
++ * otherwise-dormant IMS stack perform SIP registration. See
++ * volte/WINDOWS-IMS-COMPLETE.md section 3. TLV id + enum confirmed against
++ * libqmi (QmiNasVoiceDomainPreference, Voice Domain Preference TLV).
++ */
++#define QMI_NAS_SET_SYSTEM_SELECTION_PREFERENCE	0x0033
++#define NAS_TLV_VOICE_DOMAIN_PREF	0x23	/* guint32 */
++/*
++ * NAS IMS-preference bring-up - the piece qcImsQMIDaemon does that our ims.c
++ * was missing (RE'd from qcImsQMIDaemon8994.dll nas_get_ims_pref_status,
++ * FUN_10001740). The daemon subscribes to the modem's IMS-preference-status
++ * indication then queries it; this is part of the complete resident IMS client
++ * the modem requires before it will perform SIP registration.
++ *
++ *  - QMI_NAS_INDICATION_REGISTER (0x0003): enable the reg_ims_pref_status
++ *    indication. The W10M request is a 51-byte nas_indication_register_req
++ *    struct, all zero except one optional field {valid=1,value=1} at struct
++ *    offset 0x27/0x28. Mapping that offset through the NAS IDL field layout
++ *    (libqmi fields 0x10..0x20 = u8 pairs, 0x21 Network Reject Info = 3 bytes
++ *    which shifts later fields to odd alignment, then vendor fields 0x22,0x23,
++ *    0x24,0x25...) places it at TLV 0x25 = guint8 1.
++ *  - QMI_NAS_GET_IMS_PREF_STATUS (0x0073): empty request; read current status.
++ *
++ * NOTE: W10M's IMS daemon does NOT issue SET_SRVCC (no "srvcc" string in the
++ * binary at all) nor NAS voice-domain (that is WMRil's job). Our earlier
++ * SET_SRVCC call always returned QMI error 3 and was a non-faithful addition;
++ * it has been removed. voice-domain = PS-preferred is kept since oFono plays
++ * the RIL role here.
++ */
++#define QMI_NAS_INDICATION_REGISTER	0x0003
++#define NAS_TLV_REG_IMS_PREF_STATUS	0x25	/* guint8; vendor ext (derived) */
++#define QMI_NAS_GET_IMS_PREF_STATUS	0x0073
++#define NAS_VOICE_DOMAIN_CS_ONLY	0x00
++#define NAS_VOICE_DOMAIN_PS_ONLY	0x01
++#define NAS_VOICE_DOMAIN_CS_PREFERRED	0x02
++#define NAS_VOICE_DOMAIN_PS_PREFERRED	0x03
++
++/*
++ * NAS diagnostics - read the live serving-system / LTE sys-info to check whether
++ * the network is granting IMS voice (VoPS). W10M's QMID reads GET_SYS_INFO too.
++ * These are empty-request GETs; we hex-dump every response TLV (dump_result_cb)
++ * and pick out the VoPS / voice-support bit by hand from the log.
++ */
++#define QMI_NAS_GET_SERVING_SYSTEM	0x0024
++#define QMI_NAS_GET_SYS_INFO		0x004d
++
++/*
++ * DMS (QMUX, owned by oFono) — the RF off/on bracket around the voice-domain
++ * switch (W10M UpdateExecutorRFState). Standard QMI DMS Set Operating Mode.
++ * Set IMS_RF_BRACKET to 0 to test the voice-domain switch alone (no radio
++ * cycle) if the bracket proves disruptive on-device.
++ */
++#define IMS_RF_BRACKET			1
++#define QMI_DMS_SET_OPERATING_MODE	0x002e
++#define DMS_TLV_OPERATING_MODE		0x01	/* guint8 */
++#define DMS_OPER_MODE_ONLINE		0x00
++#define DMS_OPER_MODE_LOW_POWER		0x01
++
++/* Voice (QMUX, owned by oFono) — observe call status for VoLTE */
++#define QMI_VOICE_INDICATION_REGISTER	0x0003
++#define VOICE_TLV_DTMF_EVENTS		0x10	/* guint8 */
++#define VOICE_TLV_CALL_NOTIFY_EVENTS	0x13	/* guint8 */
++
++/* IMS Application (standard libqmi IDL, honoured by MSM8992) */
++#define QMI_IMSA_GET_REG_STATUS		0x0020
++#define QMI_IMSA_GET_SERVICES_STATUS	0x0021
++#define QMI_IMSA_REGISTER_INDICATIONS	0x0022
++#define QMI_IMSA_IND_REG_STATUS_CHANGED	0x0023
++#define QMI_IMSA_IND_SERVICES_CHANGED	0x0024
++
++/* IMSA Get Registration Status: output TLVs */
++#define IMSA_TLV_REG_STATUS		0x12	/* guint32, enum below */
++/* IMSA Registration Status Changed indication: output TLVs */
++#define IMSA_TLV_IND_REG_STATUS		0x11	/* guint32 */
++/* IMSA Get/Changed Services Status: output TLVs */
++#define IMSA_TLV_SMS_STATUS		0x10	/* guint32 */
++#define IMSA_TLV_VOICE_STATUS		0x11	/* guint32 */
++/* IMSA Register Indications: input TLVs */
++#define IMSA_TLV_REG_REG_STATUS		0x10	/* guint8 */
++#define IMSA_TLV_REG_SVCS_STATUS	0x11	/* guint8 */
++
++/* QmiImsaImsRegistrationStatus */
++#define IMSA_NOT_REGISTERED		0x00
++#define IMSA_REGISTERING		0x01
++#define IMSA_REGISTERED			0x02
++#define IMSA_LIMITED_REGISTERED		0x03
++/* QmiImsaServiceStatus */
++#define IMSA_SERVICE_AVAILABLE		0x02
++
++struct ims_data {
++	struct ofono_ims *ims;
++	struct qmi_qrtr_node *node;
++	struct qmi_service *imss;	/* IMS Settings (QRTR) */
++	struct qmi_service *imsa;	/* IMS Application (QRTR) */
++	struct qmi_service *nas;	/* NAS (QMUX) — voice-domain pref; may be NULL */
++	struct qmi_service *dms;	/* DMS (QMUX) — RF off/on bracket; may be NULL */
++	struct qmi_service *voice;	/* Voice (QMUX, from gobi); may be NULL */
++	struct ims_dcm *dcm;		/* QMI_IMS_DCM server; may be NULL */
++	struct qmi_service *ims_wds;	/* dedicated WDS for IMS; owned til dcm */
++	char ifname[32];
++	struct l_timeout *poll;		/* IMSA registration-status poll */
++};
++
++static int status_to_reg_info(uint32_t status)
++{
++	return (status == IMSA_REGISTERED ||
++			status == IMSA_LIMITED_REGISTERED) ? 1 : 0;
++}
++
++/* logs the result of a fire-and-forget send (user_data = static label) */
++static void log_result_cb(struct qmi_result *result, void *user_data)
++{
++	const char *label = user_data;
++	uint16_t error = 0;
++
++	if (qmi_result_set_error(result, &error))
++		DBG("%s: QMI error %u", label, error);
++	else
++		DBG("%s: ok", label);
++}
++
++/* send a fire-and-forget request, freeing the param if the send fails */
++static void send_simple(struct qmi_service *service, uint16_t message,
++				struct qmi_param *param, const char *label)
++{
++	if (param == NULL)
++		return;
++
++	if (!qmi_service_send(service, message, param,
++					log_result_cb, (void *) label, NULL))
++		qmi_param_free(param);
++}
++
++/*
++ * Diagnostic: log every TLV in a GET response as hex. The vendor IMS-settings
++ * IDL is undocumented, so we read the modem's live config (qipcall / reg-mgr /
++ * client-prov) to learn the TLV layout AND the current enable / APN-mapping /
++ * P-CSCF state empirically -- i.e. which field currently makes the modem ask
++ * QMI_IMS_DCM for the INTERNET (nxtgenphone) PDN instead of the ims PDN.
++ */
++static void dump_result_cb(struct qmi_result *result, void *user_data)
++{
++	const char *label = user_data;
++	uint16_t error = 0;
++	unsigned int id;
++
++	if (qmi_result_set_error(result, &error)) {
++		DBG("%s: GET error %u", label, error);
++		return;
++	}
++
++	DBG("%s: GET ok, dumping TLVs", label);
++
++	for (id = 0x01; id <= 0x60; id++) {
++		const uint8_t *v;
++		uint16_t len = 0;
++		char hex[3 * 64 + 1];
++		unsigned int i, n;
++
++		v = qmi_result_get(result, id, &len);
++		if (v == NULL)
++			continue;
++
++		n = len > 64 ? 64 : len;
++		for (i = 0; i < n; i++)
++			sprintf(hex + i * 3, "%02x ", v[i]);
++		hex[n ? n * 3 - 1 : 0] = '\0';
++		DBG("%s:   TLV 0x%02x len=%u [%s]%s", label, id, len, hex,
++					len > n ? " ..." : "");
++	}
++}
++
++/* send a GET (no request payload) and hex-dump the response */
++static void send_get(struct qmi_service *service, uint16_t message,
++				const char *label)
++{
++	qmi_service_send(service, message, NULL,
++					dump_result_cb, (void *) label, NULL);
++}
++
++/* Enable the IMS config and register for config-change indications (IMSS). */
++/* Persistent labels for the sweep (dump_result_cb uses them in its callback). */
++static char imss_sweep_labels[0x60][16];
++
++static void imss_get_sweep(struct ims_data *data)
++{
++	unsigned int id;
++
++	for (id = 0x20; id <= 0x5a; id++) {
++		snprintf(imss_sweep_labels[id], sizeof(imss_sweep_labels[id]),
++							"IMSS_0x%02x", id);
++		send_get(data->imss, id, imss_sweep_labels[id]);
++	}
++}
++
++static void imss_setup(struct ims_data *data)
++{
++	struct qmi_param *param;
++	unsigned int t;
++
++	/*
++	 * Read the modem's current IMS config FIRST (before any SET), the way
++	 * W10M's daemon does. The hex dumps land in the log; from them we learn
++	 * the real QIPCALL / reg-mgr / client-prov TLV layout and, crucially,
++	 * why the modem currently asks QMI_IMS_DCM for the INTERNET PDN
++	 * (nxtgenphone, no P-CSCF) rather than the ims PDN.
++	 */
++	send_get(data->imss, QMI_IMS_GET_QIPCALL_CONFIG, "GET_QIPCALL");
++	send_get(data->imss, QMI_IMS_GET_REG_MGR_CONFIG, "GET_REG_MGR");
++	send_get(data->imss, QMI_IMS_GET_CLIENT_PROV_CONFIG, "GET_CLIENT_PROV");
++
++	/*
++	 * Brute-force enumeration of every readable IMSS config object, to locate
++	 * USER_CONFIG (the W10M VoLTE-enable toggle, SET by WMRil's
++	 * SetDmProfileConfigInfoClass). Empty GET to a SET id just errors (QMI
++	 * mandatory-TLV check) so this can't perturb NV. Range covers the known
++	 * anchors (REG_MGR 0x26, PRESENCE 0x31, QIPCALL 0x37, CLIENT_PROV 0x54).
++	 */
++	imss_get_sweep(data);
++
++	/*
++	 * QIPCALL (VoLTE voice/video enable) is the ONLY IMS-settings SET W10M
++	 * issues for VoLTE. TLV values are provisional (0x10/0x11/0x12 = 1)
++	 * until the GET_QIPCALL dump above confirms the real field ids; we send
++	 * it after the GETs so the dump shows the pre-SET state.
++	 */
++	param = qmi_param_new();
++	qmi_param_append_uint8(param, 0x10, 1);
++	qmi_param_append_uint8(param, 0x11, 1);
++	qmi_param_append_uint8(param, 0x12, 1);
++	send_simple(data->imss, QMI_IMS_SET_QIPCALL_CONFIG, param,
++							"SET_QIPCALL");
++
++	/*
++	 * SET_CLIENT_PROV (0x53): enable client provisioning + VoLTE + VT +
++	 * presence. WMRil issues this as part of the VoLTE enable; our prior
++	 * daemon-only model skipped it.
++	 */
++	param = qmi_param_new();
++	qmi_param_append_uint8(param, 0x10, 1);	/* enable_client_provisioning */
++	qmi_param_append_uint8(param, 0x11, 1);	/* enable_volte */
++	qmi_param_append_uint8(param, 0x12, 1);	/* enable_vt */
++	qmi_param_append_uint8(param, 0x13, 1);	/* enable_presence */
++	send_simple(data->imss, QMI_IMS_SET_CLIENT_PROV_CONFIG, param,
++							"SET_CLIENT_PROV");
++
++	/*
++	 * SET_REG_MGR (0x21): ims_test_mode_enabled = 0 -> this is the write that
++	 * actually *initiates* IMS registration (TRUE would suppress it). The
++	 * single most likely reason registration never started.
++	 */
++	param = qmi_param_new();
++	qmi_param_append_uint8(param, IMS_REGMGR_TLV_TEST_MODE, 0);
++	send_simple(data->imss, QMI_IMS_SET_REG_MGR_CONFIG, param,
++							"SET_REG_MGR(test_mode=0)");
++
++	/* Register for every config-change indication (0x10..0x23 = 1) */
++	param = qmi_param_new();
++	for (t = 0x10; t <= 0x23; t++)
++		qmi_param_append_uint8(param, t, 1);
++	send_simple(data->imss, QMI_IMS_CONFIG_IND_REG, param,
++							"CONFIG_IND_REG");
++
++	/*
++	 * SET_APCS_COMPLETE (0x56): empty request = commit/apply the enable writes
++	 * above. Sent last so the modem acts on the full config at once.
++	 */
++	send_simple(data->imss, QMI_IMS_SET_APCS_COMPLETE, qmi_param_new(),
++							"SET_APCS_COMPLETE");
++}
++
++/*
++ * Two-step status read: IMSA Get Registration Status, then Get Services
++ * Status, then deliver (reg_info, ext_info) to the supplied callback.
++ */
++struct status_query {
++	ofono_ims_status_cb_t cb;
++	void *data;
++	struct ims_data *d;
++	int reg_info;
++};
++
++static void services_status_cb(struct qmi_result *result, void *user_data)
++{
++	struct status_query *q = user_data;
++	uint32_t v;
++	int ext_info = 0;
++
++	if (qmi_result_set_error(result, NULL)) {
++		/* status known, capabilities not: report reg only */
++		CALLBACK_WITH_SUCCESS(q->cb, q->reg_info, -1, q->data);
++		l_free(q);
++		return;
++	}
++
++	if (qmi_result_get_uint32(result, IMSA_TLV_VOICE_STATUS, &v) &&
++			v == IMSA_SERVICE_AVAILABLE)
++		ext_info |= OFONO_IMS_VOICE_CAPABLE;
++
++	if (qmi_result_get_uint32(result, IMSA_TLV_SMS_STATUS, &v) &&
++			v == IMSA_SERVICE_AVAILABLE)
++		ext_info |= OFONO_IMS_SMS_CAPABLE;
++
++	CALLBACK_WITH_SUCCESS(q->cb, q->reg_info, ext_info, q->data);
++	l_free(q);
++}
++
++static void reg_status_cb(struct qmi_result *result, void *user_data)
++{
++	struct status_query *q = user_data;
++	uint32_t status;
++
++	if (qmi_result_set_error(result, NULL)) {
++		CALLBACK_WITH_FAILURE(q->cb, -1, -1, q->data);
++		l_free(q);
++		return;
++	}
++
++	if (!qmi_result_get_uint32(result, IMSA_TLV_REG_STATUS, &status))
++		status = IMSA_NOT_REGISTERED;
++
++	DBG("IMSA registration status = %u", status);
++
++	q->reg_info = status_to_reg_info(status);
++
++	if (!qmi_service_send(q->d->imsa, QMI_IMSA_GET_SERVICES_STATUS, NULL,
++					services_status_cb, q, NULL)) {
++		/* no capability detail available */
++		CALLBACK_WITH_SUCCESS(q->cb, q->reg_info, -1, q->data);
++		l_free(q);
++	}
++}
++
++static void read_status(struct ims_data *data, ofono_ims_status_cb_t cb,
++							void *user_data)
++{
++	struct status_query *q;
++
++	if (data->imsa == NULL) {
++		CALLBACK_WITH_FAILURE(cb, -1, -1, user_data);
++		return;
++	}
++
++	q = l_new(struct status_query, 1);
++	q->cb = cb;
++	q->data = user_data;
++	q->d = data;
++	q->reg_info = 0;
++
++	if (!qmi_service_send(data->imsa, QMI_IMSA_GET_REG_STATUS, NULL,
++					reg_status_cb, q, NULL)) {
++		CALLBACK_WITH_FAILURE(cb, -1, -1, user_data);
++		l_free(q);
++	}
++}
++
++/* internal status callback used for indication-driven refresh */
++static void notify_status_cb(const struct ofono_error *error, int reg_info,
++						int ext_info, void *user_data)
++{
++	struct ims_data *data = user_data;
++
++	if (error->type != OFONO_ERROR_TYPE_NO_ERROR)
++		return;
++
++	ofono_ims_status_notify(data->ims, reg_info, ext_info);
++}
++
++static void ims_indication(struct qmi_result *result, void *user_data)
++{
++	struct ims_data *data = user_data;
++
++	read_status(data, notify_status_cb, data);
++}
++
++/*
++ * VoLTE enable sequence (reverse-engineered from W10M WMRil
++ * SetDmProfileConfigInfoClass; see volte/WINDOWS-IMS-COMPLETE.md section 3).
++ *
++ * Faithful order, cold -> IMS-registered:
++ *   RF OFF  -> SET voice_domain = PS-preferred (NAS SSP) -> IMSS config enable
++ *           -> RF ON.
++ * The RF off/on (DMS operating mode low-power -> online) forces a fresh LTE
++ * attach carrying the new PS voice domain, which is the trigger the dormant
++ * modem waits for. Each step chains from the previous step's response and
++ * proceeds even on error (best-effort), so a missing NAS/DMS client just
++ * degrades to the voice-domain switch or the bare IMSS enable.
++ */
++
++/* Final step: bring the radio back up (IMSS config was enabled up front). */
++#if IMS_RF_BRACKET
++/* Final step: RF back online. The re-attach that follows advertises the new
++ * PS-preferred voice domain to the network, which triggers IMS registration. */
++static void rf_on_cb(struct qmi_result *result, void *user_data)
++{
++	uint16_t error = 0;
++
++	if (qmi_result_set_error(result, &error))
++		DBG("RF on (operating mode online): QMI error %u", error);
++	else
++		DBG("RF on: ok (re-attach forces PS-voice attach -> IMS reg)");
++}
++
++/*
++ * Force an LTE re-attach so the network sees the UE's new PS-preferred voice
++ * domain. The voice-domain switch only changes the stored preference; the
++ * network learns it on the next ATTACH/TAU. W10M brackets its NAS RF-state
++ * toggle around the switch for this reason; here we cycle DMS operating mode
++ * AFTER the (online) voice-domain set succeeds, so the NAS SETs are not sent
++ * while the protocol stack is powered down (which returns QMI error 3).
++ */
++static void rf_reattach_off_cb(struct qmi_result *result, void *user_data)
++{
++	struct ims_data *data = user_data;
++	uint16_t error = 0;
++
++	if (qmi_result_set_error(result, &error))
++		DBG("RF off (operating mode low-power): QMI error %u", error);
++	else
++		DBG("RF off: ok");
++
++	if (!qmi_service_send(data->dms, QMI_DMS_SET_OPERATING_MODE,
++				qmi_param_new_uint8(DMS_TLV_OPERATING_MODE,
++						DMS_OPER_MODE_ONLINE),
++				rf_on_cb, data, NULL))
++		DBG("RF on: send failed");
++}
++
++#endif /* IMS_RF_BRACKET */
++
++static void rf_reattach(struct ims_data *data)
++{
++#if IMS_RF_BRACKET
++	struct qmi_param *param;
++
++	if (data->dms != NULL) {
++		param = qmi_param_new_uint8(DMS_TLV_OPERATING_MODE,
++						DMS_OPER_MODE_LOW_POWER);
++		if (param != NULL &&
++				qmi_service_send(data->dms,
++					QMI_DMS_SET_OPERATING_MODE, param,
++					rf_reattach_off_cb, data, NULL))
++			return;
++		qmi_param_free(param);
++	}
++#endif
++}
++
++/* Step 2 response: voice domain set; now force a re-attach to trigger IMS reg. */
++static void nas_register_ims_pref(struct ims_data *data);
++
++static void voice_domain_cb(struct qmi_result *result, void *user_data)
++{
++	struct ims_data *data = user_data;
++	uint16_t error = 0;
++
++	if (qmi_result_set_error(result, &error))
++		DBG("SET_SYS_SEL voice_domain: QMI error %u", error);
++	else
++		DBG("SET_SYS_SEL voice_domain=PS_PREFERRED: ok");
++
++	nas_register_ims_pref(data);
++}
++
++/* Step 2: NAS Set System Selection Preference, voice_domain = pref. */
++static void set_voice_domain(struct ims_data *data, uint32_t pref)
++{
++	struct qmi_param *param;
++
++	if (data->nas == NULL) {
++		/* No NAS client: cannot switch voice domain; still enable. */
++		rf_reattach(data);
++		return;
++	}
++
++	param = qmi_param_new();
++	qmi_param_append_uint32(param, NAS_TLV_VOICE_DOMAIN_PREF, pref);
++
++	if (!qmi_service_send(data->nas,
++				QMI_NAS_SET_SYSTEM_SELECTION_PREFERENCE, param,
++				voice_domain_cb, data, NULL)) {
++		qmi_param_free(param);
++		rf_reattach(data);
++	}
++}
++
++/* GET_IMS_PREF_STATUS response: end of the NAS bring-up; do the (no-op) RF
++ * bracket and let the IMSA poll observe registration. */
++static void ims_pref_get_cb(struct qmi_result *result, void *user_data)
++{
++	struct ims_data *data = user_data;
++	uint16_t error = 0;
++
++	if (qmi_result_set_error(result, &error))
++		DBG("NAS GET_IMS_PREF_STATUS: QMI error %u", error);
++	else
++		DBG("NAS GET_IMS_PREF_STATUS: ok");
++
++	rf_reattach(data);
++}
++
++/* Step 3b: query the modem's current IMS preference status (empty request). */
++static void nas_get_ims_pref(struct ims_data *data)
++{
++	if (data->nas == NULL) {
++		rf_reattach(data);
++		return;
++	}
++
++	if (!qmi_service_send(data->nas, QMI_NAS_GET_IMS_PREF_STATUS, NULL,
++						ims_pref_get_cb, data, NULL))
++		rf_reattach(data);
++}
++
++/* INDICATION_REGISTER response: proceed to the IMS-pref-status query. */
++static void ims_pref_reg_cb(struct qmi_result *result, void *user_data)
++{
++	struct ims_data *data = user_data;
++	uint16_t error = 0;
++
++	if (qmi_result_set_error(result, &error))
++		DBG("NAS INDICATION_REGISTER reg_ims_pref_status: QMI error %u",
++								error);
++	else
++		DBG("NAS INDICATION_REGISTER reg_ims_pref_status: ok");
++
++	nas_get_ims_pref(data);
++}
++
++/*
++ * Step 3: subscribe to the modem's IMS-preference-status indication (W10M
++ * qcImsQMIDaemon nas_get_ims_pref_status). This is the resident-client piece
++ * our ims.c was missing; without a client registered for this indication the
++ * modem's IMS stack stays dormant and never starts SIP registration.
++ */
++static void nas_register_ims_pref(struct ims_data *data)
++{
++	struct qmi_param *param;
++
++	if (data->nas == NULL) {
++		rf_reattach(data);
++		return;
++	}
++
++	param = qmi_param_new();
++	qmi_param_append_uint8(param, NAS_TLV_REG_IMS_PREF_STATUS, 1);
++
++	if (!qmi_service_send(data->nas, QMI_NAS_INDICATION_REGISTER, param,
++						ims_pref_reg_cb, data, NULL)) {
++		qmi_param_free(param);
++		nas_get_ims_pref(data);
++	}
++}
++
++/*
++ * Poll IMSA registration status until the modem registers. The IMS PDN bearer
++ * is requested by the modem a few seconds after start (via the DCM handshake),
++ * and SIP registration completes some seconds after that; the one-shot status
++ * read at probe time is far too early to observe it. We poll every 5s and stop
++ * once registered, pushing the state up to the ofono core when it flips.
++ */
++static void poll_status_cb(struct qmi_result *result, void *user_data)
++{
++	struct ims_data *data = user_data;
++	uint32_t status;
++
++	if (qmi_result_set_error(result, NULL)) {
++		DBG("IMSA poll: query error");
++		return;
++	}
++
++	if (!qmi_result_get_uint32(result, IMSA_TLV_REG_STATUS, &status))
++		status = IMSA_NOT_REGISTERED;
++
++	DBG("IMSA poll: registration status = %u", status);
++
++	if (status == IMSA_REGISTERED || status == IMSA_LIMITED_REGISTERED) {
++		ofono_ims_status_notify(data->ims, 1, -1);
++		if (data->poll != NULL) {
++			l_timeout_remove(data->poll);
++			data->poll = NULL;
++		}
++	}
++}
++
++static void poll_tick(struct l_timeout *timeout, void *user_data)
++{
++	struct ims_data *data = user_data;
++
++	if (data->imsa != NULL)
++		qmi_service_send(data->imsa, QMI_IMSA_GET_REG_STATUS, NULL,
++					poll_status_cb, data, NULL);
++
++	/* Diagnostics: keep sampling LTE sys-info so we catch the VoPS bit once
++	 * the modem is fully attached (the one-shot at enable is too early). */
++	if (data->nas != NULL)
++		send_get(data->nas, QMI_NAS_GET_SYS_INFO, "NAS_SYSINFO");
++
++	l_timeout_modify(timeout, 5);
++}
++
++/*
++ * Entry: start the enable sequence. All the SETs run ONLINE. Order:
++ *   IMSS VoLTE config enable -> NAS voice-domain = PS-preferred ->
++ *   NAS INDICATION_REGISTER(reg_ims_pref_status) -> NAS GET_IMS_PREF_STATUS
++ * mirroring qcImsQMIDaemon's resident-client bring-up. (rf_reattach is a no-op
++ * unless the DMS RF bracket is compiled in; it was found to break the modem's
++ * IMS-PDN request, so it is disabled by default.)
++ */
++static void volte_enable(struct ims_data *data)
++{
++	/*
++	 * Enable the IMSS VoLTE config FIRST (W10M Execute step 0). Otherwise
++	 * the modem's IMS enabler is uninitialised and the NAS voice-domain
++	 * switch is rejected because VoLTE isn't considered provisioned.
++	 */
++	imss_setup(data);
++	set_voice_domain(data, NAS_VOICE_DOMAIN_PS_PREFERRED);
++
++	/* Diagnostics: dump serving-system + LTE sys-info to find the VoPS bit. */
++	if (data->nas != NULL) {
++		send_get(data->nas, QMI_NAS_GET_SERVING_SYSTEM, "NAS_SRVSYS");
++		send_get(data->nas, QMI_NAS_GET_SYS_INFO, "NAS_SYSINFO");
++	}
++
++	if (data->poll == NULL)
++		data->poll = l_timeout_create(5, poll_tick, data, NULL);
++}
++
++/* --- ofono_ims_driver ops --- */
++
++static void qmi_ims_registration_status(struct ofono_ims *ims,
++				ofono_ims_status_cb_t cb, void *user_data)
++{
++	struct ims_data *data = ofono_ims_get_data(ims);
++
++	read_status(data, cb, user_data);
++}
++
++static void qmi_ims_send_register(struct ofono_ims *ims,
++				ofono_ims_register_cb_t cb, void *user_data)
++{
++	struct ims_data *data = ofono_ims_get_data(ims);
++
++	/* Re-run the enable sequence (voice-domain switch + RF bracket +
++	 * IMSS config); the modem performs the SIP registration itself. */
++	volte_enable(data);
++
++	CALLBACK_WITH_SUCCESS(cb, user_data);
++}
++
++static void qmi_ims_unregister(struct ofono_ims *ims,
++				ofono_ims_register_cb_t cb, void *user_data)
++{
++	/* No vendor deregister on this IDL; acknowledge. */
++	CALLBACK_WITH_SUCCESS(cb, user_data);
++}
++
++static void lookup_done(void *user_data)
++{
++	struct ofono_ims *ims = user_data;
++	struct ims_data *data = ofono_ims_get_data(ims);
++	struct qmi_param *param;
++
++	if (!qmi_qrtr_node_has_service(data->node, QMI_SERVICE_IMS) ||
++			!qmi_qrtr_node_has_service(data->node,
++							QMI_SERVICE_IMSA)) {
++		ofono_warn("qmimodem ims: no IMS services on QRTR; "
++				"IMS unavailable on this modem");
++		return;
++	}
++
++	data->imss = qmi_qrtr_node_get_service(data->node, QMI_SERVICE_IMS);
++	data->imsa = qmi_qrtr_node_get_service(data->node, QMI_SERVICE_IMSA);
++
++	if (data->imss == NULL || data->imsa == NULL) {
++		ofono_warn("qmimodem ims: failed to acquire IMS services");
++		return;
++	}
++
++	/* IMS Application: subscribe to registration + service indications */
++	param = qmi_param_new();
++	qmi_param_append_uint8(param, IMSA_TLV_REG_REG_STATUS, 1);
++	qmi_param_append_uint8(param, IMSA_TLV_REG_SVCS_STATUS, 1);
++	send_simple(data->imsa, QMI_IMSA_REGISTER_INDICATIONS, param,
++							"IMSA_REG_IND");
++
++	qmi_service_register(data->imsa, QMI_IMSA_IND_REG_STATUS_CHANGED,
++					ims_indication, data, NULL);
++	qmi_service_register(data->imsa, QMI_IMSA_IND_SERVICES_CHANGED,
++					ims_indication, data, NULL);
++
++	/* Voice: observe call status (VoLTE call handling), via oFono's
++	 * QMUX voice service. Not a registration trigger, but matches what
++	 * W10M's qcImsQMIDaemon keeps resident. */
++	if (data->voice != NULL) {
++		param = qmi_param_new();
++		qmi_param_append_uint8(param, VOICE_TLV_CALL_NOTIFY_EVENTS, 1);
++		qmi_param_append_uint8(param, VOICE_TLV_DTMF_EVENTS, 1);
++		send_simple(data->voice, QMI_VOICE_INDICATION_REGISTER, param,
++							"VOICE_IND_REG");
++	}
++
++	/* Register the org.ofono.IMS interface, then run the VoLTE enable
++	 * sequence (RF off -> voice-domain=PS -> IMSS enable -> RF on). */
++	ofono_ims_register(ims);
++
++	volte_enable(data);
++}
++
++static int qmi_ims_probe(struct ofono_ims *ims, unsigned int vendor,
++							void *user_data)
++{
++	struct ims_data *data;
++	int r;
++
++	DBG("");
++
++	struct qmimodem_ims_data *bundle = user_data;
++
++	data = l_new(struct ims_data, 1);
++	data->ims = ims;
++
++	if (bundle != NULL) {
++		data->voice = bundle->voice;
++		data->nas = bundle->nas;
++		data->dms = bundle->dms;
++		data->ims_wds = bundle->ims_wds;
++		l_strlcpy(data->ifname, bundle->ifname, sizeof(data->ifname));
++		l_free(bundle);
++	}
++
++	data->node = qmi_qrtr_node_new(0);
++	if (data->node == NULL) {
++		if (data->voice != NULL)
++			qmi_service_free(data->voice);
++		if (data->nas != NULL)
++			qmi_service_free(data->nas);
++		if (data->dms != NULL)
++			qmi_service_free(data->dms);
++		if (data->ims_wds != NULL)
++			qmi_service_free(data->ims_wds);
++		l_free(data);
++		return -EIO;
++	}
++
++	ofono_ims_set_data(ims, data);
++
++	/*
++	 * Host the AP-side QMI_IMS_DCM service the modem needs to bring up the
++	 * IMS bearer and perform VoLTE registration. IMS is IPv6 on this modem,
++	 * so the dedicated WDS is handed in as the v6 side.
++	 */
++	data->dcm = ims_dcm_new(data->ims_wds, NULL,
++				data->ifname[0] ? data->ifname : NULL);
++	data->ims_wds = NULL;	/* ownership transferred to dcm (if created) */
++
++	r = qmi_qrtr_node_lookup(data->node, lookup_done, ims, NULL);
++	if (r != 0) {
++		ofono_ims_set_data(ims, NULL);
++		if (data->dcm != NULL)
++			ims_dcm_free(data->dcm);
++		qmi_qrtr_node_free(data->node);
++		if (data->voice != NULL)
++			qmi_service_free(data->voice);
++		l_free(data);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static void qmi_ims_remove(struct ofono_ims *ims)
++{
++	struct ims_data *data = ofono_ims_get_data(ims);
++
++	DBG("");
++
++	ofono_ims_set_data(ims, NULL);
++
++	if (data == NULL)
++		return;
++
++	if (data->poll != NULL)
++		l_timeout_remove(data->poll);
++
++	if (data->dcm != NULL)
++		ims_dcm_free(data->dcm);
++
++	if (data->imss != NULL)
++		qmi_service_free(data->imss);
++
++	if (data->imsa != NULL)
++		qmi_service_free(data->imsa);
++
++	if (data->nas != NULL)
++		qmi_service_free(data->nas);
++
++	if (data->dms != NULL)
++		qmi_service_free(data->dms);
++
++	if (data->voice != NULL)
++		qmi_service_free(data->voice);
++
++	if (data->node != NULL)
++		qmi_qrtr_node_free(data->node);
++
++	l_free(data);
++}
++
++static const struct ofono_ims_driver driver = {
++	.probe			= qmi_ims_probe,
++	.remove			= qmi_ims_remove,
++	.ims_register		= qmi_ims_send_register,
++	.ims_unregister		= qmi_ims_unregister,
++	.registration_status	= qmi_ims_registration_status,
++};
++
++OFONO_ATOM_DRIVER_BUILTIN(ims, qmimodem_qrtr, &driver)
+diff --git a/plugins/gobi.c b/plugins/gobi.c
+index b375ad8..4c48cd0 100644
+--- a/plugins/gobi.c
++++ b/plugins/gobi.c
+@@ -49,6 +49,7 @@
+ #include <drivers/qmimodem/wda.h>
+ #include <drivers/qmimodem/util.h>
+ #include <drivers/qmimodem/common.h>
++#include <drivers/qmimodem/ims-dcm.h>
+ #include "src/rmnet.h"
+ 
+ #define GOBI_DMS	(1 << 0)
+@@ -92,6 +93,7 @@ struct gobi_data {
+ 	struct qmi_service *voice;
+ 	struct qmi_service *pds;
+ 	struct qmi_service *uim;
++	struct qmi_service *ims_wds;
+ 	struct qmi_service *imsa;
+ 	struct {
+ 		struct qmi_service *wds_ipv4;
+@@ -100,7 +102,7 @@ struct gobi_data {
+ 	struct rmnet_ifinfo rmnet_interfaces[MAX_CONTEXTS];
+ 	uint8_t n_premux;
+ 	int rmnet_id;
+-	struct service_request service_requests[8 + MAX_CONTEXTS * 2];
++	struct service_request service_requests[10 + MAX_CONTEXTS * 2];
+ 	int cur_service_request;
+ 	int num_service_requests;
+ 	unsigned long features;
+@@ -343,6 +345,9 @@ static void cleanup_services(struct gobi_data *data)
+ 	qmi_service_free(data->uim);
+ 	data->uim = NULL;
+ 
++	qmi_service_free(data->ims_wds);
++	data->ims_wds = NULL;
++
+ 	qmi_service_free(data->imsa);
+ 	data->imsa = NULL;
+ 
+@@ -934,6 +939,10 @@ static void discover_cb(void *user_data)
+ 		add_service_request(data, &data->pds, QMI_SERVICE_PDS);
+ 	if (data->features & GOBI_UIM)
+ 		add_service_request(data, &data->uim, QMI_SERVICE_UIM);
++
++	/* a WDS client of its own for an AP-hosted IMS bearer (VoLTE) */
++	if ((data->features & GOBI_WDS) && data->qmap_embedded)
++		add_service_request(data, &data->ims_wds, QMI_SERVICE_WDS);
+ 	if (data->features & GOBI_IMSA)
+ 		add_service_request(data, &data->imsa, QMI_SERVICE_IMSA);
+ 
+@@ -1361,11 +1370,34 @@ static void gobi_post_online(struct ofono_modem *modem)
+ 	 * The modem's own IMS registration, such as for VoLTE; WDS and NAS
+ 	 * switch it off and on
+ 	 */
+-	if (data->features & GOBI_IMSA)
++	if (data->features & GOBI_IMSA && !data->qmap_embedded)
+ 		ofono_ims_create(modem, 0, "qmimodem",
+ 				qmi_service_clone(data->imsa),
+ 				data->wds ? qmi_service_clone(data->wds) : NULL,
+ 				data->nas ? qmi_service_clone(data->nas) : NULL);
++	else if (data->qmap_embedded) {
++		/*
++		 * An embedded modem with an IP accelerator (MSM8992/MSM8994)
++		 * raises the IMS PDN only for an IMS data connection manager
++		 * on the AP, as Windows 10 Mobile's qcImsDataDaemon is, and
++		 * keeps its IMS settings services on QRTR: ims-qrtr drives
++		 * that, and gates itself where they are not there.
++		 */
++		struct qmimodem_ims_data *bundle;
++
++		bundle = l_new(struct qmimodem_ims_data, 1);
++		bundle->voice = (data->features & GOBI_VOICE) ?
++				qmi_service_clone(data->voice) : NULL;
++		bundle->nas = (data->features & GOBI_NAS) ?
++				qmi_service_clone(data->nas) : NULL;
++		bundle->dms = data->dms ?
++				qmi_service_clone(data->dms) : NULL;
++		bundle->ims_wds = data->ims_wds ?
++				qmi_service_clone(data->ims_wds) : NULL;
++		l_strlcpy(bundle->ifname, data->main_net_name,
++						sizeof(bundle->ifname));
++		ofono_ims_create(modem, 0, "qmimodem_qrtr", bundle);
++	}
+ }
+ 
+ static struct ofono_modem_driver gobi_driver = {

@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mishael Stephenson <Starkka15@gmail.com>
+Date: Tue, 1 Dec 2026 20:18:44 -0500
+Subject: [PATCH 193/201] qmimodem: sim: confirm a halted subscription
+
+Some modem firmware (Lumia 950, MPSS.BO.2.5) has halt_subscription set: after the USIM application passes its personalization check it stays in state 4 (perso_state 2, ready) until the host confirms the subscription with UIM 0x0040 SUBSCRIPTION_OK. oFono then never sees the SIM. Send it once, when the card status shows such an application.
+
+Upstream-Status: Pending
+Signed-off-by: Mishael Stephenson <Starkka15@gmail.com>
+---
+ drivers/qmimodem/sim.c | 57 +++++++++++++++++++++++++++++++++++++++++-
+ drivers/qmimodem/uim.h |  1 +
+ 2 files changed, 57 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/qmimodem/sim.c b/drivers/qmimodem/sim.c
+index 25286fa..522b9c0 100644
+--- a/drivers/qmimodem/sim.c
++++ b/drivers/qmimodem/sim.c
+@@ -45,6 +45,7 @@ struct sim_status {
+ 	int retries[OFONO_SIM_PASSWORD_INVALID];
+ 	uint8_t pin1_state;
+ 	uint8_t pin2_state;
++	bool subscription_halted;
+ };
+ 
+ struct sim_data {
+@@ -54,6 +55,7 @@ struct sim_data {
+ 	uint8_t app_type;
+ 	uint32_t retry_count;
+ 	struct l_timeout *retry_timer;
++	bool subscription_ok_sent;
+ };
+ 
+ static int create_fileid_data(uint8_t app_type, int fileid,
+@@ -468,9 +470,17 @@ static bool get_card_status(const struct qmi_uim_slot_info *slot,
+ 	case 0x03:	/* PUK1 or PUK for UPIN is required */
+ 		sim_stat->passwd_state = OFONO_SIM_PASSWORD_SIM_PUK;
+ 		break;
++	case 0x04:	/* Personalization state must be checked. */
++		/*
++		 * Personalization is done, but the modem holds the
++		 * subscription until the host confirms it (firmware
++		 * configured to halt subscriptions)
++		 */
++		if (info1->perso_state == 0x02)
++			sim_stat->subscription_halted = true;
++		/* fall through */
+ 	case 0x00:	/* Unknown */
+ 	case 0x01:	/* Detected */
+-	case 0x04:	/* Personalization state must be checked. */
+ 	case 0x05:	/* PIN1 blocked */
+ 	case 0x06:	/* Illegal */
+ 		/*
+@@ -511,6 +521,8 @@ static enum get_card_status_result handle_get_card_status_data(
+ 	uint8_t i;
+ 	enum get_card_status_result res = GET_CARD_STATUS_RESULT_ERROR;
+ 
++	sim_stat->subscription_halted = false;
++
+ 	ptr = qmi_result_get(result, QMI_UIM_RESULT_CARD_STATUS, &len);
+ 	if (!ptr)
+ 		goto done;
+@@ -962,6 +974,46 @@ static void qmi_change_passwd(struct ofono_sim *sim,
+ 	l_free(cbd);
+ }
+ 
++static void subscription_ok_cb(struct qmi_result *result, void *user_data)
++{
++	uint16_t error;
++
++	if (qmi_result_set_error(result, &error))
++		ofono_warn("Subscription confirmation failed: %u", error);
++}
++
++/* Let the modem go on with the primary subscription */
++static void confirm_subscription(struct ofono_sim *sim,
++					const struct sim_status *sim_stat)
++{
++	struct sim_data *data = ofono_sim_get_data(sim);
++	static const uint8_t session[] = { 0x00, 0x00 }; /* primary GW */
++	struct qmi_param *param;
++
++	if (!sim_stat->subscription_halted) {
++		data->subscription_ok_sent = false;
++		return;
++	}
++
++	if (data->subscription_ok_sent)
++		return;
++
++	DBG("confirming the subscription");
++
++	param = qmi_param_new();
++	qmi_param_append(param, QMI_UIM_PARAM_MESSAGE_SESSION_INFO,
++				sizeof(session), session);
++	qmi_param_append_uint8(param, 0x02, 0x01);	/* OK for subscription */
++
++	if (qmi_service_send(data->uim, QMI_UIM_SUBSCRIPTION_OK, param,
++				subscription_ok_cb, NULL, NULL) > 0) {
++		data->subscription_ok_sent = true;
++		return;
++	}
++
++	qmi_param_free(param);
++}
++
+ static void get_card_status_cb(struct qmi_result *result, void *user_data)
+ {
+ 	struct ofono_sim *sim = user_data;
+@@ -978,6 +1030,7 @@ static void get_card_status_cb(struct qmi_result *result, void *user_data)
+ 		data->app_type = sim_stat.app_type;
+ 	}
+ 
++	confirm_subscription(sim, &sim_stat);
+ 	ofono_sim_register(sim);
+ 
+ 	switch (sim_stat.card_state) {
+@@ -1007,6 +1060,8 @@ static void card_status_notify(struct qmi_result *result, void *user_data)
+ 		data->app_type = sim_stat.app_type;
+ 	}
+ 
++	confirm_subscription(sim, &sim_stat);
++
+ 	switch (sim_stat.card_state) {
+ 	case 0x00:	/* Absent */
+ 	case 0x02:	/* Error */
+diff --git a/drivers/qmimodem/uim.h b/drivers/qmimodem/uim.h
+index 023785f..0111da5 100644
+--- a/drivers/qmimodem/uim.h
++++ b/drivers/qmimodem/uim.h
+@@ -41,6 +41,7 @@
+ #define QMI_UIM_EVENT_REGISTRATION	46	/* Register for indications */
+ #define QMI_UIM_GET_CARD_STATUS		47	/* Get card status */
+ #define QMI_UIM_GET_CARD_STATUS_EVENT	50	/* Card status indication */
++#define QMI_UIM_SUBSCRIPTION_OK		64	/* Confirm the subscription */
+ 
+ /* Register for indications */
+ #define QMI_UIM_PARAM_EVENT_MASK	0x01	/* uint32 */
