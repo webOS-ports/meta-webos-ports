@@ -38,3 +38,15 @@ do_install:append() {
 }
 
 FILES:${PN} += "${systemd_unitdir}/sleep.conf.d/10-sleepd.conf"
+
+# talkman (Lumia 950, mainline): kernel suspend (s2idle) resets the phone, each
+# time right after sleepd suspended the audio sinks and with nothing in pstore
+# after. Until the driver at fault is found, sleepd does not start suspend
+# there: the display still blanks and the phone stays awake. Only talkman's
+# sleepd differs, so only talkman's is a machine package.
+PACKAGE_ARCH:talkman = "${MACHINE_ARCH}"
+do_install:append:talkman() {
+    sed -i 's/^enable_idle_check_thread = true$/enable_idle_check_thread = false/' \
+        ${D}${sysconfdir}/default/sleepd.conf
+    grep -q '^enable_idle_check_thread = false$' ${D}${sysconfdir}/default/sleepd.conf
+}
