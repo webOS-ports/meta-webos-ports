@@ -9,8 +9,9 @@ LIC_FILES_CHKSUM = " \
     file://oss-pkg-info.yaml;md5=2bdfe040dcf81b4038370ae96036c519 \
 "
 
-PV = "3.3.0-13+git"
-SRCREV = "141997e5f72e1188c6a90191b1a7b2f4583802c5"
+require recipes-webos-ose/pmloglib/pmloglib-srcrev.inc
+SRCREV = "${PMLOGLIB_SRCREV}"
+WEBOS_GIT_PARAM_BRANCH = "${PMLOGLIB_BRANCH}"
 PR = "r4"
 
 inherit webos_component
