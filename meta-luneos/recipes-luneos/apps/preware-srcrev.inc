@@ -7,4 +7,4 @@
 # Set it back, with PREWARE_SRCREV on the merge, once it is in.
 #
 PREWARE_BRANCH = "webOS-ports/webOS-OSE"
-PREWARE_SRCREV = "beb2ccaf1e49731f8192d3b2c1ba2d69a56188c0"
+PREWARE_SRCREV = "26845eeb8f097911bd4b0a29f28bf11654e0c91d"
