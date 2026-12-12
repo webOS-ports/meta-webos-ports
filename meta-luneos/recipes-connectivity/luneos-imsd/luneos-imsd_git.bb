@@ -17,23 +17,10 @@ WEBOS_GIT_PARAM_BRANCH = "herrie/qmimodem-ims-calls"
 SRCREV = "300a057f7879eb25cd716ea1540d8804c9ed4f75"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
-# VoLTE over the modem's LTE IMS PDN on the Lumia 950 (AT&T). Sent to
-# luneos-imsd as a pull request against herrie/qmimodem-ims-calls: drop these
-# and bump SRCREV once merged.
-SRC_URI += " \
-    file://0001-netcfg-main-table-P-CSCF-route-fallback-without-poli.patch \
-    file://0002-ofono-run-IMS-AKA-on-the-ISIM-when-the-card-has-one.patch \
-    file://0003-call-P-Access-Network-Info-in-the-18x-to-an-incoming.patch \
-    file://0004-call-local-ringback-and-keypad-tones.patch \
-    file://0005-ofono-register-with-the-ISIM-s-identities-where-the-.patch \
-    file://0006-data-start-for-LTE-only-IMS-too-and-let-protected-re.patch \
-    file://0007-pdn-reg-recover-from-a-lost-IMS-address-and-from-los.patch \
-"
-
 inherit webos_ports_repo
 inherit meson pkgconfig systemd
 
-PR = "r5"
+PR = "r6"
 
 RDEPENDS:${PN} = "luneos-vowifi \
     gstreamer1.0-plugins-base-audioconvert gstreamer1.0-plugins-base-audioresample \
