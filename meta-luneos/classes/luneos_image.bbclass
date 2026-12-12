@@ -143,6 +143,9 @@ ROOTFS_POSTPROCESS_COMMAND += "\
 # systemd_handle_machine_id override actually wins. See the class for why.
 IMGCLASSES += "luneos_rootfs_postcommands"
 
+# avoid hardlinks in the tar image, causes issues in the Brax recovery
+IMAGE_CMD_TAR:append = " --hard-dereference"
+
 # Debuggers, valgrind and the Qt/libdrm example binaries are opt-in for any image:
 # EXTRA_IMAGE_FEATURES += "luneos-development-debug"
 FEATURE_PACKAGES_luneos-development-debug = "packagegroup-luneos-development-debug"
