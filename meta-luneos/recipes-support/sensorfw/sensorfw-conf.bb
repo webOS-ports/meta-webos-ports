@@ -91,3 +91,7 @@ SRC_URI:append:tissot = " \
 SRC_URI:append:a3-2015 = " \
     file://sensord-a3-2015.conf \
 "
+
+SRC_URI:append:talkman = " \
+    file://sensord-talkman.conf \
+"
