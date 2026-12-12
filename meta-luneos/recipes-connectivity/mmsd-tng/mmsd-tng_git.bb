@@ -45,6 +45,10 @@ SRC_URI = " \
     file://0027-main-add-an-option-to-run-on-the-system-bus.patch \
     file://0028-meson-make-the-ModemManager-plugin-optional.patch \
     file://0029-plugins-add-an-oFono-plugin.patch \
+    file://0030-service-don-t-ask-the-MMSC-again-after-it-refused-a-.patch \
+    file://0031-service-don-t-send-a-message-again-after-MAX_ATTEMPT.patch \
+    file://0032-plugins-ofono-tell-the-service-the-APN-of-the-MMS-co.patch \
+    file://0033-service-make-a-new-message-table-when-a-service-regi.patch \
     file://mmsd.conf \
     file://mmsd.service \
     file://mmsd-migrate-store \
