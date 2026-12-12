@@ -13,7 +13,7 @@ LIC_FILES_CHKSUM = " \
 DEPENDS = "glib-2.0 libpbnjson"
 
 PV = "3.3.0-13+git"
-SRCREV = "2243bfb49b8feaf7d5c86b5a91345b37b007a071"
+SRCREV = "141997e5f72e1188c6a90191b1a7b2f4583802c5"
 PR = "r14"
 
 LEAD_SONAME = "libPmLogLib.so"
