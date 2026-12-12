@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 # oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r7"
+PR = "r8"
 
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
@@ -167,7 +167,9 @@ SRC_URI += " \
 # were "connect-failed" (0037). With their unit tests, in
 # unit/test-gsupplicant-security. A forgotten network signals that its
 # error is gone and leaves the failure state, so Settings stops showing why
-# it could not be joined (0038).
+# it could not be joined (0038). A network that refused its password or
+# certificate is not joined again on its own until the user connects,
+# its settings change or it is forgotten (0039).
 SRC_URI += " \
     file://0032-gsupplicant-join-WPA3-Enterprise-192-bit-and-Enhance.patch \
     file://0033-802.1X-EAP-PWD-OCSP-and-PEAP-TTLS-without-a-Phase2.patch \
@@ -176,6 +178,7 @@ SRC_URI += " \
     file://0036-gsupplicant-EAP-TLS-with-an-unencrypted-key-or-a-PKC.patch \
     file://0037-wifi-say-why-an-802.1X-network-could-not-be-joined.patch \
     file://0038-service-tell-clients-the-error-is-gone-when-a-networ.patch \
+    file://0039-service-do-not-join-a-Wi-Fi-network-on-its-own-that-.patch \
 "
 
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's
