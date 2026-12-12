@@ -1,0 +1,570 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Fri, 11 Dec 2026 10:42:24 +0100
+Subject: [PATCH] wifi: say why an 802.1X network could not be joined
+
+connman ignored wpa_supplicant's EAP signal, so an 802.1X join that
+failed only ever ended in "connect-failed": a wrong password and a server
+certificate that does not match the chosen CA or domain looked the same
+as an access point that could not be reached, and the user was not told
+what to fix.
+
+Follow the EAP signal per interface. A failed "remote certificate
+verification", or a TLS alert we send about the server's certificate (an
+OCSP check that fails ends in one of those without the former), makes it
+a certificate failure; an EAP-Failure otherwise makes it an
+authentication failure. "started" and a connect start over.
+
+When wpa_supplicant then drops the network, report it as a new network
+error each, which the service shows as the existing "auth-failed" and a
+new "certificate-failed" Error, and leave the PSK and SAE handling for
+that disconnect alone.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ doc/service-api.txt              |   3 +-
+ gsupplicant/gsupplicant.h        |  15 +++
+ gsupplicant/supplicant.c         |  96 +++++++++++++++++
+ include/network.h                |   2 +
+ include/service.h                |   6 ++
+ plugins/wifi.c                   |  36 ++++++-
+ src/network.c                    |  26 +++++
+ src/service.c                    |   2 +
+ unit/test-gsupplicant-security.c | 179 +++++++++++++++++++++++++++++++
+ 9 files changed, 362 insertions(+), 3 deletions(-)
+
+diff --git a/doc/service-api.txt b/doc/service-api.txt
+index b6fddc4..3c28576 100644
+--- a/doc/service-api.txt
++++ b/doc/service-api.txt
+@@ -158,7 +158,8 @@ Properties	string State [readonly]
+ 			Currently defined error codes are: "out-of-range",
+ 			"pin-missing", "dhcp-failed", "connect-failed",
+ 			"login-failed", "auth-failed", "invalid-key",
+-			"blocked", and "online-check-failed".
++			"blocked", "online-check-failed" and
++			"certificate-failed".
+ 
+ 		string Name [readonly]
+ 
+diff --git a/gsupplicant/gsupplicant.h b/gsupplicant/gsupplicant.h
+index 4755384..b8eebd2 100644
+--- a/gsupplicant/gsupplicant.h
++++ b/gsupplicant/gsupplicant.h
+@@ -327,6 +327,21 @@ void *g_supplicant_interface_get_data(GSupplicantInterface *interface);
+ const char *g_supplicant_interface_get_ifname(GSupplicantInterface *interface);
+ const char *g_supplicant_interface_get_driver(GSupplicantInterface *interface);
+ GSupplicantState g_supplicant_interface_get_state(GSupplicantInterface *interface);
++
++/*
++ * How the last 802.1X authentication on an interface ended, from
++ * wpa_supplicant's EAP signal: a server certificate that did not verify
++ * is told apart from a failure the server reported, which is what wrong
++ * credentials give. A new authentication clears it.
++ */
++typedef enum {
++	G_SUPPLICANT_EAP_RESULT_NONE,
++	G_SUPPLICANT_EAP_RESULT_FAILURE,
++	G_SUPPLICANT_EAP_RESULT_CERTIFICATE,
++} GSupplicantEapResult;
++
++GSupplicantEapResult g_supplicant_interface_get_eap_result(
++					GSupplicantInterface *interface);
+ const char *g_supplicant_interface_get_wps_key(GSupplicantInterface *interface);
+ const void *g_supplicant_interface_get_wps_ssid(GSupplicantInterface *interface,
+ 							unsigned int *ssid_len);
+diff --git a/gsupplicant/supplicant.c b/gsupplicant/supplicant.c
+index 7df17d1..a5cc565 100644
+--- a/gsupplicant/supplicant.c
++++ b/gsupplicant/supplicant.c
+@@ -167,6 +167,7 @@ struct added_network_information {
+ 
+ struct _GSupplicantInterface {
+ 	char *path;
++	GSupplicantEapResult eap_result;
+ 	char *network_path;
+ 	unsigned int keymgmt_capa;
+ 	unsigned int authalg_capa;
+@@ -1262,6 +1263,15 @@ GSupplicantState g_supplicant_interface_get_state(
+ 	return interface->state;
+ }
+ 
++GSupplicantEapResult g_supplicant_interface_get_eap_result(
++					GSupplicantInterface *interface)
++{
++	if (!interface)
++		return G_SUPPLICANT_EAP_RESULT_NONE;
++
++	return interface->eap_result;
++}
++
+ const char *g_supplicant_interface_get_wps_key(GSupplicantInterface *interface)
+ {
+ 	if (!interface)
+@@ -3198,6 +3208,88 @@ static void signal_sta_authorized(const char *path, DBusMessageIter *iter)
+ 	callback_sta_authorized(interface, addr);
+ }
+ 
++/*
++ * The EAP signal: (status, parameter). "started" begins an
++ * authentication; "remote certificate verification" with anything but
++ * "success" is a server certificate that did not verify (an unknown CA,
++ * a domain that does not match, a revoked one); "completion" "failure"
++ * is the end of one that failed. A certificate failure is kept when the
++ * completion follows, since that is its cause.
++ */
++/*
++ * TLS alerts (as OpenSSL names them) that we send because of the server's
++ * certificate. An OCSP check that fails ends in one of them without a
++ * "remote certificate verification" failure first.
++ */
++static bool is_certificate_alert(const char *alert)
++{
++	static const char *const alerts[] = {
++		"bad certificate",
++		"unsupported certificate",
++		"certificate revoked",
++		"certificate expired",
++		"certificate unknown",
++		"unknown CA",
++		"bad certificate status response",
++	};
++	unsigned int i;
++
++	for (i = 0; i < G_N_ELEMENTS(alerts); i++)
++		if (g_str_equal(alert, alerts[i]))
++			return true;
++
++	return false;
++}
++
++static void eap_status_update(GSupplicantInterface *interface,
++				const char *status, const char *parameter)
++{
++	if (!status || !parameter)
++		return;
++
++	if (g_str_equal(status, "started")) {
++		interface->eap_result = G_SUPPLICANT_EAP_RESULT_NONE;
++	} else if (g_str_equal(status, "remote certificate verification")) {
++		if (!g_str_equal(parameter, "success"))
++			interface->eap_result =
++				G_SUPPLICANT_EAP_RESULT_CERTIFICATE;
++	} else if (g_str_equal(status, "local TLS alert")) {
++		if (is_certificate_alert(parameter))
++			interface->eap_result =
++				G_SUPPLICANT_EAP_RESULT_CERTIFICATE;
++	} else if (g_str_equal(status, "completion")) {
++		if (g_str_equal(parameter, "success"))
++			interface->eap_result = G_SUPPLICANT_EAP_RESULT_NONE;
++		else if (interface->eap_result !=
++				G_SUPPLICANT_EAP_RESULT_CERTIFICATE)
++			interface->eap_result =
++				G_SUPPLICANT_EAP_RESULT_FAILURE;
++	}
++}
++
++static void signal_eap(const char *path, DBusMessageIter *iter)
++{
++	GSupplicantInterface *interface;
++	const char *status = NULL, *parameter = NULL;
++
++	interface = g_hash_table_lookup(interface_table, path);
++	if (!interface)
++		return;
++
++	if (dbus_message_iter_get_arg_type(iter) != DBUS_TYPE_STRING)
++		return;
++	dbus_message_iter_get_basic(iter, &status);
++
++	if (!dbus_message_iter_next(iter) ||
++			dbus_message_iter_get_arg_type(iter) != DBUS_TYPE_STRING)
++		return;
++	dbus_message_iter_get_basic(iter, &parameter);
++
++	SUPPLICANT_DBG("%s: %s %s", interface->ifname, status, parameter);
++
++	eap_status_update(interface, status, parameter);
++}
++
+ static void signal_sta_deauthorized(const char *path, DBusMessageIter *iter)
+ {
+ 	GSupplicantInterface *interface;
+@@ -4020,6 +4112,7 @@ static struct {
+ 	{ SUPPLICANT_INTERFACE ".Interface", "NetworkRemoved",    signal_network_removed   },
+ 	{ SUPPLICANT_INTERFACE ".Interface", "StaAuthorized",     signal_sta_authorized    },
+ 	{ SUPPLICANT_INTERFACE ".Interface", "StaDeauthorized",   signal_sta_deauthorized  },
++	{ SUPPLICANT_INTERFACE ".Interface", "EAP",               signal_eap               },
+ 
+ 	{ SUPPLICANT_INTERFACE ".BSS", "PropertiesChanged", signal_bss_changed   },
+ 
+@@ -5690,6 +5783,9 @@ int g_supplicant_interface_connect(GSupplicantInterface *interface,
+ 	if (!system_available)
+ 		return -EFAULT;
+ 
++	/* How an earlier network's authentication ended is not this one's. */
++	interface->eap_result = G_SUPPLICANT_EAP_RESULT_NONE;
++
+ 	/* TODO: Check if we're already connected and switch */
+ 
+ 	data = dbus_malloc0(sizeof(*data));
+diff --git a/include/network.h b/include/network.h
+index 29f3ffd..4e65359 100644
+--- a/include/network.h
++++ b/include/network.h
+@@ -58,6 +58,8 @@ enum connman_network_error {
+ 	CONNMAN_NETWORK_ERROR_INVALID_KEY     = 3,
+ 	CONNMAN_NETWORK_ERROR_CONNECT_FAIL    = 4,
+ 	CONNMAN_NETWORK_ERROR_BLOCKED         = 5,
++	CONNMAN_NETWORK_ERROR_AUTHENTICATE_FAIL = 6,
++	CONNMAN_NETWORK_ERROR_CERTIFICATE_FAIL  = 7,
+ };
+ 
+ #define CONNMAN_NETWORK_PRIORITY_LOW      -100
+diff --git a/include/service.h b/include/service.h
+index f194422..39388ec 100644
+--- a/include/service.h
++++ b/include/service.h
+@@ -88,6 +88,12 @@ enum connman_service_error {
+ 	 *	exceeded.
+ 	 */
+ 	CONNMAN_SERVICE_ERROR_ONLINE_CHECK_FAILED = 9,
++
++	/**
++	 *	802.1X authentication stopped because the
++	 *	server's certificate was not accepted.
++	 */
++	CONNMAN_SERVICE_ERROR_CERTIFICATE_FAILED  = 10,
+ };
+ 
+ enum connman_service_proxy_method {
+diff --git a/plugins/wifi.c b/plugins/wifi.c
+index a8beb9f..217e98e 100644
+--- a/plugins/wifi.c
++++ b/plugins/wifi.c
+@@ -3034,6 +3034,34 @@ static bool handle_4way_handshake_failure(GSupplicantInterface *interface,
+ 	return false;
+ }
+ 
++/*
++ * An 802.1X network that wpa_supplicant dropped after EAP failed: say why,
++ * so that the user is asked to fix the credentials or the CA certificate
++ * instead of being told the access point could not be reached.
++ */
++static bool handle_eap_failure(GSupplicantInterface *interface,
++					struct connman_network *network,
++					const struct wifi_data *wifi)
++{
++	if (wifi->connected)
++		return false;
++
++	switch (g_supplicant_interface_get_eap_result(interface)) {
++	case G_SUPPLICANT_EAP_RESULT_NONE:
++		return false;
++	case G_SUPPLICANT_EAP_RESULT_FAILURE:
++		connman_network_set_error(network,
++					CONNMAN_NETWORK_ERROR_AUTHENTICATE_FAIL);
++		return true;
++	case G_SUPPLICANT_EAP_RESULT_CERTIFICATE:
++		connman_network_set_error(network,
++					CONNMAN_NETWORK_ERROR_CERTIFICATE_FAIL);
++		return true;
++	}
++
++	return false;
++}
++
+ static bool handle_sae_authentication_failure(struct connman_network *network,
+ 					      struct wifi_data *wifi)
+ {
+@@ -3070,6 +3098,7 @@ static void interface_state(GSupplicantInterface *interface)
+ 	struct wifi_data *wifi;
+ 	GSupplicantState state = g_supplicant_interface_get_state(interface);
+ 	bool wps;
++	bool eap_failed;
+ 	bool old_connected;
+ 
+ 	wifi = g_supplicant_interface_get_data(interface);
+@@ -3148,11 +3177,13 @@ static void interface_state(GSupplicantInterface *interface)
+ 		if (handle_assoc_status_code(interface, wifi))
+ 			break;
+ 
++		eap_failed = handle_eap_failure(interface, network, wifi);
++
+ 		/* If previous state was 4way-handshake, then
+ 		 * it's either: psk was incorrect and thus we retry
+ 		 * or if we reach the maximum retries we declare the
+ 		 * psk as wrong */
+-		if (handle_4way_handshake_failure(interface,
++		if (!eap_failed && handle_4way_handshake_failure(interface,
+ 						network, wifi))
+ 			break;
+ 
+@@ -3160,7 +3191,8 @@ static void interface_state(GSupplicantInterface *interface)
+ 		 * On WPA3-SAE authentication, wpa_supplicant goes directly from
+ 		 * authenticating to disconnected state if the key was invalid.
+ 		 */
+-		if (handle_sae_authentication_failure(network, wifi))
++		if (!eap_failed &&
++				handle_sae_authentication_failure(network, wifi))
+ 			break;
+ 
+ 		/* See table 8-36 Reason codes in IEEE Std 802.11 */
+diff --git a/src/network.c b/src/network.c
+index b5a6a61..f20977a 100644
+--- a/src/network.c
++++ b/src/network.c
+@@ -1617,6 +1617,26 @@ static void set_blocked_error(struct connman_network *network)
+ 					CONNMAN_SERVICE_ERROR_BLOCKED);
+ }
+ 
++static void set_authenticate_error(struct connman_network *network)
++{
++	struct connman_service *service;
++
++	service = connman_service_lookup_from_network(network);
++
++	__connman_service_indicate_error(service,
++					CONNMAN_SERVICE_ERROR_AUTH_FAILED);
++}
++
++static void set_certificate_error(struct connman_network *network)
++{
++	struct connman_service *service;
++
++	service = connman_service_lookup_from_network(network);
++
++	__connman_service_indicate_error(service,
++					CONNMAN_SERVICE_ERROR_CERTIFICATE_FAILED);
++}
++
+ void connman_network_set_ipv4_method(struct connman_network *network,
+ 					enum connman_ipconfig_method method)
+ {
+@@ -1674,6 +1694,12 @@ void connman_network_set_error(struct connman_network *network,
+ 	case CONNMAN_NETWORK_ERROR_BLOCKED:
+ 		set_blocked_error(network);
+ 		break;
++	case CONNMAN_NETWORK_ERROR_AUTHENTICATE_FAIL:
++		set_authenticate_error(network);
++		break;
++	case CONNMAN_NETWORK_ERROR_CERTIFICATE_FAIL:
++		set_certificate_error(network);
++		break;
+ 	}
+ 
+ 	__connman_network_disconnect(network);
+diff --git a/src/service.c b/src/service.c
+index 8149310..d13ccde 100644
+--- a/src/service.c
++++ b/src/service.c
+@@ -447,6 +447,8 @@ static const char *error2string(enum connman_service_error error)
+ 		return "blocked";
+ 	case CONNMAN_SERVICE_ERROR_ONLINE_CHECK_FAILED:
+ 		return "online-check-failed";
++	case CONNMAN_SERVICE_ERROR_CERTIFICATE_FAILED:
++		return "certificate-failed";
+ 	}
+ 
+ 	return NULL;
+diff --git a/unit/test-gsupplicant-security.c b/unit/test-gsupplicant-security.c
+index 02e7b0f..fa83224 100644
+--- a/unit/test-gsupplicant-security.c
++++ b/unit/test-gsupplicant-security.c
+@@ -568,6 +568,173 @@ static void test_network_keymgmt_names(void)
+ 	g_free(names);
+ }
+ 
++/* --- how an 802.1X join ended ---------------------------------------------- */
++
++#define EAP_TEST_PATH "/fi/w1/wpa_supplicant1/Interfaces/7"
++
++/* Send one EAP signal, as wpa_supplicant does: two strings. */
++static void eap_signal(const char *status, const char *parameter)
++{
++	DBusMessage *msg;
++	DBusMessageIter iter;
++
++	msg = dbus_message_new_signal(EAP_TEST_PATH,
++				"fi.w1.wpa_supplicant1.Interface", "EAP");
++	g_assert(msg);
++
++	dbus_message_append_args(msg, DBUS_TYPE_STRING, &status,
++				DBUS_TYPE_STRING, &parameter,
++				DBUS_TYPE_INVALID);
++
++	dbus_message_iter_init(msg, &iter);
++	signal_eap(EAP_TEST_PATH, &iter);
++
++	dbus_message_unref(msg);
++}
++
++static GSupplicantInterface *eap_interface(void)
++{
++	GSupplicantInterface *interface;
++
++	g_assert_null(interface_table);
++	interface_table = g_hash_table_new(g_str_hash, g_str_equal);
++
++	interface = g_new0(GSupplicantInterface, 1);
++	interface->ifname = (char *)"wlan0";
++	interface->path = (char *)EAP_TEST_PATH;
++	g_hash_table_insert(interface_table, interface->path, interface);
++
++	return interface;
++}
++
++static void eap_interface_free(GSupplicantInterface *interface)
++{
++	g_hash_table_destroy(interface_table);
++	interface_table = NULL;
++	g_free(interface);
++}
++
++/* PEAP with a wrong password: the server's certificate was fine. */
++static void test_eap_wrong_credentials(void)
++{
++	GSupplicantInterface *interface = eap_interface();
++
++	eap_signal("started", "");
++	eap_signal("accept proposed method", "PEAP");
++	eap_signal("remote certificate verification", "success");
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(interface), ==,
++					G_SUPPLICANT_EAP_RESULT_NONE);
++
++	eap_signal("completion", "failure");
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(interface), ==,
++					G_SUPPLICANT_EAP_RESULT_FAILURE);
++
++	eap_interface_free(interface);
++}
++
++/*
++ * The server's certificate is not signed by the chosen CA: that stays the
++ * reason even when an EAP-Failure follows, and also when none does.
++ */
++static void test_eap_certificate_rejected(void)
++{
++	GSupplicantInterface *interface = eap_interface();
++
++	eap_signal("started", "");
++	eap_signal("remote certificate verification",
++					"unable to get local issuer certificate");
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(interface), ==,
++					G_SUPPLICANT_EAP_RESULT_CERTIFICATE);
++
++	eap_signal("local TLS alert", "unknown CA");
++	eap_signal("completion", "failure");
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(interface), ==,
++					G_SUPPLICANT_EAP_RESULT_CERTIFICATE);
++
++	eap_interface_free(interface);
++}
++
++/*
++ * OCSP: the server sent no certificate status, or a revoked one. We send an
++ * alert about its certificate; no certificate verification failure comes.
++ */
++static void test_eap_certificate_status_rejected(void)
++{
++	GSupplicantInterface *interface = eap_interface();
++
++	eap_signal("started", "");
++	eap_signal("remote certificate verification", "success");
++	eap_signal("local TLS alert", "bad certificate status response");
++	eap_signal("completion", "failure");
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(interface), ==,
++					G_SUPPLICANT_EAP_RESULT_CERTIFICATE);
++
++	eap_interface_free(interface);
++}
++
++/*
++ * Alerts that are not about the server's certificate, ours or the
++ * server's, leave the failure to the credentials.
++ */
++static void test_eap_other_alerts(void)
++{
++	GSupplicantInterface *interface = eap_interface();
++
++	eap_signal("started", "");
++	eap_signal("local TLS alert", "internal error");
++	eap_signal("remote TLS alert", "certificate unknown");
++	eap_signal("completion", "failure");
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(interface), ==,
++					G_SUPPLICANT_EAP_RESULT_FAILURE);
++
++	eap_interface_free(interface);
++}
++
++/* A new attempt, or one that succeeds, forgets the earlier failure. */
++static void test_eap_result_cleared(void)
++{
++	GSupplicantInterface *interface = eap_interface();
++
++	eap_signal("completion", "failure");
++	eap_signal("started", "");
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(interface), ==,
++					G_SUPPLICANT_EAP_RESULT_NONE);
++
++	eap_signal("remote certificate verification", "Domain suffix mismatch");
++	eap_signal("completion", "success");
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(interface), ==,
++					G_SUPPLICANT_EAP_RESULT_NONE);
++
++	eap_interface_free(interface);
++}
++
++/* Signals for another interface, or that are malformed, change nothing. */
++static void test_eap_signal_ignored(void)
++{
++	GSupplicantInterface *interface = eap_interface();
++	DBusMessage *msg;
++	DBusMessageIter iter;
++	const char *status = "completion";
++
++	signal_eap("/fi/w1/wpa_supplicant1/Interfaces/8", NULL);
++
++	msg = dbus_message_new_signal(EAP_TEST_PATH,
++				"fi.w1.wpa_supplicant1.Interface", "EAP");
++	g_assert(msg);
++	dbus_message_append_args(msg, DBUS_TYPE_STRING, &status,
++				DBUS_TYPE_INVALID);
++	dbus_message_iter_init(msg, &iter);
++	signal_eap(EAP_TEST_PATH, &iter);
++	dbus_message_unref(msg);
++
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(interface), ==,
++					G_SUPPLICANT_EAP_RESULT_NONE);
++	g_assert_cmpint(g_supplicant_interface_get_eap_result(NULL), ==,
++					G_SUPPLICANT_EAP_RESULT_NONE);
++
++	eap_interface_free(interface);
++}
++
+ int main(int argc, char *argv[])
+ {
+ 	g_test_init(&argc, &argv, NULL);
+@@ -598,6 +765,18 @@ int main(int argc, char *argv[])
+ 					test_network_keymgmt_union);
+ 	g_test_add_func("/gsupplicant/network/keymgmt-names",
+ 					test_network_keymgmt_names);
++	g_test_add_func("/gsupplicant/eap/wrong-credentials",
++					test_eap_wrong_credentials);
++	g_test_add_func("/gsupplicant/eap/certificate-rejected",
++					test_eap_certificate_rejected);
++	g_test_add_func("/gsupplicant/eap/certificate-status-rejected",
++					test_eap_certificate_status_rejected);
++	g_test_add_func("/gsupplicant/eap/other-alerts",
++					test_eap_other_alerts);
++	g_test_add_func("/gsupplicant/eap/result-cleared",
++					test_eap_result_cleared);
++	g_test_add_func("/gsupplicant/eap/signal-ignored",
++					test_eap_signal_ignored);
+ 
+ 	return g_test_run();
+ }
+-- 
+2.53.0
+

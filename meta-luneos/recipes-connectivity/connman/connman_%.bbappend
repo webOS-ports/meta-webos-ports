@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 # oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r5"
+PR = "r7"
 
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
@@ -161,13 +161,21 @@ SRC_URI += " \
 # network offers as the service's KeyManagement, so Settings can say WPA3
 # (0034). TetheringSecurity, for a WPA2/WPA3 or WPA3 hotspot (0035). EAP-TLS
 # with an unencrypted key, a PEM with the key in it, or a PKCS#12 file
-# (0036). With their unit tests, in unit/test-gsupplicant-security.
+# (0036). Why an 802.1X join failed, from wpa_supplicant's EAP signal: a
+# wrong password or identity as "auth-failed", a server certificate the CA,
+# domain or OCSP check refused as the new "certificate-failed", where both
+# were "connect-failed" (0037). With their unit tests, in
+# unit/test-gsupplicant-security. A forgotten network signals that its
+# error is gone and leaves the failure state, so Settings stops showing why
+# it could not be joined (0038).
 SRC_URI += " \
     file://0032-gsupplicant-join-WPA3-Enterprise-192-bit-and-Enhance.patch \
     file://0033-802.1X-EAP-PWD-OCSP-and-PEAP-TTLS-without-a-Phase2.patch \
     file://0034-service-publish-the-key-management-a-WiFi-network-of.patch \
     file://0035-technology-TetheringSecurity-to-offer-WPA3-on-the-ho.patch \
     file://0036-gsupplicant-EAP-TLS-with-an-unencrypted-key-or-a-PKC.patch \
+    file://0037-wifi-say-why-an-802.1X-network-could-not-be-joined.patch \
+    file://0038-service-tell-clients-the-error-is-gone-when-a-networ.patch \
 "
 
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's
