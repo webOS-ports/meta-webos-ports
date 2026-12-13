@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 # oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r8"
+PR = "r11"
 
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
@@ -179,6 +179,21 @@ SRC_URI += " \
     file://0037-wifi-say-why-an-802.1X-network-could-not-be-joined.patch \
     file://0038-service-tell-clients-the-error-is-gone-when-a-networ.patch \
     file://0039-service-do-not-join-a-Wi-Fi-network-on-its-own-that-.patch \
+"
+
+# An IPv6-only data connection came online only if connmand caught the
+# network's router advertisement, and on the raw-IP rmnet links of Qualcomm
+# modems it never does. Take the IPv6 address and gateway oFono reports as
+# fixed instead (0040). With its unit tests, in unit/test-ofono. Without an
+# IPv6 gateway the default route goes onto the interface, and the IPv6 route
+# ioctls for that were handed the IPv4 struct, and the destination address
+# of an IPv6 point-to-point link overran a 4-byte buffer (0041). Name
+# servers from the router advertisement arrived before the context was
+# connected and never answered; set them up again once IPv6 is (0042).
+SRC_URI += " \
+    file://0040-ofono-take-the-IPv6-address-oFono-reports-instead-of.patch \
+    file://0041-inet-give-the-IPv6-route-ioctls-an-in6_rtmsg-and-dst.patch \
+    file://0042-service-set-up-RDNSS-name-servers-again-once-IPv6-is.patch \
 "
 
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's
