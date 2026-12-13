@@ -205,6 +205,7 @@ LIBHYBRIS_RDEPENDS = " \
     ofono-binder-plugin-ext-slsi \
     luneos-vowifi-qti \
     dummy-netd \
+    luneos-clatd \
     wlan-suspend-mode \
     wlan-dynamic-start \
 "
