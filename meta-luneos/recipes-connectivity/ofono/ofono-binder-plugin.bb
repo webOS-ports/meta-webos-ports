@@ -49,10 +49,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0035-ofono-binder-Take-the-system-state-from-luna-service.patch \
            file://0036-ofono-binder-Keep-ActiveCardSlot-in-step-with-the-sl.patch \
            file://0037-ofono-binder-Log-the-card-slots-and-ask-again-after-.patch \
+           file://0038-ofono-binder-Read-the-card-again-after-an-eSIM-profi.patch \
 "
 
 PV = "1.1.44"
-PR = "r29"
+PR = "r30"
 SRCREV = "89e78ff2faec474510c995301dd4e6b0717d6613"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
