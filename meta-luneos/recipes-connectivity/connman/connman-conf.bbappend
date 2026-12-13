@@ -7,7 +7,7 @@ EXTENDPRAUTO:append = "webos4"
 # oe-core's connman-conf.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever main.conf or the files below change what is built.
-PR = "r2"
+PR = "r3"
 
 SRC_URI += " \
     file://main.conf \
@@ -99,8 +99,9 @@ do_install:append:halium() {
 # 0026 turns on. Without it the IMS connection of MediaTek's VoLTE stack
 # (Q25) or a deactivated context's interface left up (Radon) became the
 # IPv6 default route, and IPv6 connections hung instead of falling back to
-# IPv4 (IRC never logged in). systemd-sysctl applies the entry to each
-# ccmni interface as it appears (99-systemd.rules).
+# IPv4 (IRC never logged in). The same on Qualcomm modems' rmnet_data
+# interfaces (Tissot, IMS and an earlier context). systemd-sysctl applies
+# the entries to each interface as it appears (99-systemd.rules).
 SRC_URI:append:halium = " file://60-luneos-ccmni-ipv6.conf"
 FILES:${PN}:append:halium = " ${nonarch_libdir}/sysctl.d/60-luneos-ccmni-ipv6.conf"
 do_install:append:halium() {
