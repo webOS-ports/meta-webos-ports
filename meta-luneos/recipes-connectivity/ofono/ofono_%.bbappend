@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # oe-core's ofono_2.19.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r21"
+PR = "r22"
 
 # The modem stack differs per machine class. The default is the mainline
 # kernel stack; a Halium device instead drives its modem through
@@ -136,6 +136,7 @@ SRC_URI:append = " \
   file://0191-voicecall-show-calls-of-an-IMS-client-on-the-host-be.patch \
   file://0192-hfp_ag_bluez5-take-the-HUP-watch-out-of-epoll-before.patch \
   file://0193-unit-test-hfp-ag-bluez5-drops-the-HUP-watch-from-epo.patch \
+  file://0194-data-reach-Free-Mobile-s-MMSC-directly-at-its-address.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
