@@ -1,4 +1,4 @@
-SUMMARY = "Video servers for Videos: Jellyfin, Emby, Plex, PeerTube, UPnP/DLNA media servers, M3U playlists, Mediathek, the Internet Archive and Owncast; YouTube opt-in"
+SUMMARY = "Video servers for Videos: Jellyfin, Emby, Plex, PeerTube, UPnP/DLNA media servers, M3U playlists, Mediathek, the Internet Archive, Owncast and YouTube"
 DESCRIPTION = "org.webosports.service.videos, the node service that gives Videos the video \
 servers of the accounts (capability Video, subtype STREAMING): Jellyfin, Emby, PeerTube instances and \
 the UPnP/DLNA media servers on the network. With its account templates and the shared sign-in \
@@ -19,9 +19,9 @@ VIDEO_SERVICE = "org.webosports.service.videos"
 # account). do_install checks this.
 VIDEO_PROVIDERS = "archive emby jellyfin m3u mediathek owncast peertube plex upnp"
 
-# YouTube is opt-in: it uses YouTube's unofficial interface, against YouTube's terms of service,
-# and may stop working. Its provider and template go in a package of their own,
-# synergy-video-youtube, which no packagegroup pulls in; add it to an image or opkg install it.
+# YouTube uses YouTube's unofficial interface, against YouTube's terms of service, and may stop
+# working. Its provider and template go in a package of their own, synergy-video-youtube, which
+# packagegroup-luneos-extended pulls in; leave it out there, or opkg remove it, to go without.
 # config.js lists it in OPTIONAL_PROVIDERS, so the service starts without it. It plays through
 # the Music service (luneos-synergy-music, 127.0.0.1:8730).
 VIDEO_OPTIONAL_PROVIDERS = "youtube"
@@ -76,7 +76,7 @@ do_install() {
 RDEPENDS:${PN} = "synergy-cloudcore"
 
 PACKAGES =+ "${PN}-youtube"
-SUMMARY:${PN}-youtube = "YouTube search and live streams for Videos (opt-in, unofficial interface)"
+SUMMARY:${PN}-youtube = "YouTube search and live streams for Videos (unofficial interface)"
 DESCRIPTION:${PN}-youtube = "The YouTube provider of org.webosports.service.videos and its account \
 template: search, and the Live News and Live Music sections. It talks to YouTube through the \
 unofficial interface of the Music service (luneos-synergy-music), against YouTube's terms of \

@@ -324,7 +324,8 @@ PRINT_RDEPENDS = " \
 
 # Synergy account types beyond messaging: the cloud/file connectors from luneos-synergy-connectors
 # and the video servers for Videos (each needs synergy-cloudcore, which they pull in
-# themselves). Music is listed with the other apps above.
+# themselves). Music is listed with the other apps above. synergy-video-youtube uses YouTube's
+# unofficial interface (see synergy-video); remove it here to ship an image without it.
 SYNERGY_RDEPENDS = " \
     synergy-cloud-box \
     synergy-cloud-dropbox \
@@ -344,6 +345,7 @@ SYNERGY_RDEPENDS = " \
     synergy-cloud-webdav \
     synergy-cloud-yandex \
     synergy-video \
+    synergy-video-youtube \
 "
 
 VPN_RDEPENDS = " \
