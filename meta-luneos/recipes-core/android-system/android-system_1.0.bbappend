@@ -1,8 +1,8 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 
-# start-android-hals.sh, 75-ramoops-keys and the pstore saver are ours, on top
-# of the recipe's PR.
-PR:append = ".3"
+# start-android-hals.sh (with its linker config repair), 75-ramoops-keys and
+# the pstore saver are ours, on top of the recipe's PR.
+PR:append = ".4"
 
 SRC_URI += " \
     file://change-before-dependencies.conf \
