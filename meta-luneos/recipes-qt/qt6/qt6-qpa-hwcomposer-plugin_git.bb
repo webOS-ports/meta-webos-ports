@@ -23,6 +23,7 @@ SRC_URI = " \
     file://0003-hwcomposer-do-not-render-while-the-display-is-off.patch \
     file://0004-hwcomposer-v11-log-a-prepare-or-set-failure-once.patch \
     file://0005-hwcomposer-v20-a-protected-video-plane-under-the-UI.patch \
+    file://0006-hwcomposer-the-doze-power-modes-for-a-low-power-disp.patch \
 "
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}/hwcomposer"
 
