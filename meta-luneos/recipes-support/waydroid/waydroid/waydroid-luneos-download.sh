@@ -131,7 +131,13 @@ _wd_ask() {
     # Working this out takes a while on a phone - a Python start, the two
     # channels and a look inside each zip - so say something is happening.
     _wd_toast "Checking what Android needs to download" light
-    if ! /usr/bin/waydroid init --plan "$_plan" -s "$(_wd_ota_type "$_sys")" \
+    # The vendor type the machine asks for, as waydroid-luneos-init.service
+    # passes it to the real "waydroid init".
+    # shellcheck source=/dev/null
+    _vt=$( [ -r /etc/default/waydroid-luneos ] && . /etc/default/waydroid-luneos
+           echo "${WAYDROID_VENDOR_TYPE:-}")
+    if ! WAYDROID_VENDOR_TYPE=$_vt \
+            /usr/bin/waydroid init --plan "$_plan" -s "$(_wd_ota_type "$_sys")" \
             >/dev/null 2>&1 ||
             [ ! -s "$_plan" ]; then
         log "could not work out the download"

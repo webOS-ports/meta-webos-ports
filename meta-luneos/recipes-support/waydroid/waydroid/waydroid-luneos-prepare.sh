@@ -13,6 +13,8 @@ CONF=/etc/default/waydroid-luneos
 
 WAYDROID_IMAGES_DIR="${WAYDROID_IMAGES_DIR:-}"
 WAYDROID_HOST_HAL_LIBS="${WAYDROID_HOST_HAL_LIBS:-}"
+WAYDROID_HOST_GPU="${WAYDROID_HOST_GPU:-}"
+WAYDROID_VENDOR_TYPE="${WAYDROID_VENDOR_TYPE:-}"
 
 log() { echo "waydroid-prepare: $*"; }
 
@@ -656,6 +658,36 @@ refresh_container_config() {
         log "refreshed the container configuration"
 }
 
+# -------------------------------------------------------------- the host GPU
+#
+# A HALIUM vendor image draws with the host's own graphics blobs. On a host
+# whose vendor is newer than Waydroid's Android (the BraX3: an Android 16
+# vendor under Android 13) that only works through a prepared view of the
+# host's /vendor, which waydroid-luneos-hostgpu builds from the host's files
+# and mounts; Waydroid takes vendor_extra and the EGL binds from it. Machines
+# where this is tested set WAYDROID_HOST_GPU=1, with the vendor type it needs
+# in WAYDROID_VENDOR_TYPE, which "waydroid init" reads.
+#
+# Before refresh_container_config, which writes the LXC config from the view,
+# and only with the container down: a running one still uses the old view.
+setup_host_gpu() {
+    cfg=/var/lib/waydroid/waydroid.cfg
+    state=$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -sH 2>/dev/null)
+    [ "${state:-STOPPED}" = "STOPPED" ] || return 0
+    if [ "$WAYDROID_HOST_GPU" != 1 ]; then
+        # A view an earlier configuration left would still be used.
+        [ -e /var/lib/waydroid/host-vendor.json ] || return 0
+        python3 -I /usr/libexec/waydroid-luneos-hostgpu teardown
+        return
+    fi
+    [ -f "$cfg" ] || return 0
+    have=$(sed -n 's/^vendor_type[[:space:]]*=[[:space:]]*//p' "$cfg")
+    if [ -n "$WAYDROID_VENDOR_TYPE" ] && [ "$have" != "$WAYDROID_VENDOR_TYPE" ]; then
+        log "GPU: Android has the $have vendor image; reinstalling Android from the Waydroid app gets the $WAYDROID_VENDOR_TYPE one, which draws with the GPU"
+    fi
+    python3 -I /usr/libexec/waydroid-luneos-hostgpu setup
+}
+
 # ------------------------------------------------ namespaces the kernel lacks
 #
 # LXC clones a fresh namespace of every type unless told to keep the host's.
@@ -716,6 +748,7 @@ disable_camera_provider || rc=1
 # then discarded about a second later in the same pass, so on sargo neither had
 # ever actually reached the container - grep of the generated base prop came
 # back empty on a fully booted device.
+setup_host_gpu || rc=1
 refresh_container_config || rc=1
 keep_missing_namespaces || rc=1
 

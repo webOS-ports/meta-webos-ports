@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r37"
+PR = "r38"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -172,6 +172,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0025-config-take-images-the-user-put-in-var-lib-waydroid-.patch \
     file://0026-http-give-up-on-a-fetch-that-stalls.patch \
     file://0027-notification_manager-no-empty-buttons-and-a-title-al.patch \
+    file://0028-lxc-images-take-the-host-s-vendor-from-a-prepared-vi.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://org.lineageos.platform-notification-fix.jar;unpack=0 \
     file://waydroid-luneos-prepare.sh \
@@ -183,6 +184,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-manage.sh \
     file://waydroid-luneos-shares.sh \
     file://waydroid-luneos-keymap.py \
+    file://waydroid-luneos-hostgpu.py \
     file://waydroid-luneos-microg.sh \
     file://waydroid-luneos-gapps.sh \
     file://waydroid-register/appinfo.json \
@@ -194,6 +196,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-thaw.service \
     file://waydroid-luneos-session.service \
     file://waydroid-luneos.conf.mindphone \
+    file://waydroid-luneos.conf.brax3-iode \
 "
 
 # Needs quite new kernel (probably >= 3.18) and from LuneOS supported machines
@@ -264,6 +267,7 @@ do_install() {
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-manage.sh ${D}${libexecdir}/waydroid-luneos-manage
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-shares.sh ${D}${libexecdir}/waydroid-luneos-shares
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-keymap.py ${D}${libexecdir}/waydroid-luneos-keymap
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-hostgpu.py ${D}${libexecdir}/waydroid-luneos-hostgpu
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-microg.sh ${D}${libexecdir}/waydroid-luneos-microg
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-gapps.sh ${D}${libexecdir}/waydroid-luneos-gapps
 
@@ -310,6 +314,14 @@ do_install() {
 do_install:append:mindphone() {
     install -d ${D}${sysconfdir}/default
     install -m 0644 ${UNPACKDIR}/waydroid-luneos.conf.mindphone ${D}${sysconfdir}/default/waydroid-luneos
+}
+
+# The HALIUM_13 vendor image on the host's Mali driver, through the host
+# vendor view waydroid-luneos-hostgpu prepares. Tested with iodeOS's Android
+# 16 vendor only; BaseOS's has not been tried.
+do_install:append:brax3-iode() {
+    install -d ${D}${sysconfdir}/default
+    install -m 0644 ${UNPACKDIR}/waydroid-luneos.conf.brax3-iode ${D}${sysconfdir}/default/waydroid-luneos
 }
 
 FILES:${PN} += " \
