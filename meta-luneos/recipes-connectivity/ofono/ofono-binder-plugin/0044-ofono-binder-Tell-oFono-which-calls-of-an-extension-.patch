@@ -1,0 +1,173 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Tell oFono which calls of an extension form a conference
+
+oFono marks calls as a conference only after its own CreateMultiparty.
+After an oFono restart (the radio staying on) the parties of a
+conference an extension keeps came back as separate calls, all of them
+active.
+
+The calls an extension marks with BINDER_EXT_CALL_FLAG_MPTY_PARTY are
+now passed to ofono_voicecall_mpty_hint once oFono knows them. The hint
+replaces oFono's list, so it goes out only when the parties change and
+there are two at least; with fewer the conference ends along with its
+calls, which oFono follows by itself. An extension that never sets the
+flag never sends a hint.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_voicecall.c               | 22 +++++++++
+ unit/unit_voicecall/unit_voicecall.c | 67 ++++++++++++++++++++++++++++
+ 2 files changed, 89 insertions(+)
+
+diff --git a/src/binder_voicecall.c b/src/binder_voicecall.c
+index 748af68..decbfbc 100644
+--- a/src/binder_voicecall.c
++++ b/src/binder_voicecall.c
+@@ -146,6 +146,7 @@ typedef struct binder_voicecall {
+     GUtilIntArray* dial_ids;
+     GUtilIntArray* local_release_ids;
+     GUtilIntArray* srvcc_ids; /* ext calls that SRVCC moved to IRadio */
++    guint mpty_parties; /* ext calls oFono was told form a conference */
+     gboolean srvcc_started;
+     GUtilIdleQueue* idleq;
+     GUtilRing* dtmf_queue;
+@@ -2598,11 +2599,17 @@ binder_voicecall_ext_calls_changed(
+     const BinderExtCallInfo* const* calls = binder_ext_call_get_calls(ext);
+     const BinderExtCallInfo* const* ptr = calls;
+     GSList* list = NULL;
++    guint parties = 0;
+ 
+     /* binder_ext_call_get_calls never returns NULL */
+     while (*ptr) {
+         const BinderExtCallInfo* call = *ptr++;
+ 
++        if ((call->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY) &&
++            call->call_id > 0 && call->call_id < 32) {
++            parties |= 1u << call->call_id;
++        }
++
+         /* We don't report multiparty calls to the core */
+         if (!(call->flags & BINDER_EXT_CALL_FLAG_MPTY) &&
+             !gutil_int_array_contains(self->srvcc_ids, (int)call->call_id)) {
+@@ -2625,6 +2632,21 @@ binder_voicecall_ext_calls_changed(
+     /* Merge the IRadio calls back into the list */
+     binder_voicecall_set_calls(self,
+         binder_voicecall_merge_ext_calls(self, list, FALSE));
++
++    /*
++     * oFono only knows of a conference it made itself. Tell it which calls
++     * form one, now that it knows them all: the hint replaces its list, so
++     * only on a change and with two parties at least. Fewer, and the
++     * conference ends with the calls, which oFono follows by itself. An
++     * extension that never flags a party never sends a hint.
++     */
++    if (parties != self->mpty_parties) {
++        self->mpty_parties = parties;
++        if (__builtin_popcount(parties) >= 2) {
++            DBG_(self, "conference parties 0x%x", parties);
++            ofono_voicecall_mpty_hint(self->vc, parties);
++        }
++    }
+ }
+ 
+ static
+diff --git a/unit/unit_voicecall/unit_voicecall.c b/unit/unit_voicecall/unit_voicecall.c
+index 32f6f96..c57fdf9 100644
+--- a/unit/unit_voicecall/unit_voicecall.c
++++ b/unit/unit_voicecall/unit_voicecall.c
+@@ -94,6 +94,8 @@ typedef struct test_context {
+     guint disconnected;  /* ofono_voicecall_disconnected calls */
+     guint cb_ok;
+     guint cb_failed;
++    guint mpty_hints;
++    guint last_mpty_hint;
+     guint last_id;       /* In ofono_voicecall_notify */
+     int last_status;
+     ofono_bool_t last_ims;
+@@ -856,6 +858,15 @@ ofono_voicecall_notify_with_bearer(
+     test.last_bearer = bearer;
+ }
+ 
++void
++ofono_voicecall_mpty_hint(
++    struct ofono_voicecall* vc,
++    unsigned int ids)
++{
++    test.mpty_hints++;
++    test.last_mpty_hint = ids;
++}
++
+ void
+ ofono_voicecall_bearer_notify(
+     struct ofono_voicecall* vc,
+@@ -2448,6 +2459,60 @@ test_ext_private_chat(
+     test_finish_ext(slot);
+ }
+ 
++/* oFono is told which ext calls form a conference, once per change */
++static
++void
++test_ext_mpty_hint(
++    void)
++{
++    TestExtSlot* slot = g_object_new(TEST_TYPE_EXT_SLOT, NULL);
++    const BINDER_EXT_CALL_FLAGS party = BINDER_EXT_CALL_FLAG_IMS |
++        BINDER_EXT_CALL_FLAG_MPTY_PARTY;
++
++    test_start_with((BinderExtSlot*)slot);
++    test.mpty_hints = 0;
++    test_ext_list_flags(slot->call, 2, BINDER_EXT_CALL_STATE_ACTIVE, party);
++    g_assert_cmpuint(test.mpty_hints, == , 1);
++    g_assert_cmpuint(test.last_mpty_hint, == , (1u << 1) | (1u << 2));
++    /* Told after oFono knows the calls */
++    g_assert_cmpuint(test.notified, >= , 2);
++
++    /* Nothing changed: no hint */
++    test_ext_list_flags(slot->call, 2, BINDER_EXT_CALL_STATE_ACTIVE, party);
++    g_assert_cmpuint(test.mpty_hints, == , 1);
++
++    /* A third party joins */
++    test_ext_list_flags(slot->call, 3, BINDER_EXT_CALL_STATE_ACTIVE, party);
++    g_assert_cmpuint(test.mpty_hints, == , 2);
++    g_assert_cmpuint(test.last_mpty_hint, == , 0xe);
++
++    /* Down to one: oFono ends the conference with the calls by itself */
++    test_ext_list_flags(slot->call, 1, BINDER_EXT_CALL_STATE_ACTIVE, party);
++    g_assert_cmpuint(test.mpty_hints, == , 2);
++
++    /* And a new conference is told again */
++    test_ext_list_flags(slot->call, 2, BINDER_EXT_CALL_STATE_HOLDING, party);
++    g_assert_cmpuint(test.mpty_hints, == , 3);
++    test_finish_ext(slot);
++}
++
++/* An extension that never flags parties never sends a hint */
++static
++void
++test_ext_mpty_no_hint(
++    void)
++{
++    TestExtSlot* slot = g_object_new(TEST_TYPE_EXT_SLOT, NULL);
++
++    test_start_with((BinderExtSlot*)slot);
++    test.mpty_hints = 0;
++    test_ext_list(slot->call, 2, BINDER_EXT_CALL_STATE_ACTIVE);
++    test_ext_list(slot->call, 1, BINDER_EXT_CALL_STATE_ACTIVE);
++    test_ext_list(slot->call, 0, BINDER_EXT_CALL_STATE_ACTIVE);
++    g_assert_cmpuint(test.mpty_hints, == , 0);
++    test_finish_ext(slot);
++}
++
+ /* An extension call is IMS when the extension says so, and only then */
+ static
+ void
+@@ -2899,6 +2964,8 @@ int main(int argc, char* argv[])
+         test_ext_dial_listed_first);
+     g_test_add_func(TEST_("ext_call_ims"), test_ext_call_ims);
+     g_test_add_func(TEST_("ext_private_chat"), test_ext_private_chat);
++    g_test_add_func(TEST_("ext_mpty_hint"), test_ext_mpty_hint);
++    g_test_add_func(TEST_("ext_mpty_no_hint"), test_ext_mpty_no_hint);
+     g_test_add_data_func(TEST_("ext_ssn"), GINT_TO_POINTER(FALSE),
+         test_ext_ssn);
+     g_test_add_data_func(TEST_("ext_ssn_v1"), GINT_TO_POINTER(TRUE),
