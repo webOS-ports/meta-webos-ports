@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r36"
+PR = "r37"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -171,7 +171,9 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0024-notification_manager-import-what-the-icon-writer-use.patch \
     file://0025-config-take-images-the-user-put-in-var-lib-waydroid-.patch \
     file://0026-http-give-up-on-a-fetch-that-stalls.patch \
+    file://0027-notification_manager-no-empty-buttons-and-a-title-al.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
+    file://org.lineageos.platform-notification-fix.jar;unpack=0 \
     file://waydroid-luneos-prepare.sh \
     file://waydroid-luneos-prepare.service \
     file://waydroid-luneos-session.sh \
@@ -283,6 +285,15 @@ do_install() {
     install -d ${D}${datadir}/waydroid-luneos/netstats-fix
     install -m 0644 ${UNPACKDIR}/service-connectivity-netstats-fix.jar \
         ${D}${datadir}/waydroid-luneos/netstats-fix/4cdd8de6c8508672ee6c3940e08ee136706b657956ba40a47f8c141b8214f09f.jar
+
+    # The same for the notification text fix: org.lineageos.platform.jar with
+    # WayDroidService reading notification text as CharSequence and skipping
+    # group summaries. Filed under the sha256 of the jar in the arm64 GAPPS
+    # image built 26 Sep 2026 (UTC), the only one it was checked against; an image
+    # with any other jar runs without it.
+    install -d ${D}${datadir}/waydroid-luneos/notification-fix
+    install -m 0644 ${UNPACKDIR}/org.lineageos.platform-notification-fix.jar \
+        ${D}${datadir}/waydroid-luneos/notification-fix/a45e4836805df5d11530f1f424565a86a0540a88989d00a8c3ab327b7ec21af2.jar
 
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-prepare.service ${D}${systemd_system_unitdir}

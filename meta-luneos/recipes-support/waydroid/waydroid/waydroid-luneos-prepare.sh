@@ -209,43 +209,64 @@ copy_host_hal_libs() {
 # image whose jar matches none of them - a newer OTA, or images the user brought
 # - runs unpatched, and a shadow left over from the previous image is removed,
 # since it would no longer match what is under it.
-NETSTATS_FIX_DIR=/usr/share/waydroid-luneos/netstats-fix
-NETSTATS_JAR=/system/apex/com.android.tethering/javalib/service-connectivity.jar
-apply_netstats_fix() {
-    [ -d "$NETSTATS_FIX_DIR" ] || return 0
+#
+# The same is done for org.lineageos.platform.jar, whose WayDroidService
+# forwards Android's notifications to the host. It read their title and text
+# with Bundle.getString(), which gives "" for styled text, as many apps send,
+# so those notifications arrived with no text; and it forwarded group
+# summaries, which repeat their children and arrived as the bare app name.
+# Its fix reads both as CharSequence, falls back to the big text, and skips
+# group summaries.
+
+# shadow_jar <fix dir> <jar in system.img> <what the fix does> <what goes
+# wrong without it>
+shadow_jar() {
+    _dir=$1 _jar=$2 _what=$3 _without=$4
+    [ -d "$_dir" ] || return 0
     cfg=/var/lib/waydroid/waydroid.cfg
     [ -f "$cfg" ] || return 0
     img=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$cfg")/system.img
-    dest=/var/lib/waydroid/overlay/system/apex/com.android.tethering/javalib
-    target="$dest/service-connectivity.jar"
+    target=/var/lib/waydroid/overlay$_jar
 
     orig=""
     [ -e "$img" ] &&
-        orig=$(debugfs -R "cat $NETSTATS_JAR" "$img" 2>/dev/null | sha256sum | cut -d' ' -f1)
-    fix="$NETSTATS_FIX_DIR/$orig.jar"
+        orig=$(debugfs -R "cat $_jar" "$img" 2>/dev/null | sha256sum | cut -d' ' -f1)
+    fix="$_dir/$orig.jar"
     if [ -z "$orig" ] || [ ! -f "$fix" ]; then
         # Only a shadow this script put there is taken away.
         if [ -f "$target" ]; then
             cur=$(sha256sum "$target" | cut -d' ' -f1)
-            for f in "$NETSTATS_FIX_DIR"/*.jar; do
+            for f in "$_dir"/*.jar; do
                 [ -f "$f" ] || continue
                 if [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$cur" ]; then
                     rm -f "$target"
-                    log "removed the NetworkStats fix: it does not match this image"
+                    log "removed $_what: it does not match this image"
                     break
                 fi
             done
         fi
-        log "no NetworkStats fix for this image's service-connectivity.jar (${orig:-unreadable}); uninstalling an app will restart Android"
+        log "$_what does not fit this image's ${_jar##*/} (${orig:-unreadable}); $_without"
         return 0
     fi
     if [ -f "$target" ] && cmp -s "$fix" "$target"; then
         return 0
     fi
-    mkdir -p "$dest" || return 1
+    mkdir -p "${target%/*}" || return 1
     cp "$fix" "$target" || return 1
     chmod 0644 "$target"
-    log "shadowed service-connectivity.jar with the NetworkStats bpf-null fix"
+    log "shadowed ${_jar##*/} with $_what"
+}
+
+apply_netstats_fix() {
+    shadow_jar /usr/share/waydroid-luneos/netstats-fix \
+        /system/apex/com.android.tethering/javalib/service-connectivity.jar \
+        "the NetworkStats bpf-null fix" "uninstalling an app will restart Android"
+}
+
+apply_notification_fix() {
+    shadow_jar /usr/share/waydroid-luneos/notification-fix \
+        /system/framework/org.lineageos.platform.jar \
+        "the notification text fix" "styled notification text arrives empty"
 }
 
 # ------------------------------------------------ physical keyboard layout
@@ -683,6 +704,7 @@ alloc_binder_nodes  || rc=1
 bind_images         || rc=1
 copy_host_hal_libs  || rc=1
 apply_netstats_fix  || rc=1
+apply_notification_fix || rc=1
 apply_keyboard_layout || rc=1
 disable_external_camera || rc=1
 disable_camera_provider || rc=1
