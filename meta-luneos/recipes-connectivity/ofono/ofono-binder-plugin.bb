@@ -53,10 +53,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0039-ofono-binder-Give-up-on-a-facility-lock-query-after-.patch \
            file://0040-ofono-binder-Remember-the-initial-attach-APN-set-it-.patch \
            file://0041-ofono-binder-Leave-the-radio-on-when-only-oFono-rest.patch \
+           file://0042-ofono-binder-Refuse-a-private-chat-with-a-call-of-th.patch \
 "
 
 PV = "1.1.44"
-PR = "r33"
+PR = "r34"
 SRCREV = "89e78ff2faec474510c995301dd4e6b0717d6613"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
