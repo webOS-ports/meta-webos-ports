@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r33"
+PR = "r34"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -183,6 +183,8 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-keymap.py \
     file://waydroid-luneos-microg.sh \
     file://waydroid-luneos-gapps.sh \
+    file://waydroid-register/appinfo.json \
+    file://waydroid-register/index.html \
     file://waydroid-luneos-init.service \
     file://waydroid-luneos-launchd \
     file://waydroid-luneos-launchd.service \
@@ -262,6 +264,13 @@ do_install() {
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-keymap.py ${D}${libexecdir}/waydroid-luneos-keymap
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-microg.sh ${D}${libexecdir}/waydroid-luneos-microg
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-gapps.sh ${D}${libexecdir}/waydroid-luneos-gapps
+
+    # Google's registration page in a WAM window, for waydroid-luneos-gapps:
+    # Google refuses sign-in in the browser but takes it there.
+    install -d ${D}${webos_applicationsdir}/org.webosports.app.waydroid-register
+    install -m 0644 ${UNPACKDIR}/waydroid-register/appinfo.json ${UNPACKDIR}/waydroid-register/index.html \
+        ${D}${webos_applicationsdir}/org.webosports.app.waydroid-register/
+    ln -sf ../Waydroid/icon.png ${D}${webos_applicationsdir}/org.webosports.app.waydroid-register/icon.png
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-launchd ${D}${libexecdir}/waydroid-luneos-launchd
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-thaw ${D}${libexecdir}/waydroid-luneos-thaw
 
@@ -300,6 +309,7 @@ FILES:${PN} += " \
     ${datadir}/waydroid-luneos \
     ${prefix}/libexec \
     ${webos_applicationsdir}/Waydroid \
+    ${webos_applicationsdir}/org.webosports.app.waydroid-register \
 "
 
 # Usage
