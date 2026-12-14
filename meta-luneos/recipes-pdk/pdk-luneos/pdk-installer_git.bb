@@ -25,10 +25,12 @@ PV = "1.0.0+git"
 # the installer does nothing, and with no overlay URL it installs without
 # Palm's files (fewer titles run).
 LEGACY_COMPAT_RELEASE ?= "https://github.com/webOS-ports/legacy-compat/releases/download/20261203"
-#   the shims and pdk-run: pdk-luneos's "make dist" at SRCREV
-PDK_SHIMS_URL ?= "${LEGACY_COMPAT_RELEASE}/pdk-luneos-armel-00bcf6f.tar.xz"
-PDK_SHIMS_SHA256 ?= "692badd2bcd7cbf722b2724980549f4ad9ac000a934812a90beac92115b1b378"
-PDK_SHIMS_SIZE ?= "119456"
+#   the shims and pdk-run: pdk-luneos's "make dist" at SRCREV, here at
+#   75c3180 (pull request #4 on SRCREV: pdk-run finds pdk-hwgl below in
+#   ${libexecdir}/pdk); move SRCREV and this together once it is merged
+PDK_SHIMS_URL ?= "${LEGACY_COMPAT_RELEASE}/pdk-luneos-armel-75c3180.tar.xz"
+PDK_SHIMS_SHA256 ?= "8f5497df31f57229bfabd45cb6de01cab0eff2c22f05271f6a262a761fe447dd"
+PDK_SHIMS_SIZE ?= "119620"
 #   HP Palm's libraries and fonts: pdk-luneos's tools/mk-palm-overlay
 PDK_PALM_OVERLAY_URL ?= "${LEGACY_COMPAT_RELEASE}/palm-overlay-1.tar.xz"
 PDK_PALM_OVERLAY_SHA256 ?= "c29a8d66e45182eba92d1fea725cec493a3a57432d316eb61c173357d14ff6cc"
@@ -109,8 +111,8 @@ do_install() {
 
     install -d ${D}${libexecdir}/pdk ${D}${datadir}/pdk
     install -m 0755 ${S}/tools/pdk-sysroot-assemble ${D}${libexecdir}/pdk/pdk-sysroot-assemble
-    # Outside /opt/pdk, which each install replaces; pdk-run looks here
-    # (pdk-luneos "pdk-run: find pdk-hwgl where an image installs it").
+    # Outside /opt/pdk, which each install replaces; the shims' pdk-run looks
+    # here (pdk-luneos "pdk-run: find pdk-hwgl where an image installs it").
     install -m 0755 ${B}/out/pdk-hwgl ${D}${libexecdir}/pdk/pdk-hwgl
     install -m 0644 ${S}/tools/debian-armel.lock    ${D}${datadir}/pdk/debian-armel.lock
 
