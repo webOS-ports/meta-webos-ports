@@ -1,12 +1,13 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 
-# start-android-hals.sh (with its linker config repair), 75-ramoops-keys and
-# the pstore saver are ours, on top of the recipe's PR.
-PR:append = ".4"
+# start-android-hals.sh (with its linker config repair), 75-ramoops-keys,
+# 80-mtk-epo-config and the pstore saver are ours, on top of the recipe's PR.
+PR:append = ".5"
 
 SRC_URI += " \
     file://change-before-dependencies.conf \
     file://75-ramoops-keys \
+    file://80-mtk-epo-config \
     file://save-pstore.sh \
     file://pstore-save.service \
 "
@@ -18,6 +19,9 @@ do_install:append() {
 
     # Key directory for the vendor's encrypted ramoops; see the hook.
     install -m 0755 ${UNPACKDIR}/75-ramoops-keys ${D}${localstatedir}/lib/lxc/android/pre-start.d/
+
+    # MediaTek: let mnld fetch EPO on Wi-Fi without a GPS session; see the hook.
+    install -m 0755 ${UNPACKDIR}/80-mtk-epo-config ${D}${localstatedir}/lib/lxc/android/pre-start.d/
 
     # Copy the last boot's crash records out of pstore.
     install -m 0755 ${UNPACKDIR}/save-pstore.sh ${D}${bindir}
