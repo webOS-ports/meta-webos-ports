@@ -13,11 +13,11 @@ SECTION = "webos/services"
 DEPENDS = "luna-service2 libpbnjson glib-2.0 luna-prefs openssl glib-2.0-native wca-support-api wca-support nyx-lib python3-packaging-native"
 RDEPENDS:${PN} = "connman connman-client"
 
-SRCREV = "48c301e4f16f5c43ef9d1af2ef0a4dfa1e4f6efc"
+SRCREV = "3191b392827bdbad90dd91c9e193ea21bca761f9"
 
 PV = "1.1.0-51"
 
-PR = "r28"
+PR = "r29"
 
 inherit webos_component
 inherit webos_ports_ose_repo

@@ -18,7 +18,7 @@ RRECOMMENDS:${PN} += "ofono"
 
 PE = "1"
 PV = "0.1.0-1+git"
-SRCREV = "b31ba82d5eb537e9e26bc42fd77b9ea60e9e37cd"
+SRCREV = "a69e711167d7fac26028d17dfeb9d843b5739c3f"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths

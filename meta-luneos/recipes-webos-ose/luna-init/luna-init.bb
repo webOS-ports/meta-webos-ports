@@ -12,9 +12,9 @@ LIC_FILES_CHKSUM = " \
 
 DEPENDS = "tzdata python3-pytz-native"
 
-SRCREV = "24eb8b39876af44f642c0d85abca7fd1b4f09b4c"
+SRCREV = "9507b832178ecd88c1841e6f1313990f7829f384"
 
-PR = "r24"
+PR = "r25"
 
 inherit webos_arch_indep
 inherit webos_ports_ose_repo

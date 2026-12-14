@@ -23,11 +23,11 @@ SECTION = "webos/libs"
 
 DEPENDS = "glib-2.0 pmloglib"
 
-SRCREV = "5240410b0f900af95a68b6f10202b9f07800e061"
+SRCREV = "6613f07be3bc089f7ea2282b79c481bca0353588"
 
 PV = "7.3.0-14"
 
-PR = "r16"
+PR = "r17"
 
 inherit webos_component
 inherit webos_cmake

@@ -11,7 +11,7 @@ inherit webos_application
 inherit webos_app
 
 PV = "0.0.1+git"
-SRCREV = "b3ad9db66518e6cae78d2f127c803599f7a80aa6"
+SRCREV = "96dd4f86628041300bbd5b9a789ce834216845a7"
 
 # For compatibility reasons we have to name the app internally as the old palm contacts
 # app. Maybe possible to switch that later.

@@ -15,7 +15,7 @@ DEPENDS = "qtbase"
 # used to carry merged as commits). Pinned with a plain SRCREV: submission
 # tags are a webosose convention and this branch carries none.
 PV = "1.0.0-58+git"
-SRCREV = "cbfb80350a342d2694e4481cc323a9843bcb4652"
+SRCREV = "54c35c67c0754957d246be3fa7040f78abeae871"
 PR = "r10"
 
 inherit webos_qmake6

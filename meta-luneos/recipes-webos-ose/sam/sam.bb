@@ -16,11 +16,11 @@ RDEPENDS:${PN} += "${VIRTUAL-RUNTIME_webos-customization}"
 
 VIRTUAL-RUNTIME_webos-customization ?= ""
 
-SRCREV = "014eb24fd4c7708a2c9e4b01fe1bd2622911b5ef"
+SRCREV = "38b0375eb7b393cb35694d06674a55108f05d778"
 
 PV = "2.0.0-81"
 
-PR = "r50"
+PR = "r51"
 
 inherit webos_component
 inherit webos_cmake
