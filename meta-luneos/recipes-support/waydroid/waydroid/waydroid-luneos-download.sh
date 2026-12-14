@@ -6,13 +6,17 @@
 # and it used to do so the moment the icon was tapped, with nothing on screen
 # for the ten minutes or more it takes. Now:
 #
-#   1. a tap asks Waydroid what it would download ("waydroid init --plan"),
-#      and puts that to the user as an alert: the download size, the storage
-#      it needs while it installs, and whether that is over mobile data
-#   2. "Download" relaunches Waydroid with {"download": "accept"}, which starts
+#   1. a tap asks which Android to install: the standard LineageOS image, the
+#      same with microG, the image with Google apps, or a system.img and
+#      vendor.img the user copied to the waydroid folder on the phone
+#   2. a choice relaunches Waydroid with {"download": "plan", "system": ...};
+#      that asks Waydroid what it would download ("waydroid init --plan") and
+#      puts it to the user as an alert: the download size, the storage it
+#      needs while it installs, and whether that is over mobile data
+#   3. "Download" relaunches Waydroid with {"download": "accept"}, which starts
 #      waydroid-luneos-init.service; luna-downloadmgr does the transfer, and
 #      the notification list carries its progress (tools/helpers/luna.py)
-#   3. a tap while it runs - on the icon or on that notification - says how far
+#   4. a tap while it runs - on the icon or on that notification - says how far
 #      it has got, with a button to stop it ({"download": "cancel"})
 #
 # The answer comes back as a relaunch because there is no other way for it to
@@ -29,6 +33,7 @@ WAYDROID_WORK=${WAYDROID_WORK:-/var/lib/waydroid}
 WAYDROID_RUN=${WAYDROID_RUN:-/run/waydroid-luneos}
 WAYDROID_INIT_UNIT=waydroid-luneos-init.service
 WAYDROID_APPMGR=luna://com.webos.applicationManager/launch
+WAYDROID_ICON=/usr/palm/applications/Waydroid/icon.png
 
 # What Waydroid itself means by initialised (initializer.is_initialized): a
 # config and a rootfs. The config alone is not it - init writes that before it
@@ -69,15 +74,35 @@ _wd_luna() { luna-send -n 1 "luna://$1" "$2" 2>/dev/null; }
 # _wd_toast <message> [light]
 _wd_toast() {
     _wd_luna com.webos.notification/createToast "$(_wd_json \
-        sourceId Waydroid title Waydroid message "$1" type "${2:-standard}")" \
+        sourceId Waydroid iconUrl "$WAYDROID_ICON" title Waydroid \
+        message "$1" type "${2:-standard}")" \
         >/dev/null
 }
 
 # A button that relaunches Waydroid with {"download": <answer>}.
 _wd_button() {
-    _wd_json label "$1" buttonType "$2" onclick "$WAYDROID_APPMGR" \
-        params "@$(_wd_json id Waydroid params "@$(_wd_json download "$3")")"
+    _wd_button_params "$1" "$2" "$(_wd_json download "$3")"
 }
+
+# A button that relaunches Waydroid with the given parameters (JSON).
+#
+# The shell colours a button by its type, as the webOS guidelines do: "ok"
+# green for the positive answer to a question, "cancel" red for a
+# destructive one, no type the default grey - for choices, and for "Not
+# now" or "Cancel", which only close the alert. notificationmgr refuses any
+# other type, so grey is the key left out.
+_wd_button_params() {
+    if [ -n "$2" ]; then
+        _wd_json label "$1" buttonType "$2" onclick "$WAYDROID_APPMGR" \
+            params "@$(_wd_json id Waydroid params "@$3")"
+    else
+        _wd_json label "$1" onclick "$WAYDROID_APPMGR" \
+            params "@$(_wd_json id Waydroid params "@$3")"
+    fi
+}
+
+# A grey button that only closes the alert.
+_wd_close_button() { _wd_json label "$1"; }
 
 # _wd_alert <title> <message> <buttons as a JSON array>
 #
@@ -93,17 +118,21 @@ _wd_alert() {
         > "$WAYDROID_RUN/alert"
 }
 
-# Puts the download to the user.
+# Puts the download of one system type to the user.
+#
+#   _wd_ask VANILLA|MICROG|GAPPS
 #
 #   0  there is nothing to download (pre-installed images): go ahead
 #   1  the user has been asked, or told why it cannot happen
 _wd_ask() {
+    _sys=$1
     _plan=$WAYDROID_RUN/plan.json
     rm -f "$_plan"
     # Working this out takes a while on a phone - a Python start, the two
     # channels and a look inside each zip - so say something is happening.
     _wd_toast "Checking what Android needs to download" light
-    if ! /usr/bin/waydroid init --plan "$_plan" >/dev/null 2>&1 ||
+    if ! /usr/bin/waydroid init --plan "$_plan" -s "$(_wd_ota_type "$_sys")" \
+            >/dev/null 2>&1 ||
             [ ! -s "$_plan" ]; then
         log "could not work out the download"
         _wd_toast "Waydroid downloads Android the first time it starts. Connect to the internet and try again."
@@ -151,19 +180,86 @@ EOF
 
     if [ -n "$WD_SHORT" ]; then
         log "not enough room for Android: $WD_SHORT"
-        _wd_toast "There is not enough room to install Android: $WD_SHORT."
+        _wd_toast "Android needs more storage: $WD_SHORT. Free some space and try again."
         return 1
     fi
 
-    _msg="Waydroid needs to download Android before it can start: $WD_SIZE."
-    [ -n "$WD_NEED" ] &&
-        _msg="$_msg Installing it takes about $WD_NEED of storage."
+    _msg="Android is a $WD_SIZE download${WD_NEED:+ and takes about $WD_NEED of storage}."
+    case "$_sys" in
+        MICROG) _msg="$_msg microG adds $MICROG_SIZE once Android starts." ;;
+        GAPPS) _msg="$_msg Google Play also needs this phone registered with Google; Waydroid shows how after the first start." ;;
+    esac
     [ -n "$WD_MOBILE" ] &&
-        _msg="$_msg You are on mobile data, so this may cost you."
-    log "asking before downloading $WD_SIZE"
-    _wd_alert "Download Android?" "$_msg" "[$(_wd_button Download ok accept), \
-$(_wd_json label 'Not now' buttonType cancel)]"
+        _msg="$_msg You're on mobile data."
+    log "asking before downloading $WD_SIZE ($_sys)"
+    _wd_alert "Download Android?" "$_msg" "[$(_wd_button_params Download ok \
+"$(_wd_json download accept system "$_sys")"), \
+$(_wd_close_button 'Not now')]"
     return 1
+}
+
+# The OTA system type behind a choice: microG goes on the standard image.
+_wd_ota_type() {
+    case "$1" in
+        GAPPS) echo GAPPS ;;
+        *) echo VANILLA ;;
+    esac
+}
+
+MICROG_SIZE="115 MB"
+
+# Images the user copied to the phone for Waydroid to use instead of a
+# download: system.img and vendor.img, side by side, in this folder.
+WAYDROID_USER_IMAGES=${WAYDROID_USER_IMAGES:-/media/internal/waydroid}
+# Where they are moved to. Waydroid takes images found here as preinstalled
+# (0025), and it is on the same storage as the rest of /var/lib/waydroid.
+WAYDROID_CUSTOM_IMAGES=$WAYDROID_WORK/custom_images
+# Present while the user wants microG; the launcher installs it once Android
+# has booted. See waydroid-luneos-microg.
+WAYDROID_MICROG_MARK=$WAYDROID_WORK/luneos-microg
+
+_wd_user_images() {
+    [ -f "$WAYDROID_USER_IMAGES/system.img" ] &&
+        [ -f "$WAYDROID_USER_IMAGES/vendor.img" ]
+}
+
+# Which Android to install. Each choice relaunches Waydroid with it.
+_wd_choose() {
+    _b="$(_wd_button_params Standard "" "$(_wd_json download plan system VANILLA)"), \
+$(_wd_button_params 'Standard with microG' "" "$(_wd_json download plan system MICROG)"), \
+$(_wd_button_params 'With Google apps' "" "$(_wd_json download plan system GAPPS)")"
+    _msg="Choose the Android for your Android apps. Standard has no Google apps; microG adds free stand-ins for Google's services; Google apps include Google Play."
+    if _wd_user_images; then
+        _b="$_b, $(_wd_button_params 'My own images' "" "$(_wd_json download custom)")"
+        _msg="$_msg My own images takes system.img and vendor.img from the waydroid folder."
+    else
+        _msg="$_msg For your own images, put system.img and vendor.img in a folder named waydroid."
+    fi
+    log "asking which Android to install"
+    _wd_alert "Install Android" "$_msg" "[$_b, $(_wd_close_button 'Not now')]"
+}
+
+# Moves the user's images into place, for "waydroid init" to find them.
+#
+#   0  they are in place
+#   1  they are not, and the user has been told why
+_wd_take_user_images() {
+    if ! _wd_user_images; then
+        _wd_toast "Put system.img and vendor.img in the waydroid folder and try again."
+        return 1
+    fi
+    mkdir -p "$WAYDROID_CUSTOM_IMAGES" || return 1
+    # A move within the same filesystem, which /media/internal and /var are
+    # on every device so far: no copy of several gigabytes, no room needed.
+    for _i in system vendor; do
+        if ! mv -f "$WAYDROID_USER_IMAGES/$_i.img" "$WAYDROID_CUSTOM_IMAGES/$_i.img"; then
+            log "could not move $_i.img"
+            _wd_toast "Moving $_i.img from the waydroid folder stopped. Free some space and try again."
+            return 1
+        fi
+    done
+    log "using the images from $WAYDROID_USER_IMAGES"
+    return 0
 }
 
 # Where a download that is already running has got.
@@ -181,19 +277,33 @@ print("{:.1f} GB".format(n / 10**9) if n >= 10**9 else
     esac
     # Once it is unpacking there is no download left to stop.
     if [ "$(_wd_field "$_s" state)" = extracting ]; then
-        _wd_alert "Waydroid" "$_msg" "[$(_wd_json label OK buttonType ok)]"
+        _wd_alert "Waydroid" "$_msg" "[$(_wd_close_button OK)]"
         return
     fi
     _wd_alert "Waydroid" "$_msg" "[$(_wd_button 'Stop download' cancel cancel), \
-$(_wd_json label 'Keep going' buttonType ok)]"
+$(_wd_close_button 'Keep going')]"
+}
+
+# One field of SAM's launch parameters, if it is one of the allowed words.
+#
+#   _wd_param <params> <key>
+_wd_param() {
+    python3 -I -c '
+import json, re, sys
+try:
+    v = json.loads(sys.argv[1] or "{}").get(sys.argv[2], "")
+except (ValueError, AttributeError):
+    v = ""
+print(v if isinstance(v, str) and re.fullmatch(r"[A-Za-z-]*", v) else "")' "$1" "$2"
 }
 
 waydroid_luneos_first_start() {
     waydroid_initialised && return 0
     mkdir -p "$WAYDROID_RUN"
 
-    _answer=$(printf '%s' "${1:-}" |
-        sed -n 's/.*"download" *: *"\([a-z]*\)".*/\1/p')
+    _answer=$(_wd_param "${1:-}" download)
+    _system=$(_wd_param "${1:-}" system)
+    case "$_system" in VANILLA|MICROG|GAPPS) ;; *) _system="" ;; esac
     _running=""
     [ "$(systemctl show -p ActiveState --value "$WAYDROID_INIT_UNIT" \
         2>/dev/null)" = activating ] && _running=1
@@ -208,25 +318,58 @@ waydroid_luneos_first_start() {
         return 1
     fi
 
+    _args=""
     if [ -n "$_running" ]; then
         # Started by an earlier launch, which SAM may since have ended. Say
         # how far it is, then wait for it like the launch that started it:
         # starting a oneshot that is already starting joins that job.
         _wd_status
-    elif [ "$_answer" != accept ]; then
-        # Only one plan at a time: a second tap while the first is still
-        # working it out would ask twice.
+    else
+        # Only one question at a time: a second tap while the first is still
+        # working out the plan would ask twice.
         exec 9> "$WAYDROID_RUN/plan.lock"
         flock -n 9 || return 1
-        _wd_ask || return 1
+        # Images from an earlier choice would win over this one: Waydroid
+        # looks at custom_images first, also when it plans.
+        case "$_answer" in
+            plan|accept) rm -rf "$WAYDROID_CUSTOM_IMAGES" ;;
+        esac
+        case "$_answer:$_system" in
+            plan:?*)
+                _wd_ask "$_system" || return 1
+                # Nothing to download - pre-installed images. Straight on.
+                ;;
+            accept:?*) ;;
+            custom:*)
+                _wd_take_user_images || return 1
+                _system=CUSTOM
+                ;;
+            *)
+                # A machine with preinstalled images has nothing to choose.
+                if [ -n "$(ls /usr/share/waydroid-extra/images/system.img \
+                        /etc/waydroid-extra/images/system.img 2>/dev/null)" ]; then
+                    _system=PREINSTALLED
+                else
+                    _wd_choose
+                    return 1
+                fi
+                ;;
+        esac
         exec 9>&-
-        # Nothing to download - pre-installed images. Straight to init.
+        [ "$_system" = CUSTOM ] || rm -rf "$WAYDROID_CUSTOM_IMAGES"
+        if [ "$_system" = MICROG ]; then
+            touch "$WAYDROID_MICROG_MARK"
+        else
+            rm -f "$WAYDROID_MICROG_MARK"
+        fi
+        case "$_system" in VANILLA|MICROG|GAPPS) _args="-s $(_wd_ota_type "$_system")" ;; esac
+        printf 'WAYDROID_INIT_ARGS=%s\n' "$_args" > "$WAYDROID_RUN/init.env"
     fi
 
     # A state file left by an earlier run would otherwise be read as this
     # run's outcome when this one fails before the download starts.
     [ -n "$_running" ] || rm -f "$WAYDROID_RUN/download.json"
-    log "installing Android through $WAYDROID_INIT_UNIT"
+    log "installing Android through $WAYDROID_INIT_UNIT${_args:+ ($_args)}"
     if systemctl start "$WAYDROID_INIT_UNIT" && waydroid_initialised; then
         log "initialised"
         return 0
@@ -237,8 +380,8 @@ waydroid_luneos_first_start() {
     case "$_err" in
         # Stopped on purpose; that launch has said so already.
         "Download stopped") ;;
-        "") _wd_toast "Could not set up Waydroid. Check the internet connection and tap Waydroid to try again." ;;
-        *) _wd_toast "Could not install Android: $_err. Tap Waydroid to try again." ;;
+        "") _wd_toast "Android's download stopped. Check the internet connection and try again." ;;
+        *) _wd_toast "Installing Android stopped: $_err. Try again." ;;
     esac
     return 1
 }

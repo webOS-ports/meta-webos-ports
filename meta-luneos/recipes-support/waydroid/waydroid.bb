@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r32"
+PR = "r33"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -79,6 +79,14 @@ RDEPENDS:${PN} += "${WAYDROID_IMAGE_RDEPENDS} lxc python3-gbinder python3-pygobj
 # dashboard app (org.webosports.app.progress), launched with the state file.
 RDEPENDS:${PN} += "luna-service2 python3-json python3-compression python3-shell \
     util-linux-flock org.webosports.app.progress"
+# debugfs reads files out of system.img without mounting it: the jar the
+# NetworkStats fix is matched against, and Android's Generic key maps that
+# waydroid-luneos-keymap builds the phone keyboard's map from.
+RDEPENDS:${PN} += "e2fsprogs"
+# The LuneOS media folders shared with Android (waydroid-luneos-shares).
+RDEPENDS:${PN} += "bindfs"
+# waydroid-luneos-microg downloads microG and checks its sha256.
+RDEPENDS:${PN} += "python3-netclient python3-crypt"
 # downloadmgr does the transfer when it is there; without it Waydroid falls
 # back to fetching the images itself, as upstream does, with no progress shown.
 RRECOMMENDS:${PN} += "luna-downloadmgr"
@@ -161,13 +169,20 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0022-data-do-not-let-a-missing-CHECKSUM-target-stop-waydr.patch \
     file://0023-interfaces-build-the-service-manager-again-while-wai.patch \
     file://0024-notification_manager-import-what-the-icon-writer-use.patch \
-    file://service-connectivity-netstats-fix-1790477549.jar;unpack=0 \
+    file://0025-config-take-images-the-user-put-in-var-lib-waydroid-.patch \
+    file://0026-http-give-up-on-a-fetch-that-stalls.patch \
+    file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://waydroid-luneos-prepare.sh \
     file://waydroid-luneos-prepare.service \
     file://waydroid-luneos-session.sh \
     file://waydroid-luneos-session-env.sh \
     file://waydroid-luneos-app.sh \
     file://waydroid-luneos-download.sh \
+    file://waydroid-luneos-manage.sh \
+    file://waydroid-luneos-shares.sh \
+    file://waydroid-luneos-keymap.py \
+    file://waydroid-luneos-microg.sh \
+    file://waydroid-luneos-gapps.sh \
     file://waydroid-luneos-init.service \
     file://waydroid-luneos-launchd \
     file://waydroid-luneos-launchd.service \
@@ -242,14 +257,23 @@ do_install() {
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-session-env.sh ${D}${libexecdir}/waydroid-luneos-session-env
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-app.sh ${D}${libexecdir}/waydroid-luneos-app
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-download.sh ${D}${libexecdir}/waydroid-luneos-download
+    install -m 0644 ${UNPACKDIR}/waydroid-luneos-manage.sh ${D}${libexecdir}/waydroid-luneos-manage
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-shares.sh ${D}${libexecdir}/waydroid-luneos-shares
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-keymap.py ${D}${libexecdir}/waydroid-luneos-keymap
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-microg.sh ${D}${libexecdir}/waydroid-luneos-microg
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-gapps.sh ${D}${libexecdir}/waydroid-luneos-gapps
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-launchd ${D}${libexecdir}/waydroid-luneos-launchd
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-thaw ${D}${libexecdir}/waydroid-luneos-thaw
 
     # Prebuilt framework jar for the NetworkStats bpf-null fix, applied into the
-    # Waydroid system overlay by waydroid-luneos-prepare, gated on the exact
-    # image it was built against. See apply_netstats_fix in that script.
-    install -d ${D}${datadir}/waydroid-luneos
-    install -m 0644 ${UNPACKDIR}/service-connectivity-netstats-fix-1790477549.jar ${D}${datadir}/waydroid-luneos/service-connectivity-netstats-fix-1790477549.jar
+    # Waydroid system overlay by waydroid-luneos-prepare. Named after the
+    # sha256 of the service-connectivity.jar it replaces, which is what the
+    # script matches the image against. That original is the same in all six
+    # lineage-20 images of 26-27 Sep 2026 (VANILLA and GAPPS, arm, arm64 and
+    # x86_64), so this one jar covers every choice the launcher offers.
+    install -d ${D}${datadir}/waydroid-luneos/netstats-fix
+    install -m 0644 ${UNPACKDIR}/service-connectivity-netstats-fix.jar \
+        ${D}${datadir}/waydroid-luneos/netstats-fix/4cdd8de6c8508672ee6c3940e08ee136706b657956ba40a47f8c141b8214f09f.jar
 
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-prepare.service ${D}${systemd_system_unitdir}

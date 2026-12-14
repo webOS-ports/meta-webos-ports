@@ -197,34 +197,93 @@ copy_host_hal_libs() {
 # when the map is null. The com.android.tethering APEX is flattened and
 # unverified on this image, so the jar is swapped with no repack or resign.
 #
-# Strictly gated on the one image the jar was built against: it carries that
-# build's dex, and shadowing a different build could stop system_server booting.
-# system_datetime in waydroid.cfg is the image's OTA timestamp and moves on
-# every image bump, so a newer image simply does not get the shadow until the
-# jar shipped here is regenerated for it (see waydroid.bb). The jar replaces
-# .../javalib/service-connectivity.jar inside the APEX; original sha256 of that
-# file in this build is 4cdd8de6c8508672ee6c3940e08ee136706b657956ba40a47f8c141b8214f09f.
-NETSTATS_FIX_DATETIME=1790477549
-NETSTATS_FIX_JAR=/usr/share/waydroid-luneos/service-connectivity-netstats-fix-1790477549.jar
+# Gated on the jar the image itself carries, not on which image it is. The
+# shipped jar is that build's own dex with one method changed, and shadowing a
+# different build could stop system_server booting. So every patched jar is
+# filed under the sha256 of the original it replaces, and the original is read
+# straight out of system.img with debugfs, without mounting anything.
+#
+# One jar can cover several images: the GAPPS image of the same day carries a
+# service-connectivity.jar identical to the VANILLA one (both 4cdd8de6... on
+# arm64, 20260927), so the microG and Google choices get the fix as well. An
+# image whose jar matches none of them - a newer OTA, or images the user brought
+# - runs unpatched, and a shadow left over from the previous image is removed,
+# since it would no longer match what is under it.
+NETSTATS_FIX_DIR=/usr/share/waydroid-luneos/netstats-fix
+NETSTATS_JAR=/system/apex/com.android.tethering/javalib/service-connectivity.jar
 apply_netstats_fix() {
-    [ -f "$NETSTATS_FIX_JAR" ] || return 0
+    [ -d "$NETSTATS_FIX_DIR" ] || return 0
     cfg=/var/lib/waydroid/waydroid.cfg
     [ -f "$cfg" ] || return 0
-    dt=$(sed -n 's/^system_datetime[[:space:]]*=[[:space:]]*//p' "$cfg")
-    if [ "$dt" != "$NETSTATS_FIX_DATETIME" ]; then
-        log "image system_datetime '$dt' is not the build the NetworkStats fix was made for ($NETSTATS_FIX_DATETIME); leaving service-connectivity.jar alone"
-        return 0
-    fi
+    img=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$cfg")/system.img
     dest=/var/lib/waydroid/overlay/system/apex/com.android.tethering/javalib
     target="$dest/service-connectivity.jar"
-    if [ -f "$target" ] && \
-       [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$(sha256sum "$NETSTATS_FIX_JAR" | cut -d' ' -f1)" ]; then
+
+    orig=""
+    [ -e "$img" ] &&
+        orig=$(debugfs -R "cat $NETSTATS_JAR" "$img" 2>/dev/null | sha256sum | cut -d' ' -f1)
+    fix="$NETSTATS_FIX_DIR/$orig.jar"
+    if [ -z "$orig" ] || [ ! -f "$fix" ]; then
+        # Only a shadow this script put there is taken away.
+        if [ -f "$target" ]; then
+            cur=$(sha256sum "$target" | cut -d' ' -f1)
+            for f in "$NETSTATS_FIX_DIR"/*.jar; do
+                [ -f "$f" ] || continue
+                if [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$cur" ]; then
+                    rm -f "$target"
+                    log "removed the NetworkStats fix: it does not match this image"
+                    break
+                fi
+            done
+        fi
+        log "no NetworkStats fix for this image's service-connectivity.jar (${orig:-unreadable}); uninstalling an app will restart Android"
+        return 0
+    fi
+    if [ -f "$target" ] && cmp -s "$fix" "$target"; then
         return 0
     fi
     mkdir -p "$dest" || return 1
-    cp "$NETSTATS_FIX_JAR" "$target" || return 1
+    cp "$fix" "$target" || return 1
     chmod 0644 "$target"
     log "shadowed service-connectivity.jar with the NetworkStats bpf-null fix"
+}
+
+# ------------------------------------------------ physical keyboard layout
+#
+# The characters printed on a phone keyboard's keys reach LuneOS apps through
+# the input method, which reads a profile per keyboard; Android never sees it
+# and types through its Generic key map, so Alt does nothing in Android apps
+# (reported on the Titan Pocket). waydroid-luneos-keymap writes Android a map
+# for its Wayland keyboard from the same profile and Android's own Generic
+# files. The Wayland keyboard is "wayland_keyboard" to Android, and a map of
+# that name takes precedence over Generic.kcm. Without a matching profile,
+# a map an earlier run wrote is taken away again.
+KEYMAP_OUT=/var/lib/waydroid/overlay/system/usr/keychars/wayland_keyboard.kcm
+apply_keyboard_layout() {
+    cfg=/var/lib/waydroid/waydroid.cfg
+    [ -f "$cfg" ] || return 0
+    img=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$cfg")/system.img
+    [ -e "$img" ] || return 0
+    tmp=$(mktemp -d) || return 1
+    _rc=0
+    if debugfs -R "dump /system/usr/keylayout/Generic.kl $tmp/Generic.kl" "$img" >/dev/null 2>&1 &&
+       debugfs -R "dump /system/usr/keychars/Generic.kcm $tmp/Generic.kcm" "$img" >/dev/null 2>&1 &&
+       [ -s "$tmp/Generic.kl" ] && [ -s "$tmp/Generic.kcm" ]; then
+        mkdir -p "${KEYMAP_OUT%/*}"
+        name=$(python3 -I /usr/libexec/waydroid-luneos-keymap \
+            --generic-kl "$tmp/Generic.kl" --generic-kcm "$tmp/Generic.kcm" \
+            --out "$KEYMAP_OUT")
+        case $? in
+            0) log "keyboard: the $name layout for Android" ;;
+            3) [ -f "$KEYMAP_OUT" ] && rm -f "$KEYMAP_OUT" &&
+                   log "keyboard: no profile for this keyboard any more, Generic again" ;;
+            *) log "keyboard: could not write Android's key map"; _rc=1 ;;
+        esac
+    else
+        log "keyboard: could not read Android's Generic key maps from $img"
+    fi
+    rm -rf "$tmp"
+    return $_rc
 }
 
 # ----------------------------------------------------------------- no RIL
@@ -624,6 +683,7 @@ alloc_binder_nodes  || rc=1
 bind_images         || rc=1
 copy_host_hal_libs  || rc=1
 apply_netstats_fix  || rc=1
+apply_keyboard_layout || rc=1
 disable_external_camera || rc=1
 disable_camera_provider || rc=1
 
