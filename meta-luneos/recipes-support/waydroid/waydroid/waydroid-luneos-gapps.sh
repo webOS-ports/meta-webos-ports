@@ -10,7 +10,9 @@
 #
 # Not time-critical, so by the webOS guidelines a notification and not an
 # alert: it waits in the dashboard, and a tap on it opens the alert with the
-# number and a button to Google's page.
+# number. The alert sends the user to Google's page on another device, with
+# no button to open it here: Google refuses sign-in from the phone's browser
+# ("This browser or app may not be secure").
 #
 #   waydroid-luneos-gapps          post the notification, unless registered
 #   waydroid-luneos-gapps show     the alert, from the notification
@@ -24,7 +26,7 @@ set -u
 
 . /usr/libexec/waydroid-luneos-download
 
-URL=https://www.google.com/android/uncertified
+URL=google.com/android/uncertified
 
 # Android's /data and the session state, in Waydroid's xdg_data_home for the
 # session, which comes from systemd's environment (see waydroid-luneos-shares).
@@ -69,11 +71,8 @@ case "${1:-}" in
         shown=$(echo "$id" | sed -e ':a' -e 's/\([0-9]\{4\}\)\([0-9]\)/\1 \2/' -e 'ta')
         mkdir -p "$WAYDROID_RUN"
         _wd_alert "Register with Google" \
-            "Open Google's page, sign in, and enter this number: $shown. Once Google accepts it, which can take a few hours, restart the phone." \
-            "[$(_wd_json label "Open Google's page" \
-                onclick luna://com.palm.applicationManager/open \
-                params "@$(_wd_json target "$URL")"), \
-$(_wd_button_params Registered ok "$(_wd_json gapps "done")"), \
+            "On a computer or another phone, open $URL, sign in, and enter this number: $shown. Once Google accepts it, which can take a few hours, restart this phone." \
+            "[$(_wd_button_params Registered ok "$(_wd_json gapps "done")"), \
 $(_wd_close_button 'Not now')]"
         exit 0 ;;
     "") ;;
