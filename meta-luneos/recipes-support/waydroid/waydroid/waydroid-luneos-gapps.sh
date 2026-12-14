@@ -14,13 +14,15 @@
 # org.webosports.app.waydroid-register, in a WAM window as C+DAV signs in:
 # Google refuses sign-in in the browser, Atlas ("This browser or app may not
 # be secure"), so the page cannot go through applicationManager/open.
+# Registered is on that page only, away from the alert's button, so that a
+# slip of the finger does not end the reminders.
 #
 #   waydroid-luneos-gapps          post the notification, unless registered
 #   waydroid-luneos-gapps show     the alert, from the notification
-#   waydroid-luneos-gapps done     registered: no more notifications
+#   waydroid-luneos-gapps done     registered, from the page: no more
 #
 # Run by the launcher as a transient unit once Android has booted, and
-# posted again after every start of Android until the user taps Registered.
+# posted again after every start of Android until Registered is tapped.
 # The id stays across a reinstall, which keeps Android's data; removing
 # Android, or a new id for any other reason, asks again.
 set -u
@@ -74,10 +76,9 @@ case "${1:-}" in
         mkdir -p "$WAYDROID_RUN"
         _wd_alert "Register with Google" \
             "Sign in on Google's page and enter this number: $shown. A computer works too, at $URL. Once Google accepts it, which can take a few hours, restart the phone." \
-            "[$(_wd_json label "Open Google's page" \
+            "[$(_wd_json label "Open Google's page" buttonType ok \
                 onclick luna://com.palm.applicationManager/launch \
                 params "@$(_wd_json id "$REGISTER_APP" params "@$(_wd_json number "$shown")")"), \
-$(_wd_button_params Registered ok "$(_wd_json gapps "done")"), \
 $(_wd_close_button 'Not now')]"
         exit 0 ;;
     "") ;;
