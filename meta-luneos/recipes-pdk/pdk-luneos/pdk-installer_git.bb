@@ -56,11 +56,30 @@ PDK_DEST = "${localstatedir}/lib/pdk"
 
 do_configure[noexec] = "1"
 
-# pdk-hybridd, which runs hybrid web apps' PDK plugins for their pages, is
-# native code; the rest of this recipe is scripts. See docs/hybrid.md.
+# Two helpers are native code; the rest of this recipe is scripts.
+# pdk-hybridd runs hybrid web apps' PDK plugins for their pages (see
+# docs/hybrid.md). pdk-hwgl makes a title's GL on the device's GPU when it
+# runs with PDK_HWGL=1 (see docs/hwgl.md); the armel download has the title's
+# side. It needs libEGL and the GLES libraries loaded at start, as libhybris
+# cannot be dlopen'ed, but takes every symbol with dlsym: so, as pdk-luneos's
+# Makefile does, it links against empty libraries of those names.
+HWGL_STANDINS = "libEGL.so.1 libGLESv1_CM.so.1 libGLESv2.so.2"
+# For the shlib dependencies of pdk-hwgl's NEEDED entries; nothing is
+# compiled against them.
+DEPENDS = "virtual/egl virtual/libgles1 virtual/libgles2"
+
 do_compile() {
-    mkdir -p ${B}/out
+    mkdir -p ${B}/out ${B}/hwgl-stubs
     ${CC} ${CFLAGS} ${LDFLAGS} -o ${B}/out/pdk-hybridd ${S}/src/hybridd.c ${S}/src/hybrid_wire.c
+
+    stubs=
+    for l in ${HWGL_STANDINS}; do
+        ${CC} -shared -nostdlib -Wl,-soname,$l -o ${B}/hwgl-stubs/$l ${S}/src/hwgl/standin.c
+        stubs="$stubs ${B}/hwgl-stubs/$l"
+    done
+    ${CC} ${CFLAGS} -I${S}/src/hwgl -I${S}/src/hwgl/gen -I${S}/src/hwgl/include ${LDFLAGS} \
+        -o ${B}/out/pdk-hwgl ${S}/src/hwgl/host.c ${S}/src/hwgl/gen/hwgl_gen_host.c -ldl \
+        -Wl,--no-as-needed $stubs -Wl,--as-needed
 }
 
 inherit systemd webos_filesystem_paths
@@ -90,6 +109,9 @@ do_install() {
 
     install -d ${D}${libexecdir}/pdk ${D}${datadir}/pdk
     install -m 0755 ${S}/tools/pdk-sysroot-assemble ${D}${libexecdir}/pdk/pdk-sysroot-assemble
+    # Outside /opt/pdk, which each install replaces; pdk-run looks here
+    # (pdk-luneos "pdk-run: find pdk-hwgl where an image installs it").
+    install -m 0755 ${B}/out/pdk-hwgl ${D}${libexecdir}/pdk/pdk-hwgl
     install -m 0644 ${S}/tools/debian-armel.lock    ${D}${datadir}/pdk/debian-armel.lock
 
     install -d ${D}${sysconfdir}/pdk
