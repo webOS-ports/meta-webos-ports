@@ -27,11 +27,12 @@ SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder
     file://0009-qti_ims_call-read-HIDL-onHandover-and-handle-SRVCC.patch \
     file://0010-qti_ims_call-report-a-remote-hold-HIDL-onSuppService.patch \
     file://0011-qti_radio_ext_hidl-log-the-modem-s-IMS-stacks.patch \
+    file://0012-qti_ims-ask-the-modem-for-the-IMS-state-and-settings.patch \
 "
 SRCREV = "f84160331e36c7222eb3bbc8403445821714f17d"
 
 PV = "0.0.1+git"
-PR = "r14"
+PR = "r15"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
