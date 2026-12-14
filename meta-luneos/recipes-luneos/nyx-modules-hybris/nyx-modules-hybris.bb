@@ -33,7 +33,7 @@ COMPATIBLE_MACHINE = "^halium$"
 PV = "0.1.0-2+git"
 PR = "r18"
 SRCREV = "707f6a6988db5edb6c7a18984bc98c2513cff5d0"
-# 707f6a69 is on herrie/gnss-ril-2-0 (A-GNSS RIL @2.0 fallback, whole XTRA file), not yet merged into master; back to master once it is.
+# 707f6a69 is on herrie/gnss-ril-2-0 (nyx-modules-hybris PR #22), not yet merged into master; back to master once it is.
 WEBOS_GIT_PARAM_BRANCH = "herrie/gnss-ril-2-0"
 
 inherit webos_ports_repo
