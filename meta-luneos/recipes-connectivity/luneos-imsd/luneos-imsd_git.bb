@@ -11,10 +11,7 @@ DEPENDS = "glib-2.0 libosip2 gstreamer1.0 luna-service2 ofono libofonobinderplug
 HOMEPAGE = "https://github.com/webOS-ports/luneos-imsd"
 
 PV = "0.1.0+git"
-# herrie/qmimodem-ims-calls: calls in oFono's voicecall atom of a modem without
-# ofono-binder-plugin (imsdvoicecall, with ofono 0191) and the modem's own IMS.
-WEBOS_GIT_PARAM_BRANCH = "herrie/qmimodem-ims-calls"
-SRCREV = "300a057f7879eb25cd716ea1540d8804c9ed4f75"
+SRCREV = "28fb58c94f573b319182c5861841ce90784d1b6b"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 inherit webos_ports_repo
