@@ -38,6 +38,9 @@ RECOVERY_PACKAGE_DEVICE ??= ""
 # initramfs-scripts-halium). The private key is in luneos-secrets; this is its path.
 RECOVERY_PACKAGE_SIGNING_KEY ??= ""
 
+# The recovery's unzip holds a whole entry in memory, so userdata goes into the
+# zip in pieces of this many MiB. The installer writes them back to back.
+RECOVERY_PACKAGE_PART_MIB ?= "256"
 # The Android system image the initramfs mounts. A machine whose rootfs carries it
 # (VIRTUAL-RUNTIME_android-system-image names a recipe) needs nothing here. A
 # machine that sets that variable empty - the GSI is not in the rootfs, as on q25 -
