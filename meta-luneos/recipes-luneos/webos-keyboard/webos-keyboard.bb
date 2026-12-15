@@ -38,7 +38,6 @@ RRECOMMENDS:${PN} += "qtbase-plugins qtimageformats-plugins"
 RRECOMMENDS:${PN} += "vosk"
 
 
-SRCREV = "b318700cb673d289f18baa2968e81402c5d7eb97"
 PE = "2"
 PV = "0.99.2+git"
 PR = "r34"
@@ -48,7 +47,7 @@ PR = "r34"
 # upstream/third-party. 0001-0003 (hunspell API compat, hardware keyboard
 # input, Qt6Core5Compat linking) and the db8-backed user dictionary are all
 # real commits now (herrie/dict-backup, merged into master).
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
+require webos-keyboard-source.inc
 
 # a lot of cases like:
 # presage.h:115:40: error: ISO C++17 does not allow dynamic exception specifications

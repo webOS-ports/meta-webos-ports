@@ -245,6 +245,15 @@ KEYBOARD_TOUCH_RDEPENDS = " \
     kbdscroll \
 "
 
+# Predictive T9's word lists, for a phone whose keys are a telephone keypad
+# (keyboard-t9, e.g. mindphone): the keyboard's T9 spells words from them.
+# Every other phone has no use for them, and they take minutes to make and
+# about 20 MB, so they are a recipe of their own. Without them the keypad
+# still types, multi-tap only.
+KEYBOARD_T9_RDEPENDS = " \
+    webos-keyboard-t9-dictionaries \
+"
+
 # Camera, gated on the topology rather than unconditional: face unlock needs a
 # FRONT-facing sensor. camera-rear and camera-front are the usual pair;
 # camera-swivel is one sensor on a rotating mount, declared instead of both.
@@ -460,7 +469,8 @@ RDEPENDS:${PN}:append:vince-halium = " wcnss-filter-fixup"
 # in the wrong place and got it wrong - radon shipped nfcd and biomd for hardware
 # the FLX1s has no HAL for. The machine declares what it has; this only maps that
 # to packages. nfc is the standard OE feature; fingerprint, esim, faceunlock,
-# ir-blaster, fm-radio, keyboard-touch and trackpad are LuneOS-specific.
+# ir-blaster, fm-radio, keyboard-touch, trackpad and keyboard-t9 are
+# LuneOS-specific.
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'fingerprint', ' ${FINGERPRINT_RDEPENDS}', '', d)}"
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'nfc',         ' ${NFC_RDEPENDS}',         '', d)}"
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'esim',        ' ${ESIM_RDEPENDS}',        '', d)}"
@@ -471,6 +481,7 @@ RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'phone',      
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'wifi',        ' ${WIRELESS_REGDB_RDEPENDS}', '', d)}"
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'killswitch',   ' ${KILLSWITCH_RDEPENDS}', '', d)}"
 RDEPENDS:${PN}:append = "${@bb.utils.contains_any('MACHINE_FEATURES', 'keyboard-touch trackpad', ' ${KEYBOARD_TOUCH_RDEPENDS}', '', d)}"
+RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'keyboard-t9', ' ${KEYBOARD_T9_RDEPENDS}', '', d)}"
 # ...and unconditionally on the generic rootfs, because that machine cannot see
 # the feature. athena declares keyboard-touch and q25 declares trackpad, but
 # neither builds a rootfs of its own - they build a boot image and run
