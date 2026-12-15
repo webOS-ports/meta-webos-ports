@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r38"
+PR = "r39"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -173,6 +173,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0026-http-give-up-on-a-fetch-that-stalls.patch \
     file://0027-notification_manager-no-empty-buttons-and-a-title-al.patch \
     file://0028-lxc-images-take-the-host-s-vendor-from-a-prepared-vi.patch \
+    file://0029-http-resume-a-luna-download-a-server-timeout-interru.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://org.lineageos.platform-notification-fix.jar;unpack=0 \
     file://waydroid-luneos-prepare.sh \
