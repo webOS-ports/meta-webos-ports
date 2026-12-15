@@ -31,10 +31,8 @@ PACKAGE_ARCH = "${MACHINE_ARCH}"
 COMPATIBLE_MACHINE = "^halium$"
 
 PV = "0.1.0-2+git"
-PR = "r18"
-SRCREV = "707f6a6988db5edb6c7a18984bc98c2513cff5d0"
-# 707f6a69 is on herrie/gnss-ril-2-0 (nyx-modules-hybris PR #22), not yet merged into master; back to master once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/gnss-ril-2-0"
+PR = "r19"
+SRCREV = "639eff86f009c53fd3b37d8ba4c66c51c6f9b2e1"
 
 inherit webos_ports_repo
 inherit webos_cmake

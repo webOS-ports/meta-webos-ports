@@ -10,7 +10,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 # parses standalone without meta-webos-ports present.
 PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
 SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=main"
-SRCREV = "00bcf6f996719018954f2ed88591a342265322a2"
+SRCREV = "955449d51b194c332e447d24a1638614c3b46645"
 PV = "1.0.0+git"
 
 # Shell scripts only. Without these, the default tasks run against the repository
