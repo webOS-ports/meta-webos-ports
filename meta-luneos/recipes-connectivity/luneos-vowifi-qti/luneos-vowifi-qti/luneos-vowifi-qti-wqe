@@ -26,6 +26,16 @@
 # comes up, which may be before we run) the WQE_PROFILES ids are answered,
 # met at WQE_RSSI_MET dBm and not met below WQE_RSSI_LOST.
 #
+# IMS also asks for no profiles at all while the modem's own Wi-Fi calling
+# switch is off: the "Voice WiFi" setting of its IMS settings service (QMI
+# 0x12, Set 0x8f TLV 0x14 / Get 0x90 TLV 0x15, per subscription after Bind
+# 0x98). A modem's default carrier config can have it off, and the modem
+# applies that config again at every start: Mi A1, 15 Dec 2026, after a
+# failed carrier config activation slot 1 stayed on LTE at -50 dBm. qcril
+# cannot set it there (its setConfig WIFI_CALL answers "Invalid item"), so
+# this keeps it on for the WIFI_CALLING_SUBS subscriptions, checking every
+# IMSS_CHECK seconds so a modem restart is covered too.
+#
 # Run by luneos-vowifi-qti-wqe.service, only where the adaptation sets
 # deviceinfo_vowifi_qti_iwlan="true".
 import ctypes
@@ -68,6 +78,16 @@ def env_int(name, default):
 WQE_RSSI_MET = env_int('WQE_RSSI_MET', -80)
 WQE_RSSI_LOST = env_int('WQE_RSSI_LOST', -85)
 WQE_HYSTERESIS = env_int('WQE_HYSTERESIS', 3)
+# Subscriptions (0 = slot 1) whose Wi-Fi calling switch is kept on
+WIFI_CALLING_SUBS = tuple(int(x) for x in
+                          os.environ.get('WIFI_CALLING_SUBS', '0').split() if x.isdigit())
+QMI_IMSS = 0x12
+IMSS_SET_SERVICES = 0x8f
+IMSS_GET_SERVICES = 0x90
+IMSS_BIND = 0x98
+IMSS_SET_VOWIFI = 0x14
+IMSS_GET_VOWIFI = 0x15
+IMSS_CHECK = 60
 DEFAULT_PROFILES = tuple(int(p, 0) for p in
                          os.environ.get('WQE_PROFILES', '18 19 20 35').split())
 
@@ -112,8 +132,8 @@ def parse_tlvs(buf):
     return out
 
 
-class Dsd:
-    """A QMI DSD client that keeps the indications it sees while waiting"""
+class Qmi:
+    """A QMI client that keeps the indications it sees while waiting"""
 
     def __init__(self, node, port):
         self.sock = socket.socket(AF_MSM_IPC, socket.SOCK_DGRAM)
@@ -145,6 +165,10 @@ class Dsd:
 
     def call(self, msg, body, timeout=2.0):
         """The QMI result code of a request, -1 without an answer"""
+        return self.request(msg, body, timeout)[0]
+
+    def request(self, msg, body, timeout=2.0):
+        """(QMI result code, response TLVs), (-1, {}) without an answer"""
         self.send(msg, body)
         txn = self.txn
         end = time.monotonic() + timeout
@@ -157,8 +181,8 @@ class Dsd:
                 self.inds.append((rmsg, tlvs))
             elif typ == 2 and rtxn == txn and rmsg == msg:
                 res = tlvs.get(0x02, b'')
-                return struct.unpack('<HH', res)[1] if len(res) == 4 else -1
-        return -1
+                return (struct.unpack('<HH', res)[1] if len(res) == 4 else -1), tlvs
+        return -1, {}
 
     def next_ind(self, timeout):
         if self.inds:
@@ -244,6 +268,53 @@ class Profiles:
         return out
 
 
+class WifiCalling:
+    """Keeps the modem's Wi-Fi calling switch on, logging only changes"""
+
+    def __init__(self, subs):
+        self.subs = subs
+        self.last = 0.0
+        self.state = {}
+
+    def check(self):
+        now = time.monotonic()
+        if not self.subs or (self.last and now - self.last < IMSS_CHECK):
+            return
+        self.last = now
+        srv = lookup(QMI_IMSS)
+        if srv is None:
+            self.note(None, 'no IMS settings service')
+            return
+        for sub in self.subs:
+            self.note(sub, self.keep_on(srv, sub))
+
+    @staticmethod
+    def keep_on(srv, sub):
+        imss = Qmi(*srv)
+        try:
+            rc = imss.call(IMSS_BIND, tlv(0x01, struct.pack('<I', sub)))
+            if rc != 0:
+                return 'bind failed (%d)' % rc
+            rc, tlvs = imss.request(IMSS_GET_SERVICES, b'')
+            on = tlvs.get(IMSS_GET_VOWIFI)
+            if rc != 0 or on is None:
+                return 'unreadable (%d)' % rc
+            if on != b'\x00':
+                return 'on'
+            rc = imss.call(IMSS_SET_SERVICES, tlv(IMSS_SET_VOWIFI, b'\x01'))
+            return 'switched on' if rc == 0 else 'off, switching on failed (%d)' % rc
+        except OSError as e:
+            return 'unreachable (%s)' % e
+        finally:
+            imss.close()
+
+    def note(self, sub, state):
+        if self.state.get(sub) != state or state == 'switched on':
+            log('Wi-Fi calling%s: %s' % ('' if sub is None else
+                                         ' on subscription %d' % sub, state))
+        self.state[sub] = state
+
+
 def status_request(profile, status):
     body = tlv(0x01, struct.pack('<I', profile)) + tlv(0x10, struct.pack('<I', status))
     if status == QUALITY_NOT_MET:
@@ -251,7 +322,8 @@ def status_request(profile, status):
     return body
 
 
-def run(dsd, profiles):
+def run(dsd, profiles, wifi_calling):
+    wifi_calling.check()
     reg = b''.join(tlv(t, b'\x01') for t in REGISTER_TLVS)
     rc = dsd.call(DSD_INDICATION_REGISTER, reg)
     log('registered for DSD indications' if rc == 0 else
@@ -259,6 +331,7 @@ def run(dsd, profiles):
     last, failed_rounds = 0.0, 0
     while True:
         ind = dsd.next_ind(2 if profiles.results else RESEND)
+        wifi_calling.check()
         if ind:
             msg, tlvs = ind
             if msg == DSD_WQE_PROFILE_INIT_IND:
@@ -292,14 +365,15 @@ def run(dsd, profiles):
 
 def main():
     profiles = Profiles()
+    wifi_calling = WifiCalling(WIFI_CALLING_SUBS)
     while True:
         srv = lookup(QMI_DSD)
         if srv is None:
             time.sleep(RETRY)
             continue
-        dsd = Dsd(*srv)
+        dsd = Qmi(*srv)
         try:
-            run(dsd, profiles)
+            run(dsd, profiles, wifi_calling)
         except OSError as e:
             log('DSD client: %s; reconnecting' % e)
         finally:
