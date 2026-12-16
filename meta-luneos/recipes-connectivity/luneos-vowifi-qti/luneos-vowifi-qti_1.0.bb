@@ -7,7 +7,9 @@ modem's DNS and IKE replies to it, hands it the IMS packets of the tunnel the AP
 decrypts, and turns on IPv6 forwarding. Runs only where the device's deviceinfo \
 sets deviceinfo_vowifi_qti_iwlan=\"true\"; the IMS side is \
 ofono-binder-plugin-ext-qti. Where deviceinfo_vowifi_qti_mbn names a carrier \
-config for a SIM, keeps the modem on it when the modem picks another."
+config for a SIM, keeps the modem on it when the modem picks another. \
+Keeps the modem's Wi-Fi calling switch on, and its voice domain preference off \
+CS preferred, which keeps IMS off a SIM."
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
@@ -27,7 +29,7 @@ S = "${UNPACKDIR}"
 
 inherit systemd allarch
 
-PR = "r5"
+PR = "r6"
 
 # The iptables matches and targets the rules use: iptables only RRECOMMENDS
 # its modules, and a missing one fails the rule.

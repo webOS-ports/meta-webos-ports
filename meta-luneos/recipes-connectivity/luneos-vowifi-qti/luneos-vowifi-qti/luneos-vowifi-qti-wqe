@@ -36,6 +36,18 @@
 # this keeps it on for the WIFI_CALLING_SUBS subscriptions, checking every
 # IMSS_CHECK seconds so a modem restart is covered too.
 #
+# IMS also stays off a subscription whose voice domain preference (NAS
+# System Selection Preference, Get 0x34 TLV 0x20 / Set 0x33 TLV 0x23, per
+# subscription after Bind 0x45) is "CS preferred": the modem then never
+# registers IMS there, on LTE or Wi-Fi. Mi A1, 16 Dec 2026: slot 1 had "PS
+# preferred" and slot 2 "CS preferred" with no carrier config active on
+# either; setting slot 2 to "PS preferred" registered its IMS within 5 s.
+# So "CS preferred" becomes "PS preferred" on the VOICE_PS_SUBS
+# subscriptions, until the next power cycle (Set TLV 0x17 = 0, nothing is
+# written to the modem's NV), checked with the Wi-Fi calling switch. "PS
+# preferred" still falls back to CS where IMS is not there; "CS only" and
+# "PS only" are left alone.
+#
 # Run by luneos-vowifi-qti-wqe.service, only where the adaptation sets
 # deviceinfo_vowifi_qti_iwlan="true".
 import ctypes
@@ -88,6 +100,20 @@ IMSS_BIND = 0x98
 IMSS_SET_VOWIFI = 0x14
 IMSS_GET_VOWIFI = 0x15
 IMSS_CHECK = 60
+# Subscriptions whose voice domain preference is kept off "CS preferred"
+VOICE_PS_SUBS = tuple(int(x) for x in
+                      os.environ.get('VOICE_PS_SUBS', '0 1').split() if x.isdigit())
+QMI_NAS = 0x03
+NAS_SET_SYSTEM_SELECTION = 0x33
+NAS_GET_SYSTEM_SELECTION = 0x34
+NAS_BIND = 0x45
+NAS_GET_VOICE_DOMAIN = 0x20
+NAS_SET_VOICE_DOMAIN = 0x23
+NAS_SET_DURATION = 0x17
+NAS_DURATION_POWER_CYCLE = 0
+VOICE_DOMAIN = {0: 'CS only', 1: 'PS only', 2: 'CS preferred', 3: 'PS preferred'}
+VOICE_CS_PREFERRED = 2
+VOICE_PS_PREFERRED = 3
 DEFAULT_PROFILES = tuple(int(p, 0) for p in
                          os.environ.get('WQE_PROFILES', '18 19 20 35').split())
 
@@ -268,8 +294,13 @@ class Profiles:
         return out
 
 
-class WifiCalling:
-    """Keeps the modem's Wi-Fi calling switch on, logging only changes"""
+class Keeper:
+    """Keeps a per-subscription modem setting, every IMSS_CHECK seconds,
+    logging only changes"""
+
+    SERVICE = None
+    WHAT = ''
+    NO_SERVICE = ''
 
     def __init__(self, subs):
         self.subs = subs
@@ -281,12 +312,32 @@ class WifiCalling:
         if not self.subs or (self.last and now - self.last < IMSS_CHECK):
             return
         self.last = now
-        srv = lookup(QMI_IMSS)
+        srv = lookup(self.SERVICE)
         if srv is None:
-            self.note(None, 'no IMS settings service')
+            self.note(None, self.NO_SERVICE)
             return
         for sub in self.subs:
-            self.note(sub, self.keep_on(srv, sub))
+            self.note(sub, self.keep(srv, sub))
+
+    def keep(self, srv, sub):
+        raise NotImplementedError
+
+    def note(self, sub, state):
+        if self.state.get(sub) != state or state.startswith('switched'):
+            log('%s%s: %s' % (self.WHAT, '' if sub is None else
+                              ' on subscription %d' % sub, state))
+        self.state[sub] = state
+
+
+class WifiCalling(Keeper):
+    """Keeps the modem's Wi-Fi calling switch on"""
+
+    SERVICE = QMI_IMSS
+    WHAT = 'Wi-Fi calling'
+    NO_SERVICE = 'no IMS settings service'
+
+    def keep(self, srv, sub):
+        return self.keep_on(srv, sub)
 
     @staticmethod
     def keep_on(srv, sub):
@@ -308,11 +359,37 @@ class WifiCalling:
         finally:
             imss.close()
 
-    def note(self, sub, state):
-        if self.state.get(sub) != state or state == 'switched on':
-            log('Wi-Fi calling%s: %s' % ('' if sub is None else
-                                         ' on subscription %d' % sub, state))
-        self.state[sub] = state
+
+class VoiceDomain(Keeper):
+    """Keeps the voice domain preference off CS preferred"""
+
+    SERVICE = QMI_NAS
+    WHAT = 'Voice domain'
+    NO_SERVICE = 'no NAS service'
+
+    def keep(self, srv, sub):
+        nas = Qmi(*srv)
+        try:
+            rc = nas.call(NAS_BIND, tlv(0x01, struct.pack('<B', sub)))
+            if rc != 0:
+                return 'bind failed (%d)' % rc
+            rc, tlvs = nas.request(NAS_GET_SYSTEM_SELECTION, b'')
+            v = tlvs.get(NAS_GET_VOICE_DOMAIN, b'')
+            if rc != 0 or len(v) != 4:
+                return 'unreadable (%d)' % rc
+            pref = struct.unpack('<I', v)[0]
+            name = VOICE_DOMAIN.get(pref, 'unknown %d' % pref)
+            if pref != VOICE_CS_PREFERRED:
+                return name
+            rc = nas.call(NAS_SET_SYSTEM_SELECTION,
+                          tlv(NAS_SET_DURATION, struct.pack('<B', NAS_DURATION_POWER_CYCLE)) +
+                          tlv(NAS_SET_VOICE_DOMAIN, struct.pack('<I', VOICE_PS_PREFERRED)))
+            return ('switched from CS preferred to PS preferred' if rc == 0 else
+                    'CS preferred, switching to PS preferred failed (%d)' % rc)
+        except OSError as e:
+            return 'unreachable (%s)' % e
+        finally:
+            nas.close()
 
 
 def status_request(profile, status):
@@ -322,8 +399,9 @@ def status_request(profile, status):
     return body
 
 
-def run(dsd, profiles, wifi_calling):
-    wifi_calling.check()
+def run(dsd, profiles, keepers):
+    for k in keepers:
+        k.check()
     reg = b''.join(tlv(t, b'\x01') for t in REGISTER_TLVS)
     rc = dsd.call(DSD_INDICATION_REGISTER, reg)
     log('registered for DSD indications' if rc == 0 else
@@ -331,7 +409,8 @@ def run(dsd, profiles, wifi_calling):
     last, failed_rounds = 0.0, 0
     while True:
         ind = dsd.next_ind(2 if profiles.results else RESEND)
-        wifi_calling.check()
+        for k in keepers:
+            k.check()
         if ind:
             msg, tlvs = ind
             if msg == DSD_WQE_PROFILE_INIT_IND:
@@ -365,7 +444,7 @@ def run(dsd, profiles, wifi_calling):
 
 def main():
     profiles = Profiles()
-    wifi_calling = WifiCalling(WIFI_CALLING_SUBS)
+    keepers = (WifiCalling(WIFI_CALLING_SUBS), VoiceDomain(VOICE_PS_SUBS))
     while True:
         srv = lookup(QMI_DSD)
         if srv is None:
@@ -373,7 +452,7 @@ def main():
             continue
         dsd = Qmi(*srv)
         try:
-            run(dsd, profiles, wifi_calling)
+            run(dsd, profiles, keepers)
         except OSError as e:
             log('DSD client: %s; reconnecting' % e)
         finally:
