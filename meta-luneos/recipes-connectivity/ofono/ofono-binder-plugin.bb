@@ -59,10 +59,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0045-ofono-binder-Leave-the-radio-on-through-an-oFono-res.patch \
            file://0046-ofono-binder-Send-the-initial-attach-APN-again-only-.patch \
            file://0047-ofono-binder-Make-sure-the-radio-is-switched-off-thr.patch \
+           file://0048-ofono-binder-Keep-the-radio-on-for-a-call-through-all-.patch \
 "
 
 PV = "1.1.44"
-PR = "r39"
+PR = "r40"
 SRCREV = "89e78ff2faec474510c995301dd4e6b0717d6613"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
