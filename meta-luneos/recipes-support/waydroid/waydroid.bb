@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r39"
+PR = "r42"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -176,7 +176,10 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0029-http-resume-a-luna-download-a-server-timeout-interru.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://org.lineageos.platform-notification-fix.jar;unpack=0 \
+    file://services-flagsecure-fix.jar;unpack=0 \
     file://waydroid-luneos-prepare.sh \
+    file://waydroid-luneos-nfc-handoff \
+    file://waydroid-container-nfc-handoff.conf \
     file://waydroid-luneos-prepare.service \
     file://waydroid-luneos-session.sh \
     file://waydroid-luneos-session-env.sh \
@@ -261,6 +264,11 @@ do_install() {
 
     install -d ${D}${libexecdir}
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-prepare.sh ${D}${libexecdir}/waydroid-luneos-prepare
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-nfc-handoff ${D}${libexecdir}/waydroid-luneos-nfc-handoff
+    # Drop-in so the NFC handoff wires onto the upstream waydroid-container.service
+    # that install_luneos ships, without shadowing the unit itself.
+    install -d ${D}${systemd_system_unitdir}/waydroid-container.service.d
+    install -m 0644 ${UNPACKDIR}/waydroid-container-nfc-handoff.conf ${D}${systemd_system_unitdir}/waydroid-container.service.d/nfc-handoff.conf
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-session.sh ${D}${libexecdir}/waydroid-luneos-session
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-session-env.sh ${D}${libexecdir}/waydroid-luneos-session-env
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-app.sh ${D}${libexecdir}/waydroid-luneos-app
@@ -299,6 +307,16 @@ do_install() {
     install -d ${D}${datadir}/waydroid-luneos/notification-fix
     install -m 0644 ${UNPACKDIR}/org.lineageos.platform-notification-fix.jar \
         ${D}${datadir}/waydroid-luneos/notification-fix/a45e4836805df5d11530f1f424565a86a0540a88989d00a8c3ab327b7ec21af2.jar
+
+    # The FLAG_SECURE fix (opt-in, WAYDROID_HCE): services.jar with
+    # WindowState.isSecureLocked() patched to always return false, so banking,
+    # payment and DRM windows render in Waydroid instead of a black screen that
+    # aborts the compositor. Filed under the sha256 of services.jar in the arm64
+    # GAPPS image built 26-27 Sep 2026, the only one it was built against; an
+    # image with any other services.jar runs without it.
+    install -d ${D}${datadir}/waydroid-luneos/flagsecure-fix
+    install -m 0644 ${UNPACKDIR}/services-flagsecure-fix.jar \
+        ${D}${datadir}/waydroid-luneos/flagsecure-fix/2634ae4c9f2d8fcb9e3cf269606bd8f0e99ae8b53dd04beaa409dde7842a72cb.jar
 
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-prepare.service ${D}${systemd_system_unitdir}

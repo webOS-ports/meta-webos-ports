@@ -271,6 +271,25 @@ apply_notification_fix() {
         "the notification text fix" "styled notification text arrives empty"
 }
 
+# Opt-in with WAYDROID_HCE, because it is a security trade-off, not a pure bug
+# fix like the two above. Banking and payment apps (and DRM video) set
+# FLAG_SECURE on their windows; Waydroid's compositor cannot back the protected
+# buffer that forces, so the surface collapses to 0x0 (blank) and the next
+# transition over the null buffer aborts hwcomposer, restarting the whole
+# session. The fix is one method in services.jar: WindowState.isSecureLocked()
+# patched to always return false, so no window is treated as secure and every
+# surface gets an ordinary buffer. Trade-off: secure screens become
+# screenshot-able in the container - acceptable because they cannot be shown at
+# all otherwise. Keyed, like the jars above, on the sha256 of the image's own
+# services.jar, since the shipped jar is that build's dex with the one change.
+apply_flagsecure_fix() {
+    [ "${WAYDROID_HCE:-0}" = 1 ] || return 0
+    shadow_jar /usr/share/waydroid-luneos/flagsecure-fix \
+        /system/framework/services.jar \
+        "the FLAG_SECURE fix (WAYDROID_HCE)" \
+        "banking and DRM apps show a black screen and restart Android"
+}
+
 # ------------------------------------------------ physical keyboard layout
 #
 # The characters printed on a phone keyboard's keys reach LuneOS apps through
@@ -559,6 +578,37 @@ EOF
     log "set SurfaceFlinger sysprops (no configstore fallback)"
 }
 
+# Pin the container's resolution to the host panel. The webOS card hands
+# Waydroid a window whose height changes - status bar, soft keyboard, card
+# animations - and on each change Waydroid's hwcomposer re-sends a wp_viewport
+# source rectangle that briefly exceeds the just-resized buffer. The host
+# compositor answers with a viewport out_of_buffer protocol error and
+# hwcomposer aborts, taking the whole session down (seen on the first tap into
+# a banking app). Pinning the buffer to a fixed size - the panel's own, read
+# from surface-manager's display list - keeps the viewport source always within
+# it. Opt-in with WAYDROID_HCE, which it ships beside: it is what makes banking
+# and payment apps usable at all. Appended after refresh_container_config, like
+# the prop setters above, because that regenerates waydroid_base.prop.
+pin_resolution() {
+    [ "${WAYDROID_HCE:-0}" = 1 ] || return 0
+    base=/var/lib/waydroid/waydroid_base.prop
+    [ -f "$base" ] || return 0
+    grep -q "^persist.waydroid.width=" "$base" && return 0
+    # surface-manager's display list, e.g. "/dev/dri/card0 DSI1 720x720+0+0r0s1"
+    lst=""
+    for d in "${XDG_RUNTIME_DIR:-}" /tmp/xdg /run/xdg; do
+        [ -n "$d" ] && [ -f "$d/surface-manager.display.lst" ] &&
+            { lst="$d/surface-manager.display.lst"; break; }
+    done
+    [ -n "$lst" ] || { log "no host display list; resolution not pinned"; return 0; }
+    geom=$(awk 'NR==1{print $3; exit}' "$lst")   # 720x720+0+0r0s1
+    geom=${geom%%+*}                              # 720x720
+    w=${geom%x*}; h=${geom#*x}
+    case "$w$h" in *[!0-9]*|"") log "unreadable panel size '$geom'; not pinned"; return 0;; esac
+    printf 'persist.waydroid.width=%s\npersist.waydroid.height=%s\n' "$w" "$h" >> "$base"
+    log "pinned container resolution to ${w}x${h} (stops the viewport resize crash)"
+}
+
 # ------------------------------------------------------------ GL on VMware SVGA
 #
 # Under VirtualBox (VMSVGA) and VMware the render node belongs to vmwgfx, and
@@ -731,6 +781,66 @@ keep_missing_namespaces() {
     log "container keeps the host's$keep namespace(s), as the kernel lacks some"
 }
 
+# ------------------------------------------------------------------- NFC / HCE
+#
+# Opt-in (WAYDROID_HCE=1 in /etc/default/waydroid-luneos). Default off: patches
+# 0008/0010 keep NFC on the host, because the controller is single-owner and a
+# declared-but-unreachable NFC HAL makes com.android.nfc abort-loop. This
+# reverses just enough of that, and only when asked, to let an app in the
+# container do host card emulation - transit, access, loyalty, the user's own
+# cards. NOT payments: Google Wallet and bank tap-to-pay gate on Play Integrity,
+# which this device cannot pass (orange boot, no attestation keybox).
+#
+# Only the declarations are written here. The other half - making the host's
+# nfcd release the controller while the container runs - is
+# waydroid-luneos-nfc-handoff, wired to the container service (it is upstream
+# PR #711's logic, which 0010 reverted, re-enabled under the same flag).
+#
+# The HAL needs no bridge: hosthals.xml already lists android.hardware.nfc, so
+# the container's hwservicemanager forwards INfc to the host ST HAL over
+# host_hwbinder. We only have to (a) declare the features and (b) give the
+# container a libnfc-nci.conf, which is empty in the image - without one
+# NfcService polls/listens on every RF tech and the ST21NFC rejects the Q25's
+# default RF_DISCOVER (the host adaptation is Poll-A/Poll-B only; see
+# /etc/libncicore.conf). Both go through the vendor/system overlay Waydroid
+# already mounts.
+enable_hce() {
+    [ "${WAYDROID_HCE:-0}" = 1 ] || return 0
+    if [ ! -e /dev/st21nfc ] && [ ! -e /dev/nq-nci ]; then
+        log "HCE asked but no NFC controller node on host; skipping"
+        return 0
+    fi
+
+    # Declare NFC and host card emulation using the device's own feature XMLs,
+    # not hand-written ones. Skip .hcef (FeliCa - ST21NFC rejects NFC-F here)
+    # and .uicc (no GSMA/SE routing on this device).
+    permdir=/var/lib/waydroid/overlay/system/etc/permissions
+    mkdir -p "$permdir" || return 1
+    wrote=0
+    for x in android.hardware.nfc.xml android.hardware.nfc.hce.xml; do
+        for src in "/vendor/etc/permissions/$x" "/odm/etc/permissions/$x" \
+                   "/system/etc/permissions/$x"; do
+            [ -f "$src" ] || continue
+            cp "$src" "$permdir/$x" && { log "declared ${x%.xml} in the overlay"; wrote=1; }
+            break
+        done
+    done
+    [ "$wrote" = 1 ] || { log "no NFC feature XMLs found on host; HCE not enabled"; return 0; }
+
+    # Constrain poll and listen to NFC-A|B (0x03). HCE is NFC-A/B, so card
+    # emulation loses nothing; this only keeps the ST21NFC from rejecting
+    # RF_DISCOVER the way an all-tech mask does.
+    cfg=/var/lib/waydroid/overlay/system/etc/libnfc-nci.conf
+    tmp=$cfg.new
+    mkdir -p "$(dirname "$cfg")" || return 1
+    {
+        echo "POLLING_TECH_MASK=0x03"
+        echo "LISTEN_TECH_MASK=0x03"
+        echo "HOST_LISTEN_TECH_MASK=0x03"
+    } > "$tmp" && mv "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
+    log "HCE enabled: RF tech constrained to NFC-A/B in the container"
+}
+
 rc=0
 alloc_binder_nodes  || rc=1
 bind_images         || rc=1
@@ -740,6 +850,8 @@ apply_notification_fix || rc=1
 apply_keyboard_layout || rc=1
 disable_external_camera || rc=1
 disable_camera_provider || rc=1
+enable_hce          || rc=1
+apply_flagsecure_fix || rc=1
 
 # refresh_container_config runs "waydroid upgrade -o", which regenerates
 # waydroid_base.prop from scratch. Every append below therefore has to happen
@@ -755,5 +867,6 @@ keep_missing_namespaces || rc=1
 set_no_ril          || rc=1
 set_no_background_subsurface || rc=1
 set_surfaceflinger_props || rc=1
+pin_resolution || rc=1
 pick_gl_for_vmwgfx  || rc=1
 exit $rc
