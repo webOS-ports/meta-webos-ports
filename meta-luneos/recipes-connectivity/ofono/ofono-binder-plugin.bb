@@ -56,10 +56,13 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0042-ofono-binder-Refuse-a-private-chat-with-a-call-of-th.patch \
            file://0043-ofono-binder-Let-a-call-extension-mark-the-parties-o.patch \
            file://0044-ofono-binder-Tell-oFono-which-calls-form-a-conferenc.patch \
+           file://0045-ofono-binder-Leave-the-radio-on-through-an-oFono-res.patch \
+           file://0046-ofono-binder-Send-the-initial-attach-APN-again-only-.patch \
+           file://0047-ofono-binder-Make-sure-the-radio-is-switched-off-thr.patch \
 "
 
 PV = "1.1.44"
-PR = "r36"
+PR = "r39"
 SRCREV = "89e78ff2faec474510c995301dd4e6b0717d6613"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "

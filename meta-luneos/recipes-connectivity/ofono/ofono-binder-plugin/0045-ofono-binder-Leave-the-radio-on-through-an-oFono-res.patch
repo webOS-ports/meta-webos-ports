@@ -1,0 +1,505 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Leave the radio on through an oFono restart
+ only for a call
+
+keepRadioOnRestart left the radio on whenever only oFono was stopping.
+While oFono is down nothing acknowledges an incoming SMS: rild drops it
+(newSmsInd: mRadioIndication == NULL, as hardware/ril does) and never
+acks it, the network counts that as a protocol error (3GPP TS 23.040,
+11.1) and doesn't keep the message. On a Tissot (15 Dec 2026) an SMS
+sent while oFono was stopped never arrived, and the network held every
+later SMS for that subscriber until the modem registered again.
+
+With the radio off the phone is absent instead, and the network keeps
+its SMS and delivers them once it's back (TS 23.040, 3.2.6). So the
+radio is now left on only when a call is up, which is what the option
+is for: the call survives the restart. The voice call drivers tell
+binder_restart whether they have a call, and the radio and the data
+allowed state are kept only then.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ binder.conf                          |  10 +--
+ src/binder_data.c                    |   6 +-
+ src/binder_radio.c                   |   2 +-
+ src/binder_restart.c                 |  75 +++++++++++++++++++
+ src/binder_restart.h                 |  31 ++++++++
+ src/binder_voicecall.c               |  14 ++++
+ unit/unit_data/unit_data.c           |   2 +-
+ unit/unit_radio/unit_radio.c         |   4 +-
+ unit/unit_restart/unit_restart.c     | 104 +++++++++++++++++++++++++++
+ unit/unit_voicecall/unit_voicecall.c |  60 ++++++++++++++++
+ 10 files changed, 297 insertions(+), 11 deletions(-)
+
+diff --git a/binder.conf b/binder.conf
+index c235aa0..6c20a0f 100644
+--- a/binder.conf
++++ b/binder.conf
+@@ -130,10 +130,12 @@
+ # oFono switches the radio off when it starts (some modem adaptations
+ # want that) and, with data disallowed, when it stops. With this option
+ # the radio is left as it is at start, and neither is done when only oFono
+-# is stopping: its systemd unit is deactivating while the system is up. On
+-# some modems (Qualcomm's) both take the modem off the network and off IMS,
+-# only for the next oFono to bring it back. When oFono is stopped for good,
+-# the modem stays on the network.
++# is stopping with a call up: its systemd unit is deactivating while the
++# system is up. On some modems (Qualcomm's) both take the modem off the
++# network and off IMS, only for the next oFono to bring it back; the call
++# would be gone. With no call up the radio still goes off: while oFono is
++# down nothing acknowledges an incoming SMS, which rild then drops and the
++# network doesn't keep, but it does hold SMS for a phone that is off.
+ #
+ # Default false
+ #
+diff --git a/src/binder_data.c b/src/binder_data.c
+index 68df8e5..4270ead 100644
+--- a/src/binder_data.c
++++ b/src/binder_data.c
+@@ -3165,8 +3165,8 @@ binder_data_cancel_all_requests(
+ 
+ /*
+  * Whether the modem is left with data allowed, because only oFono is
+- * stopping (keepRadioOnRestart): in some modems (Qualcomm's) disallowing
+- * it detaches from the network.
++ * stopping with a call up (keepRadioOnRestart): in some modems
++ * (Qualcomm's) disallowing it detaches from the network.
+  */
+ static
+ gboolean
+@@ -3174,7 +3174,7 @@ binder_data_keep_allowed_in_modem(
+     BinderDataObject* self)
+ {
+     if (self->keep_on_restart && !self->keep_allowed &&
+-        binder_restart_only_ofono_stopping()) {
++        binder_restart_keep_radio()) {
+         /* There's no way back, oFono is on its way out */
+         self->keep_allowed = TRUE;
+     }
+diff --git a/src/binder_radio.c b/src/binder_radio.c
+index 2c17d99..d060046 100644
+--- a/src/binder_radio.c
++++ b/src/binder_radio.c
+@@ -193,7 +193,7 @@ binder_radio_submit_power_request(
+     RadioRequest* req;
+ 
+     if (!on && self->keep_on_restart && !self->keep_power &&
+-        binder_restart_only_ofono_stopping()) {
++        binder_restart_keep_radio()) {
+         /* There's no way back, oFono is on its way out */
+         self->keep_power = TRUE;
+     }
+diff --git a/src/binder_restart.c b/src/binder_restart.c
+index 6f8a295..190217d 100644
+--- a/src/binder_restart.c
++++ b/src/binder_restart.c
+@@ -121,6 +121,81 @@ binder_restart_only_ofono_stopping(
+     return binder_restart_only_ofono_stopping_in(BINDER_RESTART_CGROUP);
+ }
+ 
++typedef struct binder_restart_calls_source {
++    gconstpointer owner;
++    BinderRestartCallsFunc calls;
++} BinderRestartCallsSource;
++
++static GSList* binder_restart_calls_sources = NULL;
++
++void
++binder_restart_add_calls(
++    gconstpointer owner,
++    BinderRestartCallsFunc calls)
++{
++    BinderRestartCallsSource* src = g_new(BinderRestartCallsSource, 1);
++
++    src->owner = owner;
++    src->calls = calls;
++    binder_restart_calls_sources = g_slist_append(binder_restart_calls_sources,
++        src);
++}
++
++void
++binder_restart_remove_calls(
++    gconstpointer owner)
++{
++    GSList* l;
++
++    for (l = binder_restart_calls_sources; l; l = l->next) {
++        BinderRestartCallsSource* src = l->data;
++
++        if (src->owner == owner) {
++            binder_restart_calls_sources = g_slist_delete_link(
++                binder_restart_calls_sources, l);
++            g_free(src);
++            break;
++        }
++    }
++}
++
++static
++gboolean
++binder_restart_calls_up(
++    void)
++{
++    const GSList* l;
++
++    for (l = binder_restart_calls_sources; l; l = l->next) {
++        const BinderRestartCallsSource* src = l->data;
++
++        if (src->calls(src->owner)) {
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++static
++gboolean
++binder_restart_keep_radio_in(
++    const char* cgroup)
++{
++    /* No call, no need to ask systemd */
++    if (!binder_restart_calls_up()) {
++        DBG("no call up");
++        return FALSE;
++    }
++    return binder_restart_only_ofono_stopping_in(cgroup);
++}
++
++gboolean
++binder_restart_keep_radio(
++    void)
++{
++    return binder_restart_keep_radio_in(BINDER_RESTART_CGROUP);
++}
++
+ /*
+  * Local Variables:
+  * mode: C
+diff --git a/src/binder_restart.h b/src/binder_restart.h
+index 66565d8..9ea7e42 100644
+--- a/src/binder_restart.h
++++ b/src/binder_restart.h
+@@ -33,6 +33,37 @@ binder_restart_only_ofono_stopping(
+     void)
+     BINDER_INTERNAL;
+ 
++/*
++ * The voice call drivers register here, so that the radio is left on only
++ * for a call. A call survives oFono's restart that way, but with no call
++ * up there's nothing to keep: while oFono is down, nothing acknowledges
++ * an incoming SMS, rild drops it (newSmsInd with no client) and the
++ * network counts it as a protocol error and doesn't keep it. With the
++ * radio off the network holds SMS for the absent phone and delivers them
++ * once it's back (3GPP TS 23.040, 3.2.6).
++ */
++typedef gboolean (*BinderRestartCallsFunc)(gconstpointer owner);
++
++void
++binder_restart_add_calls(
++    gconstpointer owner,
++    BinderRestartCallsFunc calls)
++    BINDER_INTERNAL;
++
++void
++binder_restart_remove_calls(
++    gconstpointer owner)
++    BINDER_INTERNAL;
++
++/*
++ * Whether to leave the radio on rather than switch it off: a call is up
++ * and only oFono is stopping.
++ */
++gboolean
++binder_restart_keep_radio(
++    void)
++    BINDER_INTERNAL;
++
+ #endif /* BINDER_RESTART_H */
+ 
+ /*
+diff --git a/src/binder_voicecall.c b/src/binder_voicecall.c
+index c931162..eda7bde 100644
+--- a/src/binder_voicecall.c
++++ b/src/binder_voicecall.c
+@@ -18,6 +18,7 @@
+ #include "binder_log.h"
+ #include "binder_modem.h"
+ #include "binder_ims_reg.h"
++#include "binder_restart.h"
+ #include "binder_util.h"
+ #include "binder_voicecall.h"
+ 
+@@ -2776,6 +2777,17 @@ binder_voicecall_register(
+     }
+ }
+ 
++/* For binder_restart: any call, in whatever state */
++static
++gboolean
++binder_voicecall_has_calls(
++    gconstpointer owner)
++{
++    const BinderVoiceCall* self = owner;
++
++    return self->calls != NULL;
++}
++
+ static
+ int
+ binder_voicecall_probe(
+@@ -2822,6 +2834,7 @@ binder_voicecall_probe(
+     ofono_voicecall_set_data(vc, self);
+     ofono_voicecall_set_offline_dial_check(vc,
+         binder_voicecall_can_dial_offline);
++    binder_restart_add_calls(self, binder_voicecall_has_calls);
+     return 0;
+ }
+ 
+@@ -2834,6 +2847,7 @@ binder_voicecall_remove(
+ 
+     DBG_(self, "");
+     ofono_voicecall_set_offline_dial_check(vc, NULL);
++    binder_restart_remove_calls(self);
+     g_slist_free_full(self->calls, binder_voicecall_info_free);
+ 
+     gutil_source_remove(self->dtmf_timer_id);
+diff --git a/unit/unit_data/unit_data.c b/unit/unit_data/unit_data.c
+index 8f02e93..9921b5f 100644
+--- a/unit/unit_data/unit_data.c
++++ b/unit/unit_data/unit_data.c
+@@ -33,7 +33,7 @@ static gboolean test_only_ofono;
+ static guint test_restart_checks;
+ 
+ gboolean
+-binder_restart_only_ofono_stopping(
++binder_restart_keep_radio(
+     void)
+ {
+     test_restart_checks++;
+diff --git a/unit/unit_radio/unit_radio.c b/unit/unit_radio/unit_radio.c
+index 76e09e9..97cae09 100644
+--- a/unit/unit_radio/unit_radio.c
++++ b/unit/unit_radio/unit_radio.c
+@@ -45,12 +45,12 @@ static struct test_state {
+     RadioClientIndicationFunc ind;
+     gpointer ind_data;
+     guint errors;           /* ofono_error() calls */
+-    gboolean only_ofono;    /* What binder_restart_only_ofono_stopping says */
++    gboolean only_ofono;    /* What binder_restart_keep_radio says */
+     guint restart_checks;   /* How many times it was asked */
+ } test;
+ 
+ gboolean
+-binder_restart_only_ofono_stopping(
++binder_restart_keep_radio(
+     void)
+ {
+     test.restart_checks++;
+diff --git a/unit/unit_restart/unit_restart.c b/unit/unit_restart/unit_restart.c
+index e74bc59..b9f7a26 100644
+--- a/unit/unit_restart/unit_restart.c
++++ b/unit/unit_restart/unit_restart.c
+@@ -228,6 +228,104 @@ test_no_systemctl(
+     test_deinit();
+ }
+ 
++/* The voice call drivers, as binder_restart sees them */
++static
++gboolean
++test_calls_up(
++    gconstpointer owner)
++{
++    return *(const gboolean*) owner;
++}
++
++static
++void
++test_keep(
++    const char* system,
++    gboolean expected,
++    const char* expected_calls)
++{
++    char* calls;
++
++    test_init(TEST_CGROUP_V2, "deactivating", system);
++    g_assert_cmpint(binder_restart_keep_radio_in(test.cgroup), ==, expected);
++    calls = test_calls();
++    g_assert_cmpstr(calls, ==, expected_calls);
++    g_free(calls);
++    test_deinit();
++}
++
++/* No voice call driver at all: the radio goes off, systemd isn't asked */
++static
++void
++test_keep_no_source(
++    void)
++{
++    test_keep("running", FALSE, "");
++}
++
++/* oFono restarts with no call up: the radio goes off */
++static
++void
++test_keep_no_call(
++    void)
++{
++    gboolean slot1 = FALSE, slot2 = FALSE;
++
++    binder_restart_add_calls(&slot1, test_calls_up);
++    binder_restart_add_calls(&slot2, test_calls_up);
++    test_keep("running", FALSE, "");
++    binder_restart_remove_calls(&slot1);
++    binder_restart_remove_calls(&slot2);
++    g_assert(!binder_restart_calls_sources);
++}
++
++/* A call on either slot keeps the radio on while only oFono restarts */
++static
++void
++test_keep_call(
++    void)
++{
++    gboolean slot1 = FALSE, slot2 = TRUE;
++
++    binder_restart_add_calls(&slot1, test_calls_up);
++    binder_restart_add_calls(&slot2, test_calls_up);
++    test_keep("running", TRUE, TEST_ASK_BOTH);
++    binder_restart_remove_calls(&slot2);
++    binder_restart_remove_calls(&slot1);
++    g_assert(!binder_restart_calls_sources);
++}
++
++/* A call, but the system is going down: the radio goes off */
++static
++void
++test_keep_call_system_stopping(
++    void)
++{
++    gboolean slot1 = TRUE;
++
++    binder_restart_add_calls(&slot1, test_calls_up);
++    test_keep("stopping", FALSE, TEST_ASK_BOTH);
++    binder_restart_remove_calls(&slot1);
++    g_assert(!binder_restart_calls_sources);
++}
++
++/* The driver with the call is gone (and one never added does nothing) */
++static
++void
++test_keep_call_removed(
++    void)
++{
++    gboolean slot1 = TRUE, slot2 = FALSE, other = TRUE;
++
++    binder_restart_add_calls(&slot1, test_calls_up);
++    binder_restart_add_calls(&slot2, test_calls_up);
++    binder_restart_remove_calls(&other);
++    binder_restart_remove_calls(&slot1);
++    test_keep("running", FALSE, "");
++    binder_restart_remove_calls(&slot2);
++    g_assert(!binder_restart_calls_sources);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -240,6 +338,12 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("unit_active"), test_unit_active);
+     g_test_add_func(TEST_("no_service"), test_no_service);
+     g_test_add_func(TEST_("no_systemctl"), test_no_systemctl);
++    g_test_add_func(TEST_("keep_no_source"), test_keep_no_source);
++    g_test_add_func(TEST_("keep_no_call"), test_keep_no_call);
++    g_test_add_func(TEST_("keep_call"), test_keep_call);
++    g_test_add_func(TEST_("keep_call_system_stopping"),
++        test_keep_call_system_stopping);
++    g_test_add_func(TEST_("keep_call_removed"), test_keep_call_removed);
+     return g_test_run();
+ }
+ 
+diff --git a/unit/unit_voicecall/unit_voicecall.c b/unit/unit_voicecall/unit_voicecall.c
+index 4f62115..1f194aa 100644
+--- a/unit/unit_voicecall/unit_voicecall.c
++++ b/unit/unit_voicecall/unit_voicecall.c
+@@ -35,6 +35,34 @@ gboolean test_source_clear(guint* id);
+ 
+ GLOG_MODULE_DEFINE("unit_voicecall");
+ 
++/* binder_restart: who said it has calls */
++static struct test_restart {
++    gconstpointer owner;
++    BinderRestartCallsFunc calls;
++    guint added;
++    guint removed;
++} test_restart;
++
++void
++binder_restart_add_calls(
++    gconstpointer owner,
++    BinderRestartCallsFunc calls)
++{
++    g_assert(!test_restart.owner);
++    test_restart.owner = owner;
++    test_restart.calls = calls;
++    test_restart.added++;
++}
++
++void
++binder_restart_remove_calls(
++    gconstpointer owner)
++{
++    g_assert(owner == test_restart.owner);
++    test_restart.owner = NULL;
++    test_restart.removed++;
++}
++
+ /*==========================================================================*
+  * The imitation of the modem and the radio service
+  *==========================================================================*/
+@@ -1853,6 +1881,37 @@ test_remote_hangup(
+  * Common
+  *==========================================================================*/
+ 
++/*
++ * The driver tells binder_restart whether it has calls, so that the
++ * radio is left on through oFono's restart only for one.
++ */
++static
++void
++test_restart_calls(
++    void)
++{
++    memset(&test_restart, 0, sizeof(test_restart));
++    test_start();
++    g_assert_cmpuint(test_restart.added, == , 1);
++    g_assert(test_restart.owner);
++    g_assert(!test_restart.calls(test_restart.owner));
++
++    test_set_call(0, 1, RADIO_CALL_INCOMING);
++    test_state_changed();
++    test_answer_poll();
++    g_assert(test_restart.calls(test_restart.owner));
++
++    test.call_count = 0;
++    test_state_changed();
++    test_answer_poll();
++    test_fail_last_cause();
++    g_assert(!test_restart.calls(test_restart.owner));
++
++    test_finish();
++    g_assert_cmpuint(test_restart.removed, == , 1);
++    g_assert(!test_restart.owner);
++}
++
+ #define TEST_(name) "/voicecall/" name
+ 
+ /*==========================================================================*
+@@ -2997,6 +3056,7 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("ext_private_chat"), test_ext_private_chat);
+     g_test_add_func(TEST_("ext_mpty_hint"), test_ext_mpty_hint);
+     g_test_add_func(TEST_("ext_mpty_no_hint"), test_ext_mpty_no_hint);
++    g_test_add_func(TEST_("restart_calls"), test_restart_calls);
+     g_test_add_data_func(TEST_("ext_ssn"), GINT_TO_POINTER(FALSE),
+         test_ext_ssn);
+     g_test_add_data_func(TEST_("ext_ssn_v1"), GINT_TO_POINTER(TRUE),
