@@ -9,7 +9,7 @@ LICENSE = "GPL-2.0-only & BSD-3-Clause"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=570a9b3749dd0463a1778803b12a6dce"
 SECTION = "webos/support"
 
-DEPENDS = "ofono libofonobinderpluginext libgbinder libgbinder-radio libglibutil glib-2.0"
+DEPENDS = "ofono ofono-ext libofonobinderpluginext libgbinder libgbinder-radio libglibutil glib-2.0"
 
 inherit pkgconfig
 
@@ -30,11 +30,14 @@ SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder
     file://0012-qti_ims-ask-the-modem-for-the-IMS-state-and-settings.patch \
     file://0013-qti_ims_call-keep-a-conference-when-one-party-hangs-.patch \
     file://0014-qti_ims_call-mark-the-parties-of-a-conference.patch \
+    file://0015-Build-against-upstream-oFono-2.x-plus-ofono-ext.patch \
 "
-SRCREV = "f84160331e36c7222eb3bbc8403445821714f17d"
+SRCREV = "58e913216bc2c9a9c2d9c57bad813f88827e04c1"
 
+# 58e9132 sorts below f841603: without PE r18 would look older than r17
+PE = "1"
 PV = "0.0.1+git"
-PR = "r17"
+PR = "r18"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
@@ -52,4 +55,4 @@ do_install() {
 
 FILES:${PN} += "${libdir}/ofono/plugins/qtibinderpluginext.so"
 
-RDEPENDS:${PN} += "ofono-binder-plugin"
+RDEPENDS:${PN} += "ofono-binder-plugin ofono-ext"
