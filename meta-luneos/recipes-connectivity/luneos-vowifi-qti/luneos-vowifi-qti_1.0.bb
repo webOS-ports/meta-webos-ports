@@ -29,7 +29,7 @@ S = "${UNPACKDIR}"
 
 inherit systemd allarch
 
-PR = "r7"
+PR = "r8"
 
 # The iptables matches and targets the rules use: iptables only RRECOMMENDS
 # its modules, and a missing one fails the rule.

@@ -58,6 +58,15 @@
 #    interface for the IMS /64, where the tunnel's xfrm policy encrypts it
 #    (Mi A1, KPN, 15 Dec 2026).
 #
+# With both SIMs on Wi-Fi there is a tunnel per SIM, each with its own /64,
+# reverse link and IMS link (Mi A1: r_rmnet_data1/rmnet_data1 for slot 1,
+# r_rmnet_data2/rmnet_data2 for slot 2), so 2 and 4 are done per tunnel:
+# every /64 netmgrd forwards gets its mark, and every reverse link a table
+# of its own with a default route on its own IMS link. Handling only the
+# newest tunnel left the other SIM's /64 unmarked and its SIP routed onto
+# the wrong link; after an oFono restart that SIM sometimes never
+# registered again (17 Dec 2026).
+#
 # Runs as luneos-vowifi-qti-iwlan.service, only where the adaptation sets
 # deviceinfo_vowifi_qti_iwlan="true". It sets up, then follows wlan0's IPv4
 # address and the tunnel: "ip monitor" and "ip xfrm monitor" wake it, and
@@ -88,7 +97,9 @@ SETTLE=5
 # The routing table and rule priority for what the modem sends into the
 # tunnel: before netmgrd's "iif <reverse link> lookup main" at 12700, after
 # netd's "iif lo" rules at 12600. Tables netd uses are 1000 + ifindex.
+# A reverse link r_rmnet_dataN gets table IMS_TABLE + N.
 IMS_TABLE=9430
+IMS_TABLES=10
 IMS_PRIO=12650
 
 log() { echo "${0##*/}: $*"; }
@@ -144,26 +155,21 @@ ret_jumps_set() {
     APPLIED_IP=$1
 }
 
-# The /64 netmgrd copies to the modem, from its TEE rule
-ims_prefix() {
+# The tunnels, one "/64 reverse-link" line each, from the TEE rules netmgrd
+# copies each IMS /64 to the modem with. netmgrd inserts its rules, so the
+# first for a link is its newest tunnel.
+ims_tunnels() {
     ip6t -t mangle -S nm_mdmprxy_pkt_forwarder 2>/dev/null |
-        sed -n 's/^-A nm_mdmprxy_pkt_forwarder -d \([^ ]*\) .*-j TEE .*/\1/p' | head -n 1
+        sed -n 's/^-A nm_mdmprxy_pkt_forwarder -d \([^ ]*\) .*-j TEE .*--oif \([^ ]*\).*/\1 \2/p' |
+        awk '!seen[$2]++' | sort
 }
 
-# The reverse rmnet link netmgrd's TEE rule copies to (r_rmnet_data1 on the
-# Mi A1); netmgrd inserts its rules, so the first is the newest.
-ims_oif() {
-    ip6t -t mangle -S nm_mdmprxy_pkt_forwarder 2>/dev/null |
-        sed -n 's/^-A nm_mdmprxy_pkt_forwarder -d .* -j TEE .*--oif \([^ ]*\).*/\1/p' |
-        head -n 1
-}
-
-# netmgrd's iWLAN packet mark: the netId of the OEM network that has the
-# TEE rule's interface, from dummy_netd's fwmark rule for that interface's
+# netmgrd's iWLAN packet mark for reverse link $1: the netId of the OEM
+# network that has it, from dummy_netd's fwmark rule for that link's
 # table, with netd's permission bits (0xf0000 | netId); else what netmgrd's
 # marker jumps to its forwarder with, newest last; else a fresh boot's.
 iwlan_mark() {
-    oif=$(ims_oif)
+    oif=$1
     t=""
     [ -n "$oif" ] && t=$(ip -6 rule 2>/dev/null |
         sed -n "s/.* iif lo oif $oif lookup \([0-9]*\).*/\1/p" | head -n 1)
@@ -194,28 +200,33 @@ ims_mark_del() {
     done
 }
 
-# Mark the IMS /64 netmgrd forwards, with netmgrd's mark; without a
-# tunnel, nothing.
+# Mark each IMS /64 netmgrd forwards, with netmgrd's mark for its reverse
+# link; without a tunnel, nothing.
 ims_mark_set() {
     ip6t -t mangle -n -L nm_mdmprxy_mngl_pre_ex >/dev/null 2>&1 || return 0
-    prefix=$(ims_prefix)
-    want=""
-    [ -n "$prefix" ] && want="$prefix $(iwlan_mark)"
-    have=$(ims_marked | tr '\n' ' ' | sed 's/ $//')
+    want=$(ims_tunnels | while read -r prefix oif; do
+        echo "$prefix $(iwlan_mark "$oif")"
+    done | sort)
+    have=$(ims_marked | sort)
     [ "$want" = "$have" ] && return 0
     ims_mark_del
-    if [ -n "$want" ]; then
+    echo "$want" | while read -r prefix mark; do
+        [ -n "$prefix" ] || continue
         ip6t -t mangle -A nm_mdmprxy_mngl_pre_ex -d "$prefix" -m comment --comment "$TAG" \
-            -j MARK --set-xmark "${want#* }/0xffffffff" || return 1
-    fi
-    log "IMS prefix and mark handed to the modem: ${have:-none} -> ${want:-none}"
+            -j MARK --set-xmark "$mark/0xffffffff" || exit 1
+    done || return 1
+    log "IMS prefixes and marks handed to the modem: $(oneline "$have") -> $(oneline "$want")"
 }
 
-# The reverse links netmgrd's TEE rules copy the IMS /64 to, one per line
-ims_oifs() {
-    ip6t -t mangle -S nm_mdmprxy_pkt_forwarder 2>/dev/null |
-        sed -n 's/^-A nm_mdmprxy_pkt_forwarder -d .* -j TEE .*--oif \([^ ]*\).*/\1/p' |
-        sort -u
+# Lines as one, "a, b"; nothing as "none"
+oneline() {
+    [ -n "$1" ] && echo "$1" | tr '\n' ',' | sed 's/,$//; s/,/, /g' || echo none
+}
+
+# The table for reverse link $1: IMS_TABLE + its number, IMS_TABLE without one
+ims_table() {
+    n=${1##*[!0-9]}
+    [ -n "$n" ] && [ "$n" -lt "$IMS_TABLES" ] && echo $((IMS_TABLE + n)) || echo "$IMS_TABLE"
 }
 
 # The AP's link for the IMS /64 $1, from the kernel's route for it
@@ -226,40 +237,42 @@ ims_dev() {
         sed -n 's/^[0-9a-f:]*\/64 dev \([^ ]*\) proto kernel.*/\1/p' | head -n 1
 }
 
-# Our rules and route, as "link link ... route-device"
+# Our rules and routes, one "reverse-link table route-device" line each
 ims_routed() {
-    l=$(ip -6 rule 2>/dev/null |
-        sed -n "s/^$IMS_PRIO:.* iif \([^ ]*\) lookup $IMS_TABLE.*/\1/p" | sort -u | tr '\n' ' ')
-    d=$(ip -6 route show table "$IMS_TABLE" 2>/dev/null |
-        sed -n 's/^default dev \([^ ]*\).*/\1/p' | head -n 1)
-    echo "$l$d" | sed 's/ *$//'
+    ip -6 rule 2>/dev/null |
+        sed -n "s/^$IMS_PRIO:.* iif \([^ ]*\) lookup \([0-9]*\).*/\1 \2/p" |
+        while read -r oif table; do
+            echo "$oif $table $(ip -6 route show table "$table" 2>/dev/null |
+                sed -n 's/^default dev \([^ ]*\).*/\1/p' | head -n 1)"
+        done | sort
 }
 
 ims_route_del() {
     while ip -6 rule del priority "$IMS_PRIO" 2>/dev/null; do :; done
-    ip -6 route flush table "$IMS_TABLE" 2>/dev/null
+    t=$IMS_TABLE
+    while [ "$t" -lt $((IMS_TABLE + IMS_TABLES)) ]; do
+        ip -6 route flush table "$t" 2>/dev/null
+        t=$((t + 1))
+    done
     return 0
 }
 
-# Route what the modem sends on the reverse links; without a tunnel, nothing.
+# Route what the modem sends on each reverse link onto the IMS link of its
+# tunnel; without a tunnel, nothing.
 ims_route_set() {
-    prefix=$(ims_prefix)
-    want=""
-    if [ -n "$prefix" ]; then
+    want=$(ims_tunnels | while read -r prefix oif; do
         dev=$(ims_dev "$prefix")
-        oifs=$(ims_oifs | tr '\n' ' ')
-        [ -n "$dev" ] && [ -n "$oifs" ] && want="$oifs$dev"
-    fi
+        [ -n "$dev" ] && echo "$oif $(ims_table "$oif") $dev"
+    done | sort)
     have=$(ims_routed)
     [ "$want" = "$have" ] && return 0
     ims_route_del
-    if [ -n "$want" ]; then
-        ip -6 route add default dev "$dev" table "$IMS_TABLE" || return 1
-        for o in $oifs; do
-            ip -6 rule add iif "$o" lookup "$IMS_TABLE" priority "$IMS_PRIO" || return 1
-        done
-    fi
-    log "IMS route from the modem: ${have:-none} -> ${want:-none}"
+    echo "$want" | while read -r oif table dev; do
+        [ -n "$oif" ] || continue
+        ip -6 route add default dev "$dev" table "$table" &&
+            ip -6 rule add iif "$oif" lookup "$table" priority "$IMS_PRIO" || exit 1
+    done || return 1
+    log "IMS routes from the modem: $(oneline "$have") -> $(oneline "$want")"
 }
 
 sysctls() {
