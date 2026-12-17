@@ -26,11 +26,12 @@ PV = "1.0.0+git"
 # Palm's files (fewer titles run).
 LEGACY_COMPAT_RELEASE ?= "https://github.com/webOS-ports/legacy-compat/releases/download/20261203"
 #   the shims and pdk-run: pdk-luneos's "make dist" at SRCREV, here at
-#   75c3180 (pull request #4 on SRCREV: pdk-run finds pdk-hwgl below in
-#   ${libexecdir}/pdk); move SRCREV and this together once it is merged
-PDK_SHIMS_URL ?= "${LEGACY_COMPAT_RELEASE}/pdk-luneos-armel-75c3180.tar.xz"
-PDK_SHIMS_SHA256 ?= "8f5497df31f57229bfabd45cb6de01cab0eff2c22f05271f6a262a761fe447dd"
-PDK_SHIMS_SIZE ?= "119620"
+#   5e31085 (pull request #5 on SRCREV: frames turned as webOS did, and PDK
+#   cards full screen); move SRCREV and this together once it is merged, and
+#   add its src/card_fullscreen.c to pdk-luneos_git.bb's libSDL-1.2.so.0
+PDK_SHIMS_URL ?= "${LEGACY_COMPAT_RELEASE}/pdk-luneos-armel-5e31085.tar.xz"
+PDK_SHIMS_SHA256 ?= "863a3d4fb5fb7e4ad7e9a3170b967fe17207d96eecf5b7b7e31ebc4dff97f972"
+PDK_SHIMS_SIZE ?= "122676"
 #   HP Palm's libraries and fonts: pdk-luneos's tools/mk-palm-overlay
 PDK_PALM_OVERLAY_URL ?= "${LEGACY_COMPAT_RELEASE}/palm-overlay-1.tar.xz"
 PDK_PALM_OVERLAY_SHA256 ?= "c29a8d66e45182eba92d1fea725cec493a3a57432d316eb61c173357d14ff6cc"
