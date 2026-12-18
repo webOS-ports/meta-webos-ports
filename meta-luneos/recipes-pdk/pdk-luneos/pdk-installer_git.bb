@@ -15,7 +15,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
 SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=main"
-SRCREV = "955449d51b194c332e447d24a1638614c3b46645"
+SRCREV = "65bce25b1b41dcc197e8bfa745f9679bc0daed63"
 PV = "1.0.0+git"
 
 # Where the two downloads that are not Debian's come from, written to
@@ -25,10 +25,9 @@ PV = "1.0.0+git"
 # the installer does nothing, and with no overlay URL it installs without
 # Palm's files (fewer titles run).
 LEGACY_COMPAT_RELEASE ?= "https://github.com/webOS-ports/legacy-compat/releases/download/20261203"
-#   the shims and pdk-run: pdk-luneos's "make dist" at SRCREV, here at
-#   5e31085 (pull request #5 on SRCREV: frames turned as webOS did, and PDK
-#   cards full screen); move SRCREV and this together once it is merged, and
-#   add its src/card_fullscreen.c to pdk-luneos_git.bb's libSDL-1.2.so.0
+#   the shims and pdk-run: pdk-luneos's "make dist" at SRCREV, built at
+#   5e31085 (pull request #5), whose tree SRCREV, the merge, has; move SRCREV
+#   and this together
 PDK_SHIMS_URL ?= "${LEGACY_COMPAT_RELEASE}/pdk-luneos-armel-5e31085.tar.xz"
 PDK_SHIMS_SHA256 ?= "863a3d4fb5fb7e4ad7e9a3170b967fe17207d96eecf5b7b7e31ebc4dff97f972"
 PDK_SHIMS_SIZE ?= "122676"

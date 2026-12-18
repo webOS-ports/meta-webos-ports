@@ -37,6 +37,8 @@ LICENSE = "Apache-2.0 & CC-BY-2.0 & GPL-2.0-only & GPL-3.0-only & AGPL-3.0-only 
     LGPL-2.1-only & LGPL-3.0-only & MPL-1.1 & MPL-2.0 & BSD-2-Clause & BSD-3-Clause & \
     CC-BY-3.0 & Hunspell-en-US"
 # Relative to ${S}, as the SPDX task reads it: the dictionaries sit beside it.
+# do_populate_lic takes it only when LIC_FILES_CHKSUM names the file the same
+# way, so the en-US entry there is written relative to ${S} too.
 NO_GENERIC_LICENSE[Hunspell-en-US] = "../dictionaries/dictionaries/en-US/license"
 
 DICTIONARIES = "${UNPACKDIR}/dictionaries/dictionaries"
@@ -51,7 +53,7 @@ LIC_FILES_CHKSUM = " \
     file://${DICTIONARIES}/cs/license;md5=e0496d626a53ad31addea1869c1bed53 \
     file://${DICTIONARIES}/da/license;md5=b7678b3e997999043be3503dc717d96d \
     file://${DICTIONARIES}/de/license;md5=a03d823e8cd00fd71c9ba18b8ec4ccf1 \
-    file://${DICTIONARIES}/en-US/license;md5=244a909f295640bfafeb8d9e522d454b \
+    file://../dictionaries/dictionaries/en-US/license;md5=244a909f295640bfafeb8d9e522d454b \
     file://${DICTIONARIES}/es/license;md5=b41cabf4e6f2a7d951684246518bea4f \
     file://${DICTIONARIES}/fr/license;md5=2346c7bffe6ab4d51730ab3116817c72 \
     file://${DICTIONARIES}/he/license;md5=e627dcdf6878e7eca4454e39d1489271 \

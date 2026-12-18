@@ -5,7 +5,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-3.0-only;md5=c79ff39f19dfec
 
 PE = "2"
 PV = "0.3.0-7+git"
-SRCREV = "b3af8925878b97a1e41223e365ae32c34914840e"
+SRCREV = "8d85cfa619617c0acd1a0f012e7fda8c1c656dd0"
 
 DEPENDS += "qtbase qtdeclarative qtdeclarative-native"
 

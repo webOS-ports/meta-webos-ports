@@ -3,5 +3,5 @@
 # the keyboard's own tools/hunspell2t9.py and must match its keypad tables.
 # One SRCREV, so the two cannot drift apart.
 WEBOS_REPO_NAME = "webos-keyboard"
-SRCREV = "1fa8c059b191587abbc08e3e7b7cbaac3d9f395a"
+SRCREV = "89a98d461400d5c0c8c35f80adce41c32c6b5616"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"

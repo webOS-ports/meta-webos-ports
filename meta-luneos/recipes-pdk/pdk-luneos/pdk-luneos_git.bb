@@ -13,7 +13,7 @@ PV = "1.0.0+git"
 
 # Pin this to a release commit before shipping. AUTOREV is only appropriate while
 # the shims are still moving.
-SRCREV = "955449d51b194c332e447d24a1638614c3b46645"
+SRCREV = "65bce25b1b41dcc197e8bfa745f9679bc0daed63"
 
 # Plain git fetch rather than meta-luneos's webos_ports_repo class, so this layer
 # parses standalone without meta-webos-ports present.
@@ -55,7 +55,7 @@ do_compile() {
     ${CC} ${CFLAGS} ${LDFLAGS} -fPIC -shared -Wl,-soname,libSDL-1.2.so.0 \
         -o $o/libSDL-1.2.so.0 ${S}/src/sdl_webos_shim.c ${S}/src/present_geom.c \
         ${S}/src/palm_glattr.c ${S}/src/accel.c ${S}/src/swframe.c ${S}/src/hugepages.c \
-        ${S}/src/sdl_rwops.c ${S}/src/deadhosts.c \
+        ${S}/src/sdl_rwops.c ${S}/src/deadhosts.c ${S}/src/card_fullscreen.c \
         -Wl,--no-as-needed -l:libSDL12compat.so.0 -Wl,--as-needed -ldl -pthread
     # GLES1 extension entry points that Mesa only exposes via eglGetProcAddress,
     # the ATC/PVRTC texture decoder (texdecode.c) and the title's own

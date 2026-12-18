@@ -18,11 +18,11 @@ RDEPENDS:${PN} += "util-linux"
 VIRTUAL-RUNTIME_cpushareholder ?= "cpushareholder-stub"
 RDEPENDS:${PN} += "${VIRTUAL-RUNTIME_cpushareholder}"
 
-SRCREV = "2140242988735d8cc4dea9880791c6827da3e1a6"
+SRCREV = "46452711f9f9cd69bf45078be42afba63fb7153f"
 
 PV = "1.0.2-100"
 
-INC_PR = "r101"
+INC_PR = "r102"
 
 WAM_BUILD_SYSTEM ?= "webos_cmake"
 WAM_BUILD_DEFAULT_PLUGIN ?= "1"
