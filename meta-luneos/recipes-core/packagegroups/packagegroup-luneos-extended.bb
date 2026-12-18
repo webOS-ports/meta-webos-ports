@@ -541,6 +541,12 @@ RDEPENDS:${PN}:append:halium = " widevine-installer"
 # where they can, the rest under qemu-user-arm.
 RDEPENDS:${PN} += "pdk-installer"
 
+# Classic, for Palm OS applications, the same way: only the installer, which
+# downloads the app with MotionApps' engine and Palm OS's ROM when the owner
+# opts in at First Use (the enableLegacyClassic preference). It runs on the
+# PDK runtime.
+RDEPENDS:${PN} += "classic-installer"
+
 # Waydroid needs a kernel of 3.18 or newer (binder, ashmem and the namespaces its
 # LineageOS container uses), and the four Halium machines on a 3.4 vendor kernel
 # (sm-t520 is the fourth, the Exynos 5420 tablet) have none of that. The ":halium" line above would otherwise pull waydroid and its
