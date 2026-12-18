@@ -32,13 +32,14 @@ SRC_URI = "git://gitlab.com/ubports/development/core/hybris-support/ofono-binder
     file://0014-qti_ims_call-mark-the-parties-of-a-conference.patch \
     file://0015-Build-against-upstream-oFono-2.x-plus-ofono-ext.patch \
     file://0016-qti_ims-ask-the-modem-to-register-again-when-IMS-sta.patch \
+    file://0017-qti_ims_call-settle-a-merge-on-the-conference-respon.patch \
 "
 SRCREV = "58e913216bc2c9a9c2d9c57bad813f88827e04c1"
 
 # 58e9132 sorts below f841603: without PE r18 would look older than r17
 PE = "1"
 PV = "0.0.1+git"
-PR = "r19"
+PR = "r21"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
