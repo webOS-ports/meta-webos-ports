@@ -15,17 +15,17 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 # herrie/classic until pdk-luneos's pull request 6 is merged; main after that.
 PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
 SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=herrie/classic"
-SRCREV = "9c3d3e9ff7528150755caab93edc764f5b2d1393"
+SRCREV = "ed0ecd8e2374c5774b90f0dd55afd00ebb3c7c76"
 PV = "1.0.0+git"
 
 # The package: an asset of a dated release of webOS-ports/classic-engine,
 # "make classic-ipk" of pdk-luneos with that repository's files. A package
 # cannot carry its own checksum, so it is pinned here, and written to
 # /etc/classic/sources.conf. With no URL the installer does nothing.
-CLASSIC_RELEASE ?= "https://github.com/webOS-ports/classic-engine/releases/download/20261218"
+CLASSIC_RELEASE ?= "https://github.com/webOS-ports/classic-engine/releases/download/20261218.1"
 CLASSIC_URL ?= "${CLASSIC_RELEASE}/org.webosports.app.classic_1.0.0_all.ipk"
-CLASSIC_SHA256 ?= "6ecb375a2e1c05dd3b8065871c3f5ae18c35d878be2276be0573de69afd11545"
-CLASSIC_SIZE ?= "4792502"
+CLASSIC_SHA256 ?= "4c0a467aefd2c1407e9b9f93b57e575bab73c118a5233f9d4d5004839572f774"
+CLASSIC_SIZE ?= "4794838"
 
 inherit allarch
 inherit systemd
