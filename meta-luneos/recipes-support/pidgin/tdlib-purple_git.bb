@@ -30,7 +30,8 @@ SRCREV_upstream = "80f3efbee4867828e14e23a5a1b27b8cbc8cbe0c"
 PV = "0.9.6+git"
 # The recipe used to be versioned 1.0+git while it built the monorepo copy; upstream's real version
 # is lower, so bump the epoch to keep package feeds moving forward.
-PE = "5"
+# 6: a 1.0+git build of 13 November sorts above 0.9.6
+PE = "6"
 
 # tdlib is the expensive part of a Telegram build: TDLib compiles a very large set of generated C++
 # sources.

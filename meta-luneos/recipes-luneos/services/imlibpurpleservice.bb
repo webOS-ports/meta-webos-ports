@@ -30,7 +30,7 @@ inherit webos_systemd
 
 LUNEOS_SYSTEMD_SERVICE = "imlibpurpleservice.service"
 
-SRCREV = "fb678abc7e3d3e5c28495d2c11d28e86d13acfde"
+SRCREV = "eaa903542f67691e020bd80d730598246ab8a78f"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 

@@ -18,7 +18,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7ca
 
 PE = "3"
 PV = "3.0.1-5+git"
-SRCREV = "371948a6c5bf4ebe8d59a92267e732c7f2bbdc69"
+SRCREV = "a65904c17bbef9b8e680a83a1cedce5245565326"
 
 inherit webos_ports_ose_repo
 inherit webos_filesystem_paths

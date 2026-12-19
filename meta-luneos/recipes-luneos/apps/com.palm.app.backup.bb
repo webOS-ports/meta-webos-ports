@@ -12,8 +12,8 @@ inherit webos_filesystem_paths
 inherit webos_system_bus
 
 PV = "3.1.1+git"
-PE = "1"
-SRCREV = "f535b0f9d7d2c6fea5be5a7ffa6f340864dc8827"
+PE = "2"
+SRCREV = "df0e31d0adc9b040dc273421d31637c2738f48e7"
 
 # Not webos_ports_repo: the app is not under github.com/webOS-ports. Split into
 # variables so retargeting it - to an upstream fork, or once it moves into the

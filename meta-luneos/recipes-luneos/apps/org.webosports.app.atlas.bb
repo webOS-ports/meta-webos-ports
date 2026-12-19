@@ -13,13 +13,13 @@ inherit webos_system_bus
 inherit webos_filesystem_paths
 inherit webos_app
 
-PE = "1"
+PE = "2"
 PV = "0.9.10+git"
 PR = "r3"
 
 # master, which has pull requests #14 (lock in landscape), #16 (its own page on a
 # load error), #17 (leave address editing on blur) and #18 (help.luneos.org).
-SRCREV = "e66556631c04468a0807533ebd23286b3fd42535"
+SRCREV = "cc51218eb8dd99ba71e14892b6eedd699834f71e"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 

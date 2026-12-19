@@ -19,11 +19,11 @@ RCONFLICTS:${PN} += "imemanager"
 
 PACKAGECONFIG[libim] = "CONFIG+=enable-libim,CONFIG-=enable-libim,libim"
 
-SRCREV = "a5a0a531482ee084009ce113085ae19ee68a19b3"
+SRCREV = "e823bec162b307a203ecbad3b39fad884e8d8281"
 
 PV = "0.99.0+20-1040"
 
-PR = "r67"
+PR = "r68"
 
 inherit pkgconfig
 inherit webos_qmake6
