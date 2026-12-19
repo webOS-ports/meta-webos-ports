@@ -1,0 +1,341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 09:36:26 +0100
+Subject: [PATCH] [ofono-binder] Keep the IMS call up on the SIM that has no
+ data
+
+With two SIMs, data is allowed on one slot only. The IMS call that a
+host-driven IMS stack needs (Samsung's Shannon one, on the Pixel 6a) was
+set up only while data was allowed, and BinderData took it down with
+the data calls when data went to the other slot. So the second SIM had
+no IMS registration: no VoLTE, VoWiFi or SMS over IMS, and on networks
+without 2G/3G no calls at all. Android sets up the IMS network on both
+subscriptions, whichever one carries data.
+
+A call set up for an IMS context is now marked as such. Disallowing
+data leaves it up and doesn't cancel its setup. BinderImsData sets it
+up whenever the extension wants it and takes it down when the extension
+no longer does. Other calls are handled as before, so a single SIM sees
+no change. With tests in unit_data and unit_ims_data.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_data.c                  | 39 ++++++++++++++++--
+ src/binder_ims_data.c              | 11 +++--
+ unit/unit_data/unit_data.c         | 66 ++++++++++++++++++++++++++++++
+ unit/unit_ims_data/unit_ims_data.c | 58 +++++++++++++++++++++-----
+ 4 files changed, 156 insertions(+), 18 deletions(-)
+
+diff --git a/src/binder_data.c b/src/binder_data.c
+index 6126121..456330a 100644
+--- a/src/binder_data.c
++++ b/src/binder_data.c
+@@ -154,6 +154,7 @@ BINDER_BASE_ASSERT_COUNT(BINDER_DATA_PROPERTY_COUNT);
+ typedef struct binder_data_call_info {
+     char* apn;
+     GHashTable* refs;
++    gboolean ims; /* Stays up while data is disallowed, see below */
+ } BinderDataCallInfo;
+ 
+ typedef enum binder_data_request_flags {
+@@ -190,6 +191,7 @@ typedef struct binder_data_request_setup {
+     char* password;
+     enum ofono_gprs_proto proto;
+     enum ofono_gprs_auth_method auth_method;
++    enum ofono_gprs_context_type context_type;
+     guint retry_count;
+     guint retry_delay_id;
+ } BinderDataRequestSetup;
+@@ -442,11 +444,13 @@ binder_data_object_set_data_allowed_request_new(
+ static
+ BinderDataCallInfo*
+ binder_data_call_info_new(
+-    const char* apn)
++    const char* apn,
++    gboolean ims)
+ {
+     BinderDataCallInfo* ci = g_slice_new0(BinderDataCallInfo);
+ 
+     ci->apn = g_strdup(apn);
++    ci->ims = ims;
+     ci->refs = g_hash_table_new(g_direct_hash, g_direct_equal);
+     return ci;
+ }
+@@ -1244,7 +1248,8 @@ binder_data_call_setup_cb(
+                 binder_data_call_compare);
+             DBG_(self, "new data call %u '%s'", call->cid, setup->apn);
+             g_hash_table_insert(self->call_info, GINT_TO_POINTER(call->cid),
+-                binder_data_call_info_new(setup->apn));
++                binder_data_call_info_new(setup->apn,
++                    setup->context_type == OFONO_GPRS_CONTEXT_TYPE_IMS));
+             binder_base_queue_property_change(base, BINDER_DATA_PROPERTY_CALLS);
+             free_call = NULL;
+         }
+@@ -1345,6 +1350,7 @@ binder_data_call_setup_new(
+     setup->password = g_strdup(ctx->password);
+     setup->proto = ctx->proto;
+     setup->auth_method = ctx->auth_method;
++    setup->context_type = context_type;
+ 
+     dr->name = "CALL_SETUP";
+     dr->cb.setup = cb;
+@@ -1353,7 +1359,9 @@ binder_data_call_setup_new(
+     dr->submit = binder_data_call_setup_submit;
+     dr->cancel = binder_data_call_setup_cancel;
+     dr->free = binder_data_call_setup_free;
+-    dr->flags = DATA_REQUEST_FLAG_CANCEL_WHEN_DISALLOWED;
++    /* The IMS call is not data, see binder_data_deactivate_all() */
++    dr->flags = (context_type == OFONO_GPRS_CONTEXT_TYPE_IMS) ?
++        DATA_REQUEST_NO_FLAGS : DATA_REQUEST_FLAG_CANCEL_WHEN_DISALLOWED;
+     return dr;
+ }
+ 
+@@ -3104,6 +3112,27 @@ binder_data_allowed(
+     return binder_data_is_allowed(binder_data_cast(data));
+ }
+ 
++/*
++ * With two SIMs, data is allowed on one slot only, but the other one
++ * still needs its IMS call: a Shannon modem (Pixel 6a) leaves the IMS PDN
++ * to the host, and without it the second SIM has no VoLTE, VoWiFi or SMS
++ * over IMS. Android sets the IMS network up on both subscriptions
++ * whichever is the data one. So an IMS call is left alone here and its
++ * setup isn't cancelled when data gets disallowed; its owner
++ * (BinderImsData) takes it down when the modem no longer wants it.
++ */
++static
++gboolean
++binder_data_call_is_ims(
++    BinderDataObject* self,
++    int cid)
++{
++    const BinderDataCallInfo* ci = g_hash_table_lookup(self->call_info,
++        GINT_TO_POINTER(cid));
++
++    return ci && ci->ims;
++}
++
+ static
+ void
+ binder_data_deactivate_all(
+@@ -3114,7 +3143,9 @@ binder_data_deactivate_all(
+     for (l = self->pub.calls; l; l = l->next) {
+         BinderDataCall* call = l->data;
+ 
+-        if (call->status == RADIO_DATA_CALL_FAIL_NONE) {
++        if (binder_data_call_is_ims(self, call->cid)) {
++            DBG_(self, "keeping IMS call %u", call->cid);
++        } else if (call->status == RADIO_DATA_CALL_FAIL_NONE) {
+             DBG_(self, "deactivating call %u", call->cid);
+             binder_data_call_deact_cid(self, call->cid);
+         }
+diff --git a/src/binder_ims_data.c b/src/binder_ims_data.c
+index 2a7402d..ce3af0b 100644
+--- a/src/binder_ims_data.c
++++ b/src/binder_ims_data.c
+@@ -191,7 +191,7 @@ binder_ims_data_setup_cb(
+ 
+     self->setup_req = NULL;
+     if (status == RADIO_ERROR_CANCELLED) {
+-        /* Data got disallowed: binder_ims_data_allowed_changed() goes on */
++        /* BinderData is going away */
+         DBG_(self, "cancelled");
+         return;
+     } else if (status != RADIO_ERROR_NONE) {
+@@ -244,7 +244,11 @@ binder_ims_data_update(
+ {
+     const gboolean wanted = binder_ext_ims_get_data_call_wanted(self->ext);
+ 
+-    if (wanted && binder_data_allowed(self->data)) {
++    /*
++     * Not only on the data slot: with two SIMs the other one needs its
++     * IMS call too, see binder_data_deactivate_all()
++     */
++    if (wanted) {
+         if (!self->call && !self->setup_req && !self->retry_id) {
+             binder_ims_data_setup(self);
+         }
+@@ -252,8 +256,7 @@ binder_ims_data_update(
+         gutil_source_clear(&self->retry_id);
+         self->retry_sec = RETRY_MIN_SEC;
+         binder_ims_data_cancel_setup(self);
+-        /* With data disallowed, BinderData takes the call down itself */
+-        binder_ims_data_drop_call(self, wanted ? FALSE : TRUE);
++        binder_ims_data_drop_call(self, TRUE);
+     }
+ }
+ 
+diff --git a/unit/unit_data/unit_data.c b/unit/unit_data/unit_data.c
+index bdf3b90..3ebcb6d 100644
+--- a/unit/unit_data/unit_data.c
++++ b/unit/unit_data/unit_data.c
+@@ -763,6 +763,71 @@ test_allow_requests(
+     obj.pending_req = NULL;
+ }
+ 
++/* Two SIMs: the slot without data keeps its IMS call */
++static
++void
++test_keep_ims_call(
++    void)
++{
++    BinderDataObject obj;
++    BinderDataRequest busy;
++    BinderDataRequest* dr;
++    BinderDataRequestDeact* deact;
++    BinderDataCall* ims = binder_data_call_new();
++    BinderDataCall* inet = binder_data_call_new();
++    struct ofono_gprs_primary_context ctx;
++    char* names;
++
++    memset(&obj, 0, sizeof(obj));
++    memset(&busy, 0, sizeof(busy));
++    memset(&ctx, 0, sizeof(ctx));
++    obj.log_prefix = "";
++    /* A request in flight keeps the queue as it is */
++    obj.pending_req = &busy;
++    obj.call_info = g_hash_table_new_full(g_direct_hash, g_direct_equal,
++        NULL, binder_data_call_info_destroy);
++
++    ims->cid = 1;
++    ims->status = RADIO_DATA_CALL_FAIL_NONE;
++    inet->cid = 2;
++    inet->status = RADIO_DATA_CALL_FAIL_NONE;
++    obj.pub.calls = g_slist_append(g_slist_append(NULL, ims), inet);
++    g_hash_table_insert(obj.call_info, GINT_TO_POINTER(1),
++        binder_data_call_info_new("ims", TRUE));
++    g_hash_table_insert(obj.call_info, GINT_TO_POINTER(2),
++        binder_data_call_info_new("internet", FALSE));
++
++    /* Only the internet call is taken down */
++    g_assert(binder_data_call_is_ims(&obj, 1));
++    g_assert(!binder_data_call_is_ims(&obj, 2));
++    g_assert(!binder_data_call_is_ims(&obj, 3));
++    binder_data_deactivate_all(&obj);
++    g_assert(obj.req_queue);
++    deact = G_CAST(obj.req_queue, BinderDataRequestDeact, req);
++    g_assert_cmpint(deact->cid, ==, 2);
++    names = test_take_queue(&obj);
++    g_assert_cmpstr(names, ==, "DEACTIVATE");
++    g_free(names);
++
++    /* And the IMS setup isn't cancelled when data gets disallowed */
++    g_strlcpy(ctx.apn, "ims", sizeof(ctx.apn));
++    dr = binder_data_call_setup_new(&obj, &ctx,
++        OFONO_GPRS_CONTEXT_TYPE_IMS, NULL, NULL);
++    g_assert_cmpint(dr->flags, ==, DATA_REQUEST_NO_FLAGS);
++    g_assert_cmpint(G_CAST(dr, BinderDataRequestSetup, req)->context_type,
++        ==, OFONO_GPRS_CONTEXT_TYPE_IMS);
++    binder_data_request_free(dr);
++    g_strlcpy(ctx.apn, "internet", sizeof(ctx.apn));
++    dr = binder_data_call_setup_new(&obj, &ctx,
++        OFONO_GPRS_CONTEXT_TYPE_INTERNET, NULL, NULL);
++    g_assert_cmpint(dr->flags, ==, DATA_REQUEST_FLAG_CANCEL_WHEN_DISALLOWED);
++    binder_data_request_free(dr);
++
++    obj.pending_req = NULL;
++    binder_data_call_list_free(obj.pub.calls);
++    g_hash_table_destroy(obj.call_info);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -783,6 +848,7 @@ int main(int argc, char* argv[])
+         test_data_call_1_6_addresses);
+     g_test_add_func(TEST_("keep_allowed"), test_keep_allowed);
+     g_test_add_func(TEST_("allow_requests"), test_allow_requests);
++    g_test_add_func(TEST_("keep_ims_call"), test_keep_ims_call);
+     return g_test_run();
+ }
+ 
+diff --git a/unit/unit_ims_data/unit_ims_data.c b/unit/unit_ims_data/unit_ims_data.c
+index 42667f3..3742ed8 100644
+--- a/unit/unit_ims_data/unit_ims_data.c
++++ b/unit/unit_ims_data/unit_ims_data.c
+@@ -795,21 +795,58 @@ test_disallowed(
+     test_fixture_init(&f, TRUE);
+     test_fixture_up(&f, "10.177.0.9");
+ 
+-    /* BinderData takes the calls down itself when data is disallowed */
++    /*
++     * With two SIMs data is allowed on one slot only, and the other one
++     * needs its IMS call too: the call stays up and stays held
++     */
+     test_data_set_allowed(FALSE);
+     g_assert(!test_data_deactivated(1));
+-    g_assert_cmpuint(g_hash_table_size(test_data.grabbed), == ,0);
+-    g_assert_cmpint(f.ext->notified, == ,2);
+-    g_assert_cmpint(f.ext->cid, == ,-1);
++    g_assert(f.imsd->call);
++    g_assert(g_hash_table_lookup(test_data.grabbed, GINT_TO_POINTER(1)) ==
++        f.imsd);
++    g_assert_cmpint(f.ext->notified, == ,1);
++    g_assert_cmpint(f.ext->cid, == ,1);
+     g_assert_cmpuint(test_data_setup_count(), == ,1);
+ 
+-    /* Wanting it while disallowed does nothing */
+-    test_ext_ims_set_wanted(f.ext, TRUE);
++    /* And allowed again changes nothing either */
++    test_data_set_allowed(TRUE);
+     g_assert_cmpuint(test_data_setup_count(), == ,1);
++    g_assert(f.imsd->call);
+ 
+-    /* Allowed again: set up again */
+-    test_data_set_allowed(TRUE);
+-    g_assert_cmpuint(test_data_setup_count(), == ,2);
++    /* Unwanted, it goes, allowed or not */
++    test_data_set_allowed(FALSE);
++    test_ext_ims_set_wanted(f.ext, FALSE);
++    g_assert(test_data_deactivated(1));
++    g_assert(!f.imsd->call);
++    g_assert_cmpuint(g_hash_table_size(test_data.grabbed), == ,0);
++    test_fixture_deinit(&f);
++}
++
++/*==========================================================================*
++ * never_allowed
++ *==========================================================================*/
++
++static
++void
++test_never_allowed(
++    void)
++{
++    TestFixture f;
++
++    /* The slot that isn't the data one sets its IMS call up all the same */
++    test_data_init();
++    test_data.allowed = FALSE;
++    test_gprs_has_ims = FALSE;
++    memset(&test_gprs_ims_ctx, 0, sizeof(test_gprs_ims_ctx));
++    memset(&f, 0, sizeof(f));
++    f.ext = test_ext_ims_new(TRUE);
++    f.imsd = binder_ims_data_new(&test_data.pub, BINDER_EXT_IMS(f.ext),
++        &f.watch, "[test] ");
++    g_assert(f.imsd);
++    g_assert_cmpuint(test_data_setup_count(), == ,1);
++    test_fixture_up(&f, "10.177.0.9");
++    g_assert_cmpint(f.ext->notified, == ,1);
++    g_assert_cmpint(f.ext->cid, == ,1);
+     test_fixture_deinit(&f);
+ }
+ 
+@@ -824,7 +861,7 @@ test_cancelled(
+ {
+     TestFixture f;
+ 
+-    /* BinderData cancels setups when data gets disallowed */
++    /* BinderData cancels the setup when it goes away */
+     test_fixture_init(&f, TRUE);
+     test_data.allowed = FALSE;
+     test_data_complete_setup(RADIO_ERROR_CANCELLED, NULL);
+@@ -1041,6 +1078,7 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("unwanted_while_setting_up"),
+         test_unwanted_while_setting_up);
+     g_test_add_func(TEST_("disallowed"), test_disallowed);
++    g_test_add_func(TEST_("never_allowed"), test_never_allowed);
+     g_test_add_func(TEST_("cancelled"), test_cancelled);
+     g_test_add_func(TEST_("failure"), test_failure);
+     g_test_add_func(TEST_("retry"), test_retry);

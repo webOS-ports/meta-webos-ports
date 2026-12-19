@@ -1,0 +1,287 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Tell oFono the Wi-Fi calling preference
+
+For an extension with BINDER_EXT_IMS_INTERFACE_FLAG_WFC_PREFERENCE_SUPPORT,
+pass its preference to ofono_ims_wfc_preference_notify() once the atom
+is registered and on each state change.
+
+[unit] Test it.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_ims.c         |  44 ++++++++++++++
+ unit/unit_ims/unit_ims.c | 149 +++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 193 insertions(+)
+
+diff --git a/src/binder_ims.c b/src/binder_ims.c
+index f1aba84..472b2bd 100644
+--- a/src/binder_ims.c
++++ b/src/binder_ims.c
+@@ -34,6 +34,7 @@ typedef struct binder_ims {
+     BinderImsReg* ims;
+     BinderExtIms* ext;
+     gulong event_id;
++    gulong ext_event_id;
+     gulong ext_auto_reg_id;
+     guint ext_req_id;
+     guint start_id;
+@@ -120,6 +121,39 @@ binder_ims_notify(
+         ims->registered ? ims->caps : 0);
+ }
+ 
++static
++void
++binder_ims_notify_wfc_preference(
++    BinderIms* self)
++{
++    enum ofono_ims_wfc_preference preference =
++        OFONO_IMS_WFC_PREFERENCE_UNKNOWN;
++
++    switch (binder_ext_ims_get_wfc_preference(self->ext)) {
++    case BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_PREFERRED:
++        preference = OFONO_IMS_WFC_PREFERENCE_WIFI_PREFERRED;
++        break;
++    case BINDER_EXT_IMS_WFC_PREFERENCE_CELLULAR_PREFERRED:
++        preference = OFONO_IMS_WFC_PREFERENCE_CELLULAR_PREFERRED;
++        break;
++    case BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_ONLY:
++        preference = OFONO_IMS_WFC_PREFERENCE_WIFI_ONLY;
++        break;
++    case BINDER_EXT_IMS_WFC_PREFERENCE_UNKNOWN:
++        break;
++    }
++    ofono_ims_wfc_preference_notify(self->handle, preference);
++}
++
++static
++void
++binder_ims_ext_state_changed(
++    BinderExtIms* ext,
++    void* user_data)
++{
++    binder_ims_notify_wfc_preference((BinderIms*) user_data);
++}
++
+ static
+ void
+ binder_ims_registration_changed(
+@@ -302,6 +336,15 @@ binder_ims_start(
+ 
+     ofono_ims_register(self->handle);
+ 
++    /* Only an extension that knows the preference puts it on D-Bus */
++    if (binder_ext_ims_get_interface_flags(self->ext) &
++        BINDER_EXT_IMS_INTERFACE_FLAG_WFC_PREFERENCE_SUPPORT) {
++        GASSERT(!self->ext_event_id);
++        self->ext_event_id = binder_ext_ims_add_state_handler(self->ext,
++            binder_ims_ext_state_changed, self);
++        binder_ims_notify_wfc_preference(self);
++    }
++
+     binder_ims_auto_register_start(self);
+     return G_SOURCE_REMOVE;
+ }
+@@ -342,6 +385,7 @@ binder_ims_remove(
+     if (self->ext) {
+         binder_ext_ims_cancel(self->ext, self->ext_req_id);
+         binder_ims_auto_register_stop(self);
++        binder_ext_ims_remove_handler(self->ext, self->ext_event_id);
+         binder_ext_ims_unref(self->ext);
+     }
+ 
+diff --git a/unit/unit_ims/unit_ims.c b/unit/unit_ims/unit_ims.c
+index 25f99fb..e1b6510 100644
+--- a/unit/unit_ims/unit_ims.c
++++ b/unit/unit_ims/unit_ims.c
+@@ -67,6 +67,16 @@ void ofono_ims_registration_technology_notify(struct ofono_ims* ims,
+     test_technology_notified++;
+     test_technology = technology;
+ }
++static int test_wfc_notified;
++static enum ofono_ims_wfc_preference test_wfc;
++void ofono_ims_wfc_preference_notify(struct ofono_ims* ims,
++    enum ofono_ims_wfc_preference preference)
++{
++    /* Only after ofono_ims_register(): oFono has no interface before */
++    g_assert_cmpint(test_ofono_registered, == ,1);
++    test_wfc_notified++;
++    test_wfc = preference;
++}
+ int ofono_ims_driver_register(const struct ofono_ims_driver* driver)
+     { return 0; }
+ void ofono_ims_driver_unregister(const struct ofono_ims_driver* driver)
+@@ -105,6 +115,7 @@ typedef struct test_ext_ims {
+     void* user_data;
+     guint cancelled;
+     BINDER_EXT_IMS_STATE state;
++    BINDER_EXT_IMS_WFC_PREFERENCE wfc;
+ } TestExtIms;
+ 
+ static void test_ext_ims_iface_init(BinderExtImsInterface* iface);
+@@ -271,6 +282,89 @@ test_mute_ext_ims_class_init(
+ {
+ }
+ 
++/*==========================================================================*
++ * An extension that knows the Wi-Fi calling preference
++ *==========================================================================*/
++
++typedef TestExtImsClass TestWfcExtImsClass;
++typedef TestExtIms TestWfcExtIms;
++
++static void test_wfc_ext_ims_iface_init(BinderExtImsInterface* iface);
++G_DEFINE_TYPE_WITH_CODE(TestWfcExtIms, test_wfc_ext_ims,
++TEST_TYPE_EXT_IMS, G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_IMS,
++test_wfc_ext_ims_iface_init))
++
++#define TEST_TYPE_WFC_EXT_IMS test_wfc_ext_ims_get_type()
++#define TEST_WFC_SIGNAL "test-wfc-changed"
++
++static
++BINDER_EXT_IMS_WFC_PREFERENCE
++test_wfc_ext_ims_get_wfc_preference(
++    BinderExtIms* ext)
++{
++    return TEST_EXT_IMS(ext)->wfc;
++}
++
++static
++gulong
++test_wfc_ext_ims_add_state_handler(
++    BinderExtIms* ext,
++    BinderExtImsFunc handler,
++    void* user_data)
++{
++    return G_LIKELY(handler) ? g_signal_connect(ext, TEST_WFC_SIGNAL,
++        G_CALLBACK(handler), user_data) : 0;
++}
++
++static
++void
++test_wfc_ext_ims_remove_handler(
++    BinderExtIms* ext,
++    gulong id)
++{
++    g_signal_handler_disconnect(ext, id);
++}
++
++static
++void
++test_wfc_ext_ims_iface_init(
++    BinderExtImsInterface* iface)
++{
++    iface->flags |= BINDER_EXT_IMS_INTERFACE_FLAG_WFC_PREFERENCE_SUPPORT;
++    iface->version = BINDER_EXT_IMS_INTERFACE_VERSION;
++    iface->set_registration = test_ext_ims_set_registration;
++    iface->cancel = test_ext_ims_cancel;
++    iface->add_state_handler = test_wfc_ext_ims_add_state_handler;
++    iface->remove_handler = test_wfc_ext_ims_remove_handler;
++    iface->get_wfc_preference = test_wfc_ext_ims_get_wfc_preference;
++}
++
++static
++void
++test_wfc_ext_ims_init(
++    TestWfcExtIms* self)
++{
++}
++
++static
++void
++test_wfc_ext_ims_class_init(
++    TestWfcExtImsClass* klass)
++{
++    g_signal_new(TEST_WFC_SIGNAL, G_OBJECT_CLASS_TYPE(klass),
++        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
++}
++
++static
++void
++test_wfc_change(
++    TestWfcExtIms* ext,
++    BINDER_EXT_IMS_WFC_PREFERENCE wfc)
++{
++    ext->wfc = wfc;
++    g_signal_emit_by_name(ext, TEST_WFC_SIGNAL);
++}
++
+ /*==========================================================================*
+  * Common
+  *==========================================================================*/
+@@ -286,6 +380,8 @@ test_probe(
+ {
+     test_ofono_registered = 0;
+     test_technology_notified = 0;
++    test_wfc_notified = 0;
++    test_wfc = OFONO_IMS_WFC_PREFERENCE_UNKNOWN;
+     test_technology = OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
+     test_status_notified = 0;
+     test_status_reg_info = 0;
+@@ -473,6 +569,56 @@ test_registration_technology(
+     g_object_unref(ext);
+ }
+ 
++static
++void
++test_reports_wfc_preference(
++    void)
++{
++    TestWfcExtIms* ext = g_object_new(TEST_TYPE_WFC_EXT_IMS, NULL);
++
++    ext->wfc = BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_PREFERRED;
++    test_probe(ext);
++    g_assert_cmpint(test_wfc_notified, == ,0);
++
++    /* Reported once oFono has the atom, then on every state change */
++    test_run_idle();
++    g_assert_cmpint(test_wfc_notified, == ,1);
++    g_assert_cmpint(test_wfc, == ,OFONO_IMS_WFC_PREFERENCE_WIFI_PREFERRED);
++    test_wfc_change(ext, BINDER_EXT_IMS_WFC_PREFERENCE_CELLULAR_PREFERRED);
++    g_assert_cmpint(test_wfc, == ,
++        OFONO_IMS_WFC_PREFERENCE_CELLULAR_PREFERRED);
++    test_wfc_change(ext, BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_ONLY);
++    g_assert_cmpint(test_wfc, == ,OFONO_IMS_WFC_PREFERENCE_WIFI_ONLY);
++    test_wfc_change(ext, BINDER_EXT_IMS_WFC_PREFERENCE_UNKNOWN);
++    g_assert_cmpint(test_wfc, == ,OFONO_IMS_WFC_PREFERENCE_UNKNOWN);
++    test_wfc_change(ext, (BINDER_EXT_IMS_WFC_PREFERENCE) 42);
++    g_assert_cmpint(test_wfc_notified, == ,5);
++    g_assert_cmpint(test_wfc, == ,OFONO_IMS_WFC_PREFERENCE_UNKNOWN);
++
++    /* Gone with the atom */
++    binder_ims_driver.remove(test_handle);
++    test_wfc_change(ext, BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_ONLY);
++    g_assert_cmpint(test_wfc_notified, == ,5);
++    g_object_unref(ext);
++}
++
++static
++void
++test_no_wfc_support(
++    void)
++{
++    TestExtIms* ext = g_object_new(TEST_TYPE_EXT_IMS, NULL);
++
++    /* Without the flag the preference stays off D-Bus */
++    ext->wfc = BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_ONLY;
++    test_probe(ext);
++    test_run_idle();
++    g_assert_cmpint(test_ofono_registered, == ,1);
++    g_assert_cmpint(test_wfc_notified, == ,0);
++    binder_ims_driver.remove(test_handle);
++    g_object_unref(ext);
++}
++
+ static
+ void
+ test_leaves_registered_alone(
+@@ -648,6 +794,9 @@ int main(int argc, char* argv[])
+         test_mute_extension_is_asked);
+     g_test_add_func(TEST_("registration_technology"),
+         test_registration_technology);
++    g_test_add_func(TEST_("reports_wfc_preference"),
++        test_reports_wfc_preference);
++    g_test_add_func(TEST_("no_wfc_support"), test_no_wfc_support);
+ 
+     gutil_log_default.level = g_test_verbose() ?
+         GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;

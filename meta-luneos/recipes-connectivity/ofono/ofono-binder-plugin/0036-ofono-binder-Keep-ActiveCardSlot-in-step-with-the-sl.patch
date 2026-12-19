@@ -1,0 +1,257 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Keep ActiveCardSlot in step with the slot map
+
+After the switch to the card slot with a card, a Pixel 6a's
+SimManager.ActiveCardSlot still read 1 while the eSIM in slot 2 was
+registered (7 Dec 2026). ofono sets ActiveCardSlot only through its own
+D-Bus setter or from the slot status; the status asked for right after
+a mapping can still show the old map, and a status change indication
+only rechecked whether to switch.
+
+Say the new slot once the modem has taken the mapping, and read the
+slot status again on every slot status indication; when a status query
+is already on its way, its answer may predate the change, so ask once
+more after it.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_sim.c         | 44 +++++++++++++++++++++--
+ unit/unit_sim/unit_sim.c | 77 ++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 117 insertions(+), 4 deletions(-)
+
+diff --git a/src/binder_sim.c b/src/binder_sim.c
+index 83d161b..01740ee 100644
+--- a/src/binder_sim.c
++++ b/src/binder_sim.c
+@@ -96,6 +96,8 @@ typedef struct binder_sim {
+     guint32 slot_inactive;  /* Physical slots no logical slot uses */
+     guint32 slot_auto_tried; /* Switched to on our own, since a usable card */
+     gboolean slot_auto_wanted; /* Pick a slot once the status is in */
++    guint slot_auto_target; /* The physical slot switched to on our own */
++    gboolean slots_status_again; /* The pending status may predate a change */
+     guint slot_auto_id;
+     gulong slot_ind_id[2];
+     RadioRequest* query_pin_retries_req;
+@@ -2672,8 +2674,17 @@ binder_sim_auto_slot_done(
+     const struct ofono_error* error,
+     void* data)
+ {
++    BinderSim* self = data;
++
+     if (error->type != OFONO_ERROR_TYPE_NO_ERROR) {
+         ofono_warn("Could not switch to the slot with a card");
++    } else {
++        /*
++         * ofono's ActiveCardSlot changes only through its own D-Bus
++         * setter or from us. The modem may answer the status query
++         * right after the switch with the old map, so say it now.
++         */
++        ofono_sim_set_active_card_slot(self->sim, self->slot_auto_target + 1);
+     }
+ }
+ 
+@@ -2710,6 +2721,7 @@ binder_sim_auto_slot(
+     ofono_info("No usable card in slot %u, switching to slot %u",
+         self->slot_map[self->card->slot] + 1, (guint) target + 1);
+     self->slot_auto_tried |= BINDER_SIM_SLOT_BIT((guint) target);
++    self->slot_auto_target = (guint) target;
+     set = g_slice_new0(BinderSimSlotSet);
+     set->index = (guint) target;
+     set->cb = binder_sim_auto_slot_done;
+@@ -2725,6 +2737,11 @@ gboolean
+ binder_sim_query_slots_status(
+     BinderSim* self);
+ 
++static
++void
++binder_sim_requery_slots_status(
++    BinderSim* self);
++
+ static
+ gboolean
+ binder_sim_auto_slot_timeout(
+@@ -2771,7 +2788,11 @@ binder_sim_slots_status_ind(
+     const GBinderReader* args,
+     gpointer user_data)
+ {
+-    binder_sim_auto_slot_check((BinderSim*)user_data);
++    BinderSim* self = user_data;
++
++    /* The map may have changed too: a switch the modem has now done */
++    binder_sim_requery_slots_status(self);
++    binder_sim_auto_slot_check(self);
+ }
+ 
+ static
+@@ -2810,6 +2831,12 @@ binder_sim_slots_status_cb(
+             binder_sim_auto_slot(self);
+         }
+     }
++
++    /* Something changed while this one was on its way */
++    if (self->slots_status_again) {
++        self->slots_status_again = FALSE;
++        binder_sim_query_slots_status(self);
++    }
+ }
+ 
+ static
+@@ -2833,6 +2860,19 @@ binder_sim_query_slots_status(
+     return self->slots_status_req != NULL;
+ }
+ 
++/* As binder_sim_query_slots_status, for a status newer than a pending one */
++static
++void
++binder_sim_requery_slots_status(
++    BinderSim* self)
++{
++    if (self->slots_status_req) {
++        self->slots_status_again = TRUE;
++    } else {
++        binder_sim_query_slots_status(self);
++    }
++}
++
+ static
+ void
+ binder_sim_slot_mapping_cb(
+@@ -2854,7 +2894,7 @@ binder_sim_slot_mapping_cb(
+     DBG_(self, "status %d error %s", status, binder_radio_error_string(error));
+     if (ok) {
+         /* Pick up the new mapping */
+-        binder_sim_query_slots_status(self);
++        binder_sim_requery_slots_status(self);
+     }
+     binder_sim_slot_set_finish(self, ok);
+ }
+diff --git a/unit/unit_sim/unit_sim.c b/unit/unit_sim/unit_sim.c
+index 5ce9ae0..9e62f80 100644
+--- a/unit/unit_sim/unit_sim.c
++++ b/unit/unit_sim/unit_sim.c
+@@ -57,6 +57,7 @@ static struct test_state {
+     guint warnings; /* ofono_warn() calls */
+     gulong config_handler_id; /* Last indication observer id */
+     guint config_handlers; /* Indication observers added, not removed */
++    guint active_slot; /* Last ofono_sim_set_active_card_slot() value */
+ } test;
+ 
+ /*==========================================================================*
+@@ -133,7 +134,7 @@ void ofono_sim_refresh_full(struct ofono_sim* sim)
+ void ofono_sim_register(struct ofono_sim* sim)
+     { g_assert_not_reached(); }
+ void ofono_sim_set_active_card_slot(struct ofono_sim* sim, unsigned int val)
+-    { g_assert_not_reached(); }
++    { test.active_slot = val; }
+ void ofono_sim_set_card_slot_count(struct ofono_sim* sim, unsigned int val)
+     { g_assert_not_reached(); }
+ void ofono_sim_set_data(struct ofono_sim* sim, void* data)
+@@ -1146,10 +1147,12 @@ test_slot_mapping_sent(
+     g_assert_cmpuint(test_config_pending(
+         RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING), ==, 1);
+ 
+-    /* Done: the new map is asked for, nothing is reported to D-Bus */
++    /* Done: ActiveCardSlot is the new slot, and the new map is asked for */
++    test.active_slot = 0;
+     test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
+         RADIO_ERROR_NONE);
+     g_assert(!self->slot_set);
++    g_assert_cmpuint(test.active_slot, ==, 2);
+     g_assert_cmpuint(test.warnings, ==, 0);
+     g_assert_cmpuint(test_config_pending(
+         RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS), ==, 1);
+@@ -1171,9 +1174,11 @@ test_slot_mapping_fails(
+     self = setup.self;
+     test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
+     binder_sim_auto_slot(self);
++    test.active_slot = 0;
+     test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
+         RADIO_ERROR_GENERIC_FAILURE);
+     g_assert(!self->slot_set);
++    g_assert_cmpuint(test.active_slot, ==, 0);
+     g_assert_cmpuint(test.warnings, ==, 1);
+     /* Not that slot again until a card works */
+     binder_sim_auto_slot(self);
+@@ -1312,6 +1317,71 @@ test_slot_indication(
+     binder_sim_slots_status_ind(TEST_CONFIG,
+         RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED, NULL, self);
+     g_assert(self->slot_auto_id);
++    /* and the slots are read again */
++    g_assert_cmpuint(test_config_pending(
++        RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS), ==, 1);
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++    test_slots_deinit(&setup);
++}
++
++/*
++ * An indication while a status query is on its way: that answer may
++ * predate the change, so the slots are read once more after it
++ */
++static
++void
++test_slot_indication_requery(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    test_slots_init(&setup, 1, 0x1);
++    self = setup.self;
++    g_assert(binder_sim_query_slots_status(self));
++    binder_sim_slots_status_ind(TEST_CONFIG,
++        RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED_1_2, NULL, self);
++    g_assert_cmpuint(test_config_pending(
++        RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS), ==, 1);
++    g_assert(self->slots_status_again);
++
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++    g_assert(!self->slots_status_again);
++    g_assert_cmpuint(test_config_pending(
++        RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS), ==, 1);
++
++    /* Nothing new since: no third one */
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++    test_slots_deinit(&setup);
++}
++
++/* The status after a switch was asked for while another was on its way */
++static
++void
++test_slot_mapping_requery(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    binder_sim_auto_slot(self);
++    g_assert(binder_sim_query_slots_status(self));
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_NONE);
++    g_assert(self->slots_status_again);
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++    g_assert_cmpuint(test_config_pending(
++        RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS), ==, 1);
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
+     test_slots_deinit(&setup);
+ }
+ 
+@@ -1345,6 +1415,9 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("slot_card_comes"), test_slot_card_comes);
+     g_test_add_func(TEST_("slot_no_ping_pong"), test_slot_no_ping_pong);
+     g_test_add_func(TEST_("slot_indication"), test_slot_indication);
++    g_test_add_func(TEST_("slot_indication_requery"),
++        test_slot_indication_requery);
++    g_test_add_func(TEST_("slot_mapping_requery"), test_slot_mapping_requery);
+     return g_test_run();
+ }
+ 

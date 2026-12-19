@@ -1,0 +1,797 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Switch to the card slot with a card when the
+ active one has none
+
+On a modem with one logical slot and several physical ones, such as a
+SIM slot and an eUICC, the logical slot is mapped to one physical slot
+at a time. Mapped to the empty one, oFono reports no SIM, and the card
+that is there can only be reached by setting ActiveCardSlot.
+
+A Pixel 6a (Android 12 vendor, three physical slots, one logical) with
+only an eSIM came up mapped to its empty nano-SIM slot after LuneOS was
+flashed, on two flashes in a row, and waiting did not help. Setting
+ActiveCardSlot to 2 brought the eSIM up in about 15 s, and the modem kept
+that mapping across reboots (6 Dec 2026). A user without a shell has no
+way to do that.
+
+When the active slot has had no usable card (absent, or present without
+applications, as binder_sim_status_changed_cb counts it) for 15 s, read
+the slot status again and, if exactly one other physical slot has a card
+and no logical slot uses it, map this logical slot to it, as a user's
+ActiveCardSlot would. The delay leaves a card that is still being read
+alone. With cards in more than one other slot nothing is done: the user
+knows which one they want. Each physical slot is switched to at most
+once until a usable card is reached, so two slots with blank cards are
+not switched between for ever. A simSlotsStatusChanged indication
+starts the same check, so a nano-SIM put in while an empty eUICC is
+mapped is still found.
+
+HIDL RadioConfig only, as the slot mapping itself.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_sim.c         | 197 +++++++++++++++++-
+ unit/unit_sim/unit_sim.c | 433 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 622 insertions(+), 8 deletions(-)
+
+diff --git a/src/binder_sim.c b/src/binder_sim.c
+index e083d91..83d161b 100644
+--- a/src/binder_sim.c
++++ b/src/binder_sim.c
+@@ -92,6 +92,12 @@ typedef struct binder_sim {
+     struct binder_sim_slot_set* slot_set;
+     guint32* slot_map;   /* logical slot -> physical slot */
+     guint slot_map_len;
++    guint32 slot_present;   /* Physical slots with a card in them */
++    guint32 slot_inactive;  /* Physical slots no logical slot uses */
++    guint32 slot_auto_tried; /* Switched to on our own, since a usable card */
++    gboolean slot_auto_wanted; /* Pick a slot once the status is in */
++    guint slot_auto_id;
++    gulong slot_ind_id[2];
+     RadioRequest* query_pin_retries_req;
+     GList* pin_cbd_list;
+     int retries[OFONO_SIM_PASSWORD_INVALID];
+@@ -1157,6 +1163,11 @@ binder_sim_app_changed_cb(
+     binder_sim_check_perm_lock((BinderSim*)user_data);
+ }
+ 
++static
++void
++binder_sim_auto_slot_check(
++    BinderSim* self);
++
+ static
+ void
+ binder_sim_status_changed_cb(
+@@ -1190,6 +1201,7 @@ binder_sim_status_changed_cb(
+             ofono_sim_inserted_notify(self->sim, FALSE);
+         }
+     }
++    binder_sim_auto_slot_check(self);
+ }
+ 
+ static
+@@ -2465,6 +2477,14 @@ binder_sim_refresh_cb(
+ 
+ #define BINDER_SIM_MAX_LOGICAL_SLOTS 8
+ 
++/*
++ * How long the active slot has to be without a usable card before another
++ * slot is tried: a card that is still being read reports ABSENT or no
++ * applications for a moment.
++ */
++#define BINDER_SIM_AUTO_SLOT_DELAY_SEC 15
++#define BINDER_SIM_SLOT_BIT(i) ((i) < 32 ? (1u << (i)) : 0u)
++
+ typedef struct binder_sim_slot_set {
+     guint index;
+     ofono_sim_set_active_card_slot_cb_t cb;
+@@ -2534,10 +2554,17 @@ binder_sim_parse_slots_status(
+     }
+ 
+     map = nlogical ? g_new0(guint32, nlogical) : NULL;
++    self->slot_present = self->slot_inactive = 0;
+     for (i = 0; i < count; i++) {
+         RadioSimSlotStatus slot;
+ 
+         memcpy(&slot, vec + i * elemsize, sizeof(slot));
++        if (slot.cardState == RADIO_CARD_STATE_PRESENT) {
++            self->slot_present |= BINDER_SIM_SLOT_BIT(i);
++        }
++        if (slot.slotState != RADIO_SLOT_STATE_ACTIVE) {
++            self->slot_inactive |= BINDER_SIM_SLOT_BIT(i);
++        }
+         if (slot.slotState == RADIO_SLOT_STATE_ACTIVE &&
+             slot.logicalSlotId < nlogical) {
+             map[slot.logicalSlotId] = (guint32) i;
+@@ -2554,7 +2581,8 @@ binder_sim_parse_slots_status(
+     self->slot_map = map;
+     self->slot_map_len = nlogical;
+ 
+-    DBG_(self, "%u physical slot(s), %u logical", (guint) count, nlogical);
++    DBG_(self, "%u physical slot(s), %u logical, cards 0x%x, inactive 0x%x",
++        (guint) count, nlogical, self->slot_present, self->slot_inactive);
+     ofono_sim_set_card_slot_count(self->sim, (guint) count);
+     return self->card->slot < self->slot_map_len;
+ }
+@@ -2600,6 +2628,152 @@ binder_sim_send_slot_mapping(
+     return self->slot_mapping_req != NULL;
+ }
+ 
++static
++gboolean
++binder_sim_card_usable(
++    const BinderSim* self)
++{
++    const BinderSimCard* card = self->card;
++
++    /* As binder_sim_status_changed_cb counts a SIM card */
++    return card->status && card->status->card_state ==
++        RADIO_CARD_STATE_PRESENT && card->app;
++}
++
++/*
++ * The one physical slot worth switching to: with a card, used by no
++ * logical slot, and not switched to already. -1 if there is none, or more
++ * than one (the user knows which, we don't); *n says how many there were.
++ */
++static
++int
++binder_sim_auto_slot_target(
++    guint32 present,
++    guint32 inactive,
++    guint32 tried,
++    guint* n)
++{
++    const guint32 candidates = present & inactive & ~tried;
++    int i, target = -1;
++
++    *n = 0;
++    for (i = 0; i < 32; i++) {
++        if (candidates & (1u << i)) {
++            target = i;
++            (*n)++;
++        }
++    }
++    return (*n == 1) ? target : -1;
++}
++
++static
++void
++binder_sim_auto_slot_done(
++    const struct ofono_error* error,
++    void* data)
++{
++    if (error->type != OFONO_ERROR_TYPE_NO_ERROR) {
++        ofono_warn("Could not switch to the slot with a card");
++    }
++}
++
++/*
++ * The active physical slot has had no usable card for a while: move to the
++ * slot that has one. A Pixel 6a with only an eSIM came up mapped to its
++ * empty nano-SIM slot after a reflash and stayed there (6 Dec 2026), and a
++ * user without a shell has no way to set ActiveCardSlot.
++ */
++static
++void
++binder_sim_auto_slot(
++    BinderSim* self)
++{
++    BinderSimSlotSet* set;
++    guint n;
++    int target;
++
++    if (binder_sim_card_usable(self) || self->slot_set ||
++        self->slot_mapping_req || self->card->slot >= self->slot_map_len) {
++        return;
++    }
++
++    target = binder_sim_auto_slot_target(self->slot_present,
++        self->slot_inactive, self->slot_auto_tried, &n);
++    if (target < 0) {
++        if (n) {
++            ofono_info("No usable card in slot %u, %u other slots have one",
++                self->slot_map[self->card->slot] + 1, n);
++        }
++        return;
++    }
++
++    ofono_info("No usable card in slot %u, switching to slot %u",
++        self->slot_map[self->card->slot] + 1, (guint) target + 1);
++    self->slot_auto_tried |= BINDER_SIM_SLOT_BIT((guint) target);
++    set = g_slice_new0(BinderSimSlotSet);
++    set->index = (guint) target;
++    set->cb = binder_sim_auto_slot_done;
++    set->data = self;
++    self->slot_set = set;
++    if (!binder_sim_send_slot_mapping(self)) {
++        binder_sim_slot_set_finish(self, FALSE);
++    }
++}
++
++static
++gboolean
++binder_sim_query_slots_status(
++    BinderSim* self);
++
++static
++gboolean
++binder_sim_auto_slot_timeout(
++    gpointer user_data)
++{
++    BinderSim* self = user_data;
++
++    self->slot_auto_id = 0;
++    if (!binder_sim_card_usable(self)) {
++        /* Fresh slot status: cards come and go in the other slots */
++        self->slot_auto_wanted = binder_sim_query_slots_status(self);
++    }
++    return G_SOURCE_REMOVE;
++}
++
++static
++void
++binder_sim_auto_slot_check(
++    BinderSim* self)
++{
++    /* Slot mapping is HIDL only, see binder_sim_query_slots_status */
++    if (!self->radio_config || radio_config_interface_type(self->radio_config)
++        != RADIO_INTERFACE_TYPE_HIDL) {
++        return;
++    }
++    if (binder_sim_card_usable(self)) {
++        /* Got there: any slot may be tried again next time */
++        self->slot_auto_tried = 0;
++        gutil_source_remove(self->slot_auto_id);
++        self->slot_auto_id = 0;
++    } else if (self->card->status && !self->slot_auto_id) {
++        self->slot_auto_id = g_timeout_add_seconds(
++            BINDER_SIM_AUTO_SLOT_DELAY_SEC, binder_sim_auto_slot_timeout,
++            self);
++    }
++}
++
++/* A card went into or out of a slot, maybe one we are not mapped to */
++static
++void
++binder_sim_slots_status_ind(
++    RadioConfig* config,
++    RADIO_CONFIG_IND code,
++    const GBinderReader* args,
++    gpointer user_data)
++{
++    binder_sim_auto_slot_check((BinderSim*)user_data);
++}
++
+ static
+ void
+ binder_sim_slots_status_cb(
+@@ -2630,6 +2804,11 @@ binder_sim_slots_status_cb(
+             ofono_error("No slot mapping available");
+             binder_sim_slot_set_finish(self, FALSE);
+         }
++    } else if (self->slot_auto_wanted) {
++        self->slot_auto_wanted = FALSE;
++        if (ok) {
++            binder_sim_auto_slot(self);
++        }
+     }
+ }
+ 
+@@ -2776,7 +2955,16 @@ binder_sim_register(
+     self->idle_id = 0;
+ 
+     ofono_sim_register(self->sim);
+-    binder_sim_query_slots_status(self);
++    if (binder_sim_query_slots_status(self)) {
++        self->slot_ind_id[0] =
++            radio_config_add_indication_observer(self->radio_config,
++                RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED,
++                binder_sim_slots_status_ind, self);
++        self->slot_ind_id[1] =
++            radio_config_add_indication_observer(self->radio_config,
++                RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED_1_2,
++                binder_sim_slots_status_ind, self);
++    }
+ 
+     /* Register for change notifications */
+     self->card_event_id[SIM_CARD_STATUS_EVENT] =
+@@ -2847,6 +3035,11 @@ static void binder_sim_remove(struct ofono_sim *sim)
+     radio_request_group_unref(self->network_g);
+     radio_request_drop(self->slots_status_req);
+     radio_request_drop(self->slot_mapping_req);
++    gutil_source_remove(self->slot_auto_id);
++    if (self->radio_config) {
++        radio_config_remove_all_handlers(self->radio_config,
++            self->slot_ind_id);
++    }
+     radio_config_unref(self->radio_config);
+     if (self->slot_set) {
+         g_slice_free(BinderSimSlotSet, self->slot_set);
+diff --git a/unit/unit_sim/unit_sim.c b/unit/unit_sim/unit_sim.c
+index 79cd7d0..5ce9ae0 100644
+--- a/unit/unit_sim/unit_sim.c
++++ b/unit/unit_sim/unit_sim.c
+@@ -27,6 +27,8 @@ GLOG_MODULE_DEFINE("unit_sim");
+ struct radio_request {
+     int refcount;
+     RADIO_REQ code;
++    gboolean config; /* code is a RADIO_CONFIG_REQ */
++    RadioConfigRequestCompleteFunc config_complete;
+     RadioRequestCompleteFunc complete;
+     GDestroyNotify destroy;
+     gpointer user_data;
+@@ -52,6 +54,9 @@ static struct test_state {
+     void* sim_data; /* ofono_sim_get_data() */
+     guint reset_done;   /* reset_card callbacks */
+     enum ofono_error_type reset_error; /* What the last one got */
++    guint warnings; /* ofono_warn() calls */
++    gulong config_handler_id; /* Last indication observer id */
++    guint config_handlers; /* Indication observers added, not removed */
+ } test;
+ 
+ /*==========================================================================*
+@@ -62,7 +67,7 @@ void ofono_dbg(const struct ofono_debug_desc* desc,
+     const char* format, ...) {}
+ void ofono_debug(const char* format, ...) {}
+ void ofono_info(const char* format, ...) {}
+-void ofono_warn(const char* format, ...) {}
++void ofono_warn(const char* format, ...) { test.warnings++; }
+ void ofono_error(const char* format, ...) { test.errors++; }
+ 
+ void
+@@ -270,17 +275,73 @@ radio_client_remove_handlers(
+     memset(ids, 0, sizeof(*ids) * count);
+ }
+ 
++/* Only the slot tests have a RadioConfig, and it is never freed */
+ RadioConfig* radio_config_new(void)
+     { TEST_NOT_REACHED(NULL); }
+ void radio_config_unref(RadioConfig* config)
+     { g_assert(!config); }
+ RADIO_INTERFACE_TYPE radio_config_interface_type(RadioConfig* config)
+-    { TEST_NOT_REACHED(RADIO_INTERFACE_TYPE_NONE); }
+-RadioRequest* radio_config_request_new(RadioConfig* config,
+-    RADIO_CONFIG_REQ code, GBinderWriter* args,
+-    RadioConfigRequestCompleteFunc complete, GDestroyNotify destroy,
++    { g_assert(config); return RADIO_INTERFACE_TYPE_HIDL; }
++
++RadioRequest*
++radio_config_request_new(
++    RadioConfig* config,
++    RADIO_CONFIG_REQ code,
++    GBinderWriter* args,
++    RadioConfigRequestCompleteFunc complete,
++    GDestroyNotify destroy,
+     void* user_data)
+-    { TEST_NOT_REACHED(NULL); }
++{
++    RadioRequest* req = radio_request_new2(NULL, (RADIO_REQ) code, args,
++        NULL, destroy, user_data);
++
++    g_assert(config);
++    req->config = TRUE;
++    req->config_complete = complete;
++    return req;
++}
++
++gulong
++radio_config_add_indication_observer(
++    RadioConfig* config,
++    RADIO_CONFIG_IND code,
++    RadioConfigIndicationObserverFunc func,
++    gpointer user_data)
++{
++    test.config_handlers++;
++    return ++test.config_handler_id;
++}
++
++void
++radio_config_remove_handlers(
++    RadioConfig* config,
++    gulong* ids,
++    int count)
++{
++    int i;
++
++    for (i = 0; i < count; i++) {
++        if (ids[i]) {
++            test.config_handlers--;
++            ids[i] = 0;
++        }
++    }
++}
++
++/*
++ * The fake requests come with an empty writer, which drops what is added
++ * to it: free a cleanup's data at once, as libgbinder would with the parcel.
++ */
++void
++gbinder_writer_add_cleanup(
++    GBinderWriter* writer,
++    GDestroyNotify destroy,
++    gpointer ptr)
++{
++    if (destroy) {
++        destroy(ptr);
++    }
++}
+ 
+ /*==========================================================================*
+  * The SIM under test
+@@ -902,6 +963,358 @@ test_apdu_endless(
+     test_apdu_teardown(&setup);
+ }
+ 
++/*==========================================================================*
++ * Switching to the slot with the card
++ *==========================================================================*/
++
++static int test_config_dummy;
++#define TEST_CONFIG ((RadioConfig*)&test_config_dummy)
++
++/* One logical slot, mapped to physical slot active of count */
++static
++void
++test_slots_init(
++    TestSetup* setup,
++    guint active,
++    guint32 present)
++{
++    BinderSim* self;
++
++    test_setup_init(setup);
++    self = setup->self;
++    self->radio_config = TEST_CONFIG;
++    self->slot_map = g_new0(guint32, 1);
++    self->slot_map[0] = active;
++    self->slot_map_len = 1;
++    self->slot_present = present;
++    self->slot_inactive = 0x7 & ~(1u << active);
++    setup->card->slot = 0;
++}
++
++static
++void
++test_slots_deinit(
++    TestSetup* setup)
++{
++    BinderSim* self = setup->self;
++
++    gutil_source_remove(self->slot_auto_id);
++    radio_request_drop(self->slots_status_req);
++    radio_request_drop(self->slot_mapping_req);
++    if (self->slot_set) {
++        g_slice_free(BinderSimSlotSet, self->slot_set);
++    }
++    g_free(self->slot_map);
++    self->radio_config = NULL;
++    test_setup_deinit(setup);
++}
++
++/* How many config requests with this code are pending */
++static
++guint
++test_config_pending(
++    RADIO_CONFIG_REQ code)
++{
++    guint i, n = 0;
++
++    for (i = 0; i < test.pending->len; i++) {
++        const RadioRequest* req = g_ptr_array_index(test.pending, i);
++
++        if (req->config && req->code == (RADIO_REQ) code) {
++            n++;
++        }
++    }
++    return n;
++}
++
++/* How many config requests are pending */
++static
++guint
++test_config_requests(
++    void)
++{
++    guint i, n = 0;
++
++    for (i = 0; i < test.pending->len; i++) {
++        n += ((const RadioRequest*) g_ptr_array_index(test.pending, i))->config;
++    }
++    return n;
++}
++
++/* Complete the pending config request with this code */
++static
++void
++test_config_complete(
++    RADIO_CONFIG_REQ code,
++    RADIO_ERROR error)
++{
++    guint i;
++
++    for (i = 0; i < test.pending->len; i++) {
++        RadioRequest* req = g_ptr_array_index(test.pending, i);
++
++        if (req->config && req->code == (RADIO_REQ) code) {
++            GBinderReader reader;
++
++            memset(&reader, 0, sizeof(reader));
++            g_ptr_array_remove_index(test.pending, i);
++            req->config_complete(req, RADIO_TX_STATUS_OK,
++                RADIO_CONFIG_RESP_NONE, error, &reader, req->user_data);
++            radio_request_unref(req);
++            return;
++        }
++    }
++    g_assert_not_reached();
++}
++
++/* Only a lone card in a slot nobody uses is a target */
++static
++void
++test_slot_target(
++    void)
++{
++    guint n;
++
++    g_assert_cmpint(binder_sim_auto_slot_target(0x2, 0x6, 0, &n), ==, 1);
++    g_assert_cmpuint(n, ==, 1);
++    /* No card anywhere else */
++    g_assert_cmpint(binder_sim_auto_slot_target(0x0, 0x6, 0, &n), ==, -1);
++    g_assert_cmpuint(n, ==, 0);
++    /* The card is in a slot another logical slot uses */
++    g_assert_cmpint(binder_sim_auto_slot_target(0x2, 0x4, 0, &n), ==, -1);
++    g_assert_cmpuint(n, ==, 0);
++    /* Two cards: the user picks */
++    g_assert_cmpint(binder_sim_auto_slot_target(0x6, 0x6, 0, &n), ==, -1);
++    g_assert_cmpuint(n, ==, 2);
++    /* Tried already */
++    g_assert_cmpint(binder_sim_auto_slot_target(0x2, 0x6, 0x2, &n), ==, -1);
++    g_assert_cmpuint(n, ==, 0);
++    /* Tried one of two leaves the other */
++    g_assert_cmpint(binder_sim_auto_slot_target(0x6, 0x6, 0x2, &n), ==, 2);
++    /* The top slot counts */
++    g_assert_cmpint(binder_sim_auto_slot_target(0x80000000u, 0x80000000u,
++        0, &n), ==, 31);
++}
++
++/* No card in the active slot: the slot with one after the delay */
++static
++void
++test_slot_switch(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    g_assert(self->slot_auto_id);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++
++    /* The delay is over: what is in the slots now */
++    g_assert(!binder_sim_auto_slot_timeout(self));
++    g_assert(!self->slot_auto_id);
++    g_assert(self->slot_auto_wanted);
++    g_assert_cmpuint(test_config_pending(
++        RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS), ==, 1);
++
++    /* No status: nothing is switched, and no longer wanted */
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++    g_assert(!self->slot_auto_wanted);
++    g_assert(!self->slot_set);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++    test_slots_deinit(&setup);
++}
++
++/* What binder_sim_auto_slot sends */
++static
++void
++test_slot_mapping_sent(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    binder_sim_auto_slot(self);
++    g_assert(self->slot_set);
++    g_assert_cmpuint(self->slot_set->index, ==, 1);
++    g_assert_cmpuint(self->slot_auto_tried, ==, 0x2);
++    g_assert_cmpuint(test_config_pending(
++        RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING), ==, 1);
++
++    /* Done: the new map is asked for, nothing is reported to D-Bus */
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_NONE);
++    g_assert(!self->slot_set);
++    g_assert_cmpuint(test.warnings, ==, 0);
++    g_assert_cmpuint(test_config_pending(
++        RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS), ==, 1);
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++    test_slots_deinit(&setup);
++}
++
++/* The modem refuses the mapping */
++static
++void
++test_slot_mapping_fails(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    binder_sim_auto_slot(self);
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_GENERIC_FAILURE);
++    g_assert(!self->slot_set);
++    g_assert_cmpuint(test.warnings, ==, 1);
++    /* Not that slot again until a card works */
++    binder_sim_auto_slot(self);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++    test_slots_deinit(&setup);
++}
++
++/* Nothing is switched in these cases */
++static
++void
++test_slot_stays(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    /* The card works */
++    test_slots_init(&setup, 0, 0x3);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 1);
++    g_assert(!self->slot_auto_id);
++    binder_sim_auto_slot(self);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++    test_slots_deinit(&setup);
++
++    /* Cards in two other slots */
++    test_slots_init(&setup, 0, 0x6);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    binder_sim_auto_slot(self);
++    g_assert(!self->slot_set);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++    test_slots_deinit(&setup);
++
++    /* The user is switching */
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    self->slot_set = g_slice_new0(BinderSimSlotSet);
++    binder_sim_auto_slot(self);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++    test_slots_deinit(&setup);
++
++    /* A logical slot without a physical one (the second modem) */
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    setup.card->slot = 1;
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    binder_sim_auto_slot(self);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++    test_slots_deinit(&setup);
++
++    /* The card status is not in yet: no timer */
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    binder_sim_status_changed_cb(setup.card, self);
++    g_assert(!self->slot_auto_id);
++    test_slots_deinit(&setup);
++}
++
++/* A usable card stops the timer and forgets the tried slots */
++static
++void
++test_slot_card_comes(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    self->slot_auto_tried = 0x2;
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 0);
++    g_assert(self->slot_auto_id);
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 1);
++    g_assert(!self->slot_auto_id);
++    g_assert_cmpuint(self->slot_auto_tried, ==, 0);
++
++    /* Still usable when the delay would have been over */
++    g_assert(!binder_sim_auto_slot_timeout(self));
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++    test_slots_deinit(&setup);
++}
++
++/* Two cards without applications: each tried once, then left alone */
++static
++void
++test_slot_no_ping_pong(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    test_slots_init(&setup, 0, 0x3);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 0);
++    binder_sim_auto_slot(self);
++    g_assert_cmpuint(self->slot_set->index, ==, 1);
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_NONE);
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++
++    /* Now on physical slot 1, which has no applications either */
++    self->slot_map[0] = 1;
++    self->slot_inactive = 0x5;
++    binder_sim_auto_slot(self);
++    g_assert_cmpuint(self->slot_set->index, ==, 0);
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_NONE);
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++
++    self->slot_map[0] = 0;
++    self->slot_inactive = 0x6;
++    binder_sim_auto_slot(self);
++    g_assert(!self->slot_set);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++    test_slots_deinit(&setup);
++}
++
++/* A card in another slot comes and goes: the indication rechecks */
++static
++void
++test_slot_indication(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    test_slots_init(&setup, 1, 0x1);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 0);
++    gutil_source_remove(self->slot_auto_id);
++    self->slot_auto_id = 0;
++    binder_sim_slots_status_ind(TEST_CONFIG,
++        RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED, NULL, self);
++    g_assert(self->slot_auto_id);
++    test_slots_deinit(&setup);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -924,6 +1337,14 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("apdu_data_with_first_61"),
+         test_apdu_data_with_first_61);
+     g_test_add_func(TEST_("apdu_endless"), test_apdu_endless);
++    g_test_add_func(TEST_("slot_target"), test_slot_target);
++    g_test_add_func(TEST_("slot_switch"), test_slot_switch);
++    g_test_add_func(TEST_("slot_mapping_sent"), test_slot_mapping_sent);
++    g_test_add_func(TEST_("slot_mapping_fails"), test_slot_mapping_fails);
++    g_test_add_func(TEST_("slot_stays"), test_slot_stays);
++    g_test_add_func(TEST_("slot_card_comes"), test_slot_card_comes);
++    g_test_add_func(TEST_("slot_no_ping_pong"), test_slot_no_ping_pong);
++    g_test_add_func(TEST_("slot_indication"), test_slot_indication);
+     return g_test_run();
+ }
+ 

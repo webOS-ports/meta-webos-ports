@@ -1,0 +1,1056 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Leave the radio on when only oFono restarts
+
+oFono switches the radio off when it starts ("some modem adaptations
+like to receive power off request at startup") and, with data
+disallowed, when it stops: it powers its modems down on SIGTERM. When
+systemd restarts ofonod, the modem goes off the network for nothing. On
+a Pixel 3a (14 Dec 2026) Qualcomm's RIL detaches from LTE for
+setDataAllowed(false) and goes to low power for setRadioPower(false),
+and IMS lost its registration on every restart; the next oFono only had
+to bring everything back. (At boot the RIL itself ignores the first
+power off, BOOTUP_RADIO_POWER_OFF, so only restarts suffered.)
+
+Android never powers the radio off when its phone process starts, only
+switches it on when it's off (ServiceStateTracker.setPowerStateToDesired),
+and off when asked or when the device shuts down.
+
+With the new slot option keepRadioOnRestart the radio is left as it is
+at start, and setRadioPower(false) and setDataAllowed(false) aren't sent
+when only oFono is stopping: its own systemd unit (from its cgroup) is
+deactivating while the system is up, as systemctl show tells. oFono
+doesn't tell its plugins that it's exiting, and powering the modems
+down on SIGTERM looks the same as any other power down, so that is asked
+where the request would be made. Airplane mode, a data SIM switch and
+the system going down are unchanged, and so is everything when the
+state can't be told (ofonod not run by systemd, no systemctl).
+
+The option is off by default, for the modem adaptations that want the
+power off at start.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile                         |   1 +
+ binder.conf                      |  12 ++
+ src/binder_data.c                |  28 +++-
+ src/binder_plugin.c              |  15 +-
+ src/binder_radio.c               |  49 +++++-
+ src/binder_radio.h               |  16 ++
+ src/binder_restart.c             | 130 ++++++++++++++++
+ src/binder_restart.h             |  44 ++++++
+ src/binder_types.h               |   1 +
+ unit/Makefile                    |   1 +
+ unit/unit_data/unit_data.c       |  44 ++++++
+ unit/unit_radio/unit_radio.c     | 144 ++++++++++++++++++
+ unit/unit_restart/Makefile       |   8 +
+ unit/unit_restart/unit_restart.c | 252 +++++++++++++++++++++++++++++++
+ 14 files changed, 735 insertions(+), 10 deletions(-)
+ create mode 100644 src/binder_restart.c
+ create mode 100644 src/binder_restart.h
+ create mode 100644 unit/unit_restart/Makefile
+ create mode 100644 unit/unit_restart/unit_restart.c
+
+diff --git a/Makefile b/Makefile
+index ce1e97a..91c8577 100644
+--- a/Makefile
++++ b/Makefile
+@@ -70,6 +70,7 @@ SRC = \
+   binder_radio.c \
+   binder_radio_caps.c \
+   binder_radio_settings.c \
++  binder_restart.c \
+   binder_system.c \
+   binder_sim.c \
+   binder_sim_card.c \
+diff --git a/binder.conf b/binder.conf
+index 257183f..c235aa0 100644
+--- a/binder.conf
++++ b/binder.conf
+@@ -127,6 +127,18 @@
+ #
+ #rememberInitialAttachApn=false
+ 
++# oFono switches the radio off when it starts (some modem adaptations
++# want that) and, with data disallowed, when it stops. With this option
++# the radio is left as it is at start, and neither is done when only oFono
++# is stopping: its systemd unit is deactivating while the system is up. On
++# some modems (Qualcomm's) both take the modem off the network and off IMS,
++# only for the next oFono to bring it back. When oFono is stopped for good,
++# the modem stays on the network.
++#
++# Default false
++#
++#keepRadioOnRestart=false
++
+ # setDataAllowed request may or may not be supported by your modem.
+ # This option allows you to disable use of this request.
+ # Possible values are on and off
+diff --git a/src/binder_data.c b/src/binder_data.c
+index f9cb466..68df8e5 100644
+--- a/src/binder_data.c
++++ b/src/binder_data.c
+@@ -18,6 +18,7 @@
+ #include "binder_base.h"
+ #include "binder_data.h"
+ #include "binder_radio.h"
++#include "binder_restart.h"
+ #include "binder_network.h"
+ #include "binder_sim_settings.h"
+ #include "binder_util.h"
+@@ -138,6 +139,8 @@ typedef struct binder_data_object {
+     gulong network_client_restricted_state_change_id;
+     GHashTable* call_info; /* cid => BinderDataCallInfo */
+     gboolean downgraded_tech; /* Status 55 workaround */
++    gboolean keep_on_restart;
++    gboolean keep_allowed;
+ } BinderDataObject;
+ 
+ typedef BinderBaseClass BinderDataObjectClass;
+@@ -2969,6 +2972,7 @@ binder_data_new(
+         self->log_prefix = binder_dup_prefix(name);
+         self->profile_config = config->data_profile_config;
+         self->slot = config->slot;
++        self->keep_on_restart = config->keep_radio_on_restart;
+         self->api = api;
+         self->g = radio_request_group_new(clients->data_client);
+         self->dm = binder_data_manager_ref(dm);
+@@ -3159,6 +3163,27 @@ binder_data_cancel_all_requests(
+     }
+ }
+ 
++/*
++ * Whether the modem is left with data allowed, because only oFono is
++ * stopping (keepRadioOnRestart): in some modems (Qualcomm's) disallowing
++ * it detaches from the network.
++ */
++static
++gboolean
++binder_data_keep_allowed_in_modem(
++    BinderDataObject* self)
++{
++    if (self->keep_on_restart && !self->keep_allowed &&
++        binder_restart_only_ofono_stopping()) {
++        /* There's no way back, oFono is on its way out */
++        self->keep_allowed = TRUE;
++    }
++    if (self->keep_allowed) {
++        DBG_(self, "leaving data allowed in the modem");
++    }
++    return self->keep_allowed;
++}
++
+ static
+ void
+ binder_data_disallow(
+@@ -3182,7 +3207,8 @@ binder_data_disallow(
+     binder_data_deactivate_all(self);
+ 
+     /* Tell the modem that the data is now disabled */
+-    if (!binder_data_allow_submit_request(self, FALSE)) {
++    if (binder_data_keep_allowed_in_modem(self) ||
++        !binder_data_allow_submit_request(self, FALSE)) {
+         self->flags &= ~BINDER_DATA_FLAG_ON;
+         GASSERT(!binder_data_is_allowed(self));
+         DBG_(self, "data off");
+diff --git a/src/binder_plugin.c b/src/binder_plugin.c
+index c4e2994..ac2613b 100644
+--- a/src/binder_plugin.c
++++ b/src/binder_plugin.c
+@@ -162,6 +162,7 @@
+ #define BINDER_CONF_SLOT_DISABLE_FEATURES     "disableFeatures"
+ #define BINDER_CONF_SLOT_EMPTY_PIN_QUERY      "emptyPinQuery"
+ #define BINDER_CONF_SLOT_REMEMBER_IA_APN      "rememberInitialAttachApn"
++#define BINDER_CONF_SLOT_KEEP_RADIO_ON_RESTART "keepRadioOnRestart"
+ #define BINDER_CONF_SLOT_DEVMON               "deviceStateTracking"
+ #define BINDER_CONF_SLOT_USE_DATA_PROFILES    "useDataProfiles"
+ #define BINDER_CONF_SLOT_DEFAULT_DATA_PROFILE_ID "defaultDataProfileId"
+@@ -191,6 +192,7 @@
+ #define BINDER_DEFAULT_SLOT_FEATURES          BINDER_FEATURE_ALL
+ #define BINDER_DEFAULT_SLOT_EMPTY_PIN_QUERY   TRUE
+ #define BINDER_DEFAULT_SLOT_REMEMBER_IA_APN   FALSE
++#define BINDER_DEFAULT_SLOT_KEEP_RADIO_ON_RESTART FALSE
+ #define BINDER_DEFAULT_SLOT_RADIO_POWER_CYCLE FALSE
+ #define BINDER_DEFAULT_SLOT_CONFIRM_RADIO_POWER_ON FALSE
+ #define BINDER_DEFAULT_SLOT_QUERY_AVAILABLE_BAND_MODE TRUE
+@@ -1321,7 +1323,9 @@ binder_slot_create_io(
+     BinderSlotIo* io = g_new0(BinderSlotIo, 1);
+     const BinderApi* api = plugin->api;
+ 
+-    io->radio = binder_radio_new(clients->modem_client, slot->name);
++    io->radio = binder_radio_new_full(clients->modem_client, slot->name,
++        slot->config.keep_radio_on_restart ?
++        BINDER_RADIO_FLAG_KEEP_ON_RESTART : BINDER_RADIO_FLAGS_NONE);
+ 
+     /* Register RADIO_STATE_CHANGED handler only if we need one */
+     if (slot->config.confirm_radio_power_on) {
+@@ -1749,6 +1753,7 @@ binder_plugin_create_slot(
+         BINDER_DEFAULT_SLOT_PREFER_LTE_SIGNAL_STRENGTH;
+     config->empty_pin_query = BINDER_DEFAULT_SLOT_EMPTY_PIN_QUERY;
+     config->remember_ia_apn = BINDER_DEFAULT_SLOT_REMEMBER_IA_APN;
++    config->keep_radio_on_restart = BINDER_DEFAULT_SLOT_KEEP_RADIO_ON_RESTART;
+     config->radio_power_cycle = BINDER_DEFAULT_SLOT_RADIO_POWER_CYCLE;
+     config->confirm_radio_power_on = BINDER_DEFAULT_SLOT_CONFIRM_RADIO_POWER_ON;
+     config->features = BINDER_DEFAULT_SLOT_FEATURES;
+@@ -1912,6 +1917,14 @@ binder_plugin_create_slot(
+             config->remember_ia_apn ? "yes" : "no");
+     }
+ 
++    /* keepRadioOnRestart */
++    if (ofono_conf_get_boolean(file, group,
++        BINDER_CONF_SLOT_KEEP_RADIO_ON_RESTART,
++        &config->keep_radio_on_restart)) {
++        DBG("%s: " BINDER_CONF_SLOT_KEEP_RADIO_ON_RESTART " %s", group,
++            config->keep_radio_on_restart ? "yes" : "no");
++    }
++
+     /* useDataProfiles */
+     if (ofono_conf_get_boolean(file, group,
+         BINDER_CONF_SLOT_USE_DATA_PROFILES, &dpc->use_data_profiles)) {
+diff --git a/src/binder_radio.c b/src/binder_radio.c
+index f9282db..2c17d99 100644
+--- a/src/binder_radio.c
++++ b/src/binder_radio.c
+@@ -17,6 +17,7 @@
+ #include "binder_base.h"
+ #include "binder_log.h"
+ #include "binder_radio.h"
++#include "binder_restart.h"
+ #include "binder_util.h"
+ 
+ #include <radio_client.h>
+@@ -50,6 +51,8 @@ typedef struct binder_radio_object {
+     gboolean power_cycle;
+     gboolean next_state_valid;
+     gboolean next_state;
++    gboolean keep_on_restart;
++    gboolean keep_power;
+ } BinderRadioObject;
+ 
+ #define POWER_RETRY_MS (1000)
+@@ -187,10 +190,21 @@ binder_radio_submit_power_request(
+ {
+     const BinderRadioApi* api = self->api;
+     GBinderWriter writer;
+-    RadioRequest* req = radio_request_new(self->client,
+-        api->set_radio_power_req, &writer,
+-        binder_radio_power_request_cb, NULL, self);
++    RadioRequest* req;
++
++    if (!on && self->keep_on_restart && !self->keep_power &&
++        binder_restart_only_ofono_stopping()) {
++        /* There's no way back, oFono is on its way out */
++        self->keep_power = TRUE;
++    }
++    if (!on && self->keep_power) {
++        DBG_(self, "leaving the radio as it is");
++        self->next_state_valid = FALSE;
++        return;
++    }
+ 
++    req = radio_request_new(self->client, api->set_radio_power_req, &writer,
++        binder_radio_power_request_cb, NULL, self);
+     GASSERT(!self->pending_req);
+     self->next_state_valid = FALSE;
+     self->next_state = on;
+@@ -381,6 +395,15 @@ BinderRadio*
+ binder_radio_new(
+     RadioClient* client,
+     const char* log_prefix)
++{
++    return binder_radio_new_full(client, log_prefix, BINDER_RADIO_FLAGS_NONE);
++}
++
++BinderRadio*
++binder_radio_new_full(
++    RadioClient* client,
++    const char* log_prefix,
++    BINDER_RADIO_FLAGS flags)
+ {
+     BinderRadioObject* self = g_object_new(THIS_TYPE, NULL);
+     const RADIO_INTERFACE hidl = radio_client_interface(client);
+@@ -398,14 +421,24 @@ binder_radio_new(
+ 
+     self->state_event_id = radio_client_add_indication_handler(client,
+         api->radio_state_change_ind, binder_radio_state_changed, self);
+-    /*
+-     * Some modem adaptations like to receive power off request at startup
+-     * even if radio is already off. Make those happy.
+-     */
+-    binder_radio_submit_power_request(self, FALSE);
++    self->keep_on_restart = (flags & BINDER_RADIO_FLAG_KEEP_ON_RESTART) != 0;
++    if (self->keep_on_restart) {
++        /*
++         * The radio stays as it is until oFono wants it on or off, and
++         * the RIL tells what it is with radioStateChanged.
++         */
++        DBG_(self, "leaving the radio as it is");
++    } else {
++        /*
++         * Some modem adaptations like to receive power off request at
++         * startup even if radio is already off. Make those happy.
++         */
++        binder_radio_submit_power_request(self, FALSE);
++    }
+     return &self->pub;
+ }
+ 
++
+ BinderRadio*
+ binder_radio_ref(
+     BinderRadio* radio)
+diff --git a/src/binder_radio.h b/src/binder_radio.h
+index 47a4679..641b79a 100644
+--- a/src/binder_radio.h
++++ b/src/binder_radio.h
+@@ -37,12 +37,28 @@ void
+     BINDER_RADIO_PROPERTY property,
+     void* user_data);
+ 
++typedef enum binder_radio_flags {
++    BINDER_RADIO_FLAGS_NONE = 0,
++    /*
++     * Leave the radio as it is at start rather than switching it off
++     * first, and when only oFono is stopping (binder_restart.h)
++     */
++    BINDER_RADIO_FLAG_KEEP_ON_RESTART = 0x01
++} BINDER_RADIO_FLAGS;
++
+ BinderRadio*
+ binder_radio_new(
+     RadioClient* client,
+     const char* log_prefix)
+     BINDER_INTERNAL;
+ 
++BinderRadio*
++binder_radio_new_full(
++    RadioClient* client,
++    const char* log_prefix,
++    BINDER_RADIO_FLAGS flags)
++    BINDER_INTERNAL;
++
+ BinderRadio*
+ binder_radio_ref(
+     BinderRadio* radio)
+diff --git a/src/binder_restart.c b/src/binder_restart.c
+new file mode 100644
+index 0000000..6f8a295
+--- /dev/null
++++ b/src/binder_restart.c
+@@ -0,0 +1,130 @@
++/*
++ * oFono - Open Source Telephony - binder based adaptation
++ *
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++#include "binder_restart.h"
++
++#include <ofono/log.h>
++
++#include <string.h>
++
++#define BINDER_RESTART_CGROUP "/proc/self/cgroup"
++
++/* The .service the process runs in, from its cgroup */
++static
++char*
++binder_restart_unit(
++    const char* cgroup)
++{
++    char* unit = NULL;
++    char* buf = NULL;
++
++    if (g_file_get_contents(cgroup, &buf, NULL, NULL)) {
++        char** lines = g_strsplit(buf, "\n", -1);
++        char** l;
++
++        for (l = lines; *l && !unit; l++) {
++            /* The unified hierarchy: 0::/system.slice/ofono.service */
++            if (g_str_has_prefix(*l, "0::/")) {
++                const char* name = strrchr(*l, '/') + 1;
++
++                if (g_str_has_suffix(name, ".service")) {
++                    unit = g_strdup(name);
++                }
++            }
++        }
++        g_strfreev(lines);
++        g_free(buf);
++    }
++    return unit;
++}
++
++static
++char*
++binder_restart_systemctl_show(
++    const char* property,
++    const char* unit)
++{
++    const char* argv[] = { "systemctl", "show", "-P", property, unit, NULL };
++    char* out = NULL;
++
++    if (g_spawn_sync(NULL, (char**) argv, NULL, G_SPAWN_SEARCH_PATH |
++        G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &out, NULL, NULL, NULL) &&
++        out) {
++        g_strstrip(out);
++        DBG("%s %s", property, out);
++        return out;
++    }
++    g_free(out);
++    return NULL;
++}
++
++static
++gboolean
++binder_restart_system_up(
++    const char* state)
++{
++    static const char* up[] = {
++        "initializing", "starting", "running", "degraded", "maintenance"
++    };
++    guint i;
++
++    for (i = 0; i < G_N_ELEMENTS(up); i++) {
++        if (!g_strcmp0(state, up[i])) {
++            return TRUE;
++        }
++    }
++    /* stopping, offline, unknown, or nothing */
++    return FALSE;
++}
++
++static
++gboolean
++binder_restart_only_ofono_stopping_in(
++    const char* cgroup)
++{
++    gboolean only_ofono = FALSE;
++    char* unit = binder_restart_unit(cgroup);
++
++    if (unit) {
++        char* active = binder_restart_systemctl_show("ActiveState", unit);
++
++        if (!g_strcmp0(active, "deactivating")) {
++            /* Without a unit, the manager's own properties */
++            char* system = binder_restart_systemctl_show("SystemState", NULL);
++
++            only_ofono = binder_restart_system_up(system);
++            g_free(system);
++        }
++        g_free(active);
++        g_free(unit);
++    }
++    DBG("%s", only_ofono ? "only oFono is stopping" : "not only oFono");
++    return only_ofono;
++}
++
++gboolean
++binder_restart_only_ofono_stopping(
++    void)
++{
++    return binder_restart_only_ofono_stopping_in(BINDER_RESTART_CGROUP);
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/binder_restart.h b/src/binder_restart.h
+new file mode 100644
+index 0000000..66565d8
+--- /dev/null
++++ b/src/binder_restart.h
+@@ -0,0 +1,44 @@
++/*
++ * oFono - Open Source Telephony - binder based adaptation
++ *
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++#ifndef BINDER_RESTART_H
++#define BINDER_RESTART_H
++
++#include "binder_types.h"
++
++/*
++ * Whether only oFono is stopping (being restarted, or stopped) and the
++ * system isn't going down: oFono's own systemd unit is deactivating and
++ * the system is up. FALSE when that can't be told, ofonod not running
++ * under systemd for one.
++ *
++ * oFono powers its modems down on SIGTERM before it unloads its plugins,
++ * and its plugins can't tell that from being powered down otherwise, so
++ * this is asked where the radio would be switched off.
++ */
++gboolean
++binder_restart_only_ofono_stopping(
++    void)
++    BINDER_INTERNAL;
++
++#endif /* BINDER_RESTART_H */
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/binder_types.h b/src/binder_types.h
+index bdd7401..ad8f7ca 100644
+--- a/src/binder_types.h
++++ b/src/binder_types.h
+@@ -80,6 +80,7 @@ typedef struct binder_slot_config {
+     gboolean prefer_lte_signal_strength;
+     gboolean use_start_stop_dtmf;
+     gboolean remember_ia_apn;
++    gboolean keep_radio_on_restart;
+     BinderDataProfileConfig data_profile_config;
+     GUtilInts* local_hangup_reasons;
+     GUtilInts* remote_hangup_reasons;
+diff --git a/unit/Makefile b/unit/Makefile
+index 3eace6b..0151b45 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -18,6 +18,7 @@ all:
+ 	@$(MAKE) -C unit_oplist $*
+ 	@$(MAKE) -C unit_radio $*
+ 	@$(MAKE) -C unit_radio_caps $*
++	@$(MAKE) -C unit_restart $*
+ 	@$(MAKE) -C unit_sim $*
+ 	@$(MAKE) -C unit_sim_card $*
+ 	@$(MAKE) -C unit_sim_settings $*
+diff --git a/unit/unit_data/unit_data.c b/unit/unit_data/unit_data.c
+index a71527f..8f02e93 100644
+--- a/unit/unit_data/unit_data.c
++++ b/unit/unit_data/unit_data.c
+@@ -29,6 +29,17 @@ GKeyFile* ofono_storage_open(const char* imsi, const char* store)
+ void ofono_storage_close(const char* imsi, const char* store,
+     GKeyFile* keyfile, ofono_bool_t save) {}
+ 
++static gboolean test_only_ofono;
++static guint test_restart_checks;
++
++gboolean
++binder_restart_only_ofono_stopping(
++    void)
++{
++    test_restart_checks++;
++    return test_only_ofono;
++}
++
+ #define TEST_(t) "/data/" t
+ 
+ static struct test_writer_log {
+@@ -643,6 +654,38 @@ test_data_call_1_6_addresses(
+     binder_data_call_free(call);
+ }
+ 
++/* keepRadioOnRestart: data is left allowed only when only oFono stops */
++static
++void
++test_keep_allowed(
++    void)
++{
++    BinderDataObject obj;
++
++    memset(&obj, 0, sizeof(obj));
++    obj.log_prefix = "";
++
++    /* Without the option it's never asked */
++    test_only_ofono = TRUE;
++    test_restart_checks = 0;
++    g_assert(!binder_data_keep_allowed_in_modem(&obj));
++    g_assert_cmpuint(test_restart_checks, ==, 0);
++
++    /* With it, when not only oFono is stopping: disallowed as usual */
++    obj.keep_on_restart = TRUE;
++    test_only_ofono = FALSE;
++    g_assert(!binder_data_keep_allowed_in_modem(&obj));
++    g_assert_cmpuint(test_restart_checks, ==, 1);
++
++    /* Only oFono stopping: left allowed, and that sticks */
++    test_only_ofono = TRUE;
++    g_assert(binder_data_keep_allowed_in_modem(&obj));
++    g_assert_cmpuint(test_restart_checks, ==, 2);
++    test_only_ofono = FALSE;
++    g_assert(binder_data_keep_allowed_in_modem(&obj));
++    g_assert_cmpuint(test_restart_checks, ==, 2);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -661,6 +704,7 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("bearer_bitmap_1_5"), test_bearer_bitmap_1_5);
+     g_test_add_func(TEST_("data_call_1_6_addresses"),
+         test_data_call_1_6_addresses);
++    g_test_add_func(TEST_("keep_allowed"), test_keep_allowed);
+     return g_test_run();
+ }
+ 
+diff --git a/unit/unit_radio/unit_radio.c b/unit/unit_radio/unit_radio.c
+index f080761..76e09e9 100644
+--- a/unit/unit_radio/unit_radio.c
++++ b/unit/unit_radio/unit_radio.c
+@@ -45,8 +45,18 @@ static struct test_state {
+     RadioClientIndicationFunc ind;
+     gpointer ind_data;
+     guint errors;           /* ofono_error() calls */
++    gboolean only_ofono;    /* What binder_restart_only_ofono_stopping says */
++    guint restart_checks;   /* How many times it was asked */
+ } test;
+ 
++gboolean
++binder_restart_only_ofono_stopping(
++    void)
++{
++    test.restart_checks++;
++    return test.only_ofono;
++}
++
+ void ofono_dbg(const struct ofono_debug_desc* desc,
+     const char* format, ...) {}
+ void ofono_debug(const char* format, ...) {}
+@@ -475,6 +485,135 @@ test_back_online_while_going_off(
+     test_setup_deinit(&setup);
+ }
+ 
++/* keepRadioOnRestart: what the radio is like at start is left alone */
++static
++void
++test_keep_start_on(
++    void)
++{
++    TestSetup setup;
++
++    memset(&test, 0, sizeof(test));
++    memset(&setup, 0, sizeof(setup));
++    test.pending = g_ptr_array_new();
++    setup.radio = binder_radio_new_full(&setup.client, NULL,
++        BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++
++    /* No power off request at start */
++    g_assert_cmpuint(test.requests, ==, 0);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++
++    /* The RIL says it's on, and oFono wants it on: nothing to ask */
++    test_indicate(RADIO_STATE_ON);
++    binder_radio_set_online(setup.radio, TRUE);
++    binder_radio_power_on(setup.radio, &setup.tag);
++    g_assert_cmpuint(test.requests, ==, 0);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_ON);
++    g_assert_cmpuint(test.restart_checks, ==, 0);
++    test_setup_deinit(&setup);
++}
++
++/* keepRadioOnRestart: a radio that is off is switched on as usual */
++static
++void
++test_keep_start_off(
++    void)
++{
++    TestSetup setup;
++
++    memset(&test, 0, sizeof(test));
++    memset(&setup, 0, sizeof(setup));
++    test.pending = g_ptr_array_new();
++    setup.radio = binder_radio_new_full(&setup.client, NULL,
++        BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    g_assert_cmpuint(test.requests, ==, 0);
++
++    test_indicate(RADIO_STATE_OFF);
++    test_setup_online(&setup);
++    g_assert_cmpuint(test.requests, ==, 1);
++    test_setup_deinit(&setup);
++}
++
++/* keepRadioOnRestart, only oFono is stopping: the radio stays on */
++static
++void
++test_keep_restart(
++    void)
++{
++    TestSetup setup;
++
++    memset(&test, 0, sizeof(test));
++    memset(&setup, 0, sizeof(setup));
++    test.pending = g_ptr_array_new();
++    setup.radio = binder_radio_new_full(&setup.client, NULL,
++        BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    test_indicate(RADIO_STATE_OFF);
++    test_setup_online(&setup);
++
++    test.only_ofono = TRUE;
++    binder_radio_power_off(setup.radio, &setup.tag);
++    binder_radio_set_online(setup.radio, FALSE);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    g_assert_cmpuint(test.requests, ==, 1);
++    g_assert_cmpuint(test.restart_checks, ==, 1);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_ON);
++
++    /* And it's not asked again: there's no way back */
++    binder_radio_power_cycle(setup.radio);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    g_assert_cmpuint(test.restart_checks, ==, 1);
++    test_setup_deinit(&setup);
++}
++
++/* keepRadioOnRestart, but not only oFono stopping: switched off as usual */
++static
++void
++test_keep_power_off(
++    void)
++{
++    TestSetup setup;
++
++    memset(&test, 0, sizeof(test));
++    memset(&setup, 0, sizeof(setup));
++    test.pending = g_ptr_array_new();
++    setup.radio = binder_radio_new_full(&setup.client, NULL,
++        BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    test_indicate(RADIO_STATE_OFF);
++    test_setup_online(&setup);
++
++    /* Airplane mode, or the system going down */
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    g_assert_cmpuint(test.restart_checks, ==, 1);
++    test_complete(FALSE);
++    test_indicate(RADIO_STATE_OFF);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_OFF);
++
++    /* And back on */
++    test_setup_online(&setup);
++    test_setup_deinit(&setup);
++}
++
++/* Without keepRadioOnRestart nothing changes, and nothing is asked */
++static
++void
++test_no_keep(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_online(&setup);
++    test.only_ofono = TRUE;
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test_complete(FALSE);
++    test_indicate(RADIO_STATE_OFF);
++    g_assert_cmpint(setup.radio->state, ==, RADIO_STATE_OFF);
++    g_assert_cmpuint(test.restart_checks, ==, 0);
++    test_setup_deinit(&setup);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -491,6 +630,11 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("off_while_pending"), test_off_while_pending);
+     g_test_add_func(TEST_("back_online_while_going_off"),
+         test_back_online_while_going_off);
++    g_test_add_func(TEST_("keep_start_on"), test_keep_start_on);
++    g_test_add_func(TEST_("keep_start_off"), test_keep_start_off);
++    g_test_add_func(TEST_("keep_restart"), test_keep_restart);
++    g_test_add_func(TEST_("keep_power_off"), test_keep_power_off);
++    g_test_add_func(TEST_("no_keep"), test_no_keep);
+     return g_test_run();
+ }
+ 
+diff --git a/unit/unit_restart/Makefile b/unit/unit_restart/Makefile
+new file mode 100644
+index 0000000..6a745a3
+--- /dev/null
++++ b/unit/unit_restart/Makefile
+@@ -0,0 +1,8 @@
++# -*- Mode: makefile-gmake -*-
++
++LINK_PKGS += libgbinder libgbinder-radio
++
++EXE = unit_restart
++PKGS += ofono
++
++include ../common/Makefile
+diff --git a/unit/unit_restart/unit_restart.c b/unit/unit_restart/unit_restart.c
+new file mode 100644
+index 0000000..e74bc59
+--- /dev/null
++++ b/unit/unit_restart/unit_restart.c
+@@ -0,0 +1,252 @@
++/*
++ * oFono - Open Source Telephony - binder based adaptation
++ *
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++#include "binder_restart.c"
++
++#include <ofono/log.h>
++
++#include <gutil_log.h>
++
++#include <glib/gstdio.h>
++#include <stdlib.h>
++
++void ofono_dbg(const struct ofono_debug_desc* desc,
++    const char* format, ...) {}
++void ofono_debug(const char* format, ...) {}
++void ofono_info(const char* format, ...) {}
++void ofono_warn(const char* format, ...) {}
++void ofono_error(const char* format, ...) {}
++
++#define TEST_PREFIX "/restart/"
++#define TEST_(t) TEST_PREFIX t
++
++/*
++ * A systemctl of our own, first in PATH: it answers "show -P <property>"
++ * from TEST_<property> and notes every call in TEST_CALLS.
++ */
++static const char test_systemctl[] =
++    "#!/bin/sh\n"
++    "echo \"$*\" >> \"$TEST_CALLS\"\n"
++    "[ \"$1\" = show ] && [ \"$2\" = -P ] || exit 1\n"
++    "case \"$3\" in\n"
++    "ActiveState) [ -n \"$TEST_ActiveState\" ] && echo \"$TEST_ActiveState\";;\n"
++    "SystemState) [ -n \"$TEST_SystemState\" ] && echo \"$TEST_SystemState\";;\n"
++    "esac\n"
++    "exit 3\n";
++
++static struct test_state {
++    char* dir;
++    char* cgroup;
++    char* calls;
++    char* path;
++} test;
++
++static
++void
++test_init(
++    const char* cgroup,
++    const char* active,
++    const char* system)
++{
++    char* systemctl;
++
++    memset(&test, 0, sizeof(test));
++    test.dir = g_dir_make_tmp("unit_restart_XXXXXX", NULL);
++    g_assert(test.dir);
++    systemctl = g_build_filename(test.dir, "systemctl", NULL);
++    g_assert(g_file_set_contents(systemctl, test_systemctl, -1, NULL));
++    g_assert_cmpint(g_chmod(systemctl, 0700), ==, 0);
++    g_free(systemctl);
++
++    test.cgroup = g_build_filename(test.dir, "cgroup", NULL);
++    if (cgroup) {
++        g_assert(g_file_set_contents(test.cgroup, cgroup, -1, NULL));
++    }
++    test.calls = g_build_filename(test.dir, "calls", NULL);
++    test.path = g_strdup(g_getenv("PATH"));
++    g_assert(g_setenv("PATH", test.dir, TRUE));
++    g_assert(g_setenv("TEST_CALLS", test.calls, TRUE));
++    if (active) {
++        g_assert(g_setenv("TEST_ActiveState", active, TRUE));
++    } else {
++        g_unsetenv("TEST_ActiveState");
++    }
++    if (system) {
++        g_assert(g_setenv("TEST_SystemState", system, TRUE));
++    } else {
++        g_unsetenv("TEST_SystemState");
++    }
++}
++
++/* What systemctl was asked, one call a line */
++static
++char*
++test_calls(
++    void)
++{
++    char* calls = NULL;
++
++    if (!g_file_get_contents(test.calls, &calls, NULL, NULL)) {
++        calls = g_strdup("");
++    }
++    return calls;
++}
++
++static
++void
++test_deinit(
++    void)
++{
++    char* name = g_build_filename(test.dir, "systemctl", NULL);
++
++    g_assert(g_setenv("PATH", test.path, TRUE));
++    g_unlink(name);
++    g_unlink(test.cgroup);
++    g_unlink(test.calls);
++    g_assert_cmpint(g_rmdir(test.dir), ==, 0);
++    g_free(name);
++    g_free(test.dir);
++    g_free(test.cgroup);
++    g_free(test.calls);
++    g_free(test.path);
++}
++
++static
++void
++test_check(
++    const char* cgroup,
++    const char* active,
++    const char* system,
++    gboolean expected,
++    const char* expected_calls)
++{
++    char* calls;
++
++    test_init(cgroup, active, system);
++    g_assert_cmpint(binder_restart_only_ofono_stopping_in(test.cgroup), ==,
++        expected);
++    calls = test_calls();
++    g_assert_cmpstr(calls, ==, expected_calls);
++    g_free(calls);
++    test_deinit();
++}
++
++#define TEST_CGROUP_V2 "0::/system.slice/ofono.service\n"
++#define TEST_CGROUP_HYBRID \
++    "2:memory:/system.slice/ofono.service\n" \
++    "1:name=systemd:/system.slice/ofono.service\n" \
++    "0::/system.slice/ofono.service\n"
++#define TEST_ASK_UNIT "show -P ActiveState ofono.service\n"
++#define TEST_ASK_BOTH TEST_ASK_UNIT "show -P SystemState\n"
++
++/*==========================================================================*
++ * Tests
++ *==========================================================================*/
++
++/* systemctl restart ofono, or systemctl stop ofono */
++static
++void
++test_restart(
++    void)
++{
++    test_check(TEST_CGROUP_V2, "deactivating", "running", TRUE,
++        TEST_ASK_BOTH);
++    test_check(TEST_CGROUP_HYBRID, "deactivating", "running", TRUE,
++        TEST_ASK_BOTH);
++    test_check(TEST_CGROUP_V2, "deactivating", "degraded", TRUE,
++        TEST_ASK_BOTH);
++    test_check(TEST_CGROUP_V2, "deactivating", "starting", TRUE,
++        TEST_ASK_BOTH);
++}
++
++/* The system is going down, or can't tell */
++static
++void
++test_system_stopping(
++    void)
++{
++    test_check(TEST_CGROUP_V2, "deactivating", "stopping", FALSE,
++        TEST_ASK_BOTH);
++    test_check(TEST_CGROUP_V2, "deactivating", "offline", FALSE,
++        TEST_ASK_BOTH);
++    test_check(TEST_CGROUP_V2, "deactivating", NULL, FALSE,
++        TEST_ASK_BOTH);
++}
++
++/* oFono isn't stopping: the modem was powered down, or airplane mode */
++static
++void
++test_unit_active(
++    void)
++{
++    test_check(TEST_CGROUP_V2, "active", "running", FALSE, TEST_ASK_UNIT);
++    test_check(TEST_CGROUP_V2, NULL, "running", FALSE, TEST_ASK_UNIT);
++}
++
++/* Not a systemd service: nothing to ask */
++static
++void
++test_no_service(
++    void)
++{
++    /* Run by hand, in a session scope */
++    test_check("0::/user.slice/user-0.slice/session-1.scope\n",
++        "deactivating", "running", FALSE, "");
++    /* Only the legacy hierarchies */
++    test_check("1:name=systemd:/system.slice/ofono.service\n",
++        "deactivating", "running", FALSE, "");
++    /* No cgroup file at all */
++    test_check(NULL, "deactivating", "running", FALSE, "");
++}
++
++/* No systemctl to ask */
++static
++void
++test_no_systemctl(
++    void)
++{
++    char* systemctl;
++
++    test_init(TEST_CGROUP_V2, "deactivating", "running");
++    systemctl = g_build_filename(test.dir, "systemctl", NULL);
++    g_unlink(systemctl);
++    g_assert(!binder_restart_only_ofono_stopping_in(test.cgroup));
++    g_assert(g_file_set_contents(systemctl, "", -1, NULL));
++    g_free(systemctl);
++    test_deinit();
++}
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    gutil_log_default.level = g_test_verbose() ?
++        GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;
++    gutil_log_timestamp = FALSE;
++
++    g_test_add_func(TEST_("restart"), test_restart);
++    g_test_add_func(TEST_("system_stopping"), test_system_stopping);
++    g_test_add_func(TEST_("unit_active"), test_unit_active);
++    g_test_add_func(TEST_("no_service"), test_no_service);
++    g_test_add_func(TEST_("no_systemctl"), test_no_systemctl);
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
