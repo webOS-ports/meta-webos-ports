@@ -22,7 +22,7 @@ SRCREV = "5b48b4a2e623476afa47c1c94610c260f792ce7f"
 
 PV = "1.0.1-88"
 
-PR = "r18"
+PR = "r19"
 
 inherit webos_component
 inherit webos_cmake
@@ -37,6 +37,7 @@ GROUPADD_PARAM:${PN} = "-g 2023 pdmgroup"
 USERADD_PACKAGES = "${PN}"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
+SRC_URI += "file://0001-60-persistent-alsa-control-run-snd-ctl-on-control-de.patch"
 
 inherit webos_systemd
 WEBOS_SYSTEMD_SERVICE = "physical-device-manager.service"
