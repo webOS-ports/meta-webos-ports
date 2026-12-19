@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 19:09:22 +0100
+Subject: [PATCH] [gbinder] Check a HIDL fd array object against its native
+ handle
+
+A HIDL native handle is sent as a buffer with the fd numbers in it,
+followed by an fd array object telling the kernel which of those
+numbers to translate. Only the object's type was checked, so one with
+fewer fds, another parent buffer or another offset was accepted: the
+kernel then translates nothing, and the handle's fd numbers - chosen by
+the sender - are used as fds of this process. Reading an FMQ
+descriptor, that means dup'ing, mapping shared and resetting the
+counters of whatever file the receiver has open under that number.
+
+The fd array object must now name the handle's buffer as its parent, at
+the offset of the fds (after version, numFds and numInts), with the
+handle's fd count, as libhwbinder's readNativeHandleNoDup requires.
+
+The new test tampers with each of the three fields in turn and checks
+the import is refused; it fails without the change.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Submitted [https://github.com/mer-hybris/libgbinder/pull/173#issuecomment-7871996987]
+---
+ src/gbinder_reader.c           |  63 ++++++++++++++++++--
+ unit/unit_writer/unit_writer.c | 102 +++++++++++++++++++++++++++++++++
+ 2 files changed, 161 insertions(+), 4 deletions(-)
+
+diff --git a/src/gbinder_reader.c b/src/gbinder_reader.c
+index 3e7a1db..b98def6 100644
+--- a/src/gbinder_reader.c
++++ b/src/gbinder_reader.c
+@@ -499,10 +499,51 @@ gbinder_reader_read_buffer_object(
+     return FALSE;
+ }
+ 
++/* Index of the next object in the transaction's object (offsets) array */
++static
++gsize
++gbinder_reader_object_index(
++    GBinderReaderPriv* p)
++{
++    void** objs = (p->flags & GBINDER_READER_FLAG_HAS_PARENT) ?
++        (*((void***)p->objects)) : p->objects;
++
++    return objs - p->data->objects;
++}
++
++/* A binder_size_t field of a binder object, 32 or 64 bits wide */
++static
++guint64
++gbinder_reader_object_size_field(
++    const guint8* field,
++    guint pointer_size)
++{
++    if (pointer_size == 8) {
++        guint64 value;
++
++        memcpy(&value, field, sizeof(value));
++        return value;
++    } else {
++        guint32 value;
++
++        memcpy(&value, field, sizeof(value));
++        return value;
++    }
++}
++
++/*
++ * Skips the fd array object that follows a HIDL native handle, after
++ * checking that it really describes that handle's fds: the kernel only
++ * translates the fds an fd array object points at, so one that names
++ * another buffer, another offset or fewer fds would leave the handle's
++ * fd numbers untranslated - numbers of fds in our own process.
++ */
+ static
+ gboolean
+ gbinder_reader_skip_fda_object(
+-    GBinderReader* reader)
++    GBinderReader* reader,
++    gsize parent,
++    guint32 num_fds)
+ {
+     GBinderReaderPriv* p = gbinder_reader_cast(reader);
+     const gsize remaining = gbinder_reader_bytes_remaining(reader);
+@@ -513,11 +554,20 @@ gbinder_reader_skip_fda_object(
+         memcpy(&type, p->ptr, sizeof(type));
+         if (type == BINDER_TYPE_FDA) {
+             const GBinderIo* io = p->data->reg->io;
++            const guint ps = io->pointer_size;
+             const gsize size = io->object_size(p->ptr,
+                 gbinder_buffer_protocol(p->data->buffer));
+ 
+-            return size && size <= remaining &&
+-                gbinder_reader_consume_object(p, size);
++            /* hdr (4 bytes), pad (4), num_fds, parent, parent_offset */
++            if (size && size <= remaining && size >= 8 + 3 * ps &&
++                gbinder_reader_object_size_field(p->ptr + 8, ps) ==
++                num_fds &&
++                gbinder_reader_object_size_field(p->ptr + 8 + ps, ps) ==
++                parent &&
++                gbinder_reader_object_size_field(p->ptr + 8 + 2 * ps, ps) ==
++                sizeof(GBinderFds)) {
++                return gbinder_reader_consume_object(p, size);
++            }
+         }
+     }
+     return FALSE;
+@@ -528,11 +578,15 @@ const GBinderFds*
+ gbinder_reader_read_hidl_fds(
+     GBinderReader* reader)
+ {
++    GBinderReaderPriv* p = gbinder_reader_cast(reader);
+     GBinderIoBufferObject handle;
+     gint64 handle_size;
++    gsize handle_index = 0;
+ 
+     /* HIDL writes the handle size, its buffer, then an fd array object. */
+     if (gbinder_reader_read_int64(reader, &handle_size) && handle_size > 0 &&
++        gbinder_reader_can_read_object(p) &&
++        ((handle_index = gbinder_reader_object_index(p)), TRUE) &&
+         gbinder_reader_read_buffer_object(reader, &handle) && handle.data &&
+         handle.size >= sizeof(GBinderFds) &&
+         (guint64) handle_size == handle.size) {
+@@ -541,7 +595,8 @@ gbinder_reader_read_hidl_fds(
+ 
+         if (fds->num_fds > 0 && fds->num_fds <= count &&
+             fds->num_ints <= count - fds->num_fds &&
+-            gbinder_reader_skip_fda_object(reader)) {
++            gbinder_reader_skip_fda_object(reader, handle_index,
++                fds->num_fds)) {
+             return fds;
+         }
+     }
+diff --git a/unit/unit_writer/unit_writer.c b/unit/unit_writer/unit_writer.c
+index 61df255..26c6095 100644
+--- a/unit/unit_writer/unit_writer.c
++++ b/unit/unit_writer/unit_writer.c
+@@ -1641,6 +1641,106 @@ test_fmq_import(
+     test_binder_exit_wait(&test_opt, NULL);
+ }
+ 
++/*
++ * A HIDL fd array object that does not describe the native handle before
++ * it (wrong fd count, parent or parent offset) must be refused: the kernel
++ * only translates the fds the object names, so the handle's fd numbers
++ * would be taken as fds of the receiving process.
++ */
++/* BINDER_TYPE_FDA, B_PACK_CHARS('f', 'd', 'a', B_TYPE_LARGE) */
++#define TEST_BINDER_TYPE_FDA \
++    ((((guint32)'f') << 24) | (((guint32)'d') << 16) | \
++     (((guint32)'a') << 8) | 0x85)
++
++static
++void
++test_fmq_import_hidl_bad_fda(
++    void)
++{
++    GBinderIpc* ipc = gbinder_ipc_new(GBINDER_DEFAULT_HWBINDER, "hidl");
++    const GBinderIo* io = gbinder_driver_io(ipc->driver);
++    const guint ps = io->pointer_size;
++    GBinderLocalRequest* req = gbinder_local_request_new(io,
++        gbinder_rpc_protocol_by_name("hidl"), NULL);
++    GBinderFmq* owner = gbinder_fmq_new(sizeof(guint64), 8,
++        GBINDER_FMQ_TYPE_SYNC_READ_WRITE,
++        GBINDER_FMQ_FLAG_CONFIGURE_EVENT_FLAG, -1, 0);
++    GBinderWriter writer;
++    GBinderOutputData* output;
++    const GUtilIntArray* offsets;
++    guint8* fda = NULL;
++    int owner_fd;
++    guint i, field;
++
++    g_assert_nonnull(owner);
++    owner_fd =
++        gbinder_fds_get_fd(gbinder_fmq_get_descriptor(owner)->data.fds, 0);
++    gbinder_local_request_init_writer(req, &writer);
++    gbinder_writer_append_fmq_descriptor(&writer, owner);
++    output = gbinder_local_request_data(req);
++    offsets = gbinder_output_data_offsets(output);
++
++    /* num_fds, parent and parent_offset, each made wrong in turn */
++    for (field = 0; field < 3; field++) {
++        GBinderReaderData rd;
++        GBinderReader reader;
++        GBinderFmq* imported;
++
++        memset(&rd, 0, sizeof(rd));
++        rd.buffer = gbinder_buffer_new(ipc->driver,
++            gutil_memdup(output->bytes->data, output->bytes->len),
++            output->bytes->len, NULL);
++        rd.reg = gbinder_ipc_object_registry(ipc);
++        rd.objects = g_new0(void*, offsets->count + 1);
++        for (i = 0; i < offsets->count; i++) {
++            guint8* obj = (guint8*)rd.buffer->data + offsets->data[i];
++            guint32 type;
++
++            rd.objects[i] = obj;
++            memcpy(&type, obj, sizeof(type));
++            if (type == TEST_BINDER_TYPE_FDA) {
++                fda = obj;
++            }
++        }
++        g_assert_nonnull(fda);
++
++        /* Unchanged, it imports */
++        gbinder_reader_init(&reader, &rd, 0, rd.buffer->size);
++        imported = gbinder_reader_read_fmq_descriptor(&reader,
++            GBINDER_FMQ_FLAG_NO_RESET_POINTERS);
++        g_assert_nonnull(imported);
++        gbinder_fmq_unref(imported);
++
++        /* One field off by one, it does not */
++        if (ps == 8) {
++            guint64 v;
++
++            memcpy(&v, fda + 8 + field * ps, sizeof(v));
++            v++;
++            memcpy(fda + 8 + field * ps, &v, sizeof(v));
++        } else {
++            guint32 v;
++
++            memcpy(&v, fda + 8 + field * ps, sizeof(v));
++            v++;
++            memcpy(fda + 8 + field * ps, &v, sizeof(v));
++        }
++        gbinder_reader_init(&reader, &rd, 0, rd.buffer->size);
++        g_assert_null(gbinder_reader_read_fmq_descriptor(&reader,
++            GBINDER_FMQ_FLAG_NO_RESET_POINTERS));
++
++        g_free(rd.objects);
++        gbinder_buffer_free(rd.buffer);
++        fda = NULL;
++    }
++
++    gbinder_local_request_unref(req);
++    gbinder_fmq_unref(owner);
++    close(owner_fd);
++    gbinder_ipc_unref(ipc);
++    test_binder_exit_wait(&test_opt, NULL);
++}
++
+ #endif /* GBINDER_FMQ_SUPPORTED */
+ 
+ /*==========================================================================*
+@@ -1778,6 +1878,8 @@ int main(int argc, char* argv[])
+                 g_test_add_data_func(path, protocols[i], test_fmq_import);
+                 g_free(path);
+             }
++            g_test_add_func(TEST_("fmq_import/hidl_bad_fda"),
++                test_fmq_import_hidl_bad_fda);
+             g_test_add_func(TEST_("fmq_descriptor"), test_fmq_descriptor);
+             g_test_add_func(TEST_("fmq_descriptor_aidl"),
+                 test_fmq_descriptor_aidl);

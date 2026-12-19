@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 19:09:22 +0100
+Subject: [PATCH] [gbinder] Split FMQ copies at the end of the ring from the
+ slot
+
+gbinder_fmq_read() and gbinder_fmq_write() took the slot from
+gbinder_fmq_begin_read/write() and then asked
+gbinder_fmq_available_to_read/write_contiguous() how much fits before
+the end of the ring - which reads the shared read and write counters a
+second time. The peer can move them in between: with the slot at
+ring + size - quantum and both counters then set to 0, the contiguous
+count is size / quantum, the copy takes the non-wrapping branch and
+runs up to size - quantum bytes past the ring. Now that FMQ descriptors
+can be read from a remote HAL, the peer is the other process. A racing
+thread doing that wrote past the ring into the neighbouring mapping
+within a few hundred iterations; with this change, none in 50 million.
+
+The split is now taken from the slot itself: the bytes from the slot to
+the end of the ring, the rest from the ring's start. The shared
+counters are read only in begin_*, as libfmq's MemTransaction does.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Submitted [https://github.com/mer-hybris/libgbinder/pull/173#issuecomment-7871996987]
+---
+ src/gbinder_fmq.c | 68 +++++++++++++++++++++++++++--------------------
+ 1 file changed, 39 insertions(+), 29 deletions(-)
+
+diff --git a/src/gbinder_fmq.c b/src/gbinder_fmq.c
+index 27f4708..b98eabd 100644
+--- a/src/gbinder_fmq.c
++++ b/src/gbinder_fmq.c
+@@ -725,6 +725,25 @@ gbinder_fmq_end_write(
+     }
+ }
+ 
++/*
++ * How many of the bytes starting at slot (a pointer into the ring that
++ * gbinder_fmq_begin_read/write returned) fit before the end of the ring.
++ */
++static
++gsize
++gbinder_fmq_ring_bytes_to_end(
++    GBinderFmq* self,
++    const void* slot,
++    gsize bytes)
++{
++    const gsize size = gbinder_fmq_get_grantor_descriptor(self,
++        DATA_PTR_POS)->extent;
++    const gsize offset = (gsize)((const guint8*)slot - self->ring);
++    const gsize to_end = size - offset;
++
++    return MIN(bytes, to_end);
++}
++
+ gboolean
+ gbinder_fmq_read(
+     GBinderFmq* self,
+@@ -736,21 +755,20 @@ gbinder_fmq_read(
+ 
+         if (in_data) {
+             /*
+-             * The number of messages that can be read contiguously without
+-             * wrapping around the ring buffer.
++             * Split the copy at the end of the ring from the slot that
++             * gbinder_fmq_begin_read() returned. The shared counters must
++             * not be read again here: the peer can move them at any time,
++             * and a count that no longer matches the slot would run the
++             * copy past the end of the ring.
+              */
+-            const gsize contiguous_messages =
+-                gbinder_fmq_available_to_read_contiguous(self);
+-            const gsize item_size = self->desc->quantum;
++            const gsize bytes = items * self->desc->quantum;
++            const gsize first = gbinder_fmq_ring_bytes_to_end(self, in_data,
++                bytes);
+ 
+-            if (contiguous_messages < items) {
++            memcpy(data, in_data, first);
++            if (first < bytes) {
+                 /* A wrap around is required */
+-                memcpy(data, in_data, contiguous_messages * item_size);
+-                memcpy((char*)data + contiguous_messages * item_size,
+-                    self->ring, (items - contiguous_messages) * item_size);
+-            } else {
+-                /* A wrap around is not required */
+-                memcpy(data, in_data, items * item_size);
++                memcpy((char*)data + first, self->ring, bytes - first);
+             }
+ 
+             gbinder_fmq_end_read(self, items);
+@@ -770,23 +788,15 @@ gbinder_fmq_write(
+         void *out_data = gbinder_fmq_begin_write(self, items);
+ 
+         if (out_data) {
+-            /*
+-             * The number of messages that can be written contiguously without
+-             * wrapping around the ring buffer.
+-             */
+-            const gsize contiguous_messages =
+-                gbinder_fmq_available_to_write_contiguous(self);
+-            const gsize item_size = self->desc->quantum;
+-
+-            if (contiguous_messages < items) {
+-                /* A wrap around is required. */
+-                memcpy(out_data, data, contiguous_messages * item_size);
+-                memcpy(self->ring, (char *)data + contiguous_messages *
+-                    item_size / sizeof(char),
+-                    (items - contiguous_messages) * item_size);
+-            } else {
+-                /* A wrap around is not required to write items */
+-                memcpy(out_data, data, items * item_size);
++            /* See gbinder_fmq_read() for why the split is taken from the slot */
++            const gsize bytes = items * self->desc->quantum;
++            const gsize first = gbinder_fmq_ring_bytes_to_end(self, out_data,
++                bytes);
++
++            memcpy(out_data, data, first);
++            if (first < bytes) {
++                /* A wrap around is required */
++                memcpy(self->ring, (const char*)data + first, bytes - first);
+             }
+ 
+             gbinder_fmq_end_write(self, items);

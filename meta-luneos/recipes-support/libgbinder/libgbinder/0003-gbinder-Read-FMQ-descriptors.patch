@@ -1,0 +1,1016 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheKit <thekit@disroot.org>
+Date: Sun, 8 Nov 2026 19:08:40 +0200
+Subject: [PATCH] [gbinder] Read FMQ descriptors
+
+Add the reader counterpart to gbinder_writer_append_fmq_descriptor.
+Support both AIDL and HIDL queues.
+
+Duplicate the received fds so the queue outlives the Binder reply.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Submitted [https://github.com/mer-hybris/libgbinder/pull/173]
+---
+ include/gbinder_fmq.h          |   8 ++
+ include/gbinder_reader.h       |  10 +-
+ src/gbinder_fmq.c              | 204 ++++++++++++++++++++++++++++++++-
+ src/gbinder_fmq_p.h            |   6 +
+ src/gbinder_reader.c           | 102 ++++++++++++++++-
+ src/gbinder_reader_p.h         |   6 +
+ src/gbinder_rpc_protocol.c     | 161 +++++++++++++++++++++++++-
+ src/gbinder_rpc_protocol.h     |   3 +
+ unit/unit_fmq/unit_fmq.c       | 115 +++++++++++++++++++
+ unit/unit_writer/unit_writer.c | 102 +++++++++++++++++
+ 10 files changed, 712 insertions(+), 5 deletions(-)
+
+diff --git a/include/gbinder_fmq.h b/include/gbinder_fmq.h
+index 5081bf1..bb8727b 100644
+--- a/include/gbinder_fmq.h
++++ b/include/gbinder_fmq.h
+@@ -65,6 +65,14 @@ void
+ gbinder_fmq_unref(
+     GBinderFmq* fmq);
+ 
++gsize
++gbinder_fmq_get_item_size(
++    const GBinderFmq* fmq);
++
++gsize
++gbinder_fmq_get_capacity(
++    const GBinderFmq* fmq);
++
+ /* Functions for checking how many items are available in queue */
+ gsize
+ gbinder_fmq_available_to_read(
+diff --git a/include/gbinder_reader.h b/include/gbinder_reader.h
+index a36de11..25fd90c 100644
+--- a/include/gbinder_reader.h
++++ b/include/gbinder_reader.h
+@@ -32,7 +32,7 @@
+ #ifndef GBINDER_READER_H
+ #define GBINDER_READER_H
+ 
+-#include "gbinder_types.h"
++#include "gbinder_fmq.h"
+ 
+ G_BEGIN_DECLS
+ 
+@@ -118,6 +118,14 @@ int
+ gbinder_reader_read_fd(
+     GBinderReader* reader); /* Since 1.0.18 */
+ 
++/*
++ * The queue duplicates the received fds. NO_RESET_POINTERS preserves counters.
++ */
++GBinderFmq*
++gbinder_reader_read_fmq_descriptor(
++    GBinderReader* reader,
++    GBINDER_FMQ_FLAGS flags);
++
+ int
+ gbinder_reader_read_dup_fd(
+     GBinderReader* reader) /* Since 1.0.18 */
+diff --git a/src/gbinder_fmq.c b/src/gbinder_fmq.c
+index 900de82..27f4708 100644
+--- a/src/gbinder_fmq.c
++++ b/src/gbinder_fmq.c
+@@ -33,11 +33,13 @@
+ #include "gbinder_log.h"
+ 
+ #include <gutil_macros.h>
++#include <gutil_misc.h>
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <linux/futex.h>
+ #include <stdint.h>
++#include <sys/stat.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
+@@ -58,6 +60,7 @@ typedef struct gbinder_fmq {
+     guint64* write_ptr;
+     guint32* event_flag_ptr;
+     guint32 refcount;
++    gboolean close_fds;
+ } GBinderFmq;
+ 
+ GBINDER_INLINE_FUNC
+@@ -203,6 +206,48 @@ gbinder_fmq_unmap_grantor_descriptor(
+     }
+ }
+ 
++static
++void
++gbinder_fmq_free_fds(
++    GBinderFds* fds)
++{
++    guint i;
++
++    for (i = 0; i < fds->num_fds; i++) {
++        const int fd = gbinder_fds_get_fd(fds, i);
++
++        if (fd >= 0) {
++            close(fd);
++        }
++    }
++    g_free(fds);
++}
++
++static
++GBinderFds*
++gbinder_fmq_dup_fds(
++    const GBinderFds* fds)
++{
++    const gsize size = sizeof(*fds) +
++        (((gsize) fds->num_fds) + fds->num_ints) * sizeof(int);
++    GBinderFds* copy = gutil_memdup(fds, size);
++    int* values = (int*)(copy + 1);
++    guint i;
++
++    copy->version = sizeof(*copy);
++    for (i = 0; i < copy->num_fds; i++) {
++        values[i] = -1;
++    }
++    for (i = 0; i < copy->num_fds; i++) {
++        values[i] = fcntl(gbinder_fds_get_fd(fds, i), F_DUPFD_CLOEXEC, 0);
++        if (values[i] < 0) {
++            gbinder_fmq_free_fds(copy);
++            return NULL;
++        }
++    }
++    return copy;
++}
++
+ static
+ void
+ gbinder_fmq_free(
+@@ -223,13 +268,111 @@ gbinder_fmq_free(
+             EVENT_FLAG_PTR_POS);
+ 
+         g_free((GBinderFmqGrantorDescriptor*)self->desc->grantors.data.ptr);
+-        g_free((GBinderFds*)self->desc->data.fds);
++        if (self->close_fds) {
++            gbinder_fmq_free_fds((GBinderFds*)self->desc->data.fds);
++        } else {
++            g_free((GBinderFds*)self->desc->data.fds);
++        }
+ 
+         g_free(self->desc);
+     }
+     g_slice_free(GBinderFmq, self);
+ }
+ 
++static
++gboolean
++gbinder_fmq_validate_grantor(
++    const GBinderMQDescriptor* desc,
++    guint index)
++{
++    const GBinderFmqGrantorDescriptor* grantor =
++        ((const GBinderFmqGrantorDescriptor*)desc->grantors.data.ptr) + index;
++    const GBinderFds* fds = desc->data.fds;
++    gsize alignment, minimum;
++    struct stat st;
++    int fd;
++
++    switch (index) {
++    case READ_PTR_POS:
++    case WRITE_PTR_POS:
++        alignment = sizeof(guint64);
++        break;
++    case EVENT_FLAG_PTR_POS:
++        alignment = sizeof(guint32);
++        break;
++    default:
++        alignment = 1;
++        break;
++    }
++    minimum = (index == DATA_PTR_POS) ? desc->quantum : alignment;
++
++    if (grantor->fd_index >= fds->num_fds || grantor->offset % alignment ||
++        grantor->extent < minimum ||
++        grantor->extent > G_MAXSIZE - grantor->offset) {
++        return FALSE;
++    }
++    fd = gbinder_fds_get_fd(fds, grantor->fd_index);
++    if (fd < 0 || fstat(fd, &st) < 0) {
++        return FALSE;
++    }
++    /* Some shared memory devices don't report a size. */
++    return !S_ISREG(st.st_mode) ||
++        grantor->offset + grantor->extent <= (guint64) st.st_size;
++}
++
++static
++gboolean
++gbinder_fmq_validate_descriptor(
++    const GBinderMQDescriptor* desc)
++{
++    const GBinderFmqGrantorDescriptor* grantors = desc->grantors.data.ptr;
++    const GBinderFds* fds = desc->data.fds;
++    const gsize max_values = (G_MAXSIZE - sizeof(*fds)) / sizeof(int);
++    guint i;
++
++    if (desc->grantors.count < 3 || desc->grantors.count > 4 || !grantors ||
++        !desc->quantum || !fds || !fds->num_fds) {
++        return FALSE;
++    }
++    if (fds->num_fds > max_values ||
++        fds->num_ints > max_values - fds->num_fds) {
++        return FALSE;
++    }
++    if (desc->flags != GBINDER_FMQ_TYPE_SYNC_READ_WRITE &&
++        desc->flags != GBINDER_FMQ_TYPE_UNSYNC_WRITE) {
++        return FALSE;
++    }
++    for (i = 0; i < desc->grantors.count; i++) {
++        if (!gbinder_fmq_validate_grantor(desc, i)) {
++            return FALSE;
++        }
++    }
++    return !(grantors[DATA_PTR_POS].extent % desc->quantum);
++}
++
++static
++gboolean
++gbinder_fmq_map_descriptor(
++    GBinderFmq* self)
++{
++    if (self->desc->flags == GBINDER_FMQ_TYPE_UNSYNC_WRITE) {
++        /* Each reader of an unsynchronized queue has its own read counter. */
++        self->read_ptr = g_new0(guint64, 1);
++    } else {
++        self->read_ptr = gbinder_fmq_map_grantor_descriptor(self, READ_PTR_POS);
++    }
++    self->write_ptr = gbinder_fmq_map_grantor_descriptor(self, WRITE_PTR_POS);
++    self->ring = gbinder_fmq_map_grantor_descriptor(self, DATA_PTR_POS);
++    if (self->desc->grantors.count > EVENT_FLAG_PTR_POS) {
++        self->event_flag_ptr = gbinder_fmq_map_grantor_descriptor(self,
++            EVENT_FLAG_PTR_POS);
++        if (!self->event_flag_ptr) {
++            return FALSE;
++        }
++    }
++    return self->read_ptr && self->write_ptr && self->ring;
++}
++
+ /* Private API */
+ 
+ GBinderMQDescriptor*
+@@ -239,8 +382,67 @@ gbinder_fmq_get_descriptor(
+     return self->desc;
+ }
+ 
++GBinderFmq*
++gbinder_fmq_new_from_descriptor(
++    const GBinderMQDescriptor* desc,
++    GBINDER_FMQ_FLAGS flags)
++{
++    const guint supported_flags = GBINDER_FMQ_FLAG_NO_RESET_POINTERS |
++        GBINDER_FMQ_FLAG_CONFIGURE_EVENT_FLAG;
++    GBinderFds* fds;
++
++    if (!gbinder_fmq_validate_descriptor(desc) || (flags & ~supported_flags)) {
++        return NULL;
++    }
++    if ((flags & GBINDER_FMQ_FLAG_CONFIGURE_EVENT_FLAG) &&
++        desc->grantors.count <= EVENT_FLAG_PTR_POS) {
++        return NULL;
++    }
++    fds = gbinder_fmq_dup_fds(desc->data.fds);
++    if (fds) {
++        GBinderFmq* self = g_slice_new0(GBinderFmq);
++
++        self->desc = gutil_memdup(desc, sizeof(*desc));
++        self->desc->data.fds = fds;
++        self->desc->grantors.data.ptr = gutil_memdup(desc->grantors.data.ptr,
++            desc->grantors.count * sizeof(GBinderFmqGrantorDescriptor));
++        self->desc->grantors.owns_buffer = TRUE;
++        self->close_fds = TRUE;
++        if (gbinder_fmq_map_descriptor(self)) {
++            if (!(flags & GBINDER_FMQ_FLAG_NO_RESET_POINTERS)) {
++                __atomic_store_n(self->read_ptr, 0, __ATOMIC_RELEASE);
++                __atomic_store_n(self->write_ptr, 0, __ATOMIC_RELEASE);
++            }
++            g_atomic_int_set(&self->refcount, 1);
++            return self;
++        }
++        gbinder_fmq_free(self);
++    }
++    return NULL;
++}
++
+ /* Public API */
+ 
++gsize
++gbinder_fmq_get_item_size(
++    const GBinderFmq* self)
++{
++    return self ? self->desc->quantum : 0;
++}
++
++gsize
++gbinder_fmq_get_capacity(
++    const GBinderFmq* self)
++{
++    if (self) {
++        const GBinderFmqGrantorDescriptor* grantors =
++            self->desc->grantors.data.ptr;
++
++        return grantors[DATA_PTR_POS].extent / self->desc->quantum;
++    }
++    return 0;
++}
++
+ GBinderFmq*
+ gbinder_fmq_new(
+     gsize item_size,
+diff --git a/src/gbinder_fmq_p.h b/src/gbinder_fmq_p.h
+index 646375f..bb4dd9c 100644
+--- a/src/gbinder_fmq_p.h
++++ b/src/gbinder_fmq_p.h
+@@ -86,6 +86,12 @@ G_STATIC_ASSERT(G_STRUCT_OFFSET(GBinderMQDescriptor, data) ==
+     GBINDER_MQ_DESCRIPTOR_FDS_OFFSET);
+ G_STATIC_ASSERT(sizeof(GBinderMQDescriptor) == 32);
+ 
++GBinderFmq*
++gbinder_fmq_new_from_descriptor(
++    const GBinderMQDescriptor* descriptor,
++    GBINDER_FMQ_FLAGS flags)
++    GBINDER_INTERNAL;
++
+ GBinderMQDescriptor*
+ gbinder_fmq_get_descriptor(
+     const GBinderFmq* self)
+diff --git a/src/gbinder_reader.c b/src/gbinder_reader.c
+index adf69d5..3e7a1db 100644
+--- a/src/gbinder_reader.c
++++ b/src/gbinder_reader.c
+@@ -30,11 +30,15 @@
+  */
+ 
+ #include "gbinder_reader_p.h"
++#include "gbinder_fmq_p.h"
++#include "gbinder_rpc_protocol.h"
+ #include "gbinder_buffer_p.h"
+ #include "gbinder_io.h"
+ #include "gbinder_object_registry.h"
+ #include "gbinder_log.h"
+ 
++#include "binder.h"
++
+ #include <gutil_macros.h>
+ 
+ #include <errno.h>
+@@ -135,6 +139,24 @@ gbinder_reader_init(
+     gbinder_reader_init2(reader, data, offset, len, NULL);
+ }
+ 
++GBinderFmq*
++gbinder_reader_read_fmq_descriptor(
++    GBinderReader* reader,
++    GBINDER_FMQ_FLAGS flags)
++{
++    const GBinderReaderPriv* p = gbinder_reader_cast_c(reader);
++
++    if (p->data && p->data->buffer) {
++        const GBinderRpcProtocol* rpc =
++            gbinder_buffer_protocol(p->data->buffer);
++
++        if (rpc->read_fmq_descriptor) {
++            return rpc->read_fmq_descriptor(reader, flags);
++        }
++    }
++    return NULL;
++}
++
+ gboolean
+ gbinder_reader_at_end(
+     const GBinderReader* reader)
+@@ -466,15 +488,91 @@ gbinder_reader_read_buffer_object(
+         const GBinderReaderData* data = p->data;
+         GBinderBuffer* buf = data->buffer;
+         const gsize offset = p->ptr - (guint8*)buf->data;
++        const gsize size =
++            data->reg->io->decode_buffer_object(buf, offset, out);
+ 
+-        if (gbinder_reader_consume_object(p, data->reg->io->
+-            decode_buffer_object(buf, offset, out))) {
++        if (size && size <= gbinder_reader_bytes_remaining(reader) &&
++            gbinder_reader_consume_object(p, size)) {
+             return TRUE;
+         }
+     }
+     return FALSE;
+ }
+ 
++static
++gboolean
++gbinder_reader_skip_fda_object(
++    GBinderReader* reader)
++{
++    GBinderReaderPriv* p = gbinder_reader_cast(reader);
++    const gsize remaining = gbinder_reader_bytes_remaining(reader);
++
++    if (gbinder_reader_can_read_object(p) && remaining >= sizeof(guint32)) {
++        guint32 type;
++
++        memcpy(&type, p->ptr, sizeof(type));
++        if (type == BINDER_TYPE_FDA) {
++            const GBinderIo* io = p->data->reg->io;
++            const gsize size = io->object_size(p->ptr,
++                gbinder_buffer_protocol(p->data->buffer));
++
++            return size && size <= remaining &&
++                gbinder_reader_consume_object(p, size);
++        }
++    }
++    return FALSE;
++}
++
++static
++const GBinderFds*
++gbinder_reader_read_hidl_fds(
++    GBinderReader* reader)
++{
++    GBinderIoBufferObject handle;
++    gint64 handle_size;
++
++    /* HIDL writes the handle size, its buffer, then an fd array object. */
++    if (gbinder_reader_read_int64(reader, &handle_size) && handle_size > 0 &&
++        gbinder_reader_read_buffer_object(reader, &handle) && handle.data &&
++        handle.size >= sizeof(GBinderFds) &&
++        (guint64) handle_size == handle.size) {
++        const GBinderFds* fds = handle.data;
++        const gsize count = (handle.size - sizeof(*fds)) / sizeof(int);
++
++        if (fds->num_fds > 0 && fds->num_fds <= count &&
++            fds->num_ints <= count - fds->num_fds &&
++            gbinder_reader_skip_fda_object(reader)) {
++            return fds;
++        }
++    }
++    return NULL;
++}
++
++GBinderFmq*
++gbinder_reader_read_hidl_fmq_descriptor(
++    GBinderReader* reader,
++    GBINDER_FMQ_FLAGS flags)
++{
++    GBinderIoBufferObject object, grantors;
++
++    if (gbinder_reader_read_buffer_object(reader, &object) &&
++        object.data && object.size == sizeof(GBinderMQDescriptor)) {
++        const GBinderMQDescriptor* desc = object.data;
++
++        if (desc->grantors.count >= 3 && desc->grantors.count <= 4 &&
++            gbinder_reader_read_buffer_object(reader, &grantors) &&
++            grantors.data == desc->grantors.data.ptr && grantors.size ==
++            desc->grantors.count * sizeof(GBinderFmqGrantorDescriptor)) {
++            const GBinderFds* fds = gbinder_reader_read_hidl_fds(reader);
++
++            if (fds && fds == desc->data.fds) {
++                return gbinder_fmq_new_from_descriptor(desc, flags);
++            }
++        }
++    }
++    return NULL;
++}
++
+ GBinderBuffer*
+ gbinder_reader_read_buffer(
+     GBinderReader* reader)
+diff --git a/src/gbinder_reader_p.h b/src/gbinder_reader_p.h
+index 7039dcc..9ef5e8c 100644
+--- a/src/gbinder_reader_p.h
++++ b/src/gbinder_reader_p.h
+@@ -43,6 +43,12 @@ typedef struct gbinder_reader_data {
+     void** objects;
+ } GBinderReaderData;
+ 
++GBinderFmq*
++gbinder_reader_read_hidl_fmq_descriptor(
++    GBinderReader* reader,
++    GBINDER_FMQ_FLAGS flags)
++    GBINDER_INTERNAL;
++
+ void
+ gbinder_reader_init(
+     GBinderReader* reader,
+diff --git a/src/gbinder_rpc_protocol.c b/src/gbinder_rpc_protocol.c
+index 6bb6399..86fc93c 100644
+--- a/src/gbinder_rpc_protocol.c
++++ b/src/gbinder_rpc_protocol.c
+@@ -33,7 +33,7 @@
+ 
+ #include "gbinder_fmq_p.h"
+ #include "gbinder_rpc_protocol.h"
+-#include "gbinder_reader.h"
++#include "gbinder_reader_p.h"
+ #include "gbinder_writer_p.h"
+ #include "gbinder_config.h"
+ #include "gbinder_log.h"
+@@ -184,6 +184,160 @@ gbinder_rpc_protocol_aidl_write_fmq_descriptor(
+     }
+ }
+ 
++static
++gboolean
++gbinder_rpc_protocol_aidl_read_fmq_grantor_descriptor(
++    GBinderReader* reader,
++    GBinderFmqGrantorDescriptor* grantor)
++{
++    GBinderReader parcelable;
++    gboolean non_null;
++    gboolean ok = FALSE;
++
++    if (gbinder_reader_start_parcelable(reader, &parcelable, &non_null)) {
++        gint32 fd_index, offset;
++        gint64 extent;
++
++        ok = non_null &&
++            gbinder_reader_read_int32(&parcelable, &fd_index) &&
++            fd_index >= 0 &&
++            gbinder_reader_read_int32(&parcelable, &offset) && offset >= 0 &&
++            gbinder_reader_read_int64(&parcelable, &extent) && extent > 0;
++        if (ok) {
++            grantor->flags = 0;
++            grantor->fd_index = fd_index;
++            grantor->offset = offset;
++            grantor->extent = extent;
++        }
++        gbinder_reader_finish_parcelable(&parcelable);
++    }
++    return ok;
++}
++
++static
++int
++gbinder_rpc_protocol_aidl_read_fd(
++    GBinderReader* reader)
++{
++    gint32 non_null, has_comm;
++
++    /* ParcelFileDescriptor may include a second fd for status messages. */
++    if (gbinder_reader_read_int32(reader, &non_null) && non_null == 1 &&
++        gbinder_reader_read_int32(reader, &has_comm) &&
++        (has_comm == 0 || has_comm == 1)) {
++        const int fd = gbinder_reader_read_fd(reader);
++
++        if (fd >= 0 && (!has_comm || gbinder_reader_read_fd(reader) >= 0)) {
++            return fd;
++        }
++    }
++    return -1;
++}
++
++static
++GBinderFds*
++gbinder_rpc_protocol_aidl_read_fds(
++    GBinderReader* reader)
++{
++    GBinderReader parcelable;
++    GBinderFds* fds = NULL;
++    gboolean non_null;
++
++    if (gbinder_reader_start_parcelable(reader, &parcelable, &non_null)) {
++        gint32 count;
++        gboolean ok = non_null &&
++            gbinder_reader_read_int32(&parcelable, &count) && count > 0 &&
++            (gsize) count <= (G_MAXSIZE - sizeof(*fds)) / sizeof(int) &&
++            (gsize) count <= gbinder_reader_bytes_remaining(&parcelable) /
++            sizeof(gint32);
++
++        if (ok) {
++            int* values;
++            guint i;
++
++            /* The reader borrows these fds. The queue duplicates them. */
++            fds = g_malloc0(sizeof(*fds) + ((gsize) count) * sizeof(int));
++            fds->version = sizeof(*fds);
++            fds->num_fds = count;
++            values = (int*)(fds + 1);
++            for (i = 0; ok && i < fds->num_fds; i++) {
++                values[i] = gbinder_rpc_protocol_aidl_read_fd(&parcelable);
++                ok = values[i] >= 0;
++            }
++
++            /* NativeHandle also contains an array of opaque integers. */
++            ok = ok && gbinder_reader_read_int32(&parcelable, &count) &&
++                count >= 0 && (gsize) count <=
++                gbinder_reader_bytes_remaining(&parcelable) / sizeof(gint32) &&
++                (gsize) count <= (G_MAXSIZE - sizeof(*fds)) / sizeof(int) -
++                fds->num_fds;
++            if (ok) {
++                const gsize size = sizeof(*fds) +
++                    (((gsize) fds->num_fds) + count) * sizeof(int);
++
++                fds = g_realloc(fds, size);
++                fds->num_ints = count;
++                values = (int*)(fds + 1) + fds->num_fds;
++                for (i = 0; ok && i < fds->num_ints; i++) {
++                    ok = gbinder_reader_read_int32(&parcelable, values + i);
++                }
++            }
++            if (!ok) {
++                g_free(fds);
++                fds = NULL;
++            }
++        }
++        gbinder_reader_finish_parcelable(&parcelable);
++    }
++    return fds;
++}
++
++static
++GBinderFmq*
++gbinder_rpc_protocol_aidl_read_fmq_descriptor(
++    GBinderReader* reader,
++    GBINDER_FMQ_FLAGS flags)
++{
++    GBinderReader parcelable;
++    GBinderFmq* queue = NULL;
++    gboolean non_null;
++
++    if (gbinder_reader_start_parcelable(reader, &parcelable, &non_null)) {
++        gint32 count;
++
++        if (non_null && gbinder_reader_read_int32(&parcelable, &count) &&
++            count >= 3 && count <= 4) {
++            GBinderFmqGrantorDescriptor grantors[4];
++            GBinderMQDescriptor desc;
++            GBinderFds* fds;
++            gboolean ok = TRUE;
++            gint32 quantum, type;
++            gint32 i;
++
++            memset(&desc, 0, sizeof(desc));
++            memset(grantors, 0, sizeof(grantors));
++            desc.grantors.count = count;
++            desc.grantors.data.ptr = grantors;
++            for (i = 0; ok && i < count; i++) {
++                ok = gbinder_rpc_protocol_aidl_read_fmq_grantor_descriptor
++                    (&parcelable, grantors + i);
++            }
++            fds = ok ? gbinder_rpc_protocol_aidl_read_fds(&parcelable) : NULL;
++            if (fds && gbinder_reader_read_int32(&parcelable, &quantum) &&
++                quantum > 0 && gbinder_reader_read_int32(&parcelable, &type) &&
++                type > 0) {
++                desc.data.fds = fds;
++                desc.quantum = quantum;
++                desc.flags = type;
++                queue = gbinder_fmq_new_from_descriptor(&desc, flags);
++            }
++            g_free(fds);
++        }
++        gbinder_reader_finish_parcelable(&parcelable);
++    }
++    return queue;
++}
++
+ /*==========================================================================*
+  * The original AIDL protocol.
+  *==========================================================================*/
+@@ -236,6 +390,7 @@ static const GBinderRpcProtocol gbinder_rpc_protocol_aidl = {
+     .write_rpc_header = gbinder_rpc_protocol_aidl_write_rpc_header,
+     .read_rpc_header = gbinder_rpc_protocol_aidl_read_rpc_header,
+     .write_fmq_descriptor = gbinder_rpc_protocol_aidl_write_fmq_descriptor,
++    .read_fmq_descriptor = gbinder_rpc_protocol_aidl_read_fmq_descriptor,
+ };
+ 
+ /*==========================================================================*
+@@ -285,6 +440,7 @@ static const GBinderRpcProtocol gbinder_rpc_protocol_aidl2 = {
+     .write_rpc_header = gbinder_rpc_protocol_aidl2_write_rpc_header,
+     .read_rpc_header = gbinder_rpc_protocol_aidl2_read_rpc_header,
+     .write_fmq_descriptor = gbinder_rpc_protocol_aidl_write_fmq_descriptor,
++    .read_fmq_descriptor = gbinder_rpc_protocol_aidl_read_fmq_descriptor,
+ };
+ 
+ /*==========================================================================*
+@@ -355,6 +511,7 @@ static const GBinderRpcProtocol gbinder_rpc_protocol_aidl3 = {
+     .finish_unflatten_binder =
+         gbinder_rpc_protocol_aidl3_finish_unflatten_binder,
+     .write_fmq_descriptor = gbinder_rpc_protocol_aidl_write_fmq_descriptor,
++    .read_fmq_descriptor = gbinder_rpc_protocol_aidl_read_fmq_descriptor,
+ };
+ 
+ /*==========================================================================*
+@@ -408,6 +565,7 @@ static const GBinderRpcProtocol gbinder_rpc_protocol_aidl4 = {
+     .finish_unflatten_binder =
+         gbinder_rpc_protocol_aidl4_finish_unflatten_binder,
+     .write_fmq_descriptor = gbinder_rpc_protocol_aidl_write_fmq_descriptor,
++    .read_fmq_descriptor = gbinder_rpc_protocol_aidl_read_fmq_descriptor,
+ };
+ 
+ /*==========================================================================*
+@@ -497,6 +655,7 @@ static const GBinderRpcProtocol gbinder_rpc_protocol_hidl = {
+     .write_rpc_header = gbinder_rpc_protocol_hidl_write_rpc_header,
+     .read_rpc_header = gbinder_rpc_protocol_hidl_read_rpc_header,
+     .write_fmq_descriptor = gbinder_rpc_protocol_hidl_write_fmq_descriptor,
++    .read_fmq_descriptor = gbinder_reader_read_hidl_fmq_descriptor,
+ };
+ 
+ /*==========================================================================*
+diff --git a/src/gbinder_rpc_protocol.h b/src/gbinder_rpc_protocol.h
+index 5a3166e..00832d7 100644
+--- a/src/gbinder_rpc_protocol.h
++++ b/src/gbinder_rpc_protocol.h
+@@ -35,6 +35,7 @@
+ #define GBINDER_RPC_PROTOCOL_H
+ 
+ #include "gbinder_types_p.h"
++#include <gbinder_fmq.h>
+ 
+ /*
+  * There are several versions of binder RPC protocol with diffferent
+@@ -61,6 +62,8 @@ struct gbinder_rpc_protocol {
+         GBINDER_STABILITY_LEVEL stability);
+     void (*finish_unflatten_binder)(const void* in, GBinderRemoteObject* obj);
+     void (*write_fmq_descriptor)(GBinderWriter* writer, const GBinderFmq* queue);
++    GBinderFmq* (*read_fmq_descriptor)(GBinderReader* reader,
++        GBINDER_FMQ_FLAGS flags);
+ };
+ 
+ const GBinderRpcProtocol*
+diff --git a/unit/unit_fmq/unit_fmq.c b/unit/unit_fmq/unit_fmq.c
+index 343971e..71a1aa9 100644
+--- a/unit/unit_fmq/unit_fmq.c
++++ b/unit/unit_fmq/unit_fmq.c
+@@ -38,6 +38,7 @@
+ #include "gbinder_log.h"
+ 
+ #include <errno.h>
++#include <fcntl.h>
+ #include <sys/mman.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+@@ -534,6 +535,117 @@ test_zero_copy(
+     gbinder_fmq_unref(fmq);
+ }
+ 
++/*==========================================================================*
++ * Import
++ *==========================================================================*/
++
++static
++void
++test_import_invalid(
++    void)
++{
++    GBinderFmq* owner = gbinder_fmq_new(sizeof(guint64), 8,
++        GBINDER_FMQ_TYPE_SYNC_READ_WRITE,
++        GBINDER_FMQ_FLAG_CONFIGURE_EVENT_FLAG, -1, 0);
++    const GBinderMQDescriptor* original = gbinder_fmq_get_descriptor(owner);
++    const int fd = gbinder_fds_get_fd(original->data.fds, 0);
++    guint i;
++
++    for (i = 0; i < 9; i++) {
++        GBinderMQDescriptor desc = *original;
++        GBinderFmqGrantorDescriptor grantors[4];
++
++        memcpy(grantors, desc.grantors.data.ptr, sizeof(grantors));
++        desc.grantors.data.ptr = grantors;
++        switch (i) {
++        case 0:
++            desc.quantum = 0;
++            break;
++        case 1:
++            desc.flags = 3;
++            break;
++        case 2:
++            grantors[0].extent = 4;
++            break;
++        case 3:
++            grantors[1].offset = 1;
++            break;
++        case 4:
++            grantors[2].extent = 63;
++            break;
++        case 5:
++            grantors[2].extent = G_MAXUINT64;
++            break;
++        case 6:
++            grantors[3].extent = 1;
++            break;
++        case 7:
++            grantors[2].fd_index = original->data.fds->num_fds;
++            break;
++        case 8:
++            grantors[2].offset = 2 * getpagesize();
++            break;
++        }
++        g_assert_null(gbinder_fmq_new_from_descriptor(&desc, 0));
++        g_assert_cmpint(fcntl(fd, F_GETFD), >= ,0);
++    }
++    gbinder_fmq_unref(owner);
++    close(fd);
++}
++
++static
++void
++test_import_reset(
++    void)
++{
++    GBinderFmq* owner = gbinder_fmq_new(sizeof(guint64), 8,
++        GBINDER_FMQ_TYPE_SYNC_READ_WRITE, 0, -1, 0);
++    const GBinderMQDescriptor* desc = gbinder_fmq_get_descriptor(owner);
++    const int fd = gbinder_fds_get_fd(desc->data.fds, 0);
++    GBinderFmq* copy;
++    guint64 input = 42, output = 0;
++
++    g_assert(gbinder_fmq_write(owner, &input, 1));
++    copy = gbinder_fmq_new_from_descriptor(desc, 0);
++    g_assert(copy);
++    g_assert_cmpuint(gbinder_fmq_available_to_read(copy), == ,0);
++    g_assert(gbinder_fmq_write(owner, &input, 1));
++    g_assert(gbinder_fmq_read(copy, &output, 1));
++    g_assert_cmpuint(output, == ,input);
++    gbinder_fmq_unref(copy);
++    gbinder_fmq_unref(owner);
++    close(fd);
++}
++
++static
++void
++test_import_ints(
++    void)
++{
++    GBinderFmq* owner = gbinder_fmq_new(sizeof(guint64), 8,
++        GBINDER_FMQ_TYPE_SYNC_READ_WRITE, 0, -1, 0);
++    GBinderMQDescriptor desc = *gbinder_fmq_get_descriptor(owner);
++    const int fd = gbinder_fds_get_fd(desc.data.fds, 0);
++    GBinderFds* handle = g_malloc0(sizeof(*handle) + 2 * sizeof(int));
++    const GBinderFds* copied_handle;
++    GBinderFmq* copy;
++
++    handle->version = sizeof(*handle);
++    handle->num_fds = handle->num_ints = 1;
++    ((int*)(handle + 1))[0] = fd;
++    ((int*)(handle + 1))[1] = 12345;
++    desc.data.fds = handle;
++    copy = gbinder_fmq_new_from_descriptor(&desc, 0);
++    g_assert(copy);
++    copied_handle = gbinder_fmq_get_descriptor(copy)->data.fds;
++    g_assert_cmpuint(copied_handle->num_ints, == ,1);
++    g_assert_cmpint(gbinder_fds_get_fd(copied_handle, 1), == ,12345);
++    gbinder_fmq_unref(copy);
++    g_free(handle);
++    gbinder_fmq_unref(owner);
++    close(fd);
++}
++
+ #endif /* GBINDER_FMQ_SUPPORTED */
+ 
+ /*==========================================================================*
+@@ -587,6 +699,9 @@ int main(int argc, char* argv[])
+         g_test_add_func(TEST_("ref"), test_ref);
+         g_test_add_func(TEST_("wait_wake"), test_wait_wake);
+         g_test_add_func(TEST_("zero_copy"), test_zero_copy);
++        g_test_add_func(TEST_("import_invalid"), test_import_invalid);
++        g_test_add_func(TEST_("import_reset"), test_import_reset);
++        g_test_add_func(TEST_("import_ints"), test_import_ints);
+     }
+ #else /* GBINDER_FMQ_SUPPORTED */
+     g_test_init(&argc, &argv, NULL);
+diff --git a/unit/unit_writer/unit_writer.c b/unit/unit_writer/unit_writer.c
+index 3de725f..61df255 100644
+--- a/unit/unit_writer/unit_writer.c
++++ b/unit/unit_writer/unit_writer.c
+@@ -43,6 +43,7 @@
+ #include "gbinder_reader_p.h"
+ #include "gbinder_writer_p.h"
+ #include "gbinder_ipc.h"
++#include "gbinder_driver.h"
+ #include "gbinder_io.h"
+ 
+ #include <gutil_intarray.h>
+@@ -52,6 +53,7 @@
+ 
+ #include <unistd.h>
+ #include <errno.h>
++#include <fcntl.h>
+ 
+ static TestOpt test_opt;
+ static const char TMP_DIR_TEMPLATE[] = "gbinder-test-writer-XXXXXX";
+@@ -1549,6 +1551,96 @@ test_fmq_descriptor_aidl(
+     gbinder_fmq_unref(fmq);
+ }
+ 
++static
++void
++test_fmq_import(
++    gconstpointer data)
++{
++    const char* protocol = data;
++    const char* dev = !strcmp(protocol, "hidl") ?
++        GBINDER_DEFAULT_HWBINDER : GBINDER_DEFAULT_BINDER;
++    GBinderIpc* ipc = gbinder_ipc_new(dev, protocol);
++    GBinderLocalRequest* req = gbinder_local_request_new(
++        gbinder_driver_io(ipc->driver), gbinder_rpc_protocol_by_name(protocol),
++        NULL);
++    GBinderFmq* owner = gbinder_fmq_new(sizeof(guint64), 8,
++        GBINDER_FMQ_TYPE_SYNC_READ_WRITE,
++        GBINDER_FMQ_FLAG_CONFIGURE_EVENT_FLAG, -1, 0);
++    GBinderFmq* imported;
++    GBinderWriter writer;
++    GBinderOutputData* output;
++    const GUtilIntArray* offsets;
++    GBinderReader reader;
++    GBinderReaderData rd;
++    guint64 input[] = {1, 2, 3, 4, 5, 6};
++    guint64 values[8];
++    guint32 state = 0;
++    gint32 sentinel;
++    int imported_fd, owner_fd;
++    guint i;
++
++    g_assert_nonnull(owner);
++    g_assert_true(gbinder_fmq_write(owner, input, 6));
++    owner_fd =
++        gbinder_fds_get_fd(gbinder_fmq_get_descriptor(owner)->data.fds, 0);
++    gbinder_local_request_init_writer(req, &writer);
++    gbinder_writer_append_fmq_descriptor(&writer, owner);
++    gbinder_writer_append_int32(&writer, 12345);
++    output = gbinder_local_request_data(req);
++    offsets = gbinder_output_data_offsets(output);
++    memset(&rd, 0, sizeof(rd));
++    rd.buffer = gbinder_buffer_new(ipc->driver,
++        gutil_memdup(output->bytes->data, output->bytes->len),
++        output->bytes->len, NULL);
++    rd.reg = gbinder_ipc_object_registry(ipc);
++    rd.objects = g_new0(void*, offsets->count + 1);
++    for (i = 0; i < offsets->count; i++) {
++        rd.objects[i] = (guint8*)rd.buffer->data + offsets->data[i];
++    }
++    for (i = 0; i < rd.buffer->size - sizeof(gint32); i++) {
++        gbinder_reader_init(&reader, &rd, 0, i);
++        g_assert_null(gbinder_reader_read_fmq_descriptor(&reader,
++            GBINDER_FMQ_FLAG_NO_RESET_POINTERS));
++    }
++    gbinder_reader_init(&reader, &rd, 0, rd.buffer->size);
++    imported = gbinder_reader_read_fmq_descriptor(&reader,
++        GBINDER_FMQ_FLAG_NO_RESET_POINTERS);
++    g_assert_nonnull(imported);
++    g_assert_true(gbinder_reader_read_int32(&reader, &sentinel));
++    g_assert_cmpint(sentinel, == ,12345);
++    g_assert_true(gbinder_reader_at_end(&reader));
++    g_assert_cmpuint(gbinder_fmq_get_item_size(imported), == ,sizeof(guint64));
++    g_assert_cmpuint(gbinder_fmq_get_capacity(imported), == ,8);
++    imported_fd =
++        gbinder_fds_get_fd(gbinder_fmq_get_descriptor(imported)->data.fds, 0);
++    g_assert_cmpint(imported_fd, != ,owner_fd);
++
++    g_free(rd.objects);
++    gbinder_buffer_free(rd.buffer);
++    gbinder_local_request_unref(req);
++    g_assert_true(gbinder_fmq_read(imported, values, 4));
++    g_assert(!memcmp(values, input, 4 * sizeof(guint64)));
++    g_assert_true(gbinder_fmq_write(imported, input, 6));
++    g_assert_true(gbinder_fmq_read(owner, values, 8));
++    g_assert_cmpuint(values[0], == ,5);
++    g_assert_cmpuint(values[1], == ,6);
++    g_assert(!memcmp(values + 2, input, sizeof(input)));
++    g_assert_cmpint(gbinder_fmq_wake(owner, 2), == ,0);
++    g_assert_cmpint(gbinder_fmq_try_wait(imported, 2, &state), == ,0);
++    g_assert_cmpuint(state, == ,2);
++    g_assert_cmpint(gbinder_fmq_wait_timeout(imported, 2, &state, 1), == ,
++        -ETIMEDOUT);
++
++    gbinder_fmq_unref(imported);
++    g_assert_cmpint(fcntl(imported_fd, F_GETFD), == ,-1);
++    g_assert_cmpint(errno, == ,EBADF);
++    g_assert_cmpint(fcntl(owner_fd, F_GETFD), >= ,0);
++    gbinder_fmq_unref(owner);
++    close(owner_fd);
++    gbinder_ipc_unref(ipc);
++    test_binder_exit_wait(&test_opt, NULL);
++}
++
+ #endif /* GBINDER_FMQ_SUPPORTED */
+ 
+ /*==========================================================================*
+@@ -1670,12 +1762,22 @@ int main(int argc, char* argv[])
+ 
+ #if GBINDER_FMQ_SUPPORTED
+     {
++        static const char* protocols[] = {
++            "aidl", "aidl2", "aidl3", "aidl4", "hidl"
++        };
+         int test_fd = syscall(__NR_memfd_create, "test", MFD_CLOEXEC);
+ 
+         if (test_fd < 0 && errno == ENOSYS) {
+             GINFO("Skipping tests that rely on memfd_create");
+         } else {
+             close(test_fd);
++            for (i = 0; i < G_N_ELEMENTS(protocols); i++) {
++                char* path = g_strconcat(TEST_("fmq_import/"),
++                    protocols[i], NULL);
++
++                g_test_add_data_func(path, protocols[i], test_fmq_import);
++                g_free(path);
++            }
+             g_test_add_func(TEST_("fmq_descriptor"), test_fmq_descriptor);
+             g_test_add_func(TEST_("fmq_descriptor_aidl"),
+                 test_fmq_descriptor_aidl);

@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:04:07 +0100
+Subject: [PATCH] aidl: open streams on the ports droid-util chose
+
+The legacy open_output_stream / open_input_stream calls name no port, so
+the wrapper picked its own: the first mix port with the same flags and
+the first device port whose type included the requested one, address
+ignored. droid-util's choice was lost wherever two ports match: input
+mix ports mostly all have flags 0, so every input opened on the first of
+them, whichever one stream_select_mix_port() had picked for the source
+(the in-call record port among them).
+
+droid-util now hands the wrapper its mix and device port right before
+each open, under the hw lock (aidl_hal_wrapper_select_ports()); the
+next open uses them if they fit its flags and device type and forgets
+them either way. Without a selection, a device port is matched on type
+and address before type alone, and device ports in create_audio_patch()
+are looked up by the AIDL port id droid-util puts in the port config.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/common/aidl-hal-wrapper.c               | 119 +++++++++++++++-----
+ src/common/droid-util.c                     |  16 +++
+ src/common/include/droid/aidl-hal-wrapper.h |   9 ++
+ 3 files changed, 118 insertions(+), 26 deletions(-)
+
+diff --git a/src/common/aidl-hal-wrapper.c b/src/common/aidl-hal-wrapper.c
+index e1b331b..fcd5044 100644
+--- a/src/common/aidl-hal-wrapper.c
++++ b/src/common/aidl-hal-wrapper.c
+@@ -34,6 +34,9 @@ struct aidl_hal_wrapper {
+     pa_hashmap *io_streams_in;     /* audio_io_handle_t -> aidl_stream_in_wrapper* */
+     pa_hashmap *device_patches;    /* patch id -> aidl_device_patch* */
+     pthread_mutex_t mtx;
++    /* Ports for the next open, from aidl_hal_wrapper_select_ports(). */
++    const dm_config_port *next_mix_port;
++    const dm_config_port *next_device_port;
+ };
+ 
+ struct aidl_stream_out_wrapper {
+@@ -164,21 +167,81 @@ static dm_config_port *find_mix_port(struct aidl_hal_wrapper *w,
+     return NULL;
+ }
+ 
++/* Best match first: same type and address, same type, then a port whose
++ * type includes device_bits (the caller might pass a single bit). */
+ static dm_config_port *find_device_port_by_type(struct aidl_hal_wrapper *w,
+-                                                audio_devices_t device_bits) {
++                                                audio_devices_t device_bits,
++                                                const char *address) {
++    dm_config_port *same_type = NULL, *subset = NULL;
+     dm_config_module *m;
+     void *mstate;
+     DM_LIST_FOREACH_DATA(m, w->config->modules, mstate) {
+         dm_config_port *p;
+         void *pstate;
+         DM_LIST_FOREACH_DATA(p, m->device_ports, pstate) {
+-            if (p->type == device_bits) return p;
+-            /* Match if device_bits is a subset (caller might pass a single bit). */
+-            if ((p->type & device_bits) == device_bits && device_bits != 0)
+-                return p;
++            if (p->type == device_bits) {
++                if (pa_safe_streq(p->address ? p->address : "", address ? address : ""))
++                    return p;
++                if (!same_type)
++                    same_type = p;
++            } else if (!subset && device_bits != 0 && (p->type & device_bits) == device_bits)
++                subset = p;
+         }
+     }
+-    return NULL;
++    return same_type ? same_type : subset;
++}
++
++/* The device port a legacy audio_port_config names: by its id, which
++ * droid-util fills with the AIDL port id, else by type and address. */
++static dm_config_port *find_device_port_for(struct aidl_hal_wrapper *w,
++                                            const struct audio_port_config *c) {
++    if (c->id > 0) {
++        dm_config_module *m;
++        void *mstate;
++        DM_LIST_FOREACH_DATA(m, w->config->modules, mstate) {
++            dm_config_port *p;
++            void *pstate;
++            DM_LIST_FOREACH_DATA(p, m->device_ports, pstate) {
++                if (p->id == (int)c->id && p->type == c->ext.device.type)
++                    return p;
++            }
++        }
++    }
++    return find_device_port_by_type(w, c->ext.device.type, c->ext.device.address);
++}
++
++/* The mix and device port for an open: the ones the caller selected, when
++ * they fit the request, else a lookup by flags and device type. */
++static bool pick_open_ports(struct aidl_hal_wrapper *w, bool is_output, uint32_t flags,
++                            audio_devices_t devices, const char *address,
++                            dm_config_port **mix, dm_config_port **dev) {
++    const dm_config_port *sel_mix = w->next_mix_port;
++    const dm_config_port *sel_dev = w->next_device_port;
++    dm_config_role_t mix_role = is_output ? DM_CONFIG_ROLE_SOURCE : DM_CONFIG_ROLE_SINK;
++
++    w->next_mix_port = NULL;
++    w->next_device_port = NULL;
++
++    if (sel_mix && sel_mix->port_type == DM_CONFIG_TYPE_MIX_PORT && sel_mix->role == mix_role &&
++        sel_mix->flags == flags)
++        *mix = (dm_config_port *)sel_mix;
++    else
++        *mix = find_mix_port(w, is_output, flags);
++
++    if (sel_dev && sel_dev->port_type == DM_CONFIG_TYPE_DEVICE_PORT && sel_dev->type == devices)
++        *dev = (dm_config_port *)sel_dev;
++    else
++        *dev = find_device_port_by_type(w, devices, address);
++
++    if (!*mix) {
++        pa_log("aidl-hal-wrapper: no mix port for %s flags 0x%x", is_output ? "output" : "input", flags);
++        return false;
++    }
++    if (!*dev) {
++        pa_log("aidl-hal-wrapper: no device port for type 0x%x", devices);
++        return false;
++    }
++    return true;
+ }
+ 
+ static int set_port_config_by_aidl_id(struct aidl_hal_wrapper *w, int port_id) {
+@@ -547,14 +610,11 @@ static int dev_open_output_stream(struct audio_hw_device *d,
+                                   struct audio_config *config,
+                                   struct audio_stream_out **stream_out,
+                                   const char *address) {
+-    (void)address;
+     struct aidl_hal_wrapper *w = DEV_FROM_BASE(d);
++    dm_config_port *mix, *dev;
+ 
+-    dm_config_port *mix = find_mix_port(w, /*is_output=*/true, (uint32_t)flags);
+-    if (!mix) { pa_log("aidl-hal-wrapper: no mix port for output flags 0x%x", flags); return -ENOENT; }
+-
+-    dm_config_port *dev = find_device_port_by_type(w, devices);
+-    if (!dev) { pa_log("aidl-hal-wrapper: no device port for type 0x%x", devices); return -ENOENT; }
++    if (!pick_open_ports(w, true, (uint32_t)flags, devices, address, &mix, &dev))
++        return -ENOENT;
+ 
+     int mix_aidl  = aidl_port_id_for(w, mix);
+     int dev_aidl  = aidl_port_id_for(w, dev);
+@@ -659,14 +719,11 @@ static int dev_open_input_stream(struct audio_hw_device *d,
+                                  audio_input_flags_t flags,
+                                  const char *address,
+                                  audio_source_t source) {
+-    (void)address;
+     struct aidl_hal_wrapper *w = DEV_FROM_BASE(d);
++    dm_config_port *mix, *dev;
+ 
+-    dm_config_port *mix = find_mix_port(w, /*is_output=*/false, (uint32_t)flags);
+-    if (!mix) { pa_log("aidl-hal-wrapper: no mix port for input flags 0x%x", flags); return -ENOENT; }
+-
+-    dm_config_port *dev = find_device_port_by_type(w, devices);
+-    if (!dev) { pa_log("aidl-hal-wrapper: no device port for type 0x%x", devices); return -ENOENT; }
++    if (!pick_open_ports(w, false, (uint32_t)flags, devices, address, &mix, &dev))
++        return -ENOENT;
+ 
+     int mix_aidl = aidl_port_id_for(w, mix);
+     int dev_aidl = aidl_port_id_for(w, dev);
+@@ -776,11 +833,11 @@ static int dev_create_audio_patch(struct audio_hw_device *d,
+ 
+     bool is_output;
+     audio_io_handle_t io_handle;
+-    audio_devices_t dev_type;
++    const struct audio_port_config *dev_port_cfg;
+     if (sources[0].type == AUDIO_PORT_TYPE_MIX && sinks[0].type == AUDIO_PORT_TYPE_DEVICE) {
+         is_output = true;
+         io_handle = sources[0].ext.mix.handle;
+-        dev_type = sinks[0].ext.device.type;
++        dev_port_cfg = &sinks[0];
+ 
+         if (!io_handle && sources[0].id > 0 && sinks[0].id > 0) {
+             pa_log_warn("aidl-hal-wrapper: creating hostless patch mix port %d -> device port %d",
+@@ -790,7 +847,7 @@ static int dev_create_audio_patch(struct audio_hw_device *d,
+     } else if (sources[0].type == AUDIO_PORT_TYPE_DEVICE && sinks[0].type == AUDIO_PORT_TYPE_MIX) {
+         is_output = false;
+         io_handle = sinks[0].ext.mix.handle;
+-        dev_type = sources[0].ext.device.type;
++        dev_port_cfg = &sources[0];
+ 
+         if (!io_handle && sources[0].id > 0 && sinks[0].id > 0) {
+             pa_log_warn("aidl-hal-wrapper: creating hostless patch device port %d -> mix port %d",
+@@ -799,8 +856,8 @@ static int dev_create_audio_patch(struct audio_hw_device *d,
+         }
+     } else if (sources[0].type == AUDIO_PORT_TYPE_DEVICE &&
+                sinks[0].type == AUDIO_PORT_TYPE_DEVICE) {
+-        dm_config_port *src_dev = find_device_port_by_type(w, sources[0].ext.device.type);
+-        dm_config_port *sink_dev = find_device_port_by_type(w, sinks[0].ext.device.type);
++        dm_config_port *src_dev = find_device_port_for(w, &sources[0]);
++        dm_config_port *sink_dev = find_device_port_for(w, &sinks[0]);
+         int src_cfg = 0, sink_cfg = 0, ret;
+ 
+         if (!src_dev || !sink_dev) {
+@@ -851,7 +908,7 @@ static int dev_create_audio_patch(struct audio_hw_device *d,
+         old_dev_cfg = sw->device_port_config_id;
+         mix_cfg = sw->mix_port_config_id;
+ 
+-        dm_config_port *dev = find_device_port_by_type(w, dev_type);
++        dm_config_port *dev = find_device_port_for(w, dev_port_cfg);
+         int dev_aidl = aidl_port_id_for(w, dev);
+         if (!dev_aidl) return -ENOENT;
+ 
+@@ -889,7 +946,7 @@ static int dev_create_audio_patch(struct audio_hw_device *d,
+         old_dev_cfg = sw->device_port_config_id;
+         mix_cfg = sw->mix_port_config_id;
+ 
+-        dm_config_port *dev = find_device_port_by_type(w, dev_type);
++        dm_config_port *dev = find_device_port_for(w, dev_port_cfg);
+         int dev_aidl = aidl_port_id_for(w, dev);
+         if (!dev_aidl) return -ENOENT;
+ 
+@@ -1018,7 +1075,17 @@ static int dev_close(hw_device_t *device) {
+     return 0;
+ }
+ 
+-/* Public entry point */
++/* Public entry points */
++
++void aidl_hal_wrapper_select_ports(struct audio_hw_device *dev,
++                                   const dm_config_port *mix_port,
++                                   const dm_config_port *device_port) {
++    struct aidl_hal_wrapper *w = DEV_FROM_BASE(dev);
++
++    pa_assert(dev);
++    w->next_mix_port = mix_port;
++    w->next_device_port = device_port;
++}
+ 
+ struct audio_hw_device *aidl_hal_wrapper_open(aidl_audio_module *aidl_module,
+                                               dm_config_device *config) {
+diff --git a/src/common/droid-util.c b/src/common/droid-util.c
+index 903054f..f7bb87e 100644
+--- a/src/common/droid-util.c
++++ b/src/common/droid-util.c
+@@ -1705,6 +1705,20 @@ done:
+  * whole mask. Index masks and bits without a PulseAudio position give
+  * false.
+  */
++/* With the AIDL backend, open on the ports chosen here rather than on the
++ * first ones that match the flags and device type. Call under the hw lock. */
++static void select_hal_ports(pa_droid_hw_module *hw, const dm_config_port *mix_port,
++                             const dm_config_port *device_port) {
++#ifdef HAVE_AIDL
++    if (!hw->hwmod)
++        aidl_hal_wrapper_select_ports(hw->device, mix_port, device_port);
++#else
++    (void) hw;
++    (void) mix_port;
++    (void) device_port;
++#endif
++}
++
+ static bool output_config_from_hal(const struct audio_config *config,
+                                    pa_sample_spec *sample_spec,
+                                    pa_channel_map *channel_map) {
+@@ -1791,6 +1805,7 @@ pa_droid_stream *pa_droid_open_output_stream(pa_droid_hw_module *module,
+         goto fail;
+ 
+     pa_droid_hw_module_lock(module);
++    select_hal_ports(module, mix_port, device_port);
+     ret = module->device->open_output_stream(module->device,
+                                              ++module->stream_id,
+                                              device_port->type,
+@@ -2041,6 +2056,7 @@ static int input_stream_open(pa_droid_stream *stream, bool resume_from_suspend)
+                        &config_in,
+                        0);
+ 
++        select_hal_ports(hw_module, mix_port, stream->active_device_port);
+         ret = hw_module->device->open_input_stream(hw_module->device,
+                                                    ++hw_module->stream_id,
+                                                    stream->active_device_port->type,
+diff --git a/src/common/include/droid/aidl-hal-wrapper.h b/src/common/include/droid/aidl-hal-wrapper.h
+index 2918cce..dd34114 100644
+--- a/src/common/include/droid/aidl-hal-wrapper.h
++++ b/src/common/include/droid/aidl-hal-wrapper.h
+@@ -19,6 +19,15 @@ extern "C" {
+ struct audio_hw_device *aidl_hal_wrapper_open(aidl_audio_module *aidl_module,
+                                               dm_config_device *config);
+ 
++/* The legacy open_output_stream / open_input_stream calls name no port, and
++ * several mix ports can share flags and several device ports a type. Call
++ * this right before one of them, under the hw module lock, to open on these
++ * ports of the config; the next open uses them if they fit its arguments
++ * and forgets them either way. */
++void aidl_hal_wrapper_select_ports(struct audio_hw_device *dev,
++                                   const dm_config_port *mix_port,
++                                   const dm_config_port *device_port);
++
+ #ifdef __cplusplus
+ }
+ #endif

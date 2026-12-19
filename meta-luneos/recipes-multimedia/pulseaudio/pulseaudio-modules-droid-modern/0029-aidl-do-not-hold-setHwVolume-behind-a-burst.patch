@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:07:01 +0100
+Subject: [PATCH] aidl: do not hold setHwVolume behind a burst
+
+setHwVolume took the stream lock, which the I/O thread holds through a
+whole burst, up to the 5 s reply timeout: a volume change on the main
+thread could stall for that long. It is a binder call of its own and
+needs only the stream handle, so take a reference to it under a small
+lock of its own, which reopening a failed stream also takes while it
+swaps the handles.
+
+Also say in the header that aidl_audio_stream_close() frees the stream,
+so the I/O thread must be stopped first.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/common/aidl-binder.c               | 28 +++++++++++++++++++-------
+ src/common/include/droid/aidl-binder.h |  2 ++
+ 2 files changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/src/common/aidl-binder.c b/src/common/aidl-binder.c
+index ca54e17..4a26653 100644
+--- a/src/common/aidl-binder.c
++++ b/src/common/aidl-binder.c
+@@ -292,6 +292,9 @@ struct aidl_audio_stream {
+     int32_t latency_ms;
+     int64_t observable_frames;
+     pthread_mutex_t lock;
++    /* Guards the stream/common handles only, for calls that must not wait
++     * behind a burst on lock. Taken inside lock, never the other way. */
++    pthread_mutex_t handle_lock;
+ };
+ 
+ /* Parcel helpers */
+@@ -1728,6 +1731,7 @@ static void write_sink_metadata(GBinderWriter *w, const struct aidl_stream_param
+ }
+ 
+ static void stream_release(aidl_audio_stream *s) {
++    pthread_mutex_lock(&s->handle_lock);
+     gbinder_client_unref(s->common);
+     gbinder_remote_object_unref(s->common_obj);
+     gbinder_client_unref(s->stream);
+@@ -1740,10 +1744,12 @@ static void stream_release(aidl_audio_stream *s) {
+     s->stream = NULL;
+     s->stream_obj = NULL;
+     s->command = s->reply = s->data = NULL;
++    pthread_mutex_unlock(&s->handle_lock);
+ }
+ 
+ static void stream_free(aidl_audio_stream *s) {
+     stream_release(s);
++    pthread_mutex_destroy(&s->handle_lock);
+     pthread_mutex_destroy(&s->lock);
+     pa_xfree(s);
+ }
+@@ -1771,6 +1777,7 @@ static aidl_audio_stream *stream_open(aidl_audio_module *m, int direction,
+     s->state = STATE_STANDBY;
+     s->observable_frames = -1;
+     pthread_mutex_init(&s->lock, NULL);
++    pthread_mutex_init(&s->handle_lock, NULL);
+ 
+     pthread_mutex_lock(&m->lock);
+ 
+@@ -2000,6 +2007,7 @@ static int stream_reopen_locked(aidl_audio_stream *s) {
+         return -EIO;
+     }
+ 
++    pthread_mutex_lock(&s->handle_lock);
+     s->stream_obj = n->stream_obj;
+     s->stream = n->stream;
+     s->common_obj = n->common_obj;
+@@ -2008,6 +2016,7 @@ static int stream_reopen_locked(aidl_audio_stream *s) {
+     s->reply = n->reply;
+     s->data = n->data;
+     s->buffer_size_frames = n->buffer_size_frames;
++    pthread_mutex_unlock(&s->handle_lock);
+     n->stream_obj = NULL;
+     n->stream = NULL;
+     n->common_obj = NULL;
+@@ -2213,9 +2222,13 @@ int aidl_audio_stream_get_render_position(aidl_audio_stream *s, uint32_t *frames
+     return ret;
+ }
+ 
++/* Called from the main thread: a binder call of its own, not a command on
++ * the queues, so it need not wait for a burst (up to the reply timeout)
++ * on the I/O thread. */
+ int aidl_audio_stream_set_hw_volume(aidl_audio_stream *s, float left, float right) {
+     GBinderWriter w;
+     GBinderLocalRequest *req;
++    GBinderClient *stream;
+     int err;
+ 
+     pa_assert(s);
+@@ -2223,17 +2236,18 @@ int aidl_audio_stream_set_hw_volume(aidl_audio_stream *s, float left, float righ
+     if (s->direction != AIDL_AUDIO_DIR_OUTPUT)
+         return -ENOSYS;
+ 
+-    pthread_mutex_lock(&s->lock);
+-    if (!s->stream) {
+-        pthread_mutex_unlock(&s->lock);
++    pthread_mutex_lock(&s->handle_lock);
++    stream = gbinder_client_ref(s->stream);
++    pthread_mutex_unlock(&s->handle_lock);
++    if (!stream)
+         return -ENOSYS;
+-    }
+-    req = request_new(s->stream, ISTREAM_OUT_SET_HW_VOLUME, &w);
++
++    req = request_new(stream, ISTREAM_OUT_SET_HW_VOLUME, &w);
+     gbinder_writer_append_int32(&w, 2);
+     gbinder_writer_append_float(&w, left);
+     gbinder_writer_append_float(&w, right);
+-    err = transact_void(s->stream, ISTREAM_OUT_SET_HW_VOLUME, req, "setHwVolume");
+-    pthread_mutex_unlock(&s->lock);
++    err = transact_void(stream, ISTREAM_OUT_SET_HW_VOLUME, req, "setHwVolume");
++    gbinder_client_unref(stream);
+ 
+     return err < 0 ? -ENOSYS : 0;
+ }
+diff --git a/src/common/include/droid/aidl-binder.h b/src/common/include/droid/aidl-binder.h
+index 3a19891..4bd5fc6 100644
+--- a/src/common/include/droid/aidl-binder.h
++++ b/src/common/include/droid/aidl-binder.h
+@@ -79,6 +79,8 @@ aidl_audio_stream *aidl_audio_open_output_stream(aidl_audio_module *m,
+ aidl_audio_stream *aidl_audio_open_input_stream(aidl_audio_module *m,
+                                                 const struct aidl_stream_params *params,
+                                                 struct aidl_stream_info *info);
++/* Frees s. Nothing else may use s by then, or be in a call on it: stop the
++ * I/O thread that writes or reads it first. */
+ int aidl_audio_stream_close(aidl_audio_stream *s);
+ 
+ /* Return bytes transferred, which may be fewer than asked for. */

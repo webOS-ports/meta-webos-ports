@@ -9,14 +9,32 @@ DEPENDS = "glib-2.0 libglibutil"
 
 inherit pkgconfig
 
+# 0002-0003: reading FMQ descriptors from a reply (mer-hybris/libgbinder#173,
+# NotKit), which the AIDL audio backend in pulseaudio-modules-droid needs to
+# stream to an AIDL-only audio HAL (Pixel 9a, tegu). 0004-0005: fixes found
+# auditing it (posted on that PR): an FMQ copy that a peer could push past
+# the ring, and a HIDL fd array not checked against its native handle.
+# 0006: an FMQ read the writer lapped returns no torn data, and the
+# counter difference is not truncated on 32-bit (audit minor items).
+#
+# Unit tests: with 0001, /local_reply/hidl_string, /local_request/hidl_string,
+# /writer/struct and /writer/hidl_vec/*/null fail on their offset counts -
+# 0001 leaves NULL buffers out of the offsets and the tests still count them.
+# Everything else passes, including the FMQ tests and 0005's new one.
 SRC_URI = "git://github.com/mer-hybris/libgbinder.git;branch=master;protocol=https \
     file://0001-gbinder-Don-t-record-offsets-of-NULL-buffer-objects.patch \
+    file://0002-gbinder-Fix-FMQ-size-checks-and-wakeups.patch \
+    file://0003-gbinder-Read-FMQ-descriptors.patch \
+    file://0004-gbinder-Split-FMQ-copies-at-the-end-of-the-ring-from-the-slot.patch \
+    file://0005-gbinder-Check-a-HIDL-fd-array-object-against-its-native-handle.patch \
+    file://0006-gbinder-Do-not-return-FMQ-data-that-the-writer-lappe.patch \
 "
 
 PV = "1.1.55+git"
 # The pin moved to 2a1a957, which sorts below the previous 6faaa1c in git0+<hash>
 # (version-going-backwards); the epoch keeps package feeds moving forward.
 PE = "1"
+PR = "r1"
 SRCREV = "2a1a957b5a738a4002b722d0993e47fdfd2c4089"
 
 EXTRA_OEMAKE = "KEEP_SYMBOLS=1"
