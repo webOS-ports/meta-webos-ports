@@ -193,6 +193,8 @@ LIBHYBRIS_RDEPENDS = " \
     luneos-rtc-engine \
     qt6-qpa-hwcomposer-plugin \
     bluebinder \
+    halium-torch-bridge \
+    halium-sharedsecret \
     \
     exiv2 \
     libpulse-simple0 \
@@ -201,8 +203,10 @@ LIBHYBRIS_RDEPENDS = " \
     ofono-binder-plugin \
     ofono-binder-plugin-ext-mtk \
     ofono-binder-plugin-ext-qti \
+    ofono-binder-plugin-ext-slsi \
     luneos-vowifi-qti \
     dummy-netd \
+    luneos-clatd \
     wlan-suspend-mode \
     wlan-dynamic-start \
 "
@@ -240,6 +244,15 @@ FACEUNLOCK_RDEPENDS = " \
 # already a pointer and is not what this reads.
 KEYBOARD_TOUCH_RDEPENDS = " \
     kbdscroll \
+"
+
+# Predictive T9's word lists, for a phone whose keys are a telephone keypad
+# (keyboard-t9, e.g. mindphone): the keyboard's T9 spells words from them.
+# Every other phone has no use for them, and they take minutes to make and
+# about 20 MB, so they are a recipe of their own. Without them the keypad
+# still types, multi-tap only.
+KEYBOARD_T9_RDEPENDS = " \
+    webos-keyboard-t9-dictionaries \
 "
 
 # Camera, gated on the topology rather than unconditional: face unlock needs a
@@ -322,7 +335,8 @@ PRINT_RDEPENDS = " \
 
 # Synergy account types beyond messaging: the cloud/file connectors from luneos-synergy-connectors
 # and the video servers for Videos (each needs synergy-cloudcore, which they pull in
-# themselves). Music is listed with the other apps above.
+# themselves). Music is listed with the other apps above. synergy-video-youtube uses YouTube's
+# unofficial interface (see synergy-video); remove it here to ship an image without it.
 SYNERGY_RDEPENDS = " \
     synergy-cloud-box \
     synergy-cloud-dropbox \
@@ -342,6 +356,7 @@ SYNERGY_RDEPENDS = " \
     synergy-cloud-webdav \
     synergy-cloud-yandex \
     synergy-video \
+    synergy-video-youtube \
 "
 
 VPN_RDEPENDS = " \
@@ -455,7 +470,8 @@ RDEPENDS:${PN}:append:vince-halium = " wcnss-filter-fixup"
 # in the wrong place and got it wrong - radon shipped nfcd and biomd for hardware
 # the FLX1s has no HAL for. The machine declares what it has; this only maps that
 # to packages. nfc is the standard OE feature; fingerprint, esim, faceunlock,
-# ir-blaster, fm-radio, keyboard-touch and trackpad are LuneOS-specific.
+# ir-blaster, fm-radio, keyboard-touch, trackpad and keyboard-t9 are
+# LuneOS-specific.
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'fingerprint', ' ${FINGERPRINT_RDEPENDS}', '', d)}"
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'nfc',         ' ${NFC_RDEPENDS}',         '', d)}"
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'esim',        ' ${ESIM_RDEPENDS}',        '', d)}"
@@ -466,6 +482,7 @@ RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'phone',      
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'wifi',        ' ${WIRELESS_REGDB_RDEPENDS}', '', d)}"
 RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'killswitch',   ' ${KILLSWITCH_RDEPENDS}', '', d)}"
 RDEPENDS:${PN}:append = "${@bb.utils.contains_any('MACHINE_FEATURES', 'keyboard-touch trackpad', ' ${KEYBOARD_TOUCH_RDEPENDS}', '', d)}"
+RDEPENDS:${PN}:append = "${@bb.utils.contains('MACHINE_FEATURES', 'keyboard-t9', ' ${KEYBOARD_T9_RDEPENDS}', '', d)}"
 # ...and unconditionally on the generic rootfs, because that machine cannot see
 # the feature. athena declares keyboard-touch and q25 declares trackpad, but
 # neither builds a rootfs of its own - they build a boot image and run
@@ -518,6 +535,19 @@ RDEPENDS:${PN}:append:halium = " luneos-widevine-bridge"
 # Use (the enableWidevineCdm preference), never redistributed in our images.
 RDEPENDS:${PN}:append:halium = " widevine-installer"
 
+# Legacy webOS PDK games. As with Widevine, LuneOS ships only the installer:
+# the runtime (Debian armel libraries, Palm's libraries and fonts, pdk-luneos's
+# shims) is downloaded to /var/lib/pdk when the owner opts in at First Use (the
+# enableLegacyPdk preference). Every machine: ARM CPUs run the titles natively
+# where they can, the rest under qemu-user-arm.
+RDEPENDS:${PN} += "pdk-installer"
+
+# Classic, for Palm OS applications, the same way: only the installer, which
+# downloads the app with MotionApps' engine and Palm OS's ROM when the owner
+# opts in at First Use (the enableLegacyClassic preference). It runs on the
+# PDK runtime.
+RDEPENDS:${PN} += "classic-installer"
+
 # Waydroid needs a kernel of 3.18 or newer (binder, ashmem and the namespaces its
 # LineageOS container uses), and the four Halium machines on a 3.4 vendor kernel
 # (sm-t520 is the fourth, the Exynos 5420 tablet) have none of that. The ":halium" line above would otherwise pull waydroid and its
@@ -534,6 +564,10 @@ RDEPENDS:${PN}:remove:sm-t520 = "waydroid waydroid-sensors bluebinder"
 # controller, which the kernel's hci_smd driver registers as hci0 (flo-hci-smd.service), and its vendor
 # has only a passthrough Bluetooth HAL, which no service in the container exposes for bluebinder to reach.
 RDEPENDS:${PN}:remove:flo-halium = "waydroid waydroid-sensors bluebinder"
+# The LG G2 machines (galbi-d802-halium, galbi-ls980-halium; both carry the galbi-halium override)
+# are 32-bit 3.4 kernels too. bluebinder stays: their vendor runs the Bluetooth HAL as a service
+# (android.hardware.bluetooth@1.0-service with Broadcom's libbt-vendor).
+RDEPENDS:${PN}:remove:galbi-halium = "waydroid waydroid-sensors"
 
 QEMU_RDEPENDS = " \
     alsa-utils-systemd \
