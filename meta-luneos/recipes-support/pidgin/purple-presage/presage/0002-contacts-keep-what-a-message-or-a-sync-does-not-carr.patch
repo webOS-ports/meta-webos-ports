@@ -1,0 +1,368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 12 Dec 2026 09:07:09 +0100
+Subject: [PATCH] contacts: keep what a message or a sync does not carry
+
+A contact was stored whole from whichever source spoke of it last, and
+each source knows only a part of it.
+
+The first message of a contact that came with the contacts sync of the
+primary device replaced it with one made from the profile alone
+(upsert_contact_from_profile): the sync leaves no profile key in the
+store, so the key of that message always counted as new. The contact
+lost its phone number, and the name of the address book made way for
+the one of the profile, until the primary device sent its contacts
+again. The same happened whenever a contact changed its profile key.
+
+The other way round, a synced contact has no profile key, and no name
+when it is not in the address book of the primary device. Storing it
+as it came took both from a contact known from its messages.
+
+Merge instead. A message updates the profile key and the expire timer
+of a known contact and names it only when it has no name; the profile
+is no longer fetched for a contact that has one. A sync keeps the
+profile key, and the name and phone number when it brings none.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ presage/src/manager/registered.rs |  61 ++++++---
+ presage/src/model/contacts.rs     | 217 ++++++++++++++++++++++++++++++
+ 2 files changed, 257 insertions(+), 21 deletions(-)
+
+diff --git a/presage/src/manager/registered.rs b/presage/src/manager/registered.rs
+index ece9fac6e..f338d0aad 100644
+--- a/presage/src/manager/registered.rs
++++ b/presage/src/manager/registered.rs
+@@ -24,7 +24,6 @@ use libsignal_service::{
+             self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
+         },
+         AttachmentPointer, DataMessage, EditMessage, GroupContextV2, NullMessage, SyncMessage,
+-        Verified,
+     },
+     protocol::{
+         Aci, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind, Username,
+@@ -831,9 +830,18 @@ impl<S: Store> Manager<S, Registered> {
+                                             Ok(contacts) => {
+                                                 info!("saving contacts");
+                                                 for contact in contacts.filter_map(Result::ok) {
++                                                    // The sync has no profile key, and no name for
++                                                    // who is not in the address book: keep those.
++                                                    let contact: Contact = contact.into();
++                                                    let known = state
++                                                        .store
++                                                        .contact_by_id(&ServiceId::Aci(contact.uuid.into()))
++                                                        .await
++                                                        .ok()
++                                                        .flatten();
+                                                     if let Err(error) = state
+                                                         .store
+-                                                        .save_contact(&contact.into())
++                                                        .save_contact(&contact.synced_over(known))
+                                                         .await
+                                                     {
+                                                         warn!(%error, "failed to save contacts");
+@@ -2266,7 +2274,12 @@ async fn upsert_contact_from_profile<S: Store>(
+     sender: ServiceId,
+     profile_key: ProfileKey,
+ ) -> Result<(), Error<<S as Store>::Error>> {
+-    if store.contact_by_id(&sender).await?.is_none()
++    let known = store.contact_by_id(&sender).await?;
++    // The contact may be without the key while the store has it: a contacts sync used to take it
++    // from the contact.
++    if known
++        .as_ref()
++        .is_none_or(|c| c.profile_key != profile_key.bytes)
+         || store
+             .profile_key(&sender)
+             .await?
+@@ -2274,16 +2287,18 @@ async fn upsert_contact_from_profile<S: Store>(
+     {
+         if let Some(aci) = sender.aci() {
+             let sender_uuid: Uuid = aci.into();
+-            let encrypted_profile = identified_websocket
+-                .retrieve_profile_by_id(aci, Some(profile_key))
+-                .await?;
+-            let profile_cipher = ProfileCipher::new(profile_key);
+-            let decrypted_profile = profile_cipher.decrypt(encrypted_profile)?;
+-
+-            let contact = Contact {
+-                uuid: sender_uuid,
+-                phone_number: None,
+-                name: decrypted_profile
++            // A contact synced from the primary device has no profile key in the store yet, so
++            // its first message gets here too. It keeps its name, and what else the sync gave
++            // it: only someone without a name needs the profile read for one.
++            let profile_name = if known.as_ref().is_some_and(|c| !c.name.is_empty()) {
++                String::new()
++            } else {
++                let encrypted_profile = identified_websocket
++                    .retrieve_profile_by_id(aci, Some(profile_key))
++                    .await?;
++                let profile_cipher = ProfileCipher::new(profile_key);
++                let decrypted_profile = profile_cipher.decrypt(encrypted_profile)?;
++                decrypted_profile
+                     .name
+                     // FIXME: this assumes [firstname] [lastname]
+                     .map(|pn| {
+@@ -2293,16 +2308,20 @@ async fn upsert_contact_from_profile<S: Store>(
+                             pn.given_name
+                         }
+                     })
+-                    .unwrap_or_default(),
+-                profile_key: profile_key.bytes.to_vec(),
+-                expire_timer: data_message.expire_timer.unwrap_or_default(),
+-                expire_timer_version: data_message.expire_timer_version.unwrap_or(1),
+-                inbox_position: 0,
+-                avatar: None,
+-                verified: Verified::default(),
++                    .unwrap_or_default()
+             };
+ 
+-            info!(%sender_uuid, "saved contact on first sight");
++            if known.is_none() {
++                info!(%sender_uuid, "saved contact on first sight");
++            }
++            let contact = Contact::with_profile(
++                known,
++                sender_uuid,
++                profile_name,
++                profile_key.bytes.to_vec(),
++                data_message.expire_timer.unwrap_or_default(),
++                data_message.expire_timer_version.unwrap_or(1),
++            );
+             store.save_contact(&contact).await?;
+             store.upsert_profile_key(&sender_uuid, profile_key).await?;
+         } else {
+diff --git a/presage/src/model/contacts.rs b/presage/src/model/contacts.rs
+index cd8cc00b4..c6ff6210e 100644
+--- a/presage/src/model/contacts.rs
++++ b/presage/src/model/contacts.rs
+@@ -30,6 +30,72 @@ pub struct Contact {
+     pub avatar: Option<Attachment<Bytes>>,
+ }
+ 
++impl Contact {
++    /// The contact to store for `self`, as the primary device sent it in a contacts sync, when
++    /// the store already has `known` for it.
++    ///
++    /// A synced contact carries the name it has in the address book of the primary, which is
++    /// empty for someone who is not in it, and no profile key. Storing it as it comes would lose
++    /// the profile key and the profile name learned from a message of that contact, so those are
++    /// taken over from `known`. So is the phone number, when the sync has none.
++    pub fn synced_over(mut self, known: Option<Contact>) -> Self {
++        if let Some(known) = known {
++            if self.name.is_empty() {
++                self.name = known.name;
++            }
++            if self.profile_key.is_empty() {
++                self.profile_key = known.profile_key;
++            }
++            if self.phone_number.is_none() {
++                self.phone_number = known.phone_number;
++            }
++        }
++        self
++    }
++
++    /// The contact to store for the sender of a message that carried `profile_key`, whose
++    /// profile gives `profile_name` (empty when it was not read), when the store has `known` for
++    /// it, or nothing yet.
++    ///
++    /// A known contact keeps what the profile does not say: its phone number, verification,
++    /// inbox position and avatar, which come from the contacts sync of the primary device. It
++    /// keeps its name too, as the one from the address book goes before the one of the profile;
++    /// only a contact without a name is given the profile name.
++    pub fn with_profile(
++        known: Option<Contact>,
++        uuid: Uuid,
++        profile_name: String,
++        profile_key: Vec<u8>,
++        expire_timer: u32,
++        expire_timer_version: u32,
++    ) -> Self {
++        match known {
++            Some(known) => Self {
++                name: if known.name.is_empty() {
++                    profile_name
++                } else {
++                    known.name
++                },
++                profile_key,
++                expire_timer,
++                expire_timer_version,
++                ..known
++            },
++            None => Self {
++                uuid,
++                phone_number: None,
++                name: profile_name,
++                profile_key,
++                expire_timer,
++                expire_timer_version,
++                inbox_position: 0,
++                avatar: None,
++                verified: Verified::default(),
++            },
++        }
++    }
++}
++
+ impl From<libsignal_service::models::Contact> for Contact {
+     fn from(c: libsignal_service::models::Contact) -> Self {
+         Self {
+@@ -45,3 +111,154 @@ impl From<libsignal_service::models::Contact> for Contact {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use libsignal_service::prelude::phonenumber;
++
++    use super::*;
++
++    const KEY: [u8; 32] = [7; 32];
++    const NEW_KEY: [u8; 32] = [9; 32];
++
++    fn uuid() -> Uuid {
++        Uuid::from_u128(0x1594a976_5256_4fc6_b855_d23232cc5579)
++    }
++
++    fn number() -> PhoneNumber {
++        phonenumber::parse(None, "+31611111111").expect("a phone number")
++    }
++
++    // As the primary device syncs someone from its address book
++    fn from_address_book() -> Contact {
++        Contact {
++            uuid: uuid(),
++            phone_number: Some(number()),
++            name: "Anna de Vries".into(),
++            verified: Verified {
++                identity_key: Some(vec![1, 2, 3]),
++                ..Default::default()
++            },
++            profile_key: Vec::new(),
++            expire_timer: 0,
++            expire_timer_version: 1,
++            inbox_position: 4,
++            avatar: Some(Attachment {
++                content_type: "image/png".into(),
++                reader: Bytes::from_static(b"png"),
++            }),
++        }
++    }
++
++    #[test]
++    fn a_message_does_not_cost_a_synced_contact_its_number_and_name() {
++        let contact = Contact::with_profile(
++            Some(from_address_book()),
++            uuid(),
++            "anna".into(),
++            KEY.to_vec(),
++            3600,
++            2,
++        );
++
++        assert_eq!(contact.uuid, uuid());
++        assert_eq!(contact.phone_number, Some(number()));
++        assert_eq!(contact.name, "Anna de Vries");
++        assert_eq!(contact.inbox_position, 4);
++        assert_eq!(contact.verified.identity_key, Some(vec![1, 2, 3]));
++        assert!(contact.avatar.is_some());
++        // what the message does say
++        assert_eq!(contact.profile_key, KEY);
++        assert_eq!(contact.expire_timer, 3600);
++        assert_eq!(contact.expire_timer_version, 2);
++    }
++
++    #[test]
++    fn a_known_contact_without_a_name_gets_the_profile_name() {
++        let known = Contact {
++            name: String::new(),
++            ..from_address_book()
++        };
++        let contact = Contact::with_profile(Some(known), uuid(), "anna".into(), KEY.to_vec(), 0, 1);
++
++        assert_eq!(contact.name, "anna");
++        assert_eq!(contact.phone_number, Some(number()));
++    }
++
++    #[test]
++    fn a_new_profile_key_keeps_the_rest() {
++        let known = Contact {
++            profile_key: KEY.to_vec(),
++            ..from_address_book()
++        };
++        let contact =
++            Contact::with_profile(Some(known), uuid(), String::new(), NEW_KEY.to_vec(), 0, 1);
++
++        assert_eq!(contact.profile_key, NEW_KEY);
++        assert_eq!(contact.name, "Anna de Vries");
++        assert_eq!(contact.phone_number, Some(number()));
++    }
++
++    #[test]
++    fn someone_first_seen_is_named_by_the_profile() {
++        let contact = Contact::with_profile(None, uuid(), "anna".into(), KEY.to_vec(), 60, 2);
++
++        assert_eq!(contact.uuid, uuid());
++        assert_eq!(contact.name, "anna");
++        assert_eq!(contact.phone_number, None);
++        assert_eq!(contact.profile_key, KEY);
++        assert_eq!(contact.expire_timer, 60);
++        assert_eq!(contact.expire_timer_version, 2);
++        assert_eq!(contact.inbox_position, 0);
++        assert!(contact.avatar.is_none());
++    }
++
++    #[test]
++    fn a_sync_does_not_cost_a_contact_its_profile_key_and_name() {
++        // Known from a message, and not in the address book of the primary
++        let known = Contact::with_profile(None, uuid(), "anna".into(), KEY.to_vec(), 0, 1);
++        let synced = Contact {
++            name: String::new(),
++            phone_number: None,
++            ..from_address_book()
++        };
++        let contact = synced.synced_over(Some(known));
++
++        assert_eq!(contact.name, "anna");
++        assert_eq!(contact.profile_key, KEY);
++        assert_eq!(contact.phone_number, None);
++        // what the sync does say
++        assert_eq!(contact.inbox_position, 4);
++        assert!(contact.avatar.is_some());
++    }
++
++    #[test]
++    fn a_sync_brings_the_name_and_number_of_the_address_book() {
++        let known = Contact::with_profile(None, uuid(), "anna".into(), KEY.to_vec(), 0, 1);
++        let contact = from_address_book().synced_over(Some(known));
++
++        assert_eq!(contact.name, "Anna de Vries");
++        assert_eq!(contact.phone_number, Some(number()));
++        assert_eq!(contact.profile_key, KEY);
++    }
++
++    #[test]
++    fn a_sync_without_a_number_keeps_the_one_known() {
++        let synced = Contact {
++            phone_number: None,
++            ..from_address_book()
++        };
++        let contact = synced.synced_over(Some(from_address_book()));
++
++        assert_eq!(contact.phone_number, Some(number()));
++    }
++
++    #[test]
++    fn a_sync_of_someone_new_is_stored_as_it_comes() {
++        let contact = from_address_book().synced_over(None);
++
++        assert_eq!(contact.name, "Anna de Vries");
++        assert_eq!(contact.phone_number, Some(number()));
++        assert!(contact.profile_key.is_empty());
++    }
++}
