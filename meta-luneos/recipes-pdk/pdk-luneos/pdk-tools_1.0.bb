@@ -6,13 +6,7 @@ HOMEPAGE = "https://github.com/webOS-ports/pdk-luneos"
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
-# Plain git fetch rather than meta-luneos's webos_ports_repo class, so this layer
-# parses standalone without meta-webos-ports present.
-PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
-# herrie/classic (pull request 6) until it is merged, as classic-installer is;
-# main after that.
-SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=herrie/classic"
-SRCREV = "c970e335a060bcabd5b499f8b963d967e7f3a3cf"
+require pdk-luneos-source.inc
 PV = "1.0.0+git"
 
 # Shell scripts only. Without these, the default tasks run against the repository
