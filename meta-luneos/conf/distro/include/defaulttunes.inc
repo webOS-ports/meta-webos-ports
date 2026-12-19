@@ -25,6 +25,8 @@ DEFAULTTUNE:tenderloin-halium = "cortexa8thf-neon"
 DEFAULTTUNE:hammerhead-halium = "cortexa8thf-neon"
 DEFAULTTUNE:mako-halium = "cortexa8thf-neon"
 DEFAULTTUNE:flo-halium = "cortexa8thf-neon"
+# Both LG G2 machines (galbi-d802-halium, galbi-ls980-halium) carry this override.
+DEFAULTTUNE:galbi-halium = "cortexa8thf-neon"
 DEFAULTTUNE:tenderloin = "cortexa8thf-neon"
 DEFAULTTUNE:hammerhead = "cortexa8thf-neon"
 DEFAULTTUNE:mako = "cortexa8thf-neon"
