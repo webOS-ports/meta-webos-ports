@@ -1,0 +1,1565 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qti_ims_call: settle a merge on the conference response, as
+ Android
+
+Review of the conference handling (MR !32):
+
+- A merge was a 10 s window from the request, in which any call that
+  ended was taken as merged, even one we hung up ourselves, and kept
+  calls stayed when the merge failed. As Android's ImsCall, the calls
+  that end while the conference request is in flight are now kept until
+  it is answered, with no timer: if it fails, or the request is dropped
+  unanswered, they end. A call we hang up ourselves never joins it.
+- Only a call with the multiparty bit is taken as the conference, so a
+  call dialled during the merge is not.
+- A conference-info document that lists every user (RFC 4575 state
+  "full", the default) drops a party it no longer lists, as Android
+  drops a participant missing from the conference event package. A
+  partial one still only drops those marked as gone.
+- Hanging up one party uses its URI from the conference info. Without
+  one, its number names it as a tel: URI only in international form: a
+  local number may not be what the network knows it by. Otherwise, or
+  when the request can't be sent, the hangup fails and the party stays,
+  as on Android, instead of the whole conference ending.
+- The plugin hangs up every call in one go for HangupAll or the
+  multiparty call, so a party's hangup is decided when idle: all the
+  parties at once end the conference, as Android's end call does.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/qti_conf_info.c      |  22 +-
+ src/qti_conf_info.h      |   9 +-
+ src/qti_ims_call.c       | 322 +++++++++++++++++----
+ src/qti_radio_ext.c      |  14 +-
+ src/qti_radio_ext.h      |  11 +-
+ src/qti_radio_ext_hidl.c |  10 +-
+ src/qti_radio_ext_priv.h |   3 +-
+ unit/fake_radio_ext.c    |  14 +-
+ unit/fake_radio_ext.h    |   3 +-
+ unit/test_conf_info.c    |  47 ++-
+ unit/test_ims_call.c     | 602 +++++++++++++++++++++++++++++++++++++--
+ 11 files changed, 957 insertions(+), 100 deletions(-)
+
+diff --git a/src/qti_conf_info.c b/src/qti_conf_info.c
+index 4b226ec..9547d40 100644
+--- a/src/qti_conf_info.c
++++ b/src/qti_conf_info.c
+@@ -27,6 +27,7 @@ typedef struct qti_conf_info_parser {
+     gboolean in_status;
+     gboolean connected;     /* an endpoint of the user is connected */
+     gboolean disconnected;  /* an endpoint of the user is disconnected */
++    gboolean partial;       /* the document only lists what changed */
+     GString* text;
+ } QtiConfInfoParser;
+ 
+@@ -103,7 +104,17 @@ qti_conf_info_start(
+     QtiConfInfoParser* parser = user_data;
+     const char* name = qti_conf_info_local_name(element);
+ 
+-    if (!strcmp(name, "user") && !parser->user) {
++    if (!strcmp(name, "conference-info") || !strcmp(name, "users")) {
++        /*
++         * RFC 4575: "full" (the default) lists everybody, "partial" only
++         * the changes. A users element may say so on its own.
++         */
++        const char* state = qti_conf_info_attr(names, values, "state");
++
++        if (state && strcmp(state, "full") != 0) {
++            parser->partial = TRUE;
++        }
++    } else if (!strcmp(name, "user") && !parser->user) {
+         const char* entity = qti_conf_info_attr(names, values, "entity");
+         const char* state = qti_conf_info_attr(names, values, "state");
+ 
+@@ -181,7 +192,8 @@ qti_conf_info_text(
+ GPtrArray*
+ qti_conf_info_parse(
+     const void* xml,
+-    gsize len)
++    gsize len,
++    gboolean* full)
+ {
+     static const GMarkupParser callbacks = {
+         qti_conf_info_start,
+@@ -190,7 +202,8 @@ qti_conf_info_parse(
+         NULL,
+         NULL
+     };
+-    QtiConfInfoParser parser = { NULL, NULL, FALSE, FALSE, FALSE, FALSE, NULL };
++    QtiConfInfoParser parser = { NULL, NULL, FALSE, FALSE, FALSE, FALSE, FALSE,
++        NULL };
+     GMarkupParseContext* context;
+     gboolean ok;
+ 
+@@ -219,6 +232,9 @@ qti_conf_info_parse(
+         g_ptr_array_unref(parser.users);
+         return NULL;
+     }
++    if (full) {
++        *full = !parser.partial;
++    }
+     return parser.users;
+ }
+ 
+diff --git a/src/qti_conf_info.h b/src/qti_conf_info.h
+index 552c7dd..6a429ff 100644
+--- a/src/qti_conf_info.h
++++ b/src/qti_conf_info.h
+@@ -35,11 +35,16 @@ typedef struct qti_conf_user {
+     QTI_CONF_USER_STATUS status;
+ } QtiConfUser;
+ 
+-/* GPtrArray of QtiConfUser (freed with the array), NULL if malformed */
++/*
++ * GPtrArray of QtiConfUser (freed with the array), NULL if malformed.
++ * full (may be NULL) tells whether the document lists every user, so that
++ * a user missing from it has left, or only the users that changed.
++ */
+ GPtrArray*
+ qti_conf_info_parse(
+     const void* xml,
+-    gsize len) G_GNUC_INTERNAL;
++    gsize len,
++    gboolean* full) G_GNUC_INTERNAL;
+ 
+ /* Whether a call's number and a conference user's number are the same */
+ gboolean
+diff --git a/src/qti_ims_call.c b/src/qti_ims_call.c
+index e304633..add99fd 100644
+--- a/src/qti_ims_call.c
++++ b/src/qti_ims_call.c
+@@ -47,8 +47,11 @@ typedef struct qti_ims_call {
+     GHashTable* id_map;
+     guint conf_host; /* the modem's conference call, hidden as MPTY */
+     guint32 joined; /* ids of the calls kept as the conference's parties */
+-    gint64 merge_until; /* a merge was asked for, it settles by then */
+-    guint merge_timer;
++    guint merge_req; /* the conference request in flight, calls that end
++                      * meanwhile are taken as merged into it */
++    guint32 hanging; /* ids of the calls we asked to end, never merged */
++    GSList* party_hangups; /* parties to hang up, decided when idle */
++    guint party_idle;
+     struct qti_ims_call_dtmf* dtmf; /* the tone being played */
+     GHashTable* party_uri; /* party call id -> its URI in the conference */
+     char* store; /* where the calls are kept across an oFono restart */
+@@ -77,9 +80,6 @@ static void qti_ims_call_changed(QtiImsCall* self);
+ /* Call ids are small, a mask is enough */
+ #define CALL_BIT(id) ((id) < 32 ? (1u << (id)) : 0)
+ 
+-/* How long after a merge request the modem may still rearrange calls */
+-#define MERGE_WINDOW_MS 10000
+-
+ static
+ void
+ qti_ims_call_iface_init(
+@@ -102,6 +102,7 @@ typedef struct qti_ims_call_result_request {
+     guint id_mapped;
+     guint param;
+     guint party; /* a party taken out of the conference when this works */
++    gboolean merge; /* the conference request */
+     guint gone; /* a restored call to drop when hanging it up fails */
+     BinderExtCall* ext;
+     BinderExtCallResultFunc complete;
+@@ -192,11 +193,23 @@ qti_ims_call_result_request_unref(
+     }
+ }
+ 
++static
++void
++qti_ims_call_merge_done(
++    QtiImsCall* self,
++    gboolean ok);
++
+ static
+ void
+ qti_ims_call_result_request_destroy(
+-    gpointer req)
++    gpointer user_data)
+ {
++    QtiImsCallResultRequest* req = user_data;
++
++    if (req->merge && req->id && THIS(req->ext)->merge_req == req->id) {
++        /* Dropped with no answer */
++        qti_ims_call_merge_done(THIS(req->ext), FALSE);
++    }
+     qti_ims_call_result_request_unref(req);
+ }
+ 
+@@ -398,6 +411,7 @@ qti_ims_call_drop(
+     const guint call_id = call->call_id;
+ 
+     self->joined &= ~CALL_BIT(call_id);
++    self->hanging &= ~CALL_BIT(call_id);
+     self->restored &= ~CALL_BIT(call_id);
+     g_hash_table_remove(self->party_uri, GUINT_TO_POINTER(call_id));
+     g_ptr_array_remove(self->calls, call);
+@@ -429,22 +443,31 @@ qti_ims_call_update_joined(
+     }
+ }
+ 
+-/* Calls kept back with no conference to join have ended */
++/*
++ * The conference request is answered (or dropped, which counts as failed).
++ * As Android's ImsCall, the calls that ended while it was in flight were
++ * kept as parties; if there is no conference after all they really ended.
++ */
+ static
+-gboolean
+-qti_ims_call_merge_timeout(
+-    gpointer user_data)
++void
++qti_ims_call_merge_done(
++    QtiImsCall* self,
++    gboolean ok)
+ {
+-    QtiImsCall* self = THIS(user_data);
+-
+-    self->merge_timer = 0;
+-    self->merge_until = 0;
+-    if (self->joined && !self->conf_host) {
+-        DBG("merge ended without a conference");
++    self->merge_req = 0;
++    if (self->joined && (!ok || !self->conf_host)) {
++        BinderExtCallInfo* host = self->conf_host ?
++            qti_ims_call_info_find(self, self->conf_host) : NULL;
++
++        DBG("merge %s, the calls kept for it have ended",
++            ok ? "made no conference" : "failed");
++        if (host) {
++            /* Whatever the modem made of it, it is a call of its own */
++            host->flags &= ~(guint)BINDER_EXT_CALL_FLAG_MPTY;
++        }
+         qti_ims_call_update_joined(self, BINDER_EXT_CALL_STATE_END);
+         qti_ims_call_changed(self);
+     }
+-    return G_SOURCE_REMOVE;
+ }
+ 
+ /* Drops the parties that left the conference */
+@@ -453,6 +476,7 @@ void
+ qti_ims_call_handle_conf_info(
+     QtiRadioExt* radio,
+     const GPtrArray* users,
++    gboolean full,
+     void* user_data)
+ {
+     QtiImsCall* self = THIS(user_data);
+@@ -501,6 +525,35 @@ qti_ims_call_handle_conf_info(
+         }
+     }
+ 
++    if (full) {
++        /*
++         * The whole list: who is not on it has left, as Android drops a
++         * participant missing from the conference event package. A party
++         * with no number can't be looked up, it stays.
++         */
++        for (guint k = self->calls->len; k > 0 && self->joined; k--) {
++            BinderExtCallInfo* call = g_ptr_array_index(self->calls, k - 1);
++            gboolean listed = FALSE;
++
++            if (!(self->joined & CALL_BIT(call->call_id)) ||
++                !call->number || !call->number[0]) {
++                continue;
++            }
++            for (guint i = 0; i < users->len && !listed; i++) {
++                const QtiConfUser* user = g_ptr_array_index(users, i);
++
++                listed = user->status != QTI_CONF_USER_DISCONNECTED &&
++                    qti_conf_info_number_match(call->number, user->number);
++            }
++            if (!listed) {
++                DBG("conference party %u is no longer listed",
++                    call->call_id);
++                qti_ims_call_drop(self, call);
++                changed = TRUE;
++            }
++        }
++    }
++
+     if (changed) {
+         if (!self->joined && self->conf_host) {
+             /* Nobody left to talk to */
+@@ -539,7 +592,7 @@ qti_ims_call_handle_call_info(
+     void* user_data)
+ {
+     QtiImsCall* self = THIS(user_data);
+-    const gboolean merging = g_get_monotonic_time() < self->merge_until;
++    const gboolean merging = self->merge_req != 0;
+     guint32 listed = 0;
+ 
+     if (self->saved) {
+@@ -569,7 +622,7 @@ qti_ims_call_handle_call_info(
+                 continue;
+             } else if (call_id == self->conf_host) {
+                 qti_ims_call_update_joined(self, state);
+-            } else if (merging && bit &&
++            } else if (merging && bit && !(self->hanging & bit) &&
+                 !(call->flags & BINDER_EXT_CALL_FLAG_MPTY)) {
+                 /* Merged into the conference, keep it as a party */
+                 const BinderExtCallInfo* host = self->conf_host ?
+@@ -594,7 +647,8 @@ qti_ims_call_handle_call_info(
+                 call = qti_ims_call_info_new(info);
+                 call->flags |= qti_ims_call_regtech_flags(self);
+                 g_ptr_array_add(self->calls, call);
+-                if (merging && !info->isMT && !self->conf_host) {
++                if (merging && info->isMpty && !info->isMT &&
++                    !self->conf_host) {
+                     /* The conference itself, its parties stand for it */
+                     DBG("call %u is the conference", call_id);
+                     call->flags |= BINDER_EXT_CALL_FLAG_MPTY;
+@@ -648,6 +702,7 @@ qti_ims_call_handle_voice_disabled(
+     }
+     self->conf_host = 0;
+     self->joined = 0;
++    self->hanging = 0;
+ }
+ 
+ static
+@@ -726,6 +781,9 @@ qti_ims_call_result_response(
+         qti_radio_ext_result_name(radio, result), result);
+ 
+     ok = qti_radio_ext_result_ok(radio, result);
++    if (req->merge && THIS(req->ext)->merge_req == req->id) {
++        qti_ims_call_merge_done(THIS(req->ext), ok);
++    }
+     if (req->party || req->gone) {
+         QtiImsCall* self = THIS(req->ext);
+         const guint id = ok ? req->party : req->gone;
+@@ -877,50 +935,204 @@ qti_ims_call_resume(
+     return id;
+ }
+ 
++/* Ends a request that was never sent, or never will be */
+ static
+-guint
+-qti_ims_call_hangup(
+-    BinderExtCall* ext,
+-    guint call_id,
+-    BINDER_EXT_CALL_HANGUP_REASON reason,
+-    BINDER_EXT_CALL_HANGUP_FLAGS flags,
+-    BinderExtCallResultFunc complete,
+-    GDestroyNotify destroy,
+-    void* user_data)
++void
++qti_ims_call_request_done(
++    QtiImsCallResultRequest* req,
++    BINDER_EXT_CALL_RESULT result)
+ {
+-    QtiImsCall* self = THIS(ext);
++    if (req->complete) {
++        req->complete(req->ext, result, req->user_data);
++    }
++    qti_ims_call_result_request_unref(req);
++}
++
++/* The modem's request id stands in for the one our caller has */
++static
++void
++qti_ims_call_request_sent(
++    QtiImsCall* self,
++    QtiImsCallResultRequest* req,
++    guint id)
++{
++    req->id_mapped = req->id;
++    req->id = id;
++    g_hash_table_insert(self->id_map, ID_KEY(req->id_mapped), ID_VALUE(id));
++}
++
++/* Hangs up one party, now that it's known the others stay */
++static
++void
++qti_ims_call_party_hangup_send(
++    QtiImsCall* self,
++    QtiImsCallResultRequest* req)
++{
++    const guint call_id = req->party;
+     const guint32 bit = CALL_BIT(call_id);
+-    QtiImsCallResultRequest* req = qti_ims_call_result_request_new(ext,
+-        complete, destroy, user_data);
++    const BinderExtCallInfo* call = qti_ims_call_info_find(self, call_id);
+     guint id = 0;
+ 
+-    if ((self->joined & bit) && self->conf_host &&
+-        (self->joined & ~bit)) {
++    if (!call) {
++        /* Gone already */
++        qti_ims_call_request_done(req, BINDER_EXT_CALL_RESULT_OK);
++        return;
++    } else if (!(self->joined & bit) || !self->conf_host) {
++        /* No longer a party: a call of its own */
++        req->party = 0;
++        req->gone = (self->restored & bit) ? call_id : 0;
++        self->hanging |= bit;
++        id = qti_radio_ext_hangup(self->radio_ext,
++            qti_ims_call_modem_id(self, call_id), req->param,
++            BINDER_EXT_CALL_HANGUP_NO_FLAGS, qti_ims_call_result_response,
++            qti_ims_call_result_request_destroy, req);
++    } else {
+         /*
+-         * One party of a conference that has others: take that one out
+-         * and keep the conference, as Android's removeParticipants. Hanging
+-         * up the conference's own call would end it for everyone.
++         * Take it out and keep the conference, as Android's
++         * removeParticipants, by its URI in the conference info. Hanging
++         * up the conference's own call would end it for everyone, so a
++         * party that can't be taken out stays, and the hangup fails.
+          */
+-        const BinderExtCallInfo* call = qti_ims_call_info_find(self, call_id);
+         const char* uri = g_hash_table_lookup(self->party_uri,
+             GUINT_TO_POINTER(call_id));
+         char* tel = NULL;
+ 
+-        if (!uri && call && call->number && call->number[0]) {
+-            /* No conference info yet: name it by its number */
++        if (!uri && call->number && call->number[0] == '+') {
++            /*
++             * No conference info: name it by its number, if that is in
++             * international form. A local one may not be what the network
++             * knows the party by.
++             */
+             uri = tel = g_strconcat("tel:", call->number, NULL);
+         }
+         if (uri) {
+             DBG("taking call %u (%s) out of conference %u", call_id, uri,
+                 self->conf_host);
+-            req->party = call_id;
+             id = qti_radio_ext_remove_participant(self->radio_ext, uri,
+                 qti_ims_call_result_response,
+                 qti_ims_call_result_request_destroy, req);
+         }
+         g_free(tel);
+     }
+-    if (!id) {
++
++    if (id) {
++        qti_ims_call_request_sent(self, req, id);
++    } else {
++        DBG("call %u can't be hung up on its own", call_id);
++        qti_ims_call_request_done(req, BINDER_EXT_CALL_RESULT_ERROR);
++    }
++}
++
++/*
++ * The plugin hangs up every call in one go for HangupAll or the whole
++ * multiparty call. So, as Android's end call, all the parties of the
++ * conference at once end it; fewer are taken out one by one.
++ */
++static
++gboolean
++qti_ims_call_party_hangups_cb(
++    gpointer user_data)
++{
++    QtiImsCall* self = THIS(user_data);
++    GSList* list = self->party_hangups;
++    guint32 asked = 0;
++
++    self->party_hangups = NULL;
++    self->party_idle = 0;
++    for (GSList* l = list; l; l = l->next) {
++        asked |= CALL_BIT(((QtiImsCallResultRequest*)l->data)->party);
++    }
++
++    if (self->conf_host && self->joined && !(self->joined & ~asked)) {
++        QtiImsCallResultRequest* req = list->data;
++        guint id;
++
++        DBG("all parties of conference %u hung up, ending it",
++            self->conf_host);
++        req->party = 0;
++        self->hanging |= self->joined;
++        id = qti_radio_ext_hangup(self->radio_ext, self->conf_host,
++            req->param, BINDER_EXT_CALL_HANGUP_NO_FLAGS,
++            qti_ims_call_result_response,
++            qti_ims_call_result_request_destroy, req);
++        if (id) {
++            qti_ims_call_request_sent(self, req, id);
++        } else {
++            qti_ims_call_request_done(req, BINDER_EXT_CALL_RESULT_ERROR);
++        }
++        /* The others go with it */
++        for (GSList* l = list->next; l; l = l->next) {
++            qti_ims_call_request_done(l->data, id ?
++                BINDER_EXT_CALL_RESULT_OK : BINDER_EXT_CALL_RESULT_ERROR);
++        }
++    } else {
++        for (GSList* l = list; l; l = l->next) {
++            qti_ims_call_party_hangup_send(self, l->data);
++        }
++    }
++    g_slist_free(list);
++    return G_SOURCE_REMOVE;
++}
++
++/* A party hangup that wasn't decided yet: destroyed, not completed */
++static
++gboolean
++qti_ims_call_cancel_party_hangup(
++    QtiImsCall* self,
++    guint id)
++{
++    for (GSList* l = self->party_hangups; l; l = l->next) {
++        QtiImsCallResultRequest* req = l->data;
++
++        if (req->id == id) {
++            self->party_hangups = g_slist_delete_link(self->party_hangups,
++                l);
++            if (!self->party_hangups && self->party_idle) {
++                g_source_remove(self->party_idle);
++                self->party_idle = 0;
++            }
++            qti_ims_call_result_request_unref(req);
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++static
++guint
++qti_ims_call_hangup(
++    BinderExtCall* ext,
++    guint call_id,
++    BINDER_EXT_CALL_HANGUP_REASON reason,
++    BINDER_EXT_CALL_HANGUP_FLAGS flags,
++    BinderExtCallResultFunc complete,
++    GDestroyNotify destroy,
++    void* user_data)
++{
++    QtiImsCall* self = THIS(ext);
++    const guint32 bit = CALL_BIT(call_id);
++    QtiImsCallResultRequest* req = qti_ims_call_result_request_new(ext,
++        complete, destroy, user_data);
++    guint id = 0;
++
++    if ((self->joined & bit) && self->conf_host &&
++        (self->joined & ~bit)) {
++        /* One party of a conference that has others: see who else goes */
++        req->party = call_id;
++        req->param = reason;
++        req->id = qti_radio_ext_reserve_id(self->radio_ext);
++        if (req->id) {
++            self->party_hangups = g_slist_append(self->party_hangups, req);
++            if (!self->party_idle) {
++                self->party_idle = g_idle_add(qti_ims_call_party_hangups_cb,
++                    self);
++            }
++            return req->id;
++        }
++        req->party = 0;
++    } else {
++        /* Ending it ourselves: it doesn't join a merge in flight */
++        self->hanging |= bit;
+         req->party = 0;
+         req->gone = (self->restored & bit) ? call_id : 0;
+         id = qti_radio_ext_hangup(self->radio_ext,
+@@ -1158,20 +1370,16 @@ qti_ims_call_conference(
+     QtiImsCall* self = THIS(ext);
+     QtiImsCallResultRequest* req = qti_ims_call_result_request_new(ext,
+         complete, destroy, user_data);
+-    const guint id = qti_ims_call_submitted(self, req,
++    guint id;
++
++    /* conference(int32 token); calls that end until it's answered merge */
++    req->merge = TRUE;
++    id = qti_ims_call_submitted(self, req,
+         qti_radio_ext_conference(self->radio_ext,
+             qti_ims_call_result_response,
+             qti_ims_call_result_request_destroy, req));
+-
+     if (id) {
+-        /* conference(int32 token) */
+-        self->merge_until = g_get_monotonic_time() +
+-            (gint64)MERGE_WINDOW_MS * 1000;
+-        if (self->merge_timer) {
+-            g_source_remove(self->merge_timer);
+-        }
+-        self->merge_timer = g_timeout_add(MERGE_WINDOW_MS,
+-            qti_ims_call_merge_timeout, self);
++        self->merge_req = id;
+     }
+     return id;
+ }
+@@ -1314,6 +1522,9 @@ qti_ims_call_cancel(
+     const guint mapped = GPOINTER_TO_UINT(g_hash_table_lookup(self->id_map,
+         ID_KEY(id)));
+ 
++    if (qti_ims_call_cancel_party_hangup(self, id)) {
++        return;
++    }
+     if (self->dtmf && self->dtmf->id == id) {
+         /* The tone may have started, an extra stopDtmf does no harm */
+         QtiImsCallDtmf* dtmf = self->dtmf;
+@@ -1361,7 +1572,8 @@ qti_ims_call_handle_srvcc(
+         g_ptr_array_set_size(self->calls, 0);
+         self->conf_host = 0;
+         self->joined = 0;
+-        self->merge_until = 0;
++        self->hanging = 0;
++        self->merge_req = 0;
+         qti_ims_call_changed(self);
+     }
+ }
+@@ -1743,8 +1955,8 @@ qti_ims_call_finalize(
+ {
+     QtiImsCall* self = THIS(object);
+ 
+-    if (self->merge_timer) {
+-        g_source_remove(self->merge_timer);
++    if (self->party_idle) {
++        g_source_remove(self->party_idle);
+     }
+     if (self->dtmf) {
+         qti_ims_call_dtmf_free(self->dtmf, FALSE, FALSE);
+diff --git a/src/qti_radio_ext.c b/src/qti_radio_ext.c
+index df5c0ac..94de915 100644
+--- a/src/qti_radio_ext.c
++++ b/src/qti_radio_ext.c
+@@ -156,6 +156,13 @@ qti_radio_ext_new_req_id()
+     return last_id++;
+ }
+ 
++guint
++qti_radio_ext_reserve_id(
++    QtiRadioExt* self)
++{
++    return G_LIKELY(self) ? qti_radio_ext_new_req_id() : 0;
++}
++
+ void
+ qti_radio_ext_log_req(
+     QtiRadioExt* self,
+@@ -405,10 +412,11 @@ qti_radio_ext_emit_ringback_tone(
+ void
+ qti_radio_ext_emit_conf_info(
+     QtiRadioExt* self,
+-    const GPtrArray* users)
++    const GPtrArray* users,
++    gboolean full)
+ {
+     g_signal_emit(self, qti_radio_ext_signals[SIGNAL_EXT_CONF_INFO],
+-        0, users);
++        0, users, full);
+ }
+ 
+ void
+@@ -1311,7 +1319,7 @@ qti_radio_ext_class_init(
+     qti_radio_ext_signals[SIGNAL_EXT_CONF_INFO] =
+         g_signal_new(SIGNAL_EXT_CONF_INFO_NAME, G_OBJECT_CLASS_TYPE(klass),
+             G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
+-            1, G_TYPE_POINTER);
++            2, G_TYPE_POINTER, G_TYPE_BOOLEAN);
+     qti_radio_ext_signals[SIGNAL_EXT_ON_INCOMING_SMS] =
+         g_signal_new(SIGNAL_EXT_ON_INCOMING_SMS_NAME, G_OBJECT_CLASS_TYPE(klass),
+             G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
+diff --git a/src/qti_radio_ext.h b/src/qti_radio_ext.h
+index c7b87a0..f6f745f 100644
+--- a/src/qti_radio_ext.h
++++ b/src/qti_radio_ext.h
+@@ -58,10 +58,14 @@ typedef void (*QtiRadioExtRingbackToneFunc)(
+     gboolean status,
+     void* user_data);
+ 
+-/* users: GPtrArray of QtiConfUser (qti_conf_info.h) */
++/*
++ * users: GPtrArray of QtiConfUser (qti_conf_info.h); full: they are all
++ * the users, one missing from them has left
++ */
+ typedef void (*QtiRadioExtConfInfoFunc)(
+     QtiRadioExt* radio,
+     const GPtrArray* users,
++    gboolean full,
+     void* user_data);
+ 
+ 
+@@ -300,6 +304,11 @@ qti_radio_ext_add_ringback_tone_handler(
+     QtiRadioExtRingbackToneFunc handler,
+     void* user_data);
+ 
++/* An id no request has, for one that fails without being sent */
++guint
++qti_radio_ext_reserve_id(
++    QtiRadioExt* self);
++
+ gulong
+ qti_radio_ext_add_conf_info_handler(
+     QtiRadioExt* self,
+diff --git a/src/qti_radio_ext_hidl.c b/src/qti_radio_ext_hidl.c
+index 7c49a9b..fa1dc48 100644
+--- a/src/qti_radio_ext_hidl.c
++++ b/src/qti_radio_ext_hidl.c
+@@ -574,6 +574,7 @@ qti_radio_ext_hidl_handle_conf_info_indication(
+     /* onRefreshConferenceInfo(ConferenceInfo conferenceInfo) */
+     const QtiRadioHidlConferenceInfo* info;
+     GPtrArray* users = NULL;
++    gboolean full = FALSE;
+     GBinderReader reader;
+ 
+     gbinder_reader_copy(&reader, args);
+@@ -581,12 +582,13 @@ qti_radio_ext_hidl_handle_conf_info_indication(
+         QtiRadioHidlConferenceInfo);
+     if (info && info->conf_info_uri.count) {
+         users = qti_conf_info_parse(info->conf_info_uri.data.ptr,
+-            info->conf_info_uri.count);
++            info->conf_info_uri.count, &full);
+     }
+     if (users) {
+-        DBG("%s: conference info, %u users, state %d", self->slot,
+-            users->len, info->conference_call_state);
+-        qti_radio_ext_emit_conf_info(self, users);
++        DBG("%s: conference info, %u users (%s), state %d", self->slot,
++            users->len, full ? "full" : "partial",
++            info->conference_call_state);
++        qti_radio_ext_emit_conf_info(self, users, full);
+         g_ptr_array_unref(users);
+     } else {
+         DBG("%s: failed to parse conference info", self->slot);
+diff --git a/src/qti_radio_ext_priv.h b/src/qti_radio_ext_priv.h
+index c0b36b5..20d9d94 100644
+--- a/src/qti_radio_ext_priv.h
++++ b/src/qti_radio_ext_priv.h
+@@ -127,7 +127,8 @@ qti_radio_ext_emit_ringback_tone(
+ void
+ qti_radio_ext_emit_conf_info(
+     QtiRadioExt* self,
+-    const GPtrArray* users) G_GNUC_INTERNAL;
++    const GPtrArray* users,
++    gboolean full) G_GNUC_INTERNAL;
+ 
+ void
+ qti_radio_ext_emit_incoming_sms(
+diff --git a/unit/fake_radio_ext.c b/unit/fake_radio_ext.c
+index 783d4fb..2f34be3 100644
+--- a/unit/fake_radio_ext.c
++++ b/unit/fake_radio_ext.c
+@@ -218,7 +218,7 @@ fake_radio_ext_class_init(
+         1, G_TYPE_BOOLEAN);
+     fake_signals[SIG_CONF_INFO] = g_signal_new("conf-info", t,
+         G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
+-        1, G_TYPE_POINTER);
++        2, G_TYPE_POINTER, G_TYPE_BOOLEAN);
+     fake_signals[SIG_VOICE_DISABLED] = g_signal_new("voice-disabled", t,
+         G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+     fake_signals[SIG_HANDOVER] = g_signal_new("handover", t,
+@@ -858,9 +858,17 @@ fake_radio_ext_emit_reg_status(
+ void
+ fake_radio_ext_emit_conf_info(
+     QtiRadioExt* self,
+-    GPtrArray* users)
++    GPtrArray* users,
++    gboolean full)
++{
++    g_signal_emit(self, fake_signals[SIG_CONF_INFO], 0, users, full);
++}
++
++guint
++qti_radio_ext_reserve_id(
++    QtiRadioExt* self)
+ {
+-    g_signal_emit(self, fake_signals[SIG_CONF_INFO], 0, users);
++    return self ? fake_next_id() : 0;
+ }
+ 
+ void
+diff --git a/unit/fake_radio_ext.h b/unit/fake_radio_ext.h
+index 77b4595..d52a021 100644
+--- a/unit/fake_radio_ext.h
++++ b/unit/fake_radio_ext.h
+@@ -64,7 +64,8 @@ gboolean fake_radio_ext_complete(QtiRadioExt* radio, guint id,
+ 
+ void fake_radio_ext_emit_call_state(QtiRadioExt* radio, GPtrArray* calls);
+ void fake_radio_ext_emit_reg_status(QtiRadioExt* radio, guint32 state);
+-void fake_radio_ext_emit_conf_info(QtiRadioExt* radio, GPtrArray* users);
++void fake_radio_ext_emit_conf_info(QtiRadioExt* radio, GPtrArray* users,
++    gboolean full);
+ 
+ /* oFono storage, kept in memory: what a store holds, NULL if nothing */
+ const char* fake_storage_get(const char* store);
+diff --git a/unit/test_conf_info.c b/unit/test_conf_info.c
+index 4aeeeda..4df4389 100644
+--- a/unit/test_conf_info.c
++++ b/unit/test_conf_info.c
+@@ -5,7 +5,7 @@
+ #include "qti_conf_info.h"
+ #include <string.h>
+ 
+-#define PARSE(s) qti_conf_info_parse(s, strlen(s))
++#define PARSE(s) qti_conf_info_parse(s, strlen(s), NULL)
+ 
+ static const char full_doc[] =
+     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+@@ -159,10 +159,10 @@ static void test_malformed(void)
+     g_assert_null(PARSE("<conference-info><users></user>"));
+     g_assert_null(PARSE(truncated));
+     g_assert_null(PARSE("not xml at all <"));
+-    g_assert_null(qti_conf_info_parse(NULL, 10));
+-    g_assert_null(qti_conf_info_parse("<a/>", 0));
+-    g_assert_null(qti_conf_info_parse(nul_inside, sizeof(nul_inside) - 1));
+-    g_assert_null(qti_conf_info_parse("\0<conference-info/>", 20));
++    g_assert_null(qti_conf_info_parse(NULL, 10, NULL));
++    g_assert_null(qti_conf_info_parse("<a/>", 0, NULL));
++    g_assert_null(qti_conf_info_parse(nul_inside, sizeof(nul_inside) - 1, NULL));
++    g_assert_null(qti_conf_info_parse("\0<conference-info/>", 20, NULL));
+ }
+ 
+ /* The network's vector may carry the C string's terminator */
+@@ -170,7 +170,7 @@ static void test_trailing_nul(void)
+ {
+     static const char doc[] = "<conference-info><users>"
+         "<user entity=\"tel:+31645587964\"/></users></conference-info>";
+-    GPtrArray* users = qti_conf_info_parse(doc, sizeof(doc));
++    GPtrArray* users = qti_conf_info_parse(doc, sizeof(doc), NULL);
+ 
+     g_assert_nonnull(users);
+     g_assert_cmpuint(users->len, ==, 1);
+@@ -186,6 +186,40 @@ static void test_empty_conference(void)
+     g_ptr_array_unref(users);
+ }
+ 
++/* RFC 4575: a document lists every user unless it says it's partial */
++static gboolean doc_full(const char* doc)
++{
++    gboolean full = 42;
++    GPtrArray* users = qti_conf_info_parse(doc, strlen(doc), &full);
++
++    g_assert_nonnull(users);
++    g_ptr_array_unref(users);
++    g_assert(full == TRUE || full == FALSE);
++    return full;
++}
++
++static void test_doc_state(void)
++{
++    gboolean full = 42;
++
++    g_assert_true(doc_full(full_doc));
++    g_assert_true(doc_full("<conference-info><users/></conference-info>"));
++    g_assert_false(doc_full("<conference-info state=\"partial\">"
++        "<users/></conference-info>"));
++    g_assert_false(doc_full("<c:conference-info xmlns:c=\"x\" "
++        "c:state=\"partial\"/>"));
++    g_assert_false(doc_full("<conference-info state=\"full\">"
++        "<users state=\"partial\"/></conference-info>"));
++    g_assert_false(doc_full("<conference-info state=\"deleted\"/>"));
++    /* A user's own state says nothing about the list */
++    g_assert_true(doc_full("<conference-info state=\"full\"><users>"
++        "<user entity=\"tel:+31645587964\" state=\"partial\"/>"
++        "</users></conference-info>"));
++    /* Malformed: nothing is returned, full is left alone */
++    g_assert_null(qti_conf_info_parse("<conference-info>", 17, &full));
++    g_assert_cmpint(full, ==, 42);
++}
++
+ static void test_number_match(void)
+ {
+     g_assert_true(qti_conf_info_number_match("+31645587964", "0645587964"));
+@@ -217,5 +251,6 @@ int main(int argc, char* argv[])
+     g_test_add_func("/conf_info/empty", test_empty_conference);
+     g_test_add_func("/conf_info/trailing_nul", test_trailing_nul);
+     g_test_add_func("/conf_info/number_match", test_number_match);
++    g_test_add_func("/conf_info/doc_state", test_doc_state);
+     return g_test_run();
+ }
+diff --git a/unit/test_ims_call.c b/unit/test_ims_call.c
+index e6dfee3..433d46d 100644
+--- a/unit/test_ims_call.c
++++ b/unit/test_ims_call.c
+@@ -840,28 +840,73 @@ test_remote_hold(void)
+  * Taking one party out of a conference
+  *==========================================================================*/
+ 
+-/* Calls 1 and 2 merged into conference call 3 */
++static
++QtiRadioCallInfo*
++test_call_number(
++    gint32 index,
++    QTI_RADIO_CALL_STATE state,
++    const char* number)
++{
++    QtiRadioCallInfo* info = test_call(index, state, FALSE);
++
++    g_strlcpy(info->number, number, sizeof(info->number));
++    return info;
++}
++
++/* The modem's conference call */
++static
++QtiRadioCallInfo*
++test_host(
++    gint32 index)
++{
++    QtiRadioCallInfo* info = test_call(index, QTI_RADIO_CALL_STATE_ACTIVE,
++        FALSE);
++
++    info->isMpty = TRUE;
++    return info;
++}
++
++/* Asks for a merge, returns the request the fake radio got */
++static
++guint
++test_merge(
++    BinderExtCall* ext,
++    QtiRadioExt* radio,
++    TestResult* r)
++{
++    const FakeReq* req;
++
++    g_assert_cmpuint(BINDER_EXT_CALL_GET_IFACE(ext)->conference(ext,
++        BINDER_EXT_CALL_CONFERENCE_FLAGS_NONE, r ? test_complete : NULL,
++        r ? test_destroy : NULL, r), != ,0);
++    req = fake_radio_ext_find(radio, FAKE_REQ_CONFERENCE);
++    g_assert_nonnull(req);
++    return req->id;
++}
++
++/* Calls 1 (held) and 2 merged into conference 3, the way the modem does */
+ static
+ BinderExtCall*
+-test_conference(
+-    QtiRadioExt* radio)
++test_conference_numbers(
++    QtiRadioExt* radio,
++    const char* one,
++    const char* two)
+ {
+     BinderExtCall* ext = qti_ims_call_new(radio);
+     QtiImsCall* self = THIS(ext);
+-    QtiRadioCallInfo* two = test_call(2, QTI_RADIO_CALL_STATE_ACTIVE, FALSE);
++    guint merge;
+ 
+-    g_strlcpy(two->number, "+31687654321", sizeof(two->number));
+     test_set_calls(radio,
+-        test_call(1, QTI_RADIO_CALL_STATE_HOLDING, FALSE), two, NULL);
+-    self->merge_until = g_get_monotonic_time() + 1000000;
+-    test_set_calls(radio,
+-        test_call(3, QTI_RADIO_CALL_STATE_ACTIVE, FALSE),
+-        test_call(1, QTI_RADIO_CALL_STATE_END, FALSE), NULL);
+-    two = test_call(2, QTI_RADIO_CALL_STATE_END, FALSE);
+-    g_strlcpy(two->number, "+31687654321", sizeof(two->number));
+-    test_set_calls(radio, test_call(3, QTI_RADIO_CALL_STATE_ACTIVE, FALSE),
+-        two, NULL);
+-    self->merge_until = 0;
++        test_call_number(1, QTI_RADIO_CALL_STATE_HOLDING, one),
++        test_call_number(2, QTI_RADIO_CALL_STATE_ACTIVE, two), NULL);
++    merge = test_merge(ext, radio, NULL);
++    test_set_calls(radio, test_host(3),
++        test_call_number(1, QTI_RADIO_CALL_STATE_END, one), NULL);
++    test_set_calls(radio, test_host(3),
++        test_call_number(2, QTI_RADIO_CALL_STATE_END, two), NULL);
++    g_assert_cmpuint(self->merge_req, == ,merge);
++    g_assert(fake_radio_ext_complete(radio, merge, 1, OK));
++    g_assert_cmpuint(self->merge_req, == ,0);
+     g_assert_cmpuint(self->conf_host, == ,3);
+     g_assert_cmpuint(self->joined, == ,CALL_BIT(1) | CALL_BIT(2));
+     g_assert(test_find(ext, 1)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY);
+@@ -870,6 +915,22 @@ test_conference(
+     return ext;
+ }
+ 
++static
++BinderExtCall*
++test_conference(
++    QtiRadioExt* radio)
++{
++    return test_conference_numbers(radio, "+31612345678", "+31687654321");
++}
++
++/* Runs the main loop until nothing is pending */
++static
++void
++test_idle(void)
++{
++    while (g_main_context_iteration(NULL, FALSE));
++}
++
+ static
+ guint
+ test_hangup(
+@@ -885,7 +946,8 @@ test_hangup(
+ static
+ void
+ test_conf_users(
+-    QtiRadioExt* radio)
++    QtiRadioExt* radio,
++    gboolean full)
+ {
+     GPtrArray* users = g_ptr_array_new_with_free_func(g_free);
+     QtiConfUser* a = g_new0(QtiConfUser, 1);
+@@ -899,7 +961,7 @@ test_conf_users(
+     b->status = QTI_CONF_USER_CONNECTED;
+     g_ptr_array_add(users, a);
+     g_ptr_array_add(users, b);
+-    fake_radio_ext_emit_conf_info(radio, users);
++    fake_radio_ext_emit_conf_info(radio, users, full);
+     g_ptr_array_unref(users);
+ }
+ 
+@@ -916,9 +978,11 @@ test_remove_party(void)
+     TestSignals sig;
+ 
+     memset(&r, 0, sizeof(r));
+-    test_conf_users(radio);
++    test_conf_users(radio, FALSE);
+     test_watch(ext, &sig);
+     g_assert_cmpuint(test_hangup(ext, 2, &r), != ,0);
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT));
++    test_idle();
+     g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_HANGUP));
+     req = fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT);
+     g_assert_nonnull(req);
+@@ -951,6 +1015,7 @@ test_remove_party_by_number(void)
+ 
+     memset(&r, 0, sizeof(r));
+     g_assert_cmpuint(test_hangup(ext, 1, &r), != ,0);
++    test_idle();
+     req = fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT);
+     g_assert_nonnull(req);
+     g_assert_cmpstr(req->uri, == ,"tel:+31612345678");
+@@ -1003,15 +1068,16 @@ test_remove_party_left_first(void)
+     TestSignals sig;
+ 
+     memset(&r, 0, sizeof(r));
+-    test_conf_users(radio);
++    test_conf_users(radio, FALSE);
+     g_assert_cmpuint(test_hangup(ext, 1, &r), != ,0);
++    test_idle();
+     req = fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT);
+     g_assert_nonnull(req);
+     gone->entity = "sip:+31612345678@ims.example.org";
+     gone->number = "+31612345678";
+     gone->status = QTI_CONF_USER_DISCONNECTED;
+     g_ptr_array_add(users, gone);
+-    fake_radio_ext_emit_conf_info(radio, users);
++    fake_radio_ext_emit_conf_info(radio, users, FALSE);
+     g_ptr_array_unref(users);
+     g_assert_null(test_find(ext, 1));
+ 
+@@ -1182,7 +1248,7 @@ test_restore_conference(void)
+     TestResult r;
+ 
+     memset(&r, 0, sizeof(r));
+-    test_conf_users(radio);
++    test_conf_users(radio, FALSE);
+     ext = test_restart(ext, radio);
+     test_answer_reg_state(radio, QTI_RADIO_REG_STATE_REGISTERED);
+     self = THIS(ext);
+@@ -1199,6 +1265,7 @@ test_restore_conference(void)
+     g_assert_nonnull(test_find(ext, 2));
+ 
+     g_assert_cmpuint(test_hangup(ext, 1, &r), != ,0);
++    test_idle();
+     req = fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT);
+     g_assert_nonnull(req);
+     g_assert_cmpstr(req->uri, == ,"sip:+31612345678@ims.example.org");
+@@ -1255,6 +1322,468 @@ test_save_skips(void)
+     g_object_unref(radio);
+ }
+ 
++
++/* A merge that fails: the calls kept for it really ended */
++static
++void
++test_merge_failed(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++    QtiImsCall* self = THIS(ext);
++    TestResult r;
++    TestSignals sig;
++    guint merge;
++
++    memset(&r, 0, sizeof(r));
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_HOLDING, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_ACTIVE, FALSE), NULL);
++    merge = test_merge(ext, radio, &r);
++    test_set_calls(radio, test_host(3),
++        test_call(1, QTI_RADIO_CALL_STATE_END, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_END, FALSE), NULL);
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1) | CALL_BIT(2));
++    g_assert_nonnull(test_find(ext, 1));
++
++    test_watch(ext, &sig);
++    g_assert(fake_radio_ext_complete(radio, merge, 1, FAIL));
++    g_assert_cmpint(r.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
++    g_assert_cmpuint(self->merge_req, == ,0);
++    g_assert_cmpuint(self->joined, == ,0);
++    g_assert_cmpuint(self->conf_host, == ,0);
++    g_assert_null(test_find(ext, 1));
++    g_assert_null(test_find(ext, 2));
++    g_assert_cmpint(sig.ended, == ,2);
++    /* The call the modem made is left as a call of its own */
++    g_assert_nonnull(test_find(ext, 3));
++    g_assert_false(test_find(ext, 3)->flags & BINDER_EXT_CALL_FLAG_MPTY);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* A merge request dropped with no answer counts as failed */
++static
++void
++test_merge_no_answer(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++    QtiImsCall* self = THIS(ext);
++    TestResult r;
++    guint merge;
++
++    memset(&r, 0, sizeof(r));
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_HOLDING, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_ACTIVE, FALSE), NULL);
++    merge = test_merge(ext, radio, &r);
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_END, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_ACTIVE, FALSE), NULL);
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1));
++
++    BINDER_EXT_CALL_GET_IFACE(ext)->cancel(ext, merge);
++    g_assert_cmpuint(fake_radio_ext_cancelled(radio), == ,1);
++    g_assert_cmpint(r.completed, == ,0);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_cmpuint(self->merge_req, == ,0);
++    g_assert_cmpuint(self->joined, == ,0);
++    g_assert_null(test_find(ext, 1));
++    g_assert_nonnull(test_find(ext, 2));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* No timer: the calls stay kept however long the answer takes */
++static
++void
++test_merge_slow_answer(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++    QtiImsCall* self = THIS(ext);
++    guint merge;
++
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_HOLDING, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_ACTIVE, FALSE), NULL);
++    merge = test_merge(ext, radio, NULL);
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_END, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_END, FALSE), NULL);
++    test_idle();
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1) | CALL_BIT(2));
++    test_set_calls(radio, test_host(3), NULL);
++    g_assert_cmpuint(self->conf_host, == ,3);
++    g_assert(fake_radio_ext_complete(radio, merge, 1, OK));
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1) | CALL_BIT(2));
++    g_assert_nonnull(test_find(ext, 1));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* Once the merge is answered, a call that ends has ended */
++static
++void
++test_merge_answered(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference(radio);
++    QtiImsCall* self = THIS(ext);
++
++    test_set_calls(radio, test_host(3),
++        test_call(4, QTI_RADIO_CALL_STATE_ACTIVE, TRUE), NULL);
++    test_set_calls(radio, test_host(3),
++        test_call(4, QTI_RADIO_CALL_STATE_END, TRUE), NULL);
++    g_assert_null(test_find(ext, 4));
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1) | CALL_BIT(2));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* A call we hang up while the merge is in flight doesn't join it */
++static
++void
++test_merge_own_hangup(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++    QtiImsCall* self = THIS(ext);
++    const FakeReq* req;
++    TestResult r;
++    guint merge;
++
++    memset(&r, 0, sizeof(r));
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_HOLDING, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_ACTIVE, FALSE), NULL);
++    merge = test_merge(ext, radio, NULL);
++    g_assert_cmpuint(test_hangup(ext, 2, &r), != ,0);
++    req = fake_radio_ext_find(radio, FAKE_REQ_HANGUP);
++    g_assert_nonnull(req);
++    g_assert_cmpuint(req->arg, == ,2);
++    g_assert(fake_radio_ext_complete(radio, req->id, 1, OK));
++    test_set_calls(radio, test_host(3),
++        test_call(1, QTI_RADIO_CALL_STATE_END, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_END, FALSE), NULL);
++    g_assert(fake_radio_ext_complete(radio, merge, 1, OK));
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1));
++    g_assert_null(test_find(ext, 2));
++    g_assert_cmpuint(self->hanging, == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* Only a multiparty call is taken as the conference */
++static
++void
++test_merge_not_mpty(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = qti_ims_call_new(radio);
++    QtiImsCall* self = THIS(ext);
++    guint merge;
++
++    test_set_calls(radio,
++        test_call(1, QTI_RADIO_CALL_STATE_HOLDING, FALSE),
++        test_call(2, QTI_RADIO_CALL_STATE_ACTIVE, FALSE), NULL);
++    merge = test_merge(ext, radio, NULL);
++    test_set_calls(radio, test_call(4, QTI_RADIO_CALL_STATE_DIALING, FALSE),
++        NULL);
++    g_assert_cmpuint(self->conf_host, == ,0);
++    g_assert_false(test_find(ext, 4)->flags & BINDER_EXT_CALL_FLAG_MPTY);
++    test_set_calls(radio, test_host(3), NULL);
++    g_assert_cmpuint(self->conf_host, == ,3);
++    g_assert(fake_radio_ext_complete(radio, merge, 1, OK));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++static
++void
++test_conf_only(
++    QtiRadioExt* radio,
++    const char* number,
++    gboolean full)
++{
++    GPtrArray* users = g_ptr_array_new_with_free_func(g_free);
++    QtiConfUser* a = g_new0(QtiConfUser, 1);
++
++    a->entity = "sip:x@ims.example.org";
++    a->number = (char*)number;
++    a->status = QTI_CONF_USER_CONNECTED;
++    g_ptr_array_add(users, a);
++    fake_radio_ext_emit_conf_info(radio, users, full);
++    g_ptr_array_unref(users);
++}
++
++/* The full list: a party missing from it has left */
++static
++void
++test_conf_full_missing(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference(radio);
++    QtiImsCall* self = THIS(ext);
++    TestSignals sig;
++
++    test_watch(ext, &sig);
++    test_conf_only(radio, "+31612345678", FALSE);
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1) | CALL_BIT(2));
++    g_assert_cmpint(sig.ended, == ,0);
++
++    test_conf_only(radio, "+31612345678", TRUE);
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1));
++    g_assert_null(test_find(ext, 2));
++    g_assert_nonnull(test_find(ext, 1));
++    g_assert_cmpint(sig.ended, == ,1);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* A party with no number can't be looked up in the list, it stays */
++static
++void
++test_conf_full_no_number(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference_numbers(radio, "+31612345678", "");
++    QtiImsCall* self = THIS(ext);
++
++    test_conf_only(radio, "+31612345678", TRUE);
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1) | CALL_BIT(2));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* No URI and a local number: it stays in, the hangup fails */
++static
++void
++test_remove_party_local_number(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference_numbers(radio, "0612345678",
++        "+31687654321");
++    QtiImsCall* self = THIS(ext);
++    TestResult r;
++
++    memset(&r, 0, sizeof(r));
++    g_assert_cmpuint(test_hangup(ext, 1, &r), != ,0);
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT));
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_HANGUP));
++    g_assert_cmpint(r.completed, == ,0);
++    test_idle();
++    g_assert_cmpint(r.completed, == ,1);
++    g_assert_cmpint(r.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_nonnull(test_find(ext, 1));
++    g_assert_cmpuint(self->joined, == ,CALL_BIT(1) | CALL_BIT(2));
++    g_assert_null(self->party_hangups);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* The URI from the conference info works for a local number too */
++static
++void
++test_remove_party_local_number_uri(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference_numbers(radio, "0612345678",
++        "+31687654321");
++    const FakeReq* req;
++    TestResult r;
++
++    memset(&r, 0, sizeof(r));
++    test_conf_users(radio, FALSE);
++    g_assert_cmpuint(test_hangup(ext, 1, &r), != ,0);
++    test_idle();
++    req = fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT);
++    g_assert_nonnull(req);
++    g_assert_cmpstr(req->uri, == ,"sip:+31612345678@ims.example.org");
++    g_assert(fake_radio_ext_complete(radio, req->id, 1, OK));
++    g_assert_null(test_find(ext, 1));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* A refused hangup cancelled before it fails: destroyed, not completed */
++static
++void
++test_remove_party_refused_cancel(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference_numbers(radio, "0612345678",
++        "+31687654321");
++    TestResult r;
++    guint id;
++
++    memset(&r, 0, sizeof(r));
++    id = test_hangup(ext, 1, &r);
++    g_assert_cmpuint(id, != ,0);
++    BINDER_EXT_CALL_GET_IFACE(ext)->cancel(ext, id);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_cmpuint(THIS(ext)->party_idle, == ,0);
++    test_idle();
++    g_assert_cmpint(r.completed, == ,0);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_cmpuint(fake_radio_ext_cancelled(radio), == ,0);
++    g_assert_null(THIS(ext)->party_hangups);
++    g_assert_cmpuint(THIS(ext)->party_idle, == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* Every party at once (HangupAll, the multiparty call): the conference ends */
++static
++void
++test_hangup_all_parties(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference_numbers(radio, "0612345678",
++        "+31687654321");
++    QtiImsCall* self = THIS(ext);
++    const FakeReq* req;
++    TestResult r1, r2;
++    TestSignals sig;
++
++    memset(&r1, 0, sizeof(r1));
++    memset(&r2, 0, sizeof(r2));
++    g_assert_cmpuint(test_hangup(ext, 1, &r1), != ,0);
++    g_assert_cmpuint(test_hangup(ext, 2, &r2), != ,0);
++    test_idle();
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT));
++    req = fake_radio_ext_find(radio, FAKE_REQ_HANGUP);
++    g_assert_nonnull(req);
++    g_assert_cmpuint(req->arg, == ,3);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,1);
++    g_assert_cmpint(r2.completed, == ,1);
++    g_assert_cmpint(r2.result, == ,BINDER_EXT_CALL_RESULT_OK);
++    g_assert_cmpint(r2.destroyed, == ,1);
++    g_assert(fake_radio_ext_complete(radio, req->id, 1, OK));
++    g_assert_cmpint(r1.completed, == ,1);
++    g_assert_cmpint(r1.result, == ,BINDER_EXT_CALL_RESULT_OK);
++    g_assert_cmpint(r1.destroyed, == ,1);
++
++    test_watch(ext, &sig);
++    test_set_calls(radio, test_call(3, QTI_RADIO_CALL_STATE_END, FALSE),
++        NULL);
++    g_assert_cmpint(sig.ended, == ,3);
++    g_assert_cmpuint(self->joined, == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* The conference can't be hung up either: every request fails */
++static
++void
++test_hangup_all_parties_fails(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference(radio);
++    TestResult r1, r2;
++
++    memset(&r1, 0, sizeof(r1));
++    memset(&r2, 0, sizeof(r2));
++    g_assert_cmpuint(test_hangup(ext, 2, &r2), != ,0);
++    g_assert_cmpuint(test_hangup(ext, 1, &r1), != ,0);
++    fake_radio_ext_fail_next(radio);
++    test_idle();
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_assert_cmpint(r1.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
++    g_assert_cmpint(r2.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
++    g_assert_cmpint(r1.destroyed + r2.destroyed, == ,2);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* The other party left while the hangup waited: it's the last one now */
++static
++void
++test_hangup_party_now_last(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference(radio);
++    const FakeReq* req;
++    TestResult r;
++
++    memset(&r, 0, sizeof(r));
++    g_assert_cmpuint(test_hangup(ext, 1, &r), != ,0);
++    test_conf_only(radio, "+31612345678", TRUE);
++    g_assert_cmpuint(THIS(ext)->joined, == ,CALL_BIT(1));
++    test_idle();
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT));
++    req = fake_radio_ext_find(radio, FAKE_REQ_HANGUP);
++    g_assert_nonnull(req);
++    g_assert_cmpuint(req->arg, == ,3);
++    g_assert(fake_radio_ext_complete(radio, req->id, 1, OK));
++    g_assert_cmpint(r.result, == ,BINDER_EXT_CALL_RESULT_OK);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* A cancel after the request went out reaches the modem's request */
++static
++void
++test_hangup_party_cancel_sent(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference(radio);
++    TestResult r;
++    guint id;
++
++    memset(&r, 0, sizeof(r));
++    id = test_hangup(ext, 1, &r);
++    test_idle();
++    g_assert_nonnull(fake_radio_ext_find(radio, FAKE_REQ_REMOVE_PARTICIPANT));
++    BINDER_EXT_CALL_GET_IFACE(ext)->cancel(ext, id);
++    g_assert_cmpuint(fake_radio_ext_cancelled(radio), == ,1);
++    g_assert_cmpint(r.completed, == ,0);
++    g_assert_cmpint(r.destroyed, == ,1);
++    g_assert_cmpuint(g_hash_table_size(THIS(ext)->id_map), == ,0);
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
++/* removeParticipant can't be sent: no hangup of the conference instead */
++static
++void
++test_remove_party_send_fails(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtCall* ext = test_conference(radio);
++    TestResult r;
++
++    memset(&r, 0, sizeof(r));
++    test_conf_users(radio, FALSE);
++    fake_radio_ext_fail_next(radio);
++    g_assert_cmpuint(test_hangup(ext, 2, &r), != ,0);
++    g_assert_null(fake_radio_ext_find(radio, FAKE_REQ_HANGUP));
++    test_idle();
++    g_assert_cmpint(r.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
++    g_assert_cmpint(r.completed, == ,1);
++    g_assert_nonnull(test_find(ext, 2));
++
++    binder_ext_call_unref(ext);
++    g_object_unref(radio);
++}
++
+ int
+ main(
+     int argc,
+@@ -1290,6 +1819,37 @@ main(
+         test_remove_party_by_number);
+     g_test_add_func("/ims_call/conference/remove_last_party",
+         test_remove_last_party);
++    g_test_add_func("/ims_call/conference/merge_failed", test_merge_failed);
++    g_test_add_func("/ims_call/conference/merge_no_answer",
++        test_merge_no_answer);
++    g_test_add_func("/ims_call/conference/merge_slow_answer",
++        test_merge_slow_answer);
++    g_test_add_func("/ims_call/conference/merge_answered",
++        test_merge_answered);
++    g_test_add_func("/ims_call/conference/merge_own_hangup",
++        test_merge_own_hangup);
++    g_test_add_func("/ims_call/conference/merge_not_mpty",
++        test_merge_not_mpty);
++    g_test_add_func("/ims_call/conference/full_missing",
++        test_conf_full_missing);
++    g_test_add_func("/ims_call/conference/full_no_number",
++        test_conf_full_no_number);
++    g_test_add_func("/ims_call/conference/remove_party_local_number",
++        test_remove_party_local_number);
++    g_test_add_func("/ims_call/conference/remove_party_local_number_uri",
++        test_remove_party_local_number_uri);
++    g_test_add_func("/ims_call/conference/remove_party_refused_cancel",
++        test_remove_party_refused_cancel);
++    g_test_add_func("/ims_call/conference/remove_party_send_fails",
++        test_remove_party_send_fails);
++    g_test_add_func("/ims_call/conference/hangup_all_parties",
++        test_hangup_all_parties);
++    g_test_add_func("/ims_call/conference/hangup_all_parties_fails",
++        test_hangup_all_parties_fails);
++    g_test_add_func("/ims_call/conference/hangup_party_now_last",
++        test_hangup_party_now_last);
++    g_test_add_func("/ims_call/conference/hangup_party_cancel_sent",
++        test_hangup_party_cancel_sent);
+     g_test_add_func("/ims_call/conference/remove_party_left_first",
+         test_remove_party_left_first);
+     g_test_add_func("/ims_call/restore/registered", test_restore);
+-- 
+2.53.0
+
