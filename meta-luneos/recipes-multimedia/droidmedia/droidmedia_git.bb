@@ -10,7 +10,8 @@ LIC_FILES_CHKSUM = "file://hybris.c;beginline=1;endline=17;md5=9a803e29be0ae7253
 
 # Only useful together with an Android container.
 COMPATIBLE_MACHINE = "^halium$"
-PACKAGE_ARCH = "${MACHINE_ARCH}"
+# Not MACHINE_ARCH: one SRCREV serves every GSI and device image (below), and
+# nothing here varies by machine, so the machines of a tune share one build.
 
 # The C ABI between hybris.c and the in-container libdroidmedia.so carries no
 # stability guarantee, so SRCREV should track the revision the device's Halium
