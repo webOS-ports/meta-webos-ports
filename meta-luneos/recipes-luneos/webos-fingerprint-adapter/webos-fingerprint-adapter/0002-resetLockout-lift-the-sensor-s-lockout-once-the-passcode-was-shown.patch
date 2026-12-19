@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 15:57:00 +0100
+Subject: [PATCH] resetLockout: lift the sensor's lockout once the passcode was
+ shown
+
+luna-authmanager calls it after each matched passcode, as Android's
+LockSettingsService lifts the biometric lockouts after a credential; it
+passes on to biomd's ResetLockout. Without it an AIDL fingerprint HAL
+that had locked itself after too many misses stayed locked after the
+passcode unlocked the device.
+
+It is in a group of its own, fingerprint.lockout, which only
+luna-authmanager is granted, so no app can lift a lockout.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ docs/com.webos.service.fingerprint.md         | 33 ++++++++++++++++++-
+ .../webos-fingerprint-adapter.api.json.in     |  3 ++
+ .../webos-fingerprint-adapter.groups.json     |  3 +-
+ files/xml/biomd.xml                           |  3 ++
+ src/fingerprint_service.c                     | 17 ++++++++++
+ src/fpd_client.c                              | 25 ++++++++++++++
+ src/fpd_client.h                              |  3 ++
+ 7 files changed, 85 insertions(+), 2 deletions(-)
+
+diff --git a/docs/com.webos.service.fingerprint.md b/docs/com.webos.service.fingerprint.md
+index c154c0a..8b0e36f 100644
+--- a/docs/com.webos.service.fingerprint.md
++++ b/docs/com.webos.service.fingerprint.md
+@@ -33,14 +33,16 @@ translates its D-Bus API into a webOS-style service API.
+ | [`remove`](#remove) | Remove one enrolled fingerprint | No |
+ | [`rename`](#rename) | Rename an enrolled fingerprint | No |
+ | [`clear`](#clear) | Remove all enrolled fingerprints | No |
++| [`resetLockout`](#resetlockout) | Lift the sensor's lockout once the passcode was shown (luna-authmanager only) | No |
+ 
+ ### Access Control Groups
+ 
+ | ACG | Methods |
+ |---|---|
+-| `fingerprint.operation` | all methods |
++| `fingerprint.operation` | all methods but `resetLockout` |
+ | `fingerprint.identify` | `getStatus`, `identify`, `abort` |
+ | `fingerprint.query` | `getStatus`, `getFingerprints` |
++| `fingerprint.lockout` | `resetLockout`; luna-authmanager only |
+ 
+ `com.webos.surfacemanager*` (the compositor, for the lockscreen) is granted
+ `fingerprint.operation` and `fingerprint.query` out of the box; other
+@@ -366,6 +368,34 @@ None.
+ 
+     luna-send -n 1 luna://com.webos.service.fingerprint/clear '{}'
+ 
++### resetLockout
++
++Lifts the sensor's own lockout after too many misses. luna-authmanager calls
++it each time the device passcode is matched, as Android's LockSettingsService
++lifts the biometric lockouts after a credential; it is in the
++`fingerprint.lockout` group, which only luna-authmanager holds. biomd asks the
++HAL for a challenge, has Gatekeeper mint an auth token for it, and calls
++`ISession::resetLockout` with that token.
++
++Only an AIDL fingerprint HAL keeps such a lockout. With a HIDL HAL, or before
++any finger was enrolled (no Gatekeeper credential yet), there is nothing to
++lift and the call fails.
++
++#### Parameters
++
++None.
++
++#### Call Returns
++
++| Name | Type | Description |
++|---|---|---|
++| `returnValue` | Boolean | `true` when biomd started the reset. |
++| `errorText` | String | On failure (nothing to lift, biomd unavailable, or an enrolment running). |
++
++#### Example
++
++    luna-send -n 1 luna://com.webos.service.fingerprint/resetLockout '{}'
++
+ ## Error Reference
+ 
+ Errors are reported as `"returnValue": false` with an `errorText`; there are
+@@ -471,6 +501,7 @@ How LS2 traffic maps onto it:
+ | `abort` | `StopEnroll` or `StopIdentify`, whichever matches the running operation |
+ | `remove` / `rename` | `RemoveFinger` / `RenameFinger` |
+ | `clear` | one `RemoveFinger` per enrolled finger, answered once the last returns |
++| `resetLockout` | `ResetLockout` |
+ 
+ biomd has no `Clear` and no single `Abort`, so those two LS2 methods are
+ composed from the calls above. There is no `Verify` equivalent; it was never
+diff --git a/files/sysbus/webos-fingerprint-adapter.api.json.in b/files/sysbus/webos-fingerprint-adapter.api.json.in
+index 4f3c487..4b898b0 100644
+--- a/files/sysbus/webos-fingerprint-adapter.api.json.in
++++ b/files/sysbus/webos-fingerprint-adapter.api.json.in
+@@ -17,5 +17,8 @@
+     "fingerprint.query": [
+         "com.webos.service.fingerprint/getStatus",
+         "com.webos.service.fingerprint/getFingerprints"
++    ],
++    "fingerprint.lockout": [
++        "com.webos.service.fingerprint/resetLockout"
+     ]
+ }
+diff --git a/files/sysbus/webos-fingerprint-adapter.groups.json b/files/sysbus/webos-fingerprint-adapter.groups.json
+index 8f42200..46976bf 100644
+--- a/files/sysbus/webos-fingerprint-adapter.groups.json
++++ b/files/sysbus/webos-fingerprint-adapter.groups.json
+@@ -2,5 +2,6 @@
+  "allowedNames": ["com.webos.service.fingerprint"],
+  "fingerprint.operation": ["dev"],
+  "fingerprint.identify": ["dev"],
+- "fingerprint.query": ["dev"]
++ "fingerprint.query": ["dev"],
++ "fingerprint.lockout": ["dev"]
+ }
+diff --git a/files/xml/biomd.xml b/files/xml/biomd.xml
+index 884750b..b9ebb3c 100644
+--- a/files/xml/biomd.xml
++++ b/files/xml/biomd.xml
+@@ -38,6 +38,9 @@
+       <arg name="finger_name" type="s" direction="in"/>
+       <arg name="enrollment_date" type="x" direction="out"/>
+     </method>
++    <method name="ResetLockout">
++      <arg name="success" type="b" direction="out"/>
++    </method>
+ 
+     <signal name="StateChanged">
+       <arg name="state" type="i"/>
+diff --git a/src/fingerprint_service.c b/src/fingerprint_service.c
+index 84de043..0f64c65 100644
+--- a/src/fingerprint_service.c
++++ b/src/fingerprint_service.c
+@@ -682,6 +682,22 @@ static void simple_reply_cb(int reply, const char *error_text, void *user_data)
+ 	fingerprint_request_free(req);
+ }
+ 
++/*
++ * The device passcode was just shown: luna-authmanager asks for the sensor's
++ * lockout after too many misses to be lifted, as Android's
++ * LockSettingsService does after a credential. Only luna-authmanager may
++ * call it (the fingerprint.lockout group).
++ */
++static bool _service_reset_lockout_cb(LSHandle *handle, LSMessage *message, void *user_data)
++{
++	struct fingerprint_service *service = user_data;
++
++	fpd_client_reset_lockout(service->client, simple_reply_cb,
++	                         fingerprint_request_new(handle, message, false));
++
++	return true;
++}
++
+ static bool _service_remove_cb(LSHandle *handle, LSMessage *message, void *user_data)
+ {
+ 	struct fingerprint_service *service = user_data;
+@@ -763,6 +779,7 @@ static LSMethod _fingerprint_service_methods[] = {
+ 	{ "remove", _service_remove_cb },
+ 	{ "rename", _service_rename_cb },
+ 	{ "clear", _service_clear_cb },
++	{ "resetLockout", _service_reset_lockout_cb },
+ 	{ NULL, NULL },
+ };
+ 
+diff --git a/src/fpd_client.c b/src/fpd_client.c
+index b3efd8f..90e5f12 100644
+--- a/src/fpd_client.c
++++ b/src/fpd_client.c
+@@ -794,6 +794,31 @@ void fpd_client_abort(struct fpd_client *client, fpd_reply_cb cb, void *user_dat
+ 		                                               client->cancellable, stop_ready, req);
+ }
+ 
++static void reset_lockout_ready(GObject *source, GAsyncResult *res, gpointer user_data)
++{
++	struct fpd_req *req = user_data;
++	GError *error = NULL;
++	gboolean success = FALSE;
++	gboolean called;
++
++	called = biomd_interface_fingerprint_call_reset_lockout_finish(
++		BIOMD_INTERFACE_FINGERPRINT(source), &success, res, &error);
++
++	reply_call_done(req, called, success, error);
++}
++
++void fpd_client_reset_lockout(struct fpd_client *client, fpd_reply_cb cb, void *user_data)
++{
++	if (!client->daemon) {
++		cb(FPD_REPLY_FAILED, FPD_DAEMON_UNAVAILABLE, user_data);
++		return;
++	}
++
++	biomd_interface_fingerprint_call_reset_lockout(client->daemon, client->cancellable,
++	                                               reset_lockout_ready,
++	                                               fpd_req_new(client, cb, user_data));
++}
++
+ static void remove_ready(GObject *source, GAsyncResult *res, gpointer user_data)
+ {
+ 	struct fpd_req *req = user_data;
+diff --git a/src/fpd_client.h b/src/fpd_client.h
+index d111ca9..4688c9f 100644
+--- a/src/fpd_client.h
++++ b/src/fpd_client.h
+@@ -117,6 +117,9 @@ void fpd_client_rename(struct fpd_client *client, const char *finger,
+                        const char *new_name, fpd_reply_cb cb, void *user_data);
+ /* Clear has no reply value on the wire; reply is 0 on delivery */
+ void fpd_client_clear(struct fpd_client *client, fpd_reply_cb cb, void *user_data);
++/* Lift the sensor's lockout after too many misses; FPD_REPLY_FAILED where
++ * the sensor keeps none, or none could be lifted */
++void fpd_client_reset_lockout(struct fpd_client *client, fpd_reply_cb cb, void *user_data);
+ 
+ #endif
+ 

@@ -12,7 +12,7 @@ DEPENDS = "luna-service2 libpbnjson glib-2.0 glib-2.0-native"
 RRECOMMENDS:${PN} += "biomd"
 
 PV = "0.1.0-1+git"
-PR = "r3"
+PR = "r4"
 SRCREV = "ac6829fbba1c2a9e49744447593a3ea0df4bb4bc"
 
 inherit webos_ports_repo
@@ -29,6 +29,7 @@ LUNEOS_SYSTEMD_SERVICE = "${PN}.service"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
     file://luneos-has-fingerprint.conf \
     file://0001-getStatus-say-where-an-under-display-fingerprint-sensor-is.patch \
+    file://0002-resetLockout-lift-the-sensor-s-lockout-once-the-passcode-was-shown.patch \
 "
 
 # Skip the service on a device with no fingerprint reader; see the drop-in.

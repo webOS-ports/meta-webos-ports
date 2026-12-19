@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 15:57:00 +0100
+Subject: [PATCH] Lift the fingerprint sensor's lockout after a matched
+ passcode
+
+An AIDL fingerprint HAL locks itself after too many misses and keeps the
+lock until it is handed an auth token from Gatekeeper, which only biomd
+can have minted. Android's LockSettingsService asks for that after every
+credential; here nothing did, so after the passcode had unlocked the
+device the lockscreen went on saying "too many attempts".
+
+A matched passcode now calls the fingerprint service's resetLockout, fire
+and forget: where there is no fingerprint service, or nothing to lift, the
+call just fails. It goes out as com.webos.service.auth, which is granted
+the fingerprint.lockout group, whichever name the passcode came in on.
+
+The fake bus records which name a call went out on, for the test.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Src/AuthService.cpp                     | 33 ++++++++++++++++++++
+ Src/AuthService.h                       |  4 +++
+ files/sysbus/luna-authmanager.perm.json |  4 ++-
+ tests/README.md                         |  2 +-
+ tests/fakes/fakebus.cpp                 |  2 +-
+ tests/fakes/fakebus.h                   |  1 +
+ tests/unit/test_biometric.cpp           | 41 +++++++++++++++++++++++++
+ 7 files changed, 84 insertions(+), 3 deletions(-)
+
+diff --git a/Src/AuthService.cpp b/Src/AuthService.cpp
+index d4ce6ef..4f5fe69 100644
+--- a/Src/AuthService.cpp
++++ b/Src/AuthService.cpp
+@@ -216,6 +216,7 @@ static bool cbMatchDevicePasscode(LSHandle* lsHandle, LSMessage *message, void*)
+         const char* sender = LSMessageGetSenderServiceName(message);
+         token = Security::instance()->unlockToken().issue(sender ? sender : "",
+             UnlockToken::PurposeUnlock | UnlockToken::PurposeEnroll | UnlockToken::PurposeReveal);
++        AuthService::instance()->liftBiometricLockouts();
+     }
+ 
+ Done:
+@@ -675,6 +676,38 @@ bool AuthService::init(GMainLoop* mainLoop)
+     return true;
+ }
+ 
++static bool cbLockoutLifted(LSHandle*, LSMessage* message, void*)
++{
++    const char* payload = LSMessageGetPayload(message);
++    g_debug("fingerprint resetLockout: %s", payload ? payload : "(no reply)");
++    return true;
++}
++
++/*
++ * A matched passcode lifts the fingerprint sensor's own lockout, as Android's
++ * LockSettingsService lifts the biometric lockouts after a credential: an
++ * AIDL fingerprint HAL locks itself after too many misses and stays locked
++ * until it is given an auth token from Gatekeeper, which only biomd can have
++ * minted. Without this the lockscreen kept saying "too many attempts" after
++ * the passcode had unlocked it. Fire and forget: where there is no fingerprint
++ * service, or no lockout to lift, the call just fails. Sent as
++ * com.webos.service.auth, the name granted the fingerprint.lockout group.
++ */
++void AuthService::liftBiometricLockouts()
++{
++    LSHandle* handle = m_authService ? m_authService : m_legacyService;
++    if (!handle)
++        return;
++
++    LSError lsError;
++    LSErrorInit(&lsError);
++    if (!LSCallOneReply(handle, "luna://com.webos.service.fingerprint/resetLockout", "{}",
++                        cbLockoutLifted, NULL, NULL, &lsError)) {
++        g_debug("fingerprint resetLockout not sent: %s", lsError.message);
++        LSErrorFree(&lsError);
++    }
++}
++
+ void AuthService::postDeviceLockMode()
+ {
+     const EASPolicy* policy = EASPolicyManager::instance()->getPolicy();
+diff --git a/Src/AuthService.h b/Src/AuthService.h
+index 2d39a73..63b255b 100644
+--- a/Src/AuthService.h
++++ b/Src/AuthService.h
+@@ -60,6 +60,10 @@ public:
+     // getDeviceLockMode subscriber, on both names.
+     void postDeviceLockMode();
+ 
++    // The device passcode was just matched: ask the fingerprint service to
++    // lift its sensor's lockout after too many misses.
++    void liftBiometricLockouts();
++
+ private:
+     AuthService();
+ 
+diff --git a/files/sysbus/luna-authmanager.perm.json b/files/sysbus/luna-authmanager.perm.json
+index 163bfa7..80979ab 100644
+--- a/files/sysbus/luna-authmanager.perm.json
++++ b/files/sysbus/luna-authmanager.perm.json
+@@ -7,7 +7,9 @@
+         "keymanager-service.operation",
+         "storaged.operation"
+     ],
+-    "com.webos.service.auth": [],
++    "com.webos.service.auth": [
++        "fingerprint.lockout"
++    ],
+     "com.webos.surfacemanager.cardshell": [
+         "auth.passcode"
+     ]
+diff --git a/tests/README.md b/tests/README.md
+index 20fa7c3..ad966ae 100644
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -37,7 +37,7 @@ of the start-up (`boot()`).
+ | `test_change.cpp` | the current passcode required to change or remove one, counted as a try, refused during a lockout; a weak new one costing no try; the pending-EAS-policy exception, which can replace but not remove |
+ | `test_token.cpp` | the unlock token: 32 hex digits, never repeated, once, 30 s, bound to the asker; an enrolment keeping it for further enrolments alone, for 10 minutes from the passcode; only `com.palm.display` spends it to unlock, only the biometric services to enrol, only `com.webos.service.wifi` and `com.palm.app.backup.service` to reveal a passphrase (once, never from a biometric token, never mixed with an enrolment); a new passcode voids it; no name or no randomness, no token |
+ | `test_persist.cpp` | the lockout file (0600 in a 0700 directory); count and deadline across a restart and a reboot; a running lockout in `getDeviceLockMode` before any try; a clock set back owing the whole lockout; an overlong deadline cut; an unreadable file spending the free tries; an unwritable directory not fatal |
+-| `test_biometric.cpp` | biometrics not before the passcode after a boot, nor 72 h after it, nor during a lockout, nor after five rejections in a row (saved); only the factor's own service speaking for it; biometric tokens unlock-only and bound |
++| `test_biometric.cpp` | biometrics not before the passcode after a boot, nor 72 h after it, nor during a lockout, nor after five rejections in a row (saved); only the factor's own service speaking for it; biometric tokens unlock-only and bound; a matched passcode, and nothing else, asking the fingerprint service to lift its sensor's lockout, as `com.webos.service.auth` |
+ | `test_methods.cpp` | malformed requests refused; both bus names; hostile payloads; the ACG files: the passcode methods only in `auth.passcode` (and matching alone in `auth.verify`), the token methods in `auth.unlocktoken` and `auth.biometric` alone, and the keymanager name allowed to call storaged's wipe |
+ 
+ Build and run on the host:
+diff --git a/tests/fakes/fakebus.cpp b/tests/fakes/fakebus.cpp
+index e3f605c..bd1cd2f 100644
+--- a/tests/fakes/fakebus.cpp
++++ b/tests/fakes/fakebus.cpp
+@@ -172,7 +172,7 @@ bool doCall(LSHandle* sh, const char* uri, const char* payload, LSFilterFunc cal
+         return false;
+     }
+     LSMessageToken token = state().nextToken++;
+-    state().calls.push_back({uri, payload, callback, ctx, token, oneReply});
++    state().calls.push_back({uri, payload, callback, ctx, token, oneReply, sh->name});
+     if (isAddMatch(uri) && callback)
+         addMatch(sh, payload, callback, ctx);
+     if (ret_token)
+diff --git a/tests/fakes/fakebus.h b/tests/fakes/fakebus.h
+index 6bd42cb..9a19642 100644
+--- a/tests/fakes/fakebus.h
++++ b/tests/fakes/fakebus.h
+@@ -42,6 +42,7 @@ struct Call {
+     void* ctx;
+     LSMessageToken token;
+     bool oneReply;
++    std::string from;   // the name of the handle it was sent on
+ };
+ 
+ struct Signal {
+diff --git a/tests/unit/test_biometric.cpp b/tests/unit/test_biometric.cpp
+index 3c4ae75..3858e9f 100644
+--- a/tests/unit/test_biometric.cpp
++++ b/tests/unit/test_biometric.cpp
+@@ -255,3 +255,44 @@ TEST_F(AuthTest, NoBiometricOnceThePasscodeIsRemoved)
+     EXPECT_FALSE(lockModeSaysAllowed());
+     EXPECT_FALSE(issue("face").returnValue);
+ }
++
++namespace {
++const char* const kResetLockout = "luna://com.webos.service.fingerprint/resetLockout";
++}
++
++// A matched passcode lifts the fingerprint sensor's own lockout after too
++// many misses, as Android's LockSettingsService does after a credential. It
++// goes out as com.webos.service.auth, the name granted fingerprint.lockout,
++// whichever name the passcode came in on; its answer changes nothing here.
++TEST_F(AuthTest, AMatchedPasscodeLiftsTheFingerprintLockout)
++{
++    start();
++    boot();
++    ASSERT_TRUE(setPasscode("pin", "7351").returnValue);
++    fakebus::clearRecords();
++
++    ASSERT_TRUE(matchPasscode("7351").returnValue);
++    auto c = fakebus::callsTo(kResetLockout);
++    ASSERT_EQ(c.size(), 1u);
++    EXPECT_EQ(c[0].payload, "{}");
++    EXPECT_EQ(c[0].from, "com.webos.service.auth");
++    EXPECT_TRUE(c[0].oneReply);
++
++    EXPECT_TRUE(replyLast(kResetLockout, "{\"returnValue\":false,\"errorText\":\"nothing to lift\"}"));
++    EXPECT_TRUE(matchPasscode("7351").returnValue);
++    EXPECT_EQ(fakebus::callsTo(kResetLockout).size(), 2u);
++}
++
++// Only the passcode lifts it: not a wrong or empty one, and not a finger.
++TEST_F(AuthTest, NothingButThePasscodeLiftsTheFingerprintLockout)
++{
++    start();
++    boot();
++    ASSERT_TRUE(setPasscode("pin", "7351").returnValue);
++    fakebus::clearRecords();
++
++    EXPECT_FALSE(matchPasscode("7352").returnValue);
++    EXPECT_FALSE(matchPasscode("").returnValue);
++    EXPECT_TRUE(issue("fingerprint").returnValue);
++    EXPECT_TRUE(fakebus::callsTo(kResetLockout).empty());
++}
