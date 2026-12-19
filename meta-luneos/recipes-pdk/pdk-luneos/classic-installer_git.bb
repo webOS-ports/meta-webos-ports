@@ -16,11 +16,9 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
 SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=herrie/classic"
 SRCREV = "c970e335a060bcabd5b499f8b963d967e7f3a3cf"
-# A plain version, raised by PR with each SRCREV move: with "+git" the hash
-# is in the version and a new one can sort below the old (a rebase did).
-# 1.0.1 sorts above the 1.0.0+git... packages already built.
-PV = "1.0.1"
-PR = "r0"
+# 1.0.1+git, not 1.0.0+git: a 1.0.1 build was published, which 1.0.0+git
+# would sort below.
+PV = "1.0.1+git"
 
 # The package: an asset of a dated release of webOS-ports/classic-engine,
 # "make classic-ipk" of pdk-luneos with that repository's files. A package
