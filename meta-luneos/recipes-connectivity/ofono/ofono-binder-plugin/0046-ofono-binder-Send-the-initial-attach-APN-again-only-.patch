@@ -1,0 +1,153 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Send the initial attach APN again only if it
+ got no answer
+
+setInitialAttachApn was retried every 2 s for as long as it failed,
+whatever the failure. When the modem answers with an error it answers
+the same way every time, and qcril detaches from LTE and attaches again
+on each attempt before it fails ("Action is Not Supported, Detach
+Needed", then "IA Request Failed"). On a Mi A1 whose modem had lost the
+second SIM's attach profile, that took the second SIM off LTE and back
+31 times in 90 s for as long as oFono ran.
+
+Retry only when the request got no reply or the radio was not
+available yet, as before; take any other error as the modem's answer.
+It is sent again on the same events as after a success: a modem
+reset or a change of the SIM.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_ia_apn.c            |  9 +++++++++
+ src/binder_ia_apn.h            | 14 ++++++++++++++
+ src/binder_network.c           | 15 +++++++++++++++
+ unit/unit_ia_apn/unit_ia_apn.c | 24 ++++++++++++++++++++++++
+ 4 files changed, 62 insertions(+)
+
+diff --git a/src/binder_ia_apn.c b/src/binder_ia_apn.c
+index ba8df45..6e3cb20 100644
+--- a/src/binder_ia_apn.c
++++ b/src/binder_ia_apn.c
+@@ -95,6 +95,15 @@ binder_ia_apn_set(
+     }
+ }
+ 
++gboolean
++binder_ia_apn_retry(
++    RADIO_TX_STATUS status,
++    RADIO_ERROR error)
++{
++    return status != RADIO_TX_STATUS_OK ||
++        error == RADIO_ERROR_RADIO_NOT_AVAILABLE;
++}
++
+ /*
+  * Local Variables:
+  * mode: C
+diff --git a/src/binder_ia_apn.h b/src/binder_ia_apn.h
+index a22965b..1491d49 100644
+--- a/src/binder_ia_apn.h
++++ b/src/binder_ia_apn.h
+@@ -18,6 +18,8 @@
+ 
+ #include "binder_types.h"
+ 
++#include <radio_request.h>
++
+ /*
+  * The initial attach APN last set on a slot's modem, kept in oFono's
+  * storage as a digest of the SIM and the request (so not the APN's
+@@ -45,6 +47,18 @@ binder_ia_apn_set(
+     const char* digest)
+     BINDER_INTERNAL;
+ 
++/*
++ * Whether a setInitialAttachApn that did not succeed is worth sending
++ * again: only when it never got an answer or the radio wasn't up. A
++ * modem that answered with an error answers the same again, and some
++ * (qcril) detach from and attach to LTE on every attempt.
++ */
++gboolean
++binder_ia_apn_retry(
++    RADIO_TX_STATUS status,
++    RADIO_ERROR error)
++    BINDER_INTERNAL;
++
+ #endif /* BINDER_IA_APN_H */
+ 
+ /*
+diff --git a/src/binder_network.c b/src/binder_network.c
+index 2843de6..06573c5 100644
+--- a/src/binder_network.c
++++ b/src/binder_network.c
+@@ -1057,6 +1057,19 @@ binder_network_set_initial_attach_apn_done(
+     self->ia_apn_digest = NULL;
+ }
+ 
++static
++gboolean
++binder_network_set_initial_attach_apn_retry(
++    RadioRequest* req,
++    RADIO_TX_STATUS status,
++    guint32 resp,
++    RADIO_ERROR error,
++    const GBinderReader* args,
++    void* user_data)
++{
++    return binder_ia_apn_retry(status, error);
++}
++
+ static
+ void
+ binder_network_set_initial_attach_apn(
+@@ -1094,6 +1107,8 @@ binder_network_set_initial_attach_apn(
+     DBG_(self, "\"%s\"", ctx->apn);
+     api->write_set_initial_attach_apn_args(&args, self, ctx);
+     radio_request_set_retry(req, BINDER_RETRY_MS, -1);
++    radio_request_set_retry_func(req,
++        binder_network_set_initial_attach_apn_retry);
+     radio_request_set_timeout(req, INFINITE_TIMEOUT);
+     radio_request_drop(self->set_ia_apn_req);
+     self->set_ia_apn_req = radio_request_try_submit(req); /* Keep the ref */
+diff --git a/unit/unit_ia_apn/unit_ia_apn.c b/unit/unit_ia_apn/unit_ia_apn.c
+index b0c8ae8..dd1605e 100644
+--- a/unit/unit_ia_apn/unit_ia_apn.c
++++ b/unit/unit_ia_apn/unit_ia_apn.c
+@@ -218,6 +218,29 @@ test_no_slot(
+     test_reset();
+ }
+ 
++static
++void
++test_retry(
++    void)
++{
++    /* No answer, or the radio not up yet: again */
++    g_assert(binder_ia_apn_retry(RADIO_TX_STATUS_FAILED,
++        RADIO_ERROR_NONE));
++    g_assert(binder_ia_apn_retry(RADIO_TX_STATUS_TIMEOUT,
++        RADIO_ERROR_NONE));
++    g_assert(binder_ia_apn_retry(RADIO_TX_STATUS_OK,
++        RADIO_ERROR_RADIO_NOT_AVAILABLE));
++
++    /* Done, or the modem's answer: not again */
++    g_assert(!binder_ia_apn_retry(RADIO_TX_STATUS_OK, RADIO_ERROR_NONE));
++    g_assert(!binder_ia_apn_retry(RADIO_TX_STATUS_OK,
++        RADIO_ERROR_GENERIC_FAILURE));
++    g_assert(!binder_ia_apn_retry(RADIO_TX_STATUS_OK,
++        RADIO_ERROR_REQUEST_NOT_SUPPORTED));
++    g_assert(!binder_ia_apn_retry(RADIO_TX_STATUS_OK,
++        RADIO_ERROR_INVALID_ARGUMENTS));
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -229,6 +252,7 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("set_and_forget"), test_set_and_forget);
+     g_test_add_func(TEST_("slots_apart"), test_slots_apart);
+     g_test_add_func(TEST_("no_slot"), test_no_slot);
++    g_test_add_func(TEST_("retry"), test_retry);
+     return g_test_run();
+ }
+ 

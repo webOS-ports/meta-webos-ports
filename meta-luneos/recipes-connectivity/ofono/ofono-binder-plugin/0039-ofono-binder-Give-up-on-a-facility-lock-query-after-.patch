@@ -1,0 +1,183 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Give up on a facility lock query after 3 s
+
+oFono asks for the PS, PN and SC facility locks one after the other
+when a SIM appears, and reads EFiccid and the IMSI only after them. On
+brax3 (13 Dec 2026) with a physical SIM in slot 1, the modem never
+answered the PS query for the eUICC in slot 2 after an eSIM profile
+switch. With a 10 s timeout and one retry the new profile stayed unread
+for 20 s, although the card was back and ready within 1 s. Without the
+physical SIM the modem answers GENERIC_FAILURE at once and oFono carries
+on.
+
+Wait 3 s per try instead, keeping the one retry: no answer ends the
+same way GENERIC_FAILURE does, as a failure oFono already copes with.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_sim.c         |  10 +++-
+ unit/unit_sim/unit_sim.c | 107 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 114 insertions(+), 3 deletions(-)
+
+diff --git a/src/binder_sim.c b/src/binder_sim.c
+index 561cacf..84a67c5 100644
+--- a/src/binder_sim.c
++++ b/src/binder_sim.c
+@@ -39,7 +39,15 @@
+ #include <gutil_misc.h>
+ 
+ #define SIM_STATE_CHANGE_TIMEOUT_SECS (5)
+-#define FAC_LOCK_QUERY_TIMEOUT_SECS   (10)
++/*
++ * oFono asks for the PS, PN and SC locks one after the other before it
++ * reads the ICCID and IMSI, and an unanswered query holds all of that up.
++ * Some modems (MediaTek, with a card in each slot) don't answer the PS
++ * query for an eUICC just switched to a new profile, and a long wait left
++ * the SIM unread for 20 s. No answer is taken as an error, as a modem
++ * that answers GENERIC_FAILURE already is, and oFono carries on.
++ */
++#define FAC_LOCK_QUERY_TIMEOUT_SECS   (3)
+ #define FAC_LOCK_QUERY_RETRIES        (1)
+ #define SIM_IO_TIMEOUT_SECS           (20)
+ 
+diff --git a/unit/unit_sim/unit_sim.c b/unit/unit_sim/unit_sim.c
+index 5b15da3..b9b54ae 100644
+--- a/unit/unit_sim/unit_sim.c
++++ b/unit/unit_sim/unit_sim.c
+@@ -32,6 +32,8 @@ struct radio_request {
+     RadioRequestCompleteFunc complete;
+     GDestroyNotify destroy;
+     gpointer user_data;
++    guint timeout_ms; /* radio_request_set_timeout() */
++    int retries; /* radio_request_set_retry() count */
+ };
+ 
+ typedef struct test_request_group {
+@@ -254,9 +256,9 @@ radio_request_drop(
+ gboolean radio_request_retry(RadioRequest* req)
+     { return TRUE; }
+ void radio_request_set_timeout(RadioRequest* req, guint ms)
+-    {}
++    { req->timeout_ms = ms; }
+ void radio_request_set_retry(RadioRequest* req, guint ms, int count)
+-    {}
++    { req->retries = count; }
+ void radio_request_set_retry_func(RadioRequest* req,
+     RadioRequestRetryFunc retry)
+     {}
+@@ -1718,6 +1720,105 @@ test_slots_logged(
+     test_setup_deinit(&setup);
+ }
+ 
++/*==========================================================================*
++ * Facility lock queries
++ *==========================================================================*/
++
++#define TEST_FAC_LOCK_REQ (binder_sim_api_hidl.get_facility_lock_for_app_req)
++
++static struct test_fac_lock {
++    guint calls;
++    enum ofono_error_type error;
++    ofono_bool_t locked;
++} fac_lock;
++
++static
++void
++test_fac_lock_done(
++    const struct ofono_error* error,
++    ofono_bool_t locked,
++    void* data)
++{
++    g_assert(data == &fac_lock);
++    fac_lock.calls++;
++    fac_lock.error = error->type;
++    fac_lock.locked = locked;
++}
++
++static
++RadioRequest*
++test_fac_lock_query(
++    TestSetup* setup,
++    enum ofono_sim_password_type type)
++{
++    RadioRequest* req;
++
++    memset(&fac_lock, 0, sizeof(fac_lock));
++    setup->self->api = &binder_sim_api_hidl;
++    binder_sim_driver.query_facility_lock(NULL, type, test_fac_lock_done,
++        &fac_lock);
++    g_assert_cmpuint(test_pending(TEST_FAC_LOCK_REQ), ==, 1);
++    req = g_ptr_array_index(test.pending, test.pending->len - 1);
++    g_assert(req->code == TEST_FAC_LOCK_REQ);
++    return req;
++}
++
++/* The query gives up soon, so that the SIM is read soon after a switch */
++static
++void
++test_fac_lock_quick(
++    void)
++{
++    TestSetup setup;
++    RadioRequest* req;
++
++    test_setup_init(&setup);
++    test_setup_driver(&setup);
++    req = test_fac_lock_query(&setup, OFONO_SIM_PASSWORD_PHSIM_PIN);
++
++    /* All tries together within 6 s, not the 20 s it was */
++    g_assert_cmpuint(req->timeout_ms, >, 0);
++    g_assert_cmpint(req->retries, >=, 0);
++    g_assert_cmpuint((guint64) req->timeout_ms * (guint64)(req->retries + 1),
++        <=, 6000);
++
++    test_complete_error(TEST_FAC_LOCK_REQ, RADIO_ERROR_GENERIC_FAILURE);
++    test_teardown_driver(&setup);
++    test_setup_deinit(&setup);
++}
++
++/* No answer at all is an error for oFono, as GENERIC_FAILURE is */
++static
++void
++test_fac_lock_timeout(
++    void)
++{
++    TestSetup setup;
++    GBinderReader reader;
++    RadioRequest* req;
++
++    test_setup_init(&setup);
++    test_setup_driver(&setup);
++    req = test_fac_lock_query(&setup, OFONO_SIM_PASSWORD_PHSIM_PIN);
++    g_ptr_array_remove(test.pending, req);
++    memset(&reader, 0, sizeof(reader));
++    req->complete(req, RADIO_TX_STATUS_TIMEOUT, RADIO_RESP_NONE,
++        RADIO_ERROR_NONE, &reader, req->user_data);
++    radio_request_unref(req);
++    g_assert_cmpuint(fac_lock.calls, ==, 1);
++    g_assert_cmpint(fac_lock.error, ==, OFONO_ERROR_TYPE_FAILURE);
++    g_assert(!fac_lock.locked);
++
++    /* And the same for an error answer */
++    test_fac_lock_query(&setup, OFONO_SIM_PASSWORD_PHNET_PIN);
++    test_complete_error(TEST_FAC_LOCK_REQ, RADIO_ERROR_GENERIC_FAILURE);
++    g_assert_cmpuint(fac_lock.calls, ==, 1);
++    g_assert_cmpint(fac_lock.error, ==, OFONO_ERROR_TYPE_FAILURE);
++    g_assert(!fac_lock.locked);
++    test_teardown_driver(&setup);
++    test_setup_deinit(&setup);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -1760,6 +1861,8 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("slots_logged"), test_slots_logged);
+     g_test_add_func(TEST_("slot_status_after_switch"),
+         test_slot_status_after_switch);
++    g_test_add_func(TEST_("fac_lock_quick"), test_fac_lock_quick);
++    g_test_add_func(TEST_("fac_lock_timeout"), test_fac_lock_timeout);
+     return g_test_run();
+ }
+ 

@@ -1,0 +1,1118 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Make sure the radio is switched off through a
+ restart
+
+With keepRadioOnRestart the radio is left as it is at start, so only
+the switch off as oFono stops takes it through a restart. That switch
+off often never reached the RIL: binder_radio submits it, the radio
+object is finalized at once as the plugin unloads, radio_request_drop()
+cancels the request and ofonod exits in the same second. On a Tissot
+(17 Dec 2026, DIAG) RIL_REQUEST_RADIO_POWER(off) arrived for both
+slots, for one, or for neither. With neither, the radio stayed on
+through the restart and the modem never changed its operating mode, so
+its IMS never got "Power Down received": its IMS PDNs and the Wi-Fi
+calling tunnels were set up anew underneath it, and it sat idle,
+unregistered, sending nothing, on one SIM or both, until a later
+restart happened to deliver the switch off (about 1 in 13 restarts).
+
+Two changes, each enough on its own for a clean stop:
+
+- A switch off that is still pending or queued as the radio goes, or a
+  radio that is on and not wanted, is sent at once through the modem's
+  RadioInstance (radio_instance_send_request_sync, one way), so it is
+  in the binder driver before oFono goes on exiting. Serial 0, which
+  libgbinder-radio never uses, so the answer matches nothing. Whether
+  to keep the radio on for a call is asked here too.
+
+- The radio is left as it is at start only if the last oFono left it on
+  for a call. binder_restart notes that in the storage directory with
+  this boot's id; the first radio created reads and removes the note,
+  and the answer holds for all slots. Without a note, or one from an
+  earlier boot, the radio is switched off at start as without the
+  option. That also covers an oFono that crashed or was killed.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_plugin.c              |   5 +
+ src/binder_radio.c               | 125 ++++++++++--
+ src/binder_radio.h               |  11 +
+ src/binder_restart.c             | 118 ++++++++++-
+ src/binder_restart.h             |  20 +-
+ unit/unit_data/unit_data.c       |   8 +
+ unit/unit_radio/unit_radio.c     | 333 +++++++++++++++++++++++++++++++
+ unit/unit_restart/unit_restart.c | 191 ++++++++++++++++++
+ 8 files changed, 789 insertions(+), 22 deletions(-)
+
+diff --git a/src/binder_plugin.c b/src/binder_plugin.c
+index ac2613b..d624cf1 100644
+--- a/src/binder_plugin.c
++++ b/src/binder_plugin.c
+@@ -1322,10 +1322,15 @@ binder_slot_create_io(
+     BinderClients* clients = &slot->clients;
+     BinderSlotIo* io = g_new0(BinderSlotIo, 1);
+     const BinderApi* api = plugin->api;
++    BinderService* modem_service;
+ 
+     io->radio = binder_radio_new_full(clients->modem_client, slot->name,
+         slot->config.keep_radio_on_restart ?
+         BINDER_RADIO_FLAG_KEEP_ON_RESTART : BINDER_RADIO_FLAGS_NONE);
++    modem_service = binder_slot_find_service(slot, RADIO_MODEM_INTERFACE);
++    if (modem_service) {
++        binder_radio_set_instance(io->radio, modem_service->instance);
++    }
+ 
+     /* Register RADIO_STATE_CHANGED handler only if we need one */
+     if (slot->config.confirm_radio_power_on) {
+diff --git a/src/binder_radio.c b/src/binder_radio.c
+index d060046..07aeeb9 100644
+--- a/src/binder_radio.c
++++ b/src/binder_radio.c
+@@ -21,9 +21,11 @@
+ #include "binder_util.h"
+ 
+ #include <radio_client.h>
++#include <radio_instance.h>
+ #include <radio_request.h>
+ #include <radio_modem_types.h>
+ 
++#include <gbinder_local_request.h>
+ #include <gbinder_reader.h>
+ #include <gbinder_writer.h>
+ 
+@@ -41,6 +43,7 @@ typedef struct binder_radio_object {
+     BinderBase base;
+     BinderRadio pub;
+     RadioClient* client;
++    RadioInstance* instance;    /* For a switch off that can't wait */
+     const BinderRadioApi* api;
+     gulong state_event_id;
+     char* log_prefix;
+@@ -56,6 +59,8 @@ typedef struct binder_radio_object {
+ } BinderRadioObject;
+ 
+ #define POWER_RETRY_MS (1000)
++/* libgbinder-radio never uses serial 0: the answer matches nothing */
++#define POWER_OFF_NOW_SERIAL (0)
+ 
+ typedef BinderBaseClass BinderRadioObjectClass;
+ GType binder_radio_object_get_type() BINDER_INTERNAL;
+@@ -75,6 +80,20 @@ binder_radio_submit_power_request(
+     BinderRadioObject* self,
+     gboolean on);
+ 
++/* Whether the radio is to be left on where it would be switched off */
++static
++gboolean
++binder_radio_keep_power(
++    BinderRadioObject* self)
++{
++    if (self->keep_on_restart && !self->keep_power &&
++        binder_restart_keep_radio()) {
++        /* There's no way back, oFono is on its way out */
++        self->keep_power = TRUE;
++    }
++    return self->keep_power;
++}
++
+ /*==========================================================================*
+  * Implementation
+  *==========================================================================*/
+@@ -182,29 +201,18 @@ binder_radio_retry_power_request(
+          error != RADIO_ERROR_OPERATION_NOT_ALLOWED);
+ }
+ 
++/* The request as it is, without asking whether to keep the radio on */
+ static
+ void
+-binder_radio_submit_power_request(
++binder_radio_send_power_request(
+     BinderRadioObject* self,
+     gboolean on)
+ {
+     const BinderRadioApi* api = self->api;
+     GBinderWriter writer;
+-    RadioRequest* req;
+-
+-    if (!on && self->keep_on_restart && !self->keep_power &&
+-        binder_restart_keep_radio()) {
+-        /* There's no way back, oFono is on its way out */
+-        self->keep_power = TRUE;
+-    }
+-    if (!on && self->keep_power) {
+-        DBG_(self, "leaving the radio as it is");
+-        self->next_state_valid = FALSE;
+-        return;
+-    }
+-
+-    req = radio_request_new(self->client, api->set_radio_power_req, &writer,
+-        binder_radio_power_request_cb, NULL, self);
++    RadioRequest* req = radio_request_new(self->client,
++        api->set_radio_power_req, &writer, binder_radio_power_request_cb,
++        NULL, self);
+     GASSERT(!self->pending_req);
+     self->next_state_valid = FALSE;
+     self->next_state = on;
+@@ -217,6 +225,20 @@ binder_radio_submit_power_request(
+     self->pending_req = radio_request_try_submit(req);
+ }
+ 
++static
++void
++binder_radio_submit_power_request(
++    BinderRadioObject* self,
++    gboolean on)
++{
++    if (!on && binder_radio_keep_power(self)) {
++        DBG_(self, "leaving the radio as it is");
++        self->next_state_valid = FALSE;
++    } else {
++        binder_radio_send_power_request(self, on);
++    }
++}
++
+ static
+ void
+ binder_radio_power_request(
+@@ -422,22 +444,37 @@ binder_radio_new_full(
+     self->state_event_id = radio_client_add_indication_handler(client,
+         api->radio_state_change_ind, binder_radio_state_changed, self);
+     self->keep_on_restart = (flags & BINDER_RADIO_FLAG_KEEP_ON_RESTART) != 0;
+-    if (self->keep_on_restart) {
++    if (self->keep_on_restart && binder_restart_radio_was_kept()) {
+         /*
+-         * The radio stays as it is until oFono wants it on or off, and
+-         * the RIL tells what it is with radioStateChanged.
++         * The last oFono left the radio on for a call: it stays as it
++         * is until oFono wants it on or off, and the RIL tells what it
++         * is with radioStateChanged.
+          */
+         DBG_(self, "leaving the radio as it is");
+     } else {
+         /*
+          * Some modem adaptations like to receive power off request at
+          * startup even if radio is already off. Make those happy.
++         * Nothing to keep on at start, oFono isn't going anywhere.
+          */
+-        binder_radio_submit_power_request(self, FALSE);
++        binder_radio_send_power_request(self, FALSE);
+     }
+     return &self->pub;
+ }
+ 
++void
++binder_radio_set_instance(
++    BinderRadio* radio,
++    RadioInstance* instance)
++{
++    BinderRadioObject* self = binder_radio_object_cast(radio);
++
++    if (G_LIKELY(self) && self->instance != instance) {
++        radio_instance_unref(self->instance);
++        self->instance = radio_instance_ref(instance);
++    }
++}
++
+ 
+ BinderRadio*
+ binder_radio_ref(
+@@ -613,6 +650,50 @@ binder_radio_object_init(
+     self->req_table = g_hash_table_new(g_direct_hash, g_direct_equal);
+ }
+ 
++/*
++ * The radio is going away while it should be switched off and may not be:
++ * a switch off is pending or queued, or the radio is on. Dropping the
++ * request cancels it, and as oFono exits right after that, a switch off
++ * still on its way may never reach the RIL. So it's sent at once, one way,
++ * and is in the binder driver before this returns. Another one for a radio
++ * that is off by then does nothing.
++ */
++static
++gboolean
++binder_radio_off_outstanding(
++    BinderRadioObject* self)
++{
++    return self->instance && !binder_radio_power_should_be_on(self) &&
++        (self->pending_req ||
++         binder_radio_state_on(self->last_known_state)) &&
++        !binder_radio_keep_power(self);
++}
++
++static
++void
++binder_radio_power_off_now(
++    BinderRadioObject* self)
++{
++    const BinderRadioApi* api = self->api;
++    GBinderLocalRequest* req = radio_instance_new_request(self->instance,
++        api->set_radio_power_req);
++
++    if (req) {
++        GBinderWriter writer;
++
++        gbinder_local_request_init_writer(req, &writer);
++        gbinder_writer_append_int32(&writer, POWER_OFF_NOW_SERIAL);
++        api->prepare_set_radio_power_req(&writer, FALSE);
++        if (radio_instance_send_request_sync(self->instance,
++            api->set_radio_power_req, req)) {
++            DBG_(self, "off (sent at once)");
++        } else {
++            ofono_warn("%sFailed to switch the radio off", self->log_prefix);
++        }
++        gbinder_local_request_unref(req);
++    }
++}
++
+ static
+ void
+ binder_radio_object_finalize(
+@@ -621,6 +702,10 @@ binder_radio_object_finalize(
+     BinderRadioObject* self = THIS(object);
+ 
+     DBG_(self, "");
++    if (binder_radio_off_outstanding(self)) {
++        binder_radio_power_off_now(self);
++    }
++    radio_instance_unref(self->instance);
+     radio_request_drop(self->pending_req);
+     radio_client_remove_handler(self->client, self->state_event_id);
+     radio_client_unref(self->client);
+diff --git a/src/binder_radio.h b/src/binder_radio.h
+index 641b79a..4f3ac11 100644
+--- a/src/binder_radio.h
++++ b/src/binder_radio.h
+@@ -59,6 +59,17 @@ binder_radio_new_full(
+     BINDER_RADIO_FLAGS flags)
+     BINDER_INTERNAL;
+ 
++/*
++ * The radio's own RadioInstance, which a switch off that can't wait is
++ * sent through as the radio goes (oFono exiting). Without one, a pending
++ * switch off is cancelled with the radio, as before.
++ */
++void
++binder_radio_set_instance(
++    BinderRadio* radio,
++    RadioInstance* instance)
++    BINDER_INTERNAL;
++
+ BinderRadio*
+ binder_radio_ref(
+     BinderRadio* radio)
+diff --git a/src/binder_restart.c b/src/binder_restart.c
+index 190217d..affd4e1 100644
+--- a/src/binder_restart.c
++++ b/src/binder_restart.c
+@@ -16,10 +16,15 @@
+ #include "binder_restart.h"
+ 
+ #include <ofono/log.h>
++#include <ofono/storage.h>
++
++#include <glib/gstdio.h>
+ 
+ #include <string.h>
+ 
+ #define BINDER_RESTART_CGROUP "/proc/self/cgroup"
++#define BINDER_RESTART_BOOT_ID "/proc/sys/kernel/random/boot_id"
++#define BINDER_RESTART_KEPT "binder-radio-kept"
+ 
+ /* The .service the process runs in, from its cgroup */
+ static
+@@ -189,11 +194,122 @@ binder_restart_keep_radio_in(
+     return binder_restart_only_ofono_stopping_in(cgroup);
+ }
+ 
++/* This boot's id, NULL if it can't be read */
++static
++char*
++binder_restart_boot_id(
++    const char* boot_id)
++{
++    char* id = NULL;
++
++    if (g_file_get_contents(boot_id, &id, NULL, NULL)) {
++        g_strstrip(id);
++        if (id[0]) {
++            return id;
++        }
++    }
++    g_free(id);
++    return NULL;
++}
++
++/*
++ * The next oFono is told that the radio was left on, and in which boot:
++ * a note from an earlier boot means nothing, the radio was off since.
++ */
++static
++void
++binder_restart_note_kept(
++    const char* kept,
++    const char* boot_id)
++{
++    char* id = binder_restart_boot_id(boot_id);
++    GError* error = NULL;
++
++    if (!id) {
++        ofono_warn("Can't read %s", boot_id);
++    } else if (!g_file_set_contents(kept, id, -1, &error)) {
++        ofono_warn("Can't write %s: %s", kept, error->message);
++        g_error_free(error);
++    } else {
++        DBG("radio left on, noted in %s", kept);
++    }
++    g_free(id);
++}
++
++static
++gboolean
++binder_restart_keep_radio_full(
++    const char* cgroup,
++    const char* kept,
++    const char* boot_id)
++{
++    if (binder_restart_keep_radio_in(cgroup)) {
++        binder_restart_note_kept(kept, boot_id);
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static
++char*
++binder_restart_kept_file(
++    void)
++{
++    return g_build_filename(ofono_storage_dir(), BINDER_RESTART_KEPT, NULL);
++}
++
+ gboolean
+ binder_restart_keep_radio(
+     void)
+ {
+-    return binder_restart_keep_radio_in(BINDER_RESTART_CGROUP);
++    char* kept = binder_restart_kept_file();
++    const gboolean keep = binder_restart_keep_radio_full(BINDER_RESTART_CGROUP,
++        kept, BINDER_RESTART_BOOT_ID);
++
++    g_free(kept);
++    return keep;
++}
++
++/* Whether the last oFono left the radio on in this boot; the note goes */
++static
++gboolean
++binder_restart_radio_was_kept_in(
++    const char* kept,
++    const char* boot_id)
++{
++    gboolean was_kept = FALSE;
++    char* noted = NULL;
++
++    if (g_file_get_contents(kept, &noted, NULL, NULL)) {
++        char* id = binder_restart_boot_id(boot_id);
++
++        g_strstrip(noted);
++        was_kept = id && !strcmp(noted, id);
++        g_free(id);
++        g_free(noted);
++        if (g_unlink(kept) < 0) {
++            ofono_warn("Can't remove %s", kept);
++        }
++    }
++    DBG("radio %s", was_kept ? "left on by the last oFono" : "not left on");
++    return was_kept;
++}
++
++gboolean
++binder_restart_radio_was_kept(
++    void)
++{
++    /* Asked once, for all slots: the first answer removes the note */
++    static int was_kept = -1;
++
++    if (was_kept < 0) {
++        char* kept = binder_restart_kept_file();
++
++        was_kept = binder_restart_radio_was_kept_in(kept,
++            BINDER_RESTART_BOOT_ID);
++        g_free(kept);
++    }
++    return was_kept;
+ }
+ 
+ /*
+diff --git a/src/binder_restart.h b/src/binder_restart.h
+index 9ea7e42..199f215 100644
+--- a/src/binder_restart.h
++++ b/src/binder_restart.h
+@@ -57,13 +57,31 @@ binder_restart_remove_calls(
+ 
+ /*
+  * Whether to leave the radio on rather than switch it off: a call is up
+- * and only oFono is stopping.
++ * and only oFono is stopping. When it is, that's noted for the next oFono
++ * (binder_restart_radio_was_kept).
+  */
+ gboolean
+ binder_restart_keep_radio(
+     void)
+     BINDER_INTERNAL;
+ 
++/*
++ * Whether the last oFono left the radio on for a call, in this boot. Only
++ * then does the radio stay as it is at start (keepRadioOnRestart); else
++ * it's switched off first, as without the option. So a switch off that
++ * never reached the RIL as the last oFono went (it was cancelled, or
++ * oFono crashed or was killed) is made up for. Otherwise the radio stays
++ * on through the restart and nothing tells the modem: Qualcomm's IMS
++ * then never registers again, its IMS connections having been set up
++ * anew underneath it.
++ *
++ * Asked once, for all slots; the answer stays for this oFono.
++ */
++gboolean
++binder_restart_radio_was_kept(
++    void)
++    BINDER_INTERNAL;
++
+ #endif /* BINDER_RESTART_H */
+ 
+ /*
+diff --git a/unit/unit_data/unit_data.c b/unit/unit_data/unit_data.c
+index 9921b5f..31fec1f 100644
+--- a/unit/unit_data/unit_data.c
++++ b/unit/unit_data/unit_data.c
+@@ -40,6 +40,14 @@ binder_restart_keep_radio(
+     return test_only_ofono;
+ }
+ 
++/* No note from an earlier oFono: the radio starts as without the option */
++gboolean
++binder_restart_radio_was_kept(
++    void)
++{
++    return FALSE;
++}
++
+ #define TEST_(t) "/data/" t
+ 
+ static struct test_writer_log {
+diff --git a/unit/unit_radio/unit_radio.c b/unit/unit_radio/unit_radio.c
+index 97cae09..0c2f5ca 100644
+--- a/unit/unit_radio/unit_radio.c
++++ b/unit/unit_radio/unit_radio.c
+@@ -47,6 +47,12 @@ static struct test_state {
+     guint errors;           /* ofono_error() calls */
+     gboolean only_ofono;    /* What binder_restart_keep_radio says */
+     guint restart_checks;   /* How many times it was asked */
++    gboolean was_kept;      /* What binder_restart_radio_was_kept says */
++    guint off_now;          /* Switch offs sent at once, through instance */
++    gboolean off_now_on;    /* The setRadioPower argument of the last one */
++    gint32 off_now_serial;
++    gboolean off_now_fails;
++    int instance_refs;      /* References to the one RadioInstance */
+ } test;
+ 
+ gboolean
+@@ -57,6 +63,13 @@ binder_restart_keep_radio(
+     return test.only_ofono;
+ }
+ 
++gboolean
++binder_restart_radio_was_kept(
++    void)
++{
++    return test.was_kept;
++}
++
+ void ofono_dbg(const struct ofono_debug_desc* desc,
+     const char* format, ...) {}
+ void ofono_debug(const char* format, ...) {}
+@@ -198,6 +211,81 @@ void radio_request_set_retry_func(RadioRequest* req,
+ void radio_request_set_blocking(RadioRequest* req, gboolean blocking)
+     {}
+ 
++RadioInstance*
++radio_instance_ref(
++    RadioInstance* instance)
++{
++    if (instance) {
++        test.instance_refs++;
++    }
++    return instance;
++}
++
++void
++radio_instance_unref(
++    RadioInstance* instance)
++{
++    if (instance) {
++        g_assert_cmpint(test.instance_refs, >, 0);
++        test.instance_refs--;
++    }
++}
++
++/* The request is never looked at, the writer calls are */
++static int test_local_request;
++
++GBinderLocalRequest*
++radio_instance_new_request(
++    RadioInstance* instance,
++    RADIO_REQ code)
++{
++    g_assert(instance);
++    g_assert_cmpint(code, ==, RADIO_REQ_SET_RADIO_POWER);
++    test.got_bool = FALSE;
++    test.off_now_serial = -1;
++    return (GBinderLocalRequest*) &test_local_request;
++}
++
++void
++gbinder_local_request_init_writer(
++    GBinderLocalRequest* req,
++    GBinderWriter* writer)
++{
++    g_assert(req == (GBinderLocalRequest*) &test_local_request);
++    memset(writer, 0, sizeof(*writer));
++}
++
++void
++gbinder_writer_append_int32(
++    GBinderWriter* writer,
++    guint32 value)
++{
++    /* Only the serial is appended as int32, before the bool */
++    g_assert(!test.got_bool);
++    test.off_now_serial = value;
++}
++
++void
++gbinder_local_request_unref(
++    GBinderLocalRequest* req)
++{
++    g_assert(req == (GBinderLocalRequest*) &test_local_request);
++}
++
++gboolean
++radio_instance_send_request_sync(
++    RadioInstance* instance,
++    RADIO_REQ code,
++    GBinderLocalRequest* args)
++{
++    g_assert(instance);
++    g_assert_cmpint(code, ==, RADIO_REQ_SET_RADIO_POWER);
++    g_assert(test.got_bool);
++    test.off_now++;
++    test.off_now_on = test.last_bool;
++    return !test.off_now_fails;
++}
++
+ RadioClient* radio_client_ref(RadioClient* client)
+     { return client; }
+ void radio_client_unref(RadioClient* client)
+@@ -496,6 +584,7 @@ test_keep_start_on(
+     memset(&test, 0, sizeof(test));
+     memset(&setup, 0, sizeof(setup));
+     test.pending = g_ptr_array_new();
++    test.was_kept = TRUE;
+     setup.radio = binder_radio_new_full(&setup.client, NULL,
+         BINDER_RADIO_FLAG_KEEP_ON_RESTART);
+ 
+@@ -524,6 +613,7 @@ test_keep_start_off(
+     memset(&test, 0, sizeof(test));
+     memset(&setup, 0, sizeof(setup));
+     test.pending = g_ptr_array_new();
++    test.was_kept = TRUE;
+     setup.radio = binder_radio_new_full(&setup.client, NULL,
+         BINDER_RADIO_FLAG_KEEP_ON_RESTART);
+     g_assert_cmpuint(test.requests, ==, 0);
+@@ -545,6 +635,7 @@ test_keep_restart(
+     memset(&test, 0, sizeof(test));
+     memset(&setup, 0, sizeof(setup));
+     test.pending = g_ptr_array_new();
++    test.was_kept = TRUE;
+     setup.radio = binder_radio_new_full(&setup.client, NULL,
+         BINDER_RADIO_FLAG_KEEP_ON_RESTART);
+     test_indicate(RADIO_STATE_OFF);
+@@ -576,6 +667,7 @@ test_keep_power_off(
+     memset(&test, 0, sizeof(test));
+     memset(&setup, 0, sizeof(setup));
+     test.pending = g_ptr_array_new();
++    test.was_kept = TRUE;
+     setup.radio = binder_radio_new_full(&setup.client, NULL,
+         BINDER_RADIO_FLAG_KEEP_ON_RESTART);
+     test_indicate(RADIO_STATE_OFF);
+@@ -614,6 +706,236 @@ test_no_keep(
+     test_setup_deinit(&setup);
+ }
+ 
++/*
++ * keepRadioOnRestart, but the last oFono didn't leave the radio on (its
++ * switch off may never have reached the RIL): switched off at start
++ */
++static
++void
++test_keep_start_not_kept(
++    void)
++{
++    TestSetup setup;
++
++    memset(&test, 0, sizeof(test));
++    memset(&setup, 0, sizeof(setup));
++    test.pending = g_ptr_array_new();
++    setup.radio = binder_radio_new_full(&setup.client, NULL,
++        BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    test_complete(FALSE);
++    test_indicate(RADIO_STATE_OFF);
++    g_assert_cmpuint(test.requests, ==, 1);
++    test_setup_online(&setup);
++    g_assert_cmpuint(test.restart_checks, ==, 0);
++    test_setup_deinit(&setup);
++}
++
++/* A radio set up with an instance and online, keepRadioOnRestart or not */
++static
++void
++test_exit_setup(
++    TestSetup* setup,
++    RadioInstance* instance,
++    BINDER_RADIO_FLAGS flags)
++{
++    memset(&test, 0, sizeof(test));
++    memset(setup, 0, sizeof(*setup));
++    memset(instance, 0, sizeof(*instance));
++    test.pending = g_ptr_array_new();
++    test.instance_refs = 1;     /* The plugin's own */
++    setup->radio = binder_radio_new_full(&setup->client, NULL, flags);
++    binder_radio_set_instance(setup->radio, instance);
++    g_assert_cmpint(test.instance_refs, ==, 2);
++    /* Switched off at start: the last oFono didn't leave it on */
++    test_complete(FALSE);
++    test_indicate(RADIO_STATE_OFF);
++    test_setup_online(setup);
++}
++
++static
++void
++test_exit_deinit(
++    TestSetup* setup,
++    RadioInstance* instance)
++{
++    test_setup_deinit(setup);
++    g_assert_cmpint(test.instance_refs, ==, 1);
++}
++
++/*
++ * oFono exits with the switch off still pending: it's sent at once
++ * through the instance, not just cancelled with the radio
++ */
++static
++void
++test_exit_off_pending(
++    void)
++{
++    TestSetup setup;
++    RadioInstance instance;
++
++    test_exit_setup(&setup, &instance, BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test_pending_power(FALSE);
++    g_assert_cmpuint(test.off_now, ==, 0);
++    binder_radio_unref(setup.radio);
++    setup.radio = NULL;
++    g_assert_cmpuint(test.off_now, ==, 1);
++    g_assert(!test.off_now_on);
++    g_assert_cmpint(test.off_now_serial, ==, 0);
++    test_exit_deinit(&setup, &instance);
++}
++
++/* The same without keepRadioOnRestart, and failing to send is logged */
++static
++void
++test_exit_off_pending_no_keep(
++    void)
++{
++    TestSetup setup;
++    RadioInstance instance;
++
++    test_exit_setup(&setup, &instance, BINDER_RADIO_FLAGS_NONE);
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test.off_now_fails = TRUE;
++    binder_radio_unref(setup.radio);
++    setup.radio = NULL;
++    g_assert_cmpuint(test.off_now, ==, 1);
++    g_assert_cmpuint(test.errors, ==, 0);  /* A warning, not an error */
++    g_assert_cmpuint(test.restart_checks, ==, 0);
++    test_exit_deinit(&setup, &instance);
++}
++
++/* The switch off is queued behind a switch on that is pending */
++static
++void
++test_exit_off_queued(
++    void)
++{
++    TestSetup setup;
++    RadioInstance instance;
++
++    test_exit_setup(&setup, &instance, BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    binder_radio_power_cycle(setup.radio);
++    test_complete(FALSE);
++    test_indicate(RADIO_STATE_OFF);
++    test_pending_power(TRUE);
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test_pending_power(TRUE);
++    binder_radio_unref(setup.radio);
++    setup.radio = NULL;
++    g_assert_cmpuint(test.off_now, ==, 1);
++    g_assert(!test.off_now_on);
++    test_exit_deinit(&setup, &instance);
++}
++
++/* A call is up and only oFono is stopping: the radio is left on */
++static
++void
++test_exit_kept(
++    void)
++{
++    TestSetup setup;
++    RadioInstance instance;
++
++    test_exit_setup(&setup, &instance, BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    test.only_ofono = TRUE;
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    g_assert_cmpuint(test.pending->len, ==, 0);
++    binder_radio_unref(setup.radio);
++    setup.radio = NULL;
++    g_assert_cmpuint(test.off_now, ==, 0);
++    test_exit_deinit(&setup, &instance);
++}
++
++/*
++ * The call came up while the switch off was queued: asked again as the
++ * radio goes, and left on
++ */
++static
++void
++test_exit_kept_while_queued(
++    void)
++{
++    TestSetup setup;
++    RadioInstance instance;
++    guint checks;
++
++    test_exit_setup(&setup, &instance, BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    binder_radio_power_cycle(setup.radio);
++    test_complete(FALSE);
++    test_indicate(RADIO_STATE_OFF);
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test_pending_power(TRUE);
++    test.only_ofono = TRUE;
++    checks = test.restart_checks;
++    binder_radio_unref(setup.radio);
++    setup.radio = NULL;
++    g_assert_cmpuint(test.off_now, ==, 0);
++    g_assert_cmpuint(test.restart_checks, ==, checks + 1);
++    test_exit_deinit(&setup, &instance);
++}
++
++/* Switched off and confirmed: nothing more to send */
++static
++void
++test_exit_already_off(
++    void)
++{
++    TestSetup setup;
++    RadioInstance instance;
++
++    test_exit_setup(&setup, &instance, BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test_complete(FALSE);
++    test_indicate(RADIO_STATE_OFF);
++    binder_radio_unref(setup.radio);
++    setup.radio = NULL;
++    g_assert_cmpuint(test.off_now, ==, 0);
++    test_exit_deinit(&setup, &instance);
++}
++
++/* The radio goes while it's wanted on (the RIL went away): left alone */
++static
++void
++test_exit_wanted_on(
++    void)
++{
++    TestSetup setup;
++    RadioInstance instance;
++
++    test_exit_setup(&setup, &instance, BINDER_RADIO_FLAG_KEEP_ON_RESTART);
++    binder_radio_unref(setup.radio);
++    setup.radio = NULL;
++    g_assert_cmpuint(test.off_now, ==, 0);
++    test_exit_deinit(&setup, &instance);
++}
++
++/* Without an instance a pending switch off is only cancelled, as before */
++static
++void
++test_exit_no_instance(
++    void)
++{
++    TestSetup setup;
++
++    test_setup_init(&setup);
++    test_setup_online(&setup);
++    binder_radio_set_online(setup.radio, FALSE);
++    binder_radio_power_off(setup.radio, &setup.tag);
++    test_pending_power(FALSE);
++    binder_radio_unref(setup.radio);
++    setup.radio = NULL;
++    g_assert_cmpuint(test.off_now, ==, 0);
++    test_setup_deinit(&setup);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -635,6 +957,17 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("keep_restart"), test_keep_restart);
+     g_test_add_func(TEST_("keep_power_off"), test_keep_power_off);
+     g_test_add_func(TEST_("no_keep"), test_no_keep);
++    g_test_add_func(TEST_("keep_start_not_kept"), test_keep_start_not_kept);
++    g_test_add_func(TEST_("exit_off_pending"), test_exit_off_pending);
++    g_test_add_func(TEST_("exit_off_pending_no_keep"),
++        test_exit_off_pending_no_keep);
++    g_test_add_func(TEST_("exit_off_queued"), test_exit_off_queued);
++    g_test_add_func(TEST_("exit_kept"), test_exit_kept);
++    g_test_add_func(TEST_("exit_kept_while_queued"),
++        test_exit_kept_while_queued);
++    g_test_add_func(TEST_("exit_already_off"), test_exit_already_off);
++    g_test_add_func(TEST_("exit_wanted_on"), test_exit_wanted_on);
++    g_test_add_func(TEST_("exit_no_instance"), test_exit_no_instance);
+     return g_test_run();
+ }
+ 
+diff --git a/unit/unit_restart/unit_restart.c b/unit/unit_restart/unit_restart.c
+index b9f7a26..3c65e2b 100644
+--- a/unit/unit_restart/unit_restart.c
++++ b/unit/unit_restart/unit_restart.c
+@@ -29,6 +29,9 @@ void ofono_info(const char* format, ...) {}
+ void ofono_warn(const char* format, ...) {}
+ void ofono_error(const char* format, ...) {}
+ 
++/* Only the public wrappers use it, which the tests don't call */
++const char* ofono_storage_dir(void) { g_assert_not_reached(); return NULL; }
++
+ #define TEST_PREFIX "/restart/"
+ #define TEST_(t) TEST_PREFIX t
+ 
+@@ -326,6 +329,187 @@ test_keep_call_removed(
+     g_assert(!binder_restart_calls_sources);
+ }
+ 
++/*==========================================================================*
++ * The note for the next oFono
++ *==========================================================================*/
++
++#define TEST_BOOT "3f1c2a9e-5b7d-4e21-9c0a-6d8e1f2b3c4d"
++#define TEST_OTHER_BOOT "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
++
++typedef struct test_note {
++    char* dir;
++    char* kept;
++    char* boot_id;
++} TestNote;
++
++static
++void
++test_note_init(
++    TestNote* note,
++    const char* boot_id)
++{
++    note->dir = g_dir_make_tmp("unit_restart_note_XXXXXX", NULL);
++    g_assert(note->dir);
++    note->kept = g_build_filename(note->dir, "binder-radio-kept", NULL);
++    note->boot_id = g_build_filename(note->dir, "boot_id", NULL);
++    if (boot_id) {
++        g_assert(g_file_set_contents(note->boot_id, boot_id, -1, NULL));
++    }
++}
++
++static
++void
++test_note_deinit(
++    TestNote* note)
++{
++    g_unlink(note->kept);
++    g_unlink(note->boot_id);
++    g_assert_cmpint(g_rmdir(note->dir), ==, 0);
++    g_free(note->dir);
++    g_free(note->kept);
++    g_free(note->boot_id);
++}
++
++/* Noted in this boot: kept, once, and the note is gone */
++static
++void
++test_note_kept(
++    void)
++{
++    TestNote note;
++    char* noted = NULL;
++
++    test_note_init(&note, TEST_BOOT "\n");
++    binder_restart_note_kept(note.kept, note.boot_id);
++    g_assert(g_file_get_contents(note.kept, &noted, NULL, NULL));
++    g_assert_cmpstr(noted, ==, TEST_BOOT);
++    g_free(noted);
++    g_assert(binder_restart_radio_was_kept_in(note.kept, note.boot_id));
++    g_assert(!g_file_test(note.kept, G_FILE_TEST_EXISTS));
++    g_assert(!binder_restart_radio_was_kept_in(note.kept, note.boot_id));
++    test_note_deinit(&note);
++}
++
++/* A note from another boot means nothing, and goes too */
++static
++void
++test_note_other_boot(
++    void)
++{
++    TestNote note;
++
++    test_note_init(&note, TEST_BOOT "\n");
++    g_assert(g_file_set_contents(note.kept, TEST_OTHER_BOOT, -1, NULL));
++    g_assert(!binder_restart_radio_was_kept_in(note.kept, note.boot_id));
++    g_assert(!g_file_test(note.kept, G_FILE_TEST_EXISTS));
++    test_note_deinit(&note);
++}
++
++/* No note: the last oFono switched the radio off, or meant to */
++static
++void
++test_note_none(
++    void)
++{
++    TestNote note;
++
++    test_note_init(&note, TEST_BOOT);
++    g_assert(!binder_restart_radio_was_kept_in(note.kept, note.boot_id));
++    test_note_deinit(&note);
++}
++
++/* This boot can't be told: nothing is noted, a note means nothing */
++static
++void
++test_note_no_boot_id(
++    void)
++{
++    TestNote note;
++
++    test_note_init(&note, NULL);
++    binder_restart_note_kept(note.kept, note.boot_id);
++    g_assert(!g_file_test(note.kept, G_FILE_TEST_EXISTS));
++    g_assert(g_file_set_contents(note.kept, TEST_BOOT, -1, NULL));
++    g_assert(!binder_restart_radio_was_kept_in(note.kept, note.boot_id));
++    g_assert(!g_file_test(note.kept, G_FILE_TEST_EXISTS));
++    test_note_deinit(&note);
++
++    /* An empty boot_id is no better */
++    test_note_init(&note, "\n");
++    binder_restart_note_kept(note.kept, note.boot_id);
++    g_assert(!g_file_test(note.kept, G_FILE_TEST_EXISTS));
++    test_note_deinit(&note);
++}
++
++/* Nowhere to write it: no note, and the radio is still kept */
++static
++void
++test_note_unwritable(
++    void)
++{
++    TestNote note;
++    char* kept;
++    gboolean slot1 = TRUE;
++
++    test_note_init(&note, TEST_BOOT);
++    kept = g_build_filename(note.dir, "missing", "binder-radio-kept", NULL);
++    binder_restart_add_calls(&slot1, test_calls_up);
++    test_init(TEST_CGROUP_V2, "deactivating", "running");
++    g_assert(binder_restart_keep_radio_full(test.cgroup, kept, note.boot_id));
++    test_deinit();
++    binder_restart_remove_calls(&slot1);
++    g_assert(!g_file_test(kept, G_FILE_TEST_EXISTS));
++    g_free(kept);
++    test_note_deinit(&note);
++}
++
++/* Keeping the radio on for a call notes it for the next oFono */
++static
++void
++test_note_keep_call(
++    void)
++{
++    TestNote note;
++    gboolean slot1 = TRUE;
++
++    test_note_init(&note, TEST_BOOT);
++    binder_restart_add_calls(&slot1, test_calls_up);
++    test_init(TEST_CGROUP_V2, "deactivating", "running");
++    g_assert(binder_restart_keep_radio_full(test.cgroup, note.kept,
++        note.boot_id));
++    test_deinit();
++    binder_restart_remove_calls(&slot1);
++    g_assert(binder_restart_radio_was_kept_in(note.kept, note.boot_id));
++    test_note_deinit(&note);
++}
++
++/* No call, or the system going down: the radio goes off, nothing noted */
++static
++void
++test_note_keep_none(
++    void)
++{
++    TestNote note;
++    gboolean slot1 = FALSE;
++
++    test_note_init(&note, TEST_BOOT);
++    binder_restart_add_calls(&slot1, test_calls_up);
++    test_init(TEST_CGROUP_V2, "deactivating", "running");
++    g_assert(!binder_restart_keep_radio_full(test.cgroup, note.kept,
++        note.boot_id));
++    test_deinit();
++    g_assert(!g_file_test(note.kept, G_FILE_TEST_EXISTS));
++
++    slot1 = TRUE;
++    test_init(TEST_CGROUP_V2, "deactivating", "stopping");
++    g_assert(!binder_restart_keep_radio_full(test.cgroup, note.kept,
++        note.boot_id));
++    test_deinit();
++    binder_restart_remove_calls(&slot1);
++    g_assert(!g_file_test(note.kept, G_FILE_TEST_EXISTS));
++    test_note_deinit(&note);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -344,6 +528,13 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("keep_call_system_stopping"),
+         test_keep_call_system_stopping);
+     g_test_add_func(TEST_("keep_call_removed"), test_keep_call_removed);
++    g_test_add_func(TEST_("note_kept"), test_note_kept);
++    g_test_add_func(TEST_("note_other_boot"), test_note_other_boot);
++    g_test_add_func(TEST_("note_none"), test_note_none);
++    g_test_add_func(TEST_("note_no_boot_id"), test_note_no_boot_id);
++    g_test_add_func(TEST_("note_unwritable"), test_note_unwritable);
++    g_test_add_func(TEST_("note_keep_call"), test_note_keep_call);
++    g_test_add_func(TEST_("note_keep_none"), test_note_keep_none);
+     return g_test_run();
+ }
+ 

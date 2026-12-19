@@ -1,0 +1,752 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Remember the initial attach APN, set it again only when it changes
+
+oFono sets the initial attach APN every time it starts. Qualcomm's RIL
+stores the profile and then detaches from LTE and attaches again,
+whatever profile the modem had (qcril_qmi_nas_set_initial_attach_apn
+part2: PS detach, then attach). On a Pixel 3a (14 Dec 2026) that cost
+IMS its registration on every oFono start and every boot, though the
+modem keeps the profile across restarts itself and the APN hadn't
+changed. The answer comes only once the modem has attached again, which
+took up to 3 minutes.
+
+Android 13 and later skip the request when the profile is the one
+already set (DataProfileManager.updateInitialAttachDataProfileAtModem),
+but only within one run of the phone process. With the new slot option
+rememberInitialAttachApn the plugin keeps, in oFono's storage, a digest
+of the SIM (IMSI) and of everything that goes into the request, per
+slot, and doesn't set the same again. It's forgotten before a request
+is sent and kept once the modem has taken it, so an interrupted request
+is sent again. After a modem reset the APN is always set again, as
+before.
+
+The option is off by default: a modem that doesn't keep the profile
+needs it set every time.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile                       |   1 +
+ binder.conf                    |  11 ++
+ src/binder_ia_apn.c            | 104 ++++++++++++++
+ src/binder_ia_apn.h            |  56 ++++++++
+ src/binder_network.c           | 103 +++++++++++++-
+ src/binder_plugin.c            |  10 ++
+ src/binder_types.h             |   1 +
+ unit/Makefile                  |   1 +
+ unit/unit_data/unit_data.c     |   6 +
+ unit/unit_ia_apn/Makefile      |   8 ++
+ unit/unit_ia_apn/unit_ia_apn.c | 241 +++++++++++++++++++++++++++++++++
+ 11 files changed, 540 insertions(+), 2 deletions(-)
+ create mode 100644 src/binder_ia_apn.c
+ create mode 100644 src/binder_ia_apn.h
+ create mode 100644 unit/unit_ia_apn/Makefile
+ create mode 100644 unit/unit_ia_apn/unit_ia_apn.c
+
+diff --git a/Makefile b/Makefile
+index 7d77f94..ce1e97a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -59,6 +59,7 @@ SRC = \
+   binder_gprs.c \
+   binder_gprs_context.c \
+   binder_ims.c \
++  binder_ia_apn.c \
+   binder_ims_data.c \
+   binder_ims_reg.c \
+   binder_logger.c \
+diff --git a/binder.conf b/binder.conf
+index 686f599..257183f 100644
+--- a/binder.conf
++++ b/binder.conf
+@@ -116,6 +116,17 @@
+ #
+ #emptyPinQuery=true
+ 
++# Some modems (Qualcomm's) keep the initial attach APN across restarts
++# and detach from LTE and attach again whenever it's set while attached,
++# even to the APN they already have. With this option the initial attach
++# APN set on the slot is remembered (as a digest, in oFono's storage)
++# and isn't set again for the same SIM and APN. It's still set after
++# the modem resets. Only turn it on for modems that keep it.
++#
++# Default false
++#
++#rememberInitialAttachApn=false
++
+ # setDataAllowed request may or may not be supported by your modem.
+ # This option allows you to disable use of this request.
+ # Possible values are on and off
+diff --git a/src/binder_ia_apn.c b/src/binder_ia_apn.c
+new file mode 100644
+index 0000000..ba8df45
+--- /dev/null
++++ b/src/binder_ia_apn.c
+@@ -0,0 +1,104 @@
++/*
++ * oFono - Open Source Telephony - binder based adaptation
++ *
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++#include "binder_ia_apn.h"
++
++#include <ofono/storage.h>
++
++#include <string.h>
++
++#define BINDER_IA_APN_STORE "binder"
++#define BINDER_IA_APN_GROUP "InitialAttachApn"
++
++char*
++binder_ia_apn_digest(
++    const char* const* fields)
++{
++    char* digest = NULL;
++
++    if (fields) {
++        GChecksum* sum = g_checksum_new(G_CHECKSUM_SHA256);
++        const char* const* f;
++
++        for (f = fields; *f; f++) {
++            /* Including the NUL, so that fields can't run together */
++            g_checksum_update(sum, (const guchar*) *f,
++                (gssize) (strlen(*f) + 1));
++        }
++        digest = g_strdup(g_checksum_get_string(sum));
++        g_checksum_free(sum);
++    }
++    return digest;
++}
++
++gboolean
++binder_ia_apn_is_set(
++    const char* slot,
++    const char* digest)
++{
++    gboolean set = FALSE;
++
++    if (slot && slot[0] && digest) {
++        GKeyFile* k = ofono_storage_open(NULL, BINDER_IA_APN_STORE);
++
++        if (k) {
++            char* value = g_key_file_get_string(k, BINDER_IA_APN_GROUP,
++                slot, NULL);
++
++            set = !g_strcmp0(value, digest);
++            g_free(value);
++            ofono_storage_close(NULL, BINDER_IA_APN_STORE, k, FALSE);
++        }
++    }
++    return set;
++}
++
++void
++binder_ia_apn_set(
++    const char* slot,
++    const char* digest)
++{
++    if (slot && slot[0]) {
++        GKeyFile* k = ofono_storage_open(NULL, BINDER_IA_APN_STORE);
++
++        if (k) {
++            gboolean save;
++
++            if (digest) {
++                char* value = g_key_file_get_string(k, BINDER_IA_APN_GROUP,
++                    slot, NULL);
++
++                save = g_strcmp0(value, digest) != 0;
++                if (save) {
++                    g_key_file_set_string(k, BINDER_IA_APN_GROUP, slot,
++                        digest);
++                }
++                g_free(value);
++            } else {
++                save = g_key_file_remove_key(k, BINDER_IA_APN_GROUP, slot,
++                    NULL);
++            }
++            ofono_storage_close(NULL, BINDER_IA_APN_STORE, k, save);
++        }
++    }
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/binder_ia_apn.h b/src/binder_ia_apn.h
+new file mode 100644
+index 0000000..a22965b
+--- /dev/null
++++ b/src/binder_ia_apn.h
+@@ -0,0 +1,56 @@
++/*
++ * oFono - Open Source Telephony - binder based adaptation
++ *
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++#ifndef BINDER_IA_APN_H
++#define BINDER_IA_APN_H
++
++#include "binder_types.h"
++
++/*
++ * The initial attach APN last set on a slot's modem, kept in oFono's
++ * storage as a digest of the SIM and the request (so not the APN's
++ * password). Some modems (Qualcomm's) keep the initial attach APN
++ * across restarts themselves and detach from LTE and attach again
++ * whenever it's set while attached, even to the one they have.
++ */
++
++/* NULL terminated fields; free the result with g_free */
++char*
++binder_ia_apn_digest(
++    const char* const* fields)
++    BINDER_INTERNAL;
++
++gboolean
++binder_ia_apn_is_set(
++    const char* slot,
++    const char* digest)
++    BINDER_INTERNAL;
++
++/* A NULL digest forgets what was set */
++void
++binder_ia_apn_set(
++    const char* slot,
++    const char* digest)
++    BINDER_INTERNAL;
++
++#endif /* BINDER_IA_APN_H */
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */
+diff --git a/src/binder_network.c b/src/binder_network.c
+index b273870..2843de6 100644
+--- a/src/binder_network.c
++++ b/src/binder_network.c
+@@ -19,6 +19,7 @@
+ #include "binder_data.h"
+ #include "binder_log.h"
+ #include "binder_network.h"
++#include "binder_ia_apn.h"
+ #include "binder_radio.h"
+ #include "binder_radio_caps.h"
+ #include "binder_sim_card.h"
+@@ -153,6 +154,9 @@ typedef struct binder_network_object {
+     gulong watch_ids[WATCH_EVENT_COUNT];
+     gboolean need_initial_attach_apn;
+     gboolean set_initial_attach_apn;
++    gboolean remember_ia_apn;
++    gboolean force_ia_apn;
++    char* ia_apn_digest;
+     struct ofono_network_operator operator;
+     gboolean assert_rat;
+     gboolean force_gsm_when_radio_off;
+@@ -988,6 +992,71 @@ binder_network_can_set_initial_attach_apn(
+         !self->set_data_profiles_req;
+ }
+ 
++static
++char*
++binder_network_ia_apn_digest(
++    BinderNetworkObject* self,
++    const struct ofono_gprs_primary_context* ctx)
++{
++    const char* imsi = self->watch->imsi;
++    const BinderDataProfileConfig* dpc = &self->data_profile_config;
++    BinderNetworkDataProfile profile;
++    char* digest = NULL;
++
++    if (imsi && imsi[0]) {
++        const char* fields[7];
++        char* num;
++
++        binder_network_data_profile_init(&profile, ctx,
++            RADIO_DATA_PROFILE_DEFAULT);
++        num = g_strdup_printf("%d %d %d %d %d %u %u", profile.id,
++            profile.type, profile.proto, profile.auth_method,
++            dpc->use_data_profiles, dpc->default_profile_id,
++            dpc->mms_profile_id);
++
++        /* The SIM and everything that goes into the request */
++        fields[0] = self->api->name;
++        fields[1] = imsi;
++        fields[2] = num;
++        fields[3] = profile.apn;
++        fields[4] = profile.username;
++        fields[5] = profile.password;
++        fields[6] = NULL;
++        digest = binder_ia_apn_digest(fields);
++        g_free(num);
++    }
++    return digest;
++}
++
++static
++void
++binder_network_set_initial_attach_apn_done(
++    RadioRequest* req,
++    RADIO_TX_STATUS status,
++    RADIO_RESP resp,
++    RADIO_ERROR error,
++    const GBinderReader* args,
++    void* user_data)
++{
++    BinderNetworkObject* self = THIS(user_data);
++
++    GASSERT(self->set_ia_apn_req == req);
++    radio_request_unref(self->set_ia_apn_req);
++    self->set_ia_apn_req = NULL;
++
++    if (status == RADIO_TX_STATUS_OK && error == RADIO_ERROR_NONE) {
++        if (self->ia_apn_digest) {
++            DBG_(self, "remembering the initial attach apn");
++            binder_ia_apn_set(self->watch->path, self->ia_apn_digest);
++        }
++    } else {
++        ofono_warn("Error setting initial attach apn: %s",
++            binder_radio_error_string(error));
++    }
++    g_free(self->ia_apn_digest);
++    self->ia_apn_digest = NULL;
++}
++
+ static
+ void
+ binder_network_set_initial_attach_apn(
+@@ -996,9 +1065,32 @@ binder_network_set_initial_attach_apn(
+ {
+     GBinderWriter args;
+     const BinderNetworkApi* api = self->api;
+-    RadioRequest* req = radio_request_new(self->data_client,
+-        api->data_set_initial_attach_apn_req, &args, NULL, NULL, NULL);
++    RadioRequest* req;
++    char* digest = self->remember_ia_apn ?
++        binder_network_ia_apn_digest(self, ctx) : NULL;
+ 
++    if (digest && !self->force_ia_apn &&
++        binder_ia_apn_is_set(self->watch->path, digest)) {
++        /*
++         * Setting it again would detach from and attach to LTE again
++         * on some modems, for nothing.
++         */
++        DBG_(self, "\"%s\" already set", ctx->apn);
++        g_free(digest);
++        return;
++    }
++
++    if (self->remember_ia_apn) {
++        /* Not known to be set until the modem says so */
++        binder_ia_apn_set(self->watch->path, NULL);
++    }
++    self->force_ia_apn = FALSE;
++    g_free(self->ia_apn_digest);
++    self->ia_apn_digest = digest;
++
++    req = radio_request_new(self->data_client,
++        api->data_set_initial_attach_apn_req, &args,
++        binder_network_set_initial_attach_apn_done, NULL, self);
+     DBG_(self, "\"%s\"", ctx->apn);
+     api->write_set_initial_attach_apn_args(&args, self, ctx);
+     radio_request_set_retry(req, BINDER_RETRY_MS, -1);
+@@ -1435,6 +1527,11 @@ binder_network_modem_reset_notify(
+     self->set_data_profiles_req = NULL;
+     self->set_ia_apn_req  = NULL;
+ 
++    g_free(self->ia_apn_digest);
++    self->ia_apn_digest = NULL;
++
++    /* The modem has started over, it may have lost it */
++    self->force_ia_apn = TRUE;
+     binder_network_initial_pref_query(self);
+     binder_network_reset_initial_attach_apn(self);
+ }
+@@ -3001,6 +3098,7 @@ binder_network_new(
+     self->umts_network_mode = config->umts_network_mode;
+     self->network_mode_timeout_ms = config->network_mode_timeout_ms;
+     self->force_gsm_when_radio_off = config->force_gsm_when_radio_off;
++    self->remember_ia_apn = config->remember_ia_apn;
+     self->data_profile_config = *dpc;
+ 
+     /* Register listeners */
+@@ -3262,6 +3360,7 @@ binder_network_object_finalize(
+     binder_sim_settings_unref(net->settings);
+ 
+     g_slist_free_full(self->data_profiles, g_free);
++    g_free(self->ia_apn_digest);
+     g_free(self->log_prefix);
+ 
+     G_OBJECT_CLASS(PARENT_CLASS)->finalize(object);
+diff --git a/src/binder_plugin.c b/src/binder_plugin.c
+index 2fd3e6f..c4e2994 100644
+--- a/src/binder_plugin.c
++++ b/src/binder_plugin.c
+@@ -161,6 +161,7 @@
+ #define BINDER_CONF_SLOT_REQUEST_TIMEOUT_MS   "timeout"
+ #define BINDER_CONF_SLOT_DISABLE_FEATURES     "disableFeatures"
+ #define BINDER_CONF_SLOT_EMPTY_PIN_QUERY      "emptyPinQuery"
++#define BINDER_CONF_SLOT_REMEMBER_IA_APN      "rememberInitialAttachApn"
+ #define BINDER_CONF_SLOT_DEVMON               "deviceStateTracking"
+ #define BINDER_CONF_SLOT_USE_DATA_PROFILES    "useDataProfiles"
+ #define BINDER_CONF_SLOT_DEFAULT_DATA_PROFILE_ID "defaultDataProfileId"
+@@ -189,6 +190,7 @@
+ #define BINDER_DEFAULT_SLOT_NETWORK_SELECTION_TIMEOUT_MS (100*1000) /* ms */
+ #define BINDER_DEFAULT_SLOT_FEATURES          BINDER_FEATURE_ALL
+ #define BINDER_DEFAULT_SLOT_EMPTY_PIN_QUERY   TRUE
++#define BINDER_DEFAULT_SLOT_REMEMBER_IA_APN   FALSE
+ #define BINDER_DEFAULT_SLOT_RADIO_POWER_CYCLE FALSE
+ #define BINDER_DEFAULT_SLOT_CONFIRM_RADIO_POWER_ON FALSE
+ #define BINDER_DEFAULT_SLOT_QUERY_AVAILABLE_BAND_MODE TRUE
+@@ -1746,6 +1748,7 @@ binder_plugin_create_slot(
+     config->prefer_lte_signal_strength =
+         BINDER_DEFAULT_SLOT_PREFER_LTE_SIGNAL_STRENGTH;
+     config->empty_pin_query = BINDER_DEFAULT_SLOT_EMPTY_PIN_QUERY;
++    config->remember_ia_apn = BINDER_DEFAULT_SLOT_REMEMBER_IA_APN;
+     config->radio_power_cycle = BINDER_DEFAULT_SLOT_RADIO_POWER_CYCLE;
+     config->confirm_radio_power_on = BINDER_DEFAULT_SLOT_CONFIRM_RADIO_POWER_ON;
+     config->features = BINDER_DEFAULT_SLOT_FEATURES;
+@@ -1902,6 +1905,13 @@ binder_plugin_create_slot(
+             config->empty_pin_query ? "yes" : "no");
+     }
+ 
++    /* rememberInitialAttachApn */
++    if (ofono_conf_get_boolean(file, group,
++        BINDER_CONF_SLOT_REMEMBER_IA_APN, &config->remember_ia_apn)) {
++        DBG("%s: " BINDER_CONF_SLOT_REMEMBER_IA_APN " %s", group,
++            config->remember_ia_apn ? "yes" : "no");
++    }
++
+     /* useDataProfiles */
+     if (ofono_conf_get_boolean(file, group,
+         BINDER_CONF_SLOT_USE_DATA_PROFILES, &dpc->use_data_profiles)) {
+diff --git a/src/binder_types.h b/src/binder_types.h
+index ea8bcdf..bdd7401 100644
+--- a/src/binder_types.h
++++ b/src/binder_types.h
+@@ -79,6 +79,7 @@ typedef struct binder_slot_config {
+     gboolean force_gsm_when_radio_off;
+     gboolean prefer_lte_signal_strength;
+     gboolean use_start_stop_dtmf;
++    gboolean remember_ia_apn;
+     BinderDataProfileConfig data_profile_config;
+     GUtilInts* local_hangup_reasons;
+     GUtilInts* remote_hangup_reasons;
+diff --git a/unit/Makefile b/unit/Makefile
+index 5850f79..3eace6b 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -11,6 +11,7 @@ all:
+ 	@$(MAKE) -C unit_ext_ims $*
+ 	@$(MAKE) -C unit_ext_plugin $*
+ 	@$(MAKE) -C unit_ext_slot $*
++	@$(MAKE) -C unit_ia_apn $*
+ 	@$(MAKE) -C unit_ims $*
+ 	@$(MAKE) -C unit_ims_data $*
+ 	@$(MAKE) -C unit_ims_reg $*
+diff --git a/unit/unit_data/unit_data.c b/unit/unit_data/unit_data.c
+index 9c0975e..a71527f 100644
+--- a/unit/unit_data/unit_data.c
++++ b/unit/unit_data/unit_data.c
+@@ -23,6 +23,12 @@
+ 
+ GLOG_MODULE_DEFINE("unit_data");
+ 
++/* binder_network's, not used here */
++GKeyFile* ofono_storage_open(const char* imsi, const char* store)
++    { return NULL; }
++void ofono_storage_close(const char* imsi, const char* store,
++    GKeyFile* keyfile, ofono_bool_t save) {}
++
+ #define TEST_(t) "/data/" t
+ 
+ static struct test_writer_log {
+diff --git a/unit/unit_ia_apn/Makefile b/unit/unit_ia_apn/Makefile
+new file mode 100644
+index 0000000..8a01a60
+--- /dev/null
++++ b/unit/unit_ia_apn/Makefile
+@@ -0,0 +1,8 @@
++# -*- Mode: makefile-gmake -*-
++
++LINK_PKGS += libgbinder libgbinder-radio
++
++EXE = unit_ia_apn
++PKGS += ofono
++
++include ../common/Makefile
+diff --git a/unit/unit_ia_apn/unit_ia_apn.c b/unit/unit_ia_apn/unit_ia_apn.c
+new file mode 100644
+index 0000000..b0c8ae8
+--- /dev/null
++++ b/unit/unit_ia_apn/unit_ia_apn.c
+@@ -0,0 +1,241 @@
++/*
++ * oFono - Open Source Telephony - binder based adaptation
++ *
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++#include "binder_ia_apn.c"
++
++#include <ofono/log.h>
++
++#include <gutil_log.h>
++
++void ofono_dbg(const struct ofono_debug_desc* desc,
++    const char* format, ...) {}
++void ofono_debug(const char* format, ...) {}
++void ofono_info(const char* format, ...) {}
++void ofono_warn(const char* format, ...) {}
++void ofono_error(const char* format, ...) {}
++
++#define TEST_PREFIX "/ia_apn/"
++#define TEST_(t) TEST_PREFIX t
++
++/* oFono's storage, in memory: the global "binder" store only */
++static struct test_storage {
++    char* data;         /* The saved file, NULL if there's none */
++    guint opened;
++    guint closed;
++    guint saved;
++} test;
++
++GKeyFile*
++ofono_storage_open(
++    const char* imsi,
++    const char* store)
++{
++    GKeyFile* k = g_key_file_new();
++
++    g_assert(!imsi);
++    g_assert_cmpstr(store, ==, BINDER_IA_APN_STORE);
++    if (test.data) {
++        g_assert(g_key_file_load_from_data(k, test.data, -1, 0, NULL));
++    }
++    test.opened++;
++    return k;
++}
++
++void
++ofono_storage_close(
++    const char* imsi,
++    const char* store,
++    GKeyFile* keyfile,
++    ofono_bool_t save)
++{
++    g_assert(!imsi);
++    g_assert_cmpstr(store, ==, BINDER_IA_APN_STORE);
++    if (save) {
++        g_free(test.data);
++        test.data = g_key_file_to_data(keyfile, NULL, NULL);
++        test.saved++;
++    }
++    g_key_file_unref(keyfile);
++    test.closed++;
++}
++
++static
++void
++test_reset(
++    void)
++{
++    g_free(test.data);
++    memset(&test, 0, sizeof(test));
++}
++
++static
++char*
++test_digest(
++    const char* a,
++    const char* b,
++    const char* c)
++{
++    const char* fields[] = { a, b, c, NULL };
++
++    return binder_ia_apn_digest(fields);
++}
++
++/*==========================================================================*
++ * Tests
++ *==========================================================================*/
++
++static
++void
++test_digest_fields(
++    void)
++{
++    const char* none[] = { NULL };
++    char* d1 = test_digest("hidl", "204080590604533", "portalmmm.nl");
++    char* d2 = test_digest("hidl", "204080590604533", "portalmmm.nl");
++    char* other_sim = test_digest("hidl", "204080590604534", "portalmmm.nl");
++    char* other_apn = test_digest("hidl", "204080590604533", "internet");
++    char* shifted = test_digest("hidl2", "04080590604533", "portalmmm.nl");
++    char* empty = binder_ia_apn_digest(none);
++
++    /* The same for the same, and not the same for anything else */
++    g_assert(d1);
++    g_assert_cmpuint(strlen(d1), ==, 64);
++    g_assert_cmpstr(d1, ==, d2);
++    g_assert_cmpstr(d1, !=, other_sim);
++    g_assert_cmpstr(d1, !=, other_apn);
++    /* Fields can't run into each other */
++    g_assert_cmpstr(d1, !=, shifted);
++    g_assert(empty);
++    g_assert_cmpstr(d1, !=, empty);
++    g_assert(!binder_ia_apn_digest(NULL));
++    /* Nothing goes near the storage */
++    g_assert_cmpuint(test.opened, ==, 0);
++
++    g_free(d1);
++    g_free(d2);
++    g_free(other_sim);
++    g_free(other_apn);
++    g_free(shifted);
++    g_free(empty);
++    test_reset();
++}
++
++static
++void
++test_set_and_forget(
++    void)
++{
++    char* d = test_digest("hidl", "204080590604533", "portalmmm.nl");
++    char* other = test_digest("hidl", "204080590604533", "internet");
++
++    /* Nothing is set at first */
++    g_assert(!binder_ia_apn_is_set("/ril_0", d));
++    g_assert(!test.data);
++
++    binder_ia_apn_set("/ril_0", d);
++    g_assert_cmpuint(test.saved, ==, 1);
++    g_assert(binder_ia_apn_is_set("/ril_0", d));
++    g_assert(!binder_ia_apn_is_set("/ril_0", other));
++    /* It's per slot */
++    g_assert(!binder_ia_apn_is_set("/ril_1", d));
++
++    /* Setting the same again writes nothing */
++    binder_ia_apn_set("/ril_0", d);
++    g_assert_cmpuint(test.saved, ==, 1);
++
++    /* Another one replaces it */
++    binder_ia_apn_set("/ril_0", other);
++    g_assert_cmpuint(test.saved, ==, 2);
++    g_assert(!binder_ia_apn_is_set("/ril_0", d));
++    g_assert(binder_ia_apn_is_set("/ril_0", other));
++
++    /* Forgetting it, and forgetting nothing writes nothing */
++    binder_ia_apn_set("/ril_0", NULL);
++    g_assert_cmpuint(test.saved, ==, 3);
++    g_assert(!binder_ia_apn_is_set("/ril_0", other));
++    binder_ia_apn_set("/ril_0", NULL);
++    g_assert_cmpuint(test.saved, ==, 3);
++
++    /* Every open is closed */
++    g_assert_cmpuint(test.opened, ==, test.closed);
++
++    g_free(d);
++    g_free(other);
++    test_reset();
++}
++
++static
++void
++test_slots_apart(
++    void)
++{
++    char* d0 = test_digest("hidl", "204080590604533", "portalmmm.nl");
++    char* d1 = test_digest("hidl", "204160000000000", "internet");
++
++    binder_ia_apn_set("/ril_0", d0);
++    binder_ia_apn_set("/ril_1", d1);
++    g_assert(binder_ia_apn_is_set("/ril_0", d0));
++    g_assert(binder_ia_apn_is_set("/ril_1", d1));
++
++    /* Forgetting one keeps the other */
++    binder_ia_apn_set("/ril_0", NULL);
++    g_assert(!binder_ia_apn_is_set("/ril_0", d0));
++    g_assert(binder_ia_apn_is_set("/ril_1", d1));
++
++    g_free(d0);
++    g_free(d1);
++    test_reset();
++}
++
++static
++void
++test_no_slot(
++    void)
++{
++    char* d = test_digest("hidl", "204080590604533", "portalmmm.nl");
++
++    /* No slot or no digest: never set, nothing stored */
++    binder_ia_apn_set(NULL, d);
++    binder_ia_apn_set("", d);
++    g_assert(!binder_ia_apn_is_set(NULL, d));
++    g_assert(!binder_ia_apn_is_set("", d));
++    g_assert(!binder_ia_apn_is_set("/ril_0", NULL));
++    g_assert_cmpuint(test.opened, ==, 0);
++
++    g_free(d);
++    test_reset();
++}
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    gutil_log_default.level = g_test_verbose() ?
++        GLOG_LEVEL_VERBOSE : GLOG_LEVEL_NONE;
++    gutil_log_timestamp = FALSE;
++
++    g_test_add_func(TEST_("digest_fields"), test_digest_fields);
++    g_test_add_func(TEST_("set_and_forget"), test_set_and_forget);
++    g_test_add_func(TEST_("slots_apart"), test_slots_apart);
++    g_test_add_func(TEST_("no_slot"), test_no_slot);
++    return g_test_run();
++}
++
++/*
++ * Local Variables:
++ * mode: C
++ * c-basic-offset: 4
++ * indent-tabs-mode: nil
++ * End:
++ */

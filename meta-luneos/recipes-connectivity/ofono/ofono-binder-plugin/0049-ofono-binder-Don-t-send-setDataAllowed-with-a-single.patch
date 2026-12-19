@@ -1,0 +1,200 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Don't send setDataAllowed with a single slot
+
+setDataAllowed tells the modem which SIM carries data, which only means
+something with more than one. Android's PhoneSwitcher doesn't send it
+to a single modem ("Skip ALLOW_DATA for single SIM device" in
+sendRilCommands) and, with IRadioConfig 1.1, sends setPreferredDataModem
+instead.
+
+On a Pixel 3a (one logical slot, a SIM slot and an eSIM) the modem
+answers setDataAllowed right after a card slot switch with
+DEVICE_IN_USE, and the retry only after 90 s, with INTERNAL_ERR. The
+request is a blocking one, so for its whole 30 s timeout nothing else
+went to the modem, getIccCardStatus included: the new card wasn't read,
+and the slot looked empty long enough for oFono to switch back.
+
+So with one slot allowDataReq now defaults to off, and data is switched
+on without it, as allowDataReq=off already does. setPreferredDataModem
+is still sent when data is switched on, as Android does; it goes
+through RadioConfig and holds up nothing else. allowDataReq=on in
+binder.conf still turns setDataAllowed on.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ binder.conf                |  2 +-
+ src/binder_data.c          |  9 +++++
+ src/binder_plugin.c        | 20 +++++++++++
+ unit/unit_data/unit_data.c | 70 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 100 insertions(+), 1 deletion(-)
+
+diff --git a/binder.conf b/binder.conf
+index 6c20a0f..87d9e1a 100644
+--- a/binder.conf
++++ b/binder.conf
+@@ -145,7 +145,7 @@
+ # This option allows you to disable use of this request.
+ # Possible values are on and off
+ #
+-# Default on
++# Default on with more than one slot, off with one (as Android)
+ #
+ #allowDataReq=on
+ 
+diff --git a/src/binder_data.c b/src/binder_data.c
+index 4270ead..6126121 100644
+--- a/src/binder_data.c
++++ b/src/binder_data.c
+@@ -1675,6 +1675,15 @@ binder_data_allow_submit_request(
+         }
+         return TRUE;
+     }
++    if (data && allow && data->dm->api->set_preferred_data_modem_req) {
++        /*
++         * Without setDataAllowed, as Android, which still names the
++         * preferred data modem. It goes through RadioConfig, so it
++         * doesn't hold up this SIM's requests.
++         */
++        binder_data_request_queue
++            (binder_data_set_preferred_data_modem_new(data));
++    }
+     return FALSE;
+ }
+ 
+diff --git a/src/binder_plugin.c b/src/binder_plugin.c
+index d624cf1..13bbc07 100644
+--- a/src/binder_plugin.c
++++ b/src/binder_plugin.c
+@@ -258,6 +258,7 @@ typedef enum binder_plugin_flags {
+ 
+ typedef enum binder_slot_flags {
+     BINDER_SLOT_NO_FLAGS = 0x00,
++    BINDER_SLOT_FLAG_ALLOW_DATA_SET = 0x01 /* allowDataReq is configured */
+ } BINDER_SLOT_FLAGS;
+ 
+ typedef struct binder_plugin_identity {
+@@ -1959,6 +1960,7 @@ binder_plugin_create_slot(
+         DBG("%s: " BINDER_CONF_SLOT_ALLOW_DATA_REQ " %s", group,
+             (ival == BINDER_ALLOW_DATA_ENABLED) ? "enabled": "disabled");
+         slot->data_opt.allow_data = ival;
++        slot->flags |= BINDER_SLOT_FLAG_ALLOW_DATA_SET;
+     }
+ 
+     /* technologies */
+@@ -2647,6 +2649,24 @@ binder_plugin_slot_driver_init(
+     /* This populates plugin->slots */
+     binder_plugin_load_config(plugin, config_file);
+ 
++    /*
++     * setDataAllowed picks the SIM that carries data, which only means
++     * something with more than one. Android doesn't send it to a single
++     * modem (PhoneSwitcher.sendRilCommands), and a Pixel 3a modem holds
++     * it for 90 s after a card slot switch, then fails it. The request
++     * blocks the client meanwhile, so the new card isn't even read.
++     */
++    if (!binder_plugin_multisim(plugin)) {
++        for (l = plugin->slots; l; l = l->next) {
++            BinderSlot* slot = l->data;
++
++            if (!(slot->flags & BINDER_SLOT_FLAG_ALLOW_DATA_SET)) {
++                DBG("%s: single slot, no setDataAllowed", slot->name);
++                slot->data_opt.allow_data = BINDER_ALLOW_DATA_DISABLED;
++            }
++        }
++    }
++
+     /*
+      * Finish slot initialization. Some of them may not have path and
+      * slot index set up yet.
+diff --git a/unit/unit_data/unit_data.c b/unit/unit_data/unit_data.c
+index 31fec1f..bdf3b90 100644
+--- a/unit/unit_data/unit_data.c
++++ b/unit/unit_data/unit_data.c
+@@ -694,6 +694,75 @@ test_keep_allowed(
+     g_assert_cmpuint(test_restart_checks, ==, 2);
+ }
+ 
++/* The requests queued, by name, and freed */
++static
++char*
++test_take_queue(
++    BinderDataObject* obj)
++{
++    GString* names = g_string_new(NULL);
++
++    while (obj->req_queue) {
++        BinderDataRequest* dr = obj->req_queue;
++
++        obj->req_queue = dr->next;
++        if (names->len) {
++            g_string_append_c(names, ' ');
++        }
++        g_string_append(names, dr->name);
++        binder_data_request_free(dr);
++    }
++    return g_string_free(names, FALSE);
++}
++
++/* allowDataReq off (one slot): no setDataAllowed, preferred modem stays */
++static
++void
++test_allow_requests(
++    void)
++{
++    static const BinderDataManagerApi api = {
++        .set_preferred_data_modem_req = RADIO_CONFIG_REQ_SET_PREFERRED_DATA_MODEM
++    };
++    static const BinderDataManagerApi api_1_0 = { .name = "1.0" };
++    BinderDataManager dm;
++    BinderDataObject obj;
++    BinderDataRequest busy;
++    char* names;
++
++    memset(&dm, 0, sizeof(dm));
++    memset(&obj, 0, sizeof(obj));
++    memset(&busy, 0, sizeof(busy));
++    dm.api = &api;
++    obj.dm = &dm;
++    obj.log_prefix = "";
++    /* A request in flight keeps the queue as it is */
++    obj.pending_req = &busy;
++
++    obj.options.allow_data = BINDER_ALLOW_DATA_ENABLED;
++    g_assert(binder_data_allow_submit_request(&obj, TRUE));
++    names = test_take_queue(&obj);
++    g_assert_cmpstr(names, ==, "ALLOW_DATA SET_PREFERRED_DATA_MODEM");
++    g_free(names);
++
++    obj.options.allow_data = BINDER_ALLOW_DATA_DISABLED;
++    g_assert(!binder_data_allow_submit_request(&obj, TRUE));
++    names = test_take_queue(&obj);
++    g_assert_cmpstr(names, ==, "SET_PREFERRED_DATA_MODEM");
++    g_free(names);
++
++    /* Nothing at all to switch data off */
++    g_assert(!binder_data_allow_submit_request(&obj, FALSE));
++    g_assert(!obj.req_queue);
++
++    /* No RadioConfig 1.1: nothing either way */
++    dm.api = &api_1_0;
++    g_assert(!binder_data_allow_submit_request(&obj, TRUE));
++    g_assert(!obj.req_queue);
++    g_assert(!binder_data_allow_submit_request(NULL, TRUE));
++    obj.pending_req = NULL;
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -713,6 +782,7 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("data_call_1_6_addresses"),
+         test_data_call_1_6_addresses);
+     g_test_add_func(TEST_("keep_allowed"), test_keep_allowed);
++    g_test_add_func(TEST_("allow_requests"), test_allow_requests);
+     return g_test_run();
+ }
+ 
+-- 
+2.53.0
+

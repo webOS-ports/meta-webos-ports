@@ -1,0 +1,161 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Keep the radio on for a call through all of
+ oFono's stop
+
+The decision to leave the radio on was latched per radio and per data
+object, but each asked again for itself. As oFono stops, the voice call
+driver can go before the radios ask: they then saw no call and switched
+the radio off, dropping the call that the data object, asking first,
+had kept it on for. Seen on the Mi A1: "radio left on" noted, then both
+slots switched off with "no call up".
+
+Once it is kept, keep it for every later ask in this oFono.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_restart.c             | 16 ++++++--
+ src/binder_restart.h             |  3 +-
+ unit/unit_restart/unit_restart.c | 65 ++++++++++++++++++++++++++++++++
+ 3 files changed, 80 insertions(+), 4 deletions(-)
+
+diff --git a/src/binder_restart.c b/src/binder_restart.c
+index affd4e1..175087c 100644
+--- a/src/binder_restart.c
++++ b/src/binder_restart.c
+@@ -26,6 +26,14 @@
+ #define BINDER_RESTART_BOOT_ID "/proc/sys/kernel/random/boot_id"
+ #define BINDER_RESTART_KEPT "binder-radio-kept"
+ 
++/*
++ * Once the radio is kept for a call, it is for every later ask too. The
++ * radio, data and voice call objects go one after another as oFono
++ * stops: by the time the radios ask, the call's driver may be gone, and
++ * with it the only sign that a call is up.
++ */
++static gboolean binder_restart_kept = FALSE;
++
+ /* The .service the process runs in, from its cgroup */
+ static
+ char*
+@@ -243,11 +251,13 @@ binder_restart_keep_radio_full(
+     const char* kept,
+     const char* boot_id)
+ {
+-    if (binder_restart_keep_radio_in(cgroup)) {
++    if (binder_restart_kept) {
++        DBG("radio already left on");
++    } else if (binder_restart_keep_radio_in(cgroup)) {
+         binder_restart_note_kept(kept, boot_id);
+-        return TRUE;
++        binder_restart_kept = TRUE;
+     }
+-    return FALSE;
++    return binder_restart_kept;
+ }
+ 
+ static
+diff --git a/src/binder_restart.h b/src/binder_restart.h
+index 199f215..16b1a63 100644
+--- a/src/binder_restart.h
++++ b/src/binder_restart.h
+@@ -58,7 +58,8 @@ binder_restart_remove_calls(
+ /*
+  * Whether to leave the radio on rather than switch it off: a call is up
+  * and only oFono is stopping. When it is, that's noted for the next oFono
+- * (binder_restart_radio_was_kept).
++ * (binder_restart_radio_was_kept), and the answer stays TRUE for this
++ * oFono: the call may be gone from oFono before the last radio asks.
+  */
+ gboolean
+ binder_restart_keep_radio(
+diff --git a/unit/unit_restart/unit_restart.c b/unit/unit_restart/unit_restart.c
+index 3c65e2b..e92b13c 100644
+--- a/unit/unit_restart/unit_restart.c
++++ b/unit/unit_restart/unit_restart.c
+@@ -66,6 +66,7 @@ test_init(
+     char* systemctl;
+ 
+     memset(&test, 0, sizeof(test));
++    binder_restart_kept = FALSE; /* a new oFono */
+     test.dir = g_dir_make_tmp("unit_restart_XXXXXX", NULL);
+     g_assert(test.dir);
+     systemctl = g_build_filename(test.dir, "systemctl", NULL);
+@@ -483,6 +484,67 @@ test_note_keep_call(
+     test_note_deinit(&note);
+ }
+ 
++/*
++ * Kept once, kept for every later ask: the call's driver went before the
++ * radios asked. systemd is not asked again and the note is not rewritten.
++ */
++static
++void
++test_note_keep_latched(
++    void)
++{
++    TestNote note;
++    gboolean slot1 = TRUE;
++    char* calls;
++
++    test_note_init(&note, TEST_BOOT);
++    binder_restart_add_calls(&slot1, test_calls_up);
++    test_init(TEST_CGROUP_V2, "deactivating", "running");
++    g_assert(binder_restart_keep_radio_full(test.cgroup, note.kept,
++        note.boot_id));
++    g_assert_cmpint(g_unlink(note.kept), ==, 0);
++    g_assert_cmpint(g_unlink(test.calls), ==, 0);
++    /* The call still up */
++    g_assert(binder_restart_keep_radio_full(test.cgroup, note.kept,
++        note.boot_id));
++    /* And gone */
++    binder_restart_remove_calls(&slot1);
++    g_assert(!binder_restart_calls_sources);
++    g_assert(binder_restart_keep_radio_full(test.cgroup, note.kept,
++        note.boot_id));
++    g_assert(binder_restart_keep_radio_full(test.cgroup, note.kept,
++        note.boot_id));
++    calls = test_calls();
++    g_assert_cmpstr(calls, ==, "");
++    g_free(calls);
++    g_assert(!g_file_test(note.kept, G_FILE_TEST_EXISTS));
++    test_deinit();
++    test_note_deinit(&note);
++}
++
++/* Not kept is not latched: a call that comes up later still counts */
++static
++void
++test_note_keep_not_latched(
++    void)
++{
++    TestNote note;
++    gboolean slot1 = FALSE;
++
++    test_note_init(&note, TEST_BOOT);
++    binder_restart_add_calls(&slot1, test_calls_up);
++    test_init(TEST_CGROUP_V2, "deactivating", "running");
++    g_assert(!binder_restart_keep_radio_full(test.cgroup, note.kept,
++        note.boot_id));
++    slot1 = TRUE;
++    g_assert(binder_restart_keep_radio_full(test.cgroup, note.kept,
++        note.boot_id));
++    test_deinit();
++    binder_restart_remove_calls(&slot1);
++    g_assert(binder_restart_radio_was_kept_in(note.kept, note.boot_id));
++    test_note_deinit(&note);
++}
++
+ /* No call, or the system going down: the radio goes off, nothing noted */
+ static
+ void
+@@ -534,6 +596,9 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("note_no_boot_id"), test_note_no_boot_id);
+     g_test_add_func(TEST_("note_unwritable"), test_note_unwritable);
+     g_test_add_func(TEST_("note_keep_call"), test_note_keep_call);
++    g_test_add_func(TEST_("note_keep_latched"), test_note_keep_latched);
++    g_test_add_func(TEST_("note_keep_not_latched"),
++        test_note_keep_not_latched);
+     g_test_add_func(TEST_("note_keep_none"), test_note_keep_none);
+     return g_test_run();
+ }

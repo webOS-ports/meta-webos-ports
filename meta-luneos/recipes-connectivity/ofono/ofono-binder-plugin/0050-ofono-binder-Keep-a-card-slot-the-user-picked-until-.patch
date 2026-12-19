@@ -1,0 +1,192 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Keep a card slot the user picked until its
+ card is read
+
+When the active slot has no usable card for 15 s, oFono maps the
+logical slot to the other physical slot that has a card. That also
+undid a slot the user had just picked: a Pixel 3a switched to its
+nano-SIM slot by ActiveCardSlot went back to its eSIM 15 s later,
+because the nano-SIM had not been read yet.
+
+A slot set through ActiveCardSlot is now left alone until a usable card
+has been read from it. From then on a slot without a card is handled as
+before. A switch of our own, or one that failed, doesn't count as the
+user's.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_sim.c         | 16 ++++++++
+ unit/unit_sim/unit_sim.c | 87 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 103 insertions(+)
+
+diff --git a/src/binder_sim.c b/src/binder_sim.c
+index 84a67c5..aca3d09 100644
+--- a/src/binder_sim.c
++++ b/src/binder_sim.c
+@@ -111,6 +111,7 @@ typedef struct binder_sim {
+     guint slot_stale_id;
+     char* slots_desc; /* The slot status as last logged */
+     guint slot_auto_id;
++    gboolean slot_user; /* The user picked the slot, no card read from it */
+     gulong slot_ind_id[2];
+     RadioRequest* query_pin_retries_req;
+     GList* pin_cbd_list;
+@@ -2505,6 +2506,7 @@ binder_sim_refresh_cb(
+ typedef struct binder_sim_slot_set {
+     guint index;
+     ofono_sim_set_active_card_slot_cb_t cb;
++    gboolean user; /* ActiveCardSlot, not a switch of our own */
+     void* data;
+ } BinderSimSlotSet;
+ 
+@@ -2521,6 +2523,7 @@ binder_sim_slot_set_finish(
+ 
+         self->slot_set = NULL;
+         if (ok) {
++            self->slot_user = set->user;
+             set->cb(binder_error_ok(&err), set->data);
+         } else {
+             set->cb(binder_error_failure(&err), set->data);
+@@ -2763,6 +2766,17 @@ binder_sim_auto_slot(
+         return;
+     }
+ 
++    if (self->slot_user) {
++        /*
++         * The user asked for this slot. A card can take longer than our
++         * delay to come up after a switch, and switching away from it
++         * would undo their choice. They can pick another.
++         */
++        DBG_(self, "slot %u was picked by the user, staying",
++            self->slot_map[self->card->slot] + 1);
++        return;
++    }
++
+     target = binder_sim_auto_slot_target(self->slot_present,
+         self->slot_inactive, self->slot_auto_tried, &n);
+     if (target < 0) {
+@@ -2825,6 +2839,7 @@ binder_sim_auto_slot_check(
+     if (binder_sim_card_usable(self)) {
+         /* Got there: any slot may be tried again next time */
+         self->slot_auto_tried = 0;
++        self->slot_user = FALSE;
+         gutil_source_remove(self->slot_auto_id);
+         self->slot_auto_id = 0;
+     } else if (self->card->status && !self->slot_auto_id) {
+@@ -3025,6 +3040,7 @@ binder_sim_set_active_card_slot(
+     set->index = index;
+     set->cb = cb;
+     set->data = data;
++    set->user = TRUE;
+     self->slot_set = set;
+ 
+     if (self->card->slot < self->slot_map_len && !self->slots_status_req) {
+diff --git a/unit/unit_sim/unit_sim.c b/unit/unit_sim/unit_sim.c
+index b9b54ae..fbf3116 100644
+--- a/unit/unit_sim/unit_sim.c
++++ b/unit/unit_sim/unit_sim.c
+@@ -1819,6 +1819,91 @@ test_fac_lock_timeout(
+     test_setup_deinit(&setup);
+ }
+ 
++static
++void
++test_user_slot_cb(
++    const struct ofono_error* error,
++    void* data)
++{
++    int* result = data;
++
++    *result = (error->type == OFONO_ERROR_TYPE_NO_ERROR) ? 1 : -1;
++}
++
++/* A slot the user picked is kept until its card has been read */
++static
++void
++test_slot_user(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++    int result = 0;
++
++    test_slots_init(&setup, 1, 0x3);
++    self = setup.self;
++    test.sim_data = self;
++    binder_sim_set_active_card_slot(NULL, 0, test_user_slot_cb, &result);
++    g_assert(self->slot_set);
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_NONE);
++    g_assert_cmpint(result, ==, 1);
++    g_assert(self->slot_user);
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++    self->slot_map[0] = 0;
++    self->slot_inactive = 0x2;
++
++    /* Not read yet when the delay is over: no switch back */
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    binder_sim_auto_slot(self);
++    g_assert(!self->slot_set);
++    g_assert_cmpuint(test_config_requests(), ==, 0);
++
++    /* Its card came up: from now on as before */
++    test_card_status(&setup, RADIO_CARD_STATE_PRESENT, 1);
++    g_assert(!self->slot_user);
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    binder_sim_auto_slot(self);
++    g_assert(self->slot_set);
++    g_assert_cmpuint(self->slot_set->index, ==, 1);
++
++    /* A switch of our own isn't the user's */
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_NONE);
++    g_assert(!self->slot_user);
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++    test.sim_data = NULL;
++    test_slots_deinit(&setup);
++}
++
++/* The user's switch fails: nothing is held */
++static
++void
++test_slot_user_fails(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++    int result = 0;
++
++    test_slots_init(&setup, 1, 0x3);
++    self = setup.self;
++    test.sim_data = self;
++    binder_sim_set_active_card_slot(NULL, 0, test_user_slot_cb, &result);
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_GENERIC_FAILURE);
++    g_assert_cmpint(result, ==, -1);
++    g_assert(!self->slot_user);
++    while (test_config_requests()) {
++        test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++            RADIO_ERROR_GENERIC_FAILURE);
++    }
++    test.sim_data = NULL;
++    test_slots_deinit(&setup);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -1849,6 +1934,8 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("slot_mapping_sent"), test_slot_mapping_sent);
+     g_test_add_func(TEST_("slot_mapping_fails"), test_slot_mapping_fails);
+     g_test_add_func(TEST_("slot_stays"), test_slot_stays);
++    g_test_add_func(TEST_("slot_user"), test_slot_user);
++    g_test_add_func(TEST_("slot_user_fails"), test_slot_user_fails);
+     g_test_add_func(TEST_("slot_card_comes"), test_slot_card_comes);
+     g_test_add_func(TEST_("slot_no_ping_pong"), test_slot_no_ping_pong);
+     g_test_add_func(TEST_("slot_indication"), test_slot_indication);
+-- 
+2.53.0
+
