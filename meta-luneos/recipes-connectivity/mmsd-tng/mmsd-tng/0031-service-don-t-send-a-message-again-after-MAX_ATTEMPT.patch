@@ -1,0 +1,106 @@
+From 1e67acfc85a27044a062e6e1ab75280482329ad0 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 12 Dec 2026 08:47:30 +0100
+Subject: [PATCH] service: don't send a message again after MAX_ATTEMPTS
+
+After MAX_ATTEMPTS failed attempts at posting an M-Send.req, mmsd
+reported a MessageSendError, but left the message queued, took the
+bearer down and brought it up again two minutes later to start over:
+it kept posting the message every two minutes, and also again on every
+start, since the message stayed a draft in the store. Carriers may
+charge for every attempt, and an MMSC that answers with an error may
+still have delivered it.
+
+Once a message has failed MAX_ATTEMPTS times, drop it from the queue
+and mark it sending_failed, the state an MMSC rejection already leaves
+it in. The user can send it again. Fetching a message still starts
+over: giving up there would lose the message, and fetching it again
+sends nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/service.c | 51 +++++++++++++++++++++++----------------------------
+ 1 file changed, 23 insertions(+), 28 deletions(-)
+
+diff --git a/src/service.c b/src/service.c
+index 6cf7a13..7e84fe9 100644
+--- a/src/service.c
++++ b/src/service.c
+@@ -3877,24 +3877,23 @@ on_message_done (SoupSession  *session,
+             request->address_index = 0;
+ 
+           DBG ("On attempt %d", request->attempt);
+-          if (request->attempt >= MAX_ATTEMPTS)
++          if (request->attempt >= MAX_ATTEMPTS &&
++              request->type == MMS_REQUEST_TYPE_POST)
+             {
+-              const char *max_attempt_host = NULL;
+-              g_autoptr(GUri) g_uri = NULL;
++              /*
++               * Don't send it again later: every attempt may be charged.
++               * The user can send it again.
++               */
++              DBG ("Had Max attempts, giving up on sending");
++              g_queue_remove (service->request_queue, request);
++              mms_request_give_up (request, MMS_TX_RX_ERROR_HTTP);
++            }
++          else if (request->attempt >= MAX_ATTEMPTS)
++            {
++              g_autofree char *max_attempt_host = request_host (request);
+ 
+               DBG ("Had Max attempts");
+               request->attempt = 0;
+-              if (request->type == MMS_REQUEST_TYPE_GET ||
+-                  request->type == MMS_REQUEST_TYPE_POST_TMP)
+-                g_uri = g_uri_parse (request->location, SOUP_HTTP_URI_FLAGS, NULL);
+-              else if (request->type == MMS_REQUEST_TYPE_POST)
+-                g_uri = g_uri_parse (request->service->mmsc, SOUP_HTTP_URI_FLAGS, NULL);
+-
+-              if (g_uri != NULL)
+-                max_attempt_host = g_uri_get_host (g_uri);
+-              else
+-                max_attempt_host = "";
+-
+               emit_message_tx_rx_error (request,
+                                         max_attempt_host,
+                                         MMS_TX_RX_ERROR_HTTP);
+@@ -4037,24 +4036,20 @@ request_failed_before_sending (struct mms_request  *request,
+   if (mms_requeue_request (request) == TRUE)
+     {
+       DBG ("On attempt %d", request->attempt);
+-      if (request->attempt >= MAX_ATTEMPTS)
++      if (request->attempt >= MAX_ATTEMPTS &&
++          request->type == MMS_REQUEST_TYPE_POST)
+         {
+-          const char *max_attempt_host = NULL;
+-          g_autoptr(GUri) g_uri = NULL;
++          DBG ("Had Max attempts, giving up on sending");
++          g_queue_remove (request->service->request_queue, request);
++          mms_request_give_up (request, error_type);
++          return;
++        }
++      else if (request->attempt >= MAX_ATTEMPTS)
++        {
++          g_autofree char *max_attempt_host = request_host (request);
+ 
+           DBG ("Had Max attempts");
+           request->attempt = 0;
+-          if (request->type == MMS_REQUEST_TYPE_GET ||
+-              request->type == MMS_REQUEST_TYPE_POST_TMP)
+-            g_uri = g_uri_parse (request->location, SOUP_HTTP_URI_FLAGS, NULL);
+-          else if (request->type == MMS_REQUEST_TYPE_POST)
+-            g_uri = g_uri_parse (request->service->mmsc, SOUP_HTTP_URI_FLAGS, NULL);
+-
+-          if (g_uri != NULL)
+-            max_attempt_host = g_uri_get_host (g_uri);
+-          else
+-            max_attempt_host = "";
+-
+           emit_message_tx_rx_error (request,
+                                     max_attempt_host,
+                                     error_type);
+-- 
+2.53.0
+

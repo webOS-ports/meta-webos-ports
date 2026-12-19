@@ -1,0 +1,141 @@
+From 7836695c72243cc83daca563adc12ce49567763f Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 12 Dec 2026 08:47:10 +0100
+Subject: [PATCH] service: don't ask the MMSC again after it refused a request
+
+When the MMSC, or the proxy, answered a request with a 4xx status,
+mmsd requeued it like any failed transfer: it posted the same M-Send.req
+twice more, reported a MessageSendError, and then, after the bearer
+retry two minutes later, started over, without end. Asking again gets
+the same answer, and carriers may charge for every message sent,
+whether it is taken or not.
+
+Give up on a request on a 4xx. A message being sent is marked
+sending_failed in the store, so a restarted mmsd does not send it again
+either, and MessageSendError is emitted as before. A message being
+fetched is shown as a failed download, as for a bad certificate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/service.c | 96 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 96 insertions(+)
+
+diff --git a/src/service.c b/src/service.c
+index 409a56a..6cf7a13 100644
+--- a/src/service.c
++++ b/src/service.c
+@@ -3659,6 +3659,92 @@ service_retry_process_request_queue (gpointer user_data)
+   return FALSE;
+ }
+ 
++/* The host a request goes to, for MessageSendError and MessageReceiveError */
++static char *
++request_host (struct mms_request *request)
++{
++  g_autoptr(GUri) uri = NULL;
++  const char *location = NULL;
++
++  if (request->type == MMS_REQUEST_TYPE_GET)
++    location = request->location;
++  else if (request->type == MMS_REQUEST_TYPE_POST ||
++           request->type == MMS_REQUEST_TYPE_POST_TMP)
++    location = request->service->mmsc;
++
++  if (location != NULL)
++    uri = g_uri_parse (location, SOUP_HTTP_URI_FLAGS, NULL);
++
++  if (uri != NULL && g_uri_get_host (uri) != NULL)
++    return g_strdup (g_uri_get_host (uri));
++
++  return g_strdup ("");
++}
++
++/*
++ * Remove one of a request's files, but only from the request cache: a
++ * draft that is sent again on start is posted straight from the store.
++ */
++static void
++unlink_request_file (struct mms_request *request,
++                     const char         *path)
++{
++  if (path != NULL && g_str_has_prefix (path, request->service->request_path))
++    unlink (path);
++}
++
++static void
++mark_sending_failed (struct mms_service *service,
++                     struct mms_message *msg)
++{
++  GKeyFile *meta;
++
++  meta = mms_store_meta_open (service->identity, msg->uuid);
++  if (meta != NULL)
++    {
++      g_key_file_set_string (meta, "info", "state", "sending_failed");
++      mms_store_meta_close (service->identity, msg->uuid, meta, TRUE);
++    }
++
++  msg->sr.status = MMS_MESSAGE_STATUS_SENDING_FAILED;
++  if (msg->path != NULL)
++    emit_msg_status_changed (msg->path, "sending_failed");
++}
++
++/*
++ * Give up on a request for good and free it; it must not be in the queue.
++ * A message that was being sent is marked as failed, so it is not sent
++ * again, not even when mmsd starts again: the carrier may charge for every
++ * attempt, whether it got through or not.
++ */
++static void
++mms_request_give_up (struct mms_request  *request,
++                     enum mms_tx_rx_error error_type)
++{
++  struct mms_service *service = request->service;
++  g_autofree char *host = request_host (request);
++
++  /* A failed M-NotifyResp.ind or M-Acknowledge.ind is only logged */
++  if (request->msg != NULL && request->type == MMS_REQUEST_TYPE_POST)
++    {
++      emit_message_tx_rx_error (request, host, error_type);
++      mark_sending_failed (service, request->msg);
++    }
++  else if (request->msg != NULL && request->type == MMS_REQUEST_TYPE_GET)
++    {
++      emit_message_tx_rx_error (request, host, error_type);
++
++      /* As for a bad certificate: show the user what did not arrive */
++      request->msg->ni.status = MMS_MESSAGE_RETR_STATUS_ERR_PERM_FAILURE;
++      mms_message_register (service, request->msg);
++      emit_message_added (service, request->msg);
++    }
++
++  unlink_request_file (request, request->data_path);
++  unlink_request_file (request, request->data_to_post_path);
++  mms_request_destroy (request);
++}
++
+ static gboolean
+ write_all (int           fd,
+            const guint8 *data,
+@@ -3758,6 +3844,16 @@ on_message_done (SoupSession  *session,
+ 
+       mms_request_destroy (request);
+     }
++  else if (request->status >= 400 && request->status < 500)
++    {
++      /*
++       * The MMSC (or the proxy) refused the request. Asking again gets the
++       * same answer, and every attempt to send may be charged.
++       */
++      g_warning ("The MMSC refused the request (http status = %03u), giving up",
++                 request->status);
++      mms_request_give_up (request, MMS_TX_RX_ERROR_HTTP);
++    }
+   else {
+       g_warning ("Fail to get data (http status = %03u)", request->status);
+       if (mms_requeue_request (request) == TRUE)
+-- 
+2.53.0
+
