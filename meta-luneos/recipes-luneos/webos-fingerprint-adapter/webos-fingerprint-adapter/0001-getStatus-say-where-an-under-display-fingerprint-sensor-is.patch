@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 10:02:00 +0100
+Subject: [PATCH] getStatus: say where an under-display fingerprint sensor is
+
+biomd now publishes an under-display sensor's type and location
+(SensorType, SensorLocation). getStatus passes them on as a "sensor"
+object - type, and x, y and radius in display pixels - so the shell
+can mark the sensor while an enrolment or identify waits for a finger.
+It is absent for other sensors and with a biomd that does not report
+it, so older clients and older biomd builds are unaffected.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ docs/com.webos.service.fingerprint.md |  1 +
+ files/xml/biomd.xml                   |  2 ++
+ src/fingerprint_service.c             | 17 ++++++++++
+ src/fpd_client.c                      | 48 +++++++++++++++++++++++++++
+ src/fpd_client.h                      |  6 ++++
+ 5 files changed, 74 insertions(+)
+
+diff --git a/docs/com.webos.service.fingerprint.md b/docs/com.webos.service.fingerprint.md
+index e87cc93..c154c0a 100644
+--- a/docs/com.webos.service.fingerprint.md
++++ b/docs/com.webos.service.fingerprint.md
+@@ -113,6 +113,7 @@ the fingerprint list changes.
+ | `available` | Boolean | `true` once fpd is running and answered its first state query. |
+ | `state` | String | fpd's `FPSTATE_*` string; `"FPSTATE_UNKNOWN"` while unavailable. See [FPSTATE values](#fpstate-values). |
+ | `fingerprints` | String array | The enrolled fingerprint names. Empty while unavailable. |
++| `sensor` | Object | Only for a sensor under the display, so the shell can mark it while an enrolment or identify runs: `type` (`"under-display-optical"` or `"under-display-ultrasonic"`), and `x`, `y` (its centre) and `radius`, in display pixels from the top left of the panel in its natural orientation. Absent for other sensors, while unavailable, or with a biomd that does not report it. |
+ 
+ #### Subscription Returns
+ 
+diff --git a/files/xml/biomd.xml b/files/xml/biomd.xml
+index 695ecf2..884750b 100644
+--- a/files/xml/biomd.xml
++++ b/files/xml/biomd.xml
+@@ -65,5 +65,7 @@
+     <property name="AcquisitionInfo" type="i" access="read"/>
+     <property name="HardwareAvailable" type="b" access="read"/>
+     <property name="ValidFingerNames" type="as" access="read"/>
++    <property name="SensorType" type="s" access="read"/>
++    <property name="SensorLocation" type="(iii)" access="read"/>
+   </interface>
+ </node>
+diff --git a/src/fingerprint_service.c b/src/fingerprint_service.c
+index 7712591..84de043 100644
+--- a/src/fingerprint_service.c
++++ b/src/fingerprint_service.c
+@@ -134,6 +134,23 @@ static jvalue_ref build_status(struct fingerprint_service *service)
+ 	jobject_put(reply_obj, J_CSTR_TO_JVAL("fingerprints"),
+ 	            fpd_client_get_fingerprints_json(client));
+ 
++	/* where an under-display sensor is, so the shell can mark it while an
++	 * enrolment or unlock runs */
++	{
++		const char *type;
++		int x, y, radius;
++
++		if (fpd_client_get_sensor(client, &type, &x, &y, &radius)) {
++			jvalue_ref sensor = jobject_create();
++
++			jobject_put(sensor, J_CSTR_TO_JVAL("type"), jstring_create(type));
++			jobject_put(sensor, J_CSTR_TO_JVAL("x"), jnumber_create_i32(x));
++			jobject_put(sensor, J_CSTR_TO_JVAL("y"), jnumber_create_i32(y));
++			jobject_put(sensor, J_CSTR_TO_JVAL("radius"), jnumber_create_i32(radius));
++			jobject_put(reply_obj, J_CSTR_TO_JVAL("sensor"), sensor);
++		}
++	}
++
+ 	return reply_obj;
+ }
+ 
+diff --git a/src/fpd_client.c b/src/fpd_client.c
+index 9337a9c..b3efd8f 100644
+--- a/src/fpd_client.c
++++ b/src/fpd_client.c
+@@ -86,6 +86,11 @@ struct fpd_client {
+ 	gint state;
+ 	gchar **fingers;
+ 
++	/* an under-display sensor's place, from biomd; sensor_type NULL when
++	 * there is none or biomd is too old to say */
++	gchar *sensor_type;
++	gint sensor_x, sensor_y, sensor_radius;
++
+ 	enum active_op active_op;
+ 	guint terminal_grace_id;
+ 
+@@ -335,6 +340,32 @@ static void on_error_info_changed(BiomdInterfaceFingerprint *daemon, gint error,
+  * Bus name watching
+  */
+ 
++
++/*
++ * An under-display sensor's type and place, which the shell needs to draw a
++ * marker over it. Constant for the daemon's lifetime, so read once from the
++ * properties the proxy fetched as it was created. A biomd that predates them,
++ * or a sensor that is not under the display, leaves sensor_type NULL.
++ */
++static void read_sensor(struct fpd_client *client, BiomdInterfaceFingerprint *daemon)
++{
++	const gchar *type = biomd_interface_fingerprint_get_sensor_type(daemon);
++	GVariant *location = biomd_interface_fingerprint_get_sensor_location(daemon);
++	gint x = -1, y = -1, radius = 0;
++
++	g_clear_pointer(&client->sensor_type, g_free);
++
++	if (location)
++		g_variant_get(location, "(iii)", &x, &y, &radius);
++
++	if (type && *type && x >= 0 && y >= 0 && radius > 0) {
++		client->sensor_type = g_strdup(type);
++		client->sensor_x = x;
++		client->sensor_y = y;
++		client->sensor_radius = radius;
++		g_message("%s sensor at %d,%d, radius %d", type, x, y, radius);
++	}
++}
+ static void daemon_proxy_ready(GObject *source, GAsyncResult *res, gpointer user_data)
+ {
+ 	struct fpd_client *client = user_data;
+@@ -375,6 +406,8 @@ static void daemon_proxy_ready(GObject *source, GAsyncResult *res, gpointer user
+ 
+ 	fingers = biomd_interface_fingerprint_get_enrolled_fingers(daemon);
+ 	set_fingers(client, fingers);
++
++	read_sensor(client, daemon);
+ }
+ 
+ static void daemon_appeared(GDBusConnection *connection, const gchar *name,
+@@ -410,6 +443,7 @@ static void daemon_vanished(GDBusConnection *connection, const gchar *name,
+ 	}
+ 
+ 	client->available = FALSE;
++	g_clear_pointer(&client->sensor_type, g_free);
+ 	client->state = BIOMD_STATE_IDLE;
+ 
+ 	g_strfreev(client->fingers);
+@@ -458,9 +492,23 @@ void fpd_client_free(struct fpd_client *client)
+ 
+ 	g_object_unref(client->cancellable);
+ 	g_strfreev(client->fingers);
++	g_free(client->sensor_type);
+ 	g_free(client);
+ }
+ 
++gboolean fpd_client_get_sensor(struct fpd_client *client, const char **type,
++                               int *x, int *y, int *radius)
++{
++	if (!client->sensor_type)
++		return FALSE;
++
++	*type = client->sensor_type;
++	*x = client->sensor_x;
++	*y = client->sensor_y;
++	*radius = client->sensor_radius;
++	return TRUE;
++}
++
+ gboolean fpd_client_is_available(struct fpd_client *client)
+ {
+ 	return client->available;
+diff --git a/src/fpd_client.h b/src/fpd_client.h
+index 9c58553..d111ca9 100644
+--- a/src/fpd_client.h
++++ b/src/fpd_client.h
+@@ -94,6 +94,12 @@ void fpd_client_free(struct fpd_client *client);
+ /* True once fpd is running on the bus and answered our first GetState */
+ gboolean fpd_client_is_available(struct fpd_client *client);
+ 
++/* An under-display sensor's type ("under-display-optical",
++ * "under-display-ultrasonic") and centre and radius in display pixels;
++ * FALSE for any other sensor. */
++gboolean fpd_client_get_sensor(struct fpd_client *client, const char **type,
++                               int *x, int *y, int *radius);
++
+ /* FPSTATE_* string, "FPSTATE_UNKNOWN" while fpd is unavailable */
+ const char *fpd_client_get_state(struct fpd_client *client);
+ 
