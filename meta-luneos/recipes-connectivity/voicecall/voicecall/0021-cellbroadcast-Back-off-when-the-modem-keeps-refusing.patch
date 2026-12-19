@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 17 Dec 2026 13:33:15 +0100
+Subject: [PATCH] [cellbroadcast] Back off when the modem keeps refusing
+ broadcasts.
+
+A write that failed was retried every five seconds for as long as it
+kept failing. Some modems refuse to switch broadcasts on for a SIM
+every time: the Qualcomm modem of a Xiaomi Mi A1 answers the second
+SIM's activation with an error, forever. That made voicecall-manager
+and oFono send a request, and log a failure, every five seconds.
+
+Double the wait after each failure, up to five minutes. Start over at
+five seconds when a write succeeds, when topics converge, and when the
+modem, the card or oFono's interface changes, as those may well take
+what the last one refused.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ src/cellbroadcastcontroller.cpp       |  36 ++++++++-
+ src/cellbroadcastcontroller.h         |   3 +
+ tests/tst_cellbroadcastcontroller.cpp | 107 ++++++++++++++++++++++++++
+ 3 files changed, 144 insertions(+), 2 deletions(-)
+
+diff --git a/src/cellbroadcastcontroller.cpp b/src/cellbroadcastcontroller.cpp
+index 8d65349..d9cb147 100644
+--- a/src/cellbroadcastcontroller.cpp
++++ b/src/cellbroadcastcontroller.cpp
+@@ -32,6 +32,11 @@ const char AlertsEnabledSettingKey[] = "/apps/sailfish/cellbroadcast/enabled";
+ const char PoweredProperty[] = "Powered";
+ const char TopicsProperty[] = "Topics";
+ const int PropertyRetryInterval = 5000;
++// A modem that refuses to switch broadcasts on (a SIM whose modem stack has
++// no cell broadcast) refuses it every time. Back off to this, so a refusal
++// costs one request every few minutes instead of one every five seconds.
++const int MaxPropertyRetryInterval = 5 * 60 * 1000;
++const int MaxRetryBackoffShift = 6;
+ 
+ QString sanitizeKey(const QString &value)
+ {
+@@ -197,6 +202,7 @@ CellBroadcastController::CellBroadcastController(QObject *parent)
+     , m_refreshPending(false)
+     , m_resetRequested(false)
+     , m_pendingPropertyOperation(NoPropertyOperation)
++    , m_retryFailures(0)
+     , m_alertsEnabledItem(new CellBroadcastSettingItem(QString::fromLatin1(AlertsEnabledSettingKey), this))
+     , m_cellBroadcast(new CellBroadcastOfonoClient(this))
+     , m_retryTimer(new QTimer(this))
+@@ -222,6 +228,7 @@ CellBroadcastController::CellBroadcastController(QObject *parent)
+             this, [this](const QString &text, const QVariantMap &properties) {
+                 Q_EMIT emergencyBroadcast(text, properties);
+             });
++    m_retryTimer->setObjectName(QStringLiteral("cellBroadcastRetryTimer"));
+     m_retryTimer->setSingleShot(true);
+     m_retryTimer->setInterval(PropertyRetryInterval);
+     connect(m_retryTimer, &QTimer::timeout,
+@@ -278,6 +285,7 @@ void CellBroadcastController::setModemPath(const QString &path)
+     }
+     m_modemPath = path;
+     m_haveTopics = false;
++    resetRetryBackoff();
+     // QOfono starts GetProperties when a modem interface is attached. Track
+     // that implicit request instead of issuing a second query here.
+     m_refreshPending = !path.isEmpty();
+@@ -297,6 +305,7 @@ void CellBroadcastController::setImsi(const QString &imsi)
+         return;
+     }
+     m_imsi = imsi;
++    resetRetryBackoff();
+     recalculate();
+     Q_EMIT imsiChanged();
+ }
+@@ -673,6 +682,7 @@ void CellBroadcastController::cellBroadcastInterfaceDropped()
+     m_pendingPropertyOperation = NoPropertyOperation;
+     m_inFlightManagedTopics.clear();
+     m_haveTopics = false;
++    resetRetryBackoff();
+     recalculate();
+ }
+ 
+@@ -691,7 +701,7 @@ void CellBroadcastController::cellBroadcastPropertiesFinished(const QString &err
+         setErrorString(errorString);
+         m_haveTopics = false;
+         recalculate();
+-        m_retryTimer->start();
++        scheduleRetry();
+         return;
+     }
+ 
+@@ -722,10 +732,11 @@ void CellBroadcastController::cellBroadcastPropertySetFinished(const QString &pr
+         setErrorString(errorString);
+         m_haveTopics = false;
+         m_inFlightManagedTopics.clear();
+-        m_retryTimer->start();
++        scheduleRetry();
+         return;
+     }
+ 
++    m_retryFailures = 0;
+     if (operation == SetTopicsOperation) {
+         setLastManagedTopics(m_inFlightManagedTopics);
+     }
+@@ -991,6 +1002,7 @@ void CellBroadcastController::processTopicUpdate()
+             && CellBroadcastTopics::equals(state.managedTopics, previousManaged)) {
+         m_resetRequested = false;
+         m_requestedTopicRemovals.clear();
++        m_retryFailures = 0;
+         if (m_catalog.isValid()) {
+             setErrorString(QString());
+         }
+@@ -1036,6 +1048,26 @@ QVariantMap CellBroadcastController::channelMap(
+     return map;
+ }
+ 
++void CellBroadcastController::scheduleRetry()
++{
++    const int shift = qMin(m_retryFailures, MaxRetryBackoffShift);
++    m_retryTimer->start(qMin(PropertyRetryInterval << shift,
++                             MaxPropertyRetryInterval));
++    if (m_retryFailures < MaxRetryBackoffShift) {
++        ++m_retryFailures;
++    }
++}
++
++void CellBroadcastController::resetRetryBackoff()
++{
++    // A new modem, card or oFono interface may well accept what the last one
++    // refused: try it again soon instead of at the end of a long back-off.
++    m_retryFailures = 0;
++    if (m_retryTimer->isActive()) {
++        m_retryTimer->start(PropertyRetryInterval);
++    }
++}
++
+ void CellBroadcastController::setErrorString(const QString &errorString)
+ {
+     if (m_errorString == errorString) {
+diff --git a/src/cellbroadcastcontroller.h b/src/cellbroadcastcontroller.h
+index c475a10..a55b4da 100644
+--- a/src/cellbroadcastcontroller.h
++++ b/src/cellbroadcastcontroller.h
+@@ -161,6 +161,8 @@ private:
+                            bool enabled) const;
+     void setErrorString(const QString &errorString);
+     void setAvailable(bool available);
++    void scheduleRetry();
++    void resetRetryBackoff();
+ 
+ private:
+     QString m_catalogPath;
+@@ -179,6 +181,7 @@ private:
+     bool m_refreshPending;
+     bool m_resetRequested;
+     PendingPropertyOperation m_pendingPropertyOperation;
++    int m_retryFailures;
+     QString m_errorString;
+     CellBroadcastSettingItem *m_alertsEnabledItem;
+     CellBroadcastOfonoClient *m_cellBroadcast;
+diff --git a/tests/tst_cellbroadcastcontroller.cpp b/tests/tst_cellbroadcastcontroller.cpp
+index 8f4dd20..786c3a3 100644
+--- a/tests/tst_cellbroadcastcontroller.cpp
++++ b/tests/tst_cellbroadcastcontroller.cpp
+@@ -86,6 +86,7 @@ private Q_SLOTS:
+     void serializesPoweredBeforeTopics();
+     void repowersConvergedTopics();
+     void powersWhenEmptyTopicsMatch();
++    void backsOffRefusedPowerOn();
+     void removeIntentSurvivesPowerAndFailure();
+     void preservesRemovalAcrossInterfaceDrop();
+     void removesPossiblyAppliedTopicsAfterInterfaceDrop();
+@@ -269,6 +270,112 @@ void TestCellBroadcastController::powersWhenEmptyTopicsMatch()
+     QCOMPARE(transport->pendingQueryCount(), 0);
+ }
+ 
++void TestCellBroadcastController::backsOffRefusedPowerOn()
++{
++    QScopedPointer<CellBroadcastController> controller(new CellBroadcastController);
++    configureController(controller.data(), false);
++    QOfonoCellBroadcast *transport = QOfonoCellBroadcast::testInstance();
++    QVERIFY(transport);
++    const QString managed = convergeMandatoryTopics(transport);
++    QVERIFY(!managed.isEmpty());
++    QTimer *retry = controller->findChild<QTimer *>(
++                QStringLiteral("cellBroadcastRetryTimer"));
++    QVERIFY(retry);
++
++    // A modem that refuses to switch broadcasts on refuses every retry: each
++    // one waits twice as long, up to five minutes.
++    const int intervals[] = { 5000, 10000, 20000, 40000, 80000, 160000,
++                              300000, 300000 };
++    transport->changeEnabled(false);
++    for (const int interval : intervals) {
++        QCOMPARE(transport->requestCount(), 1);
++        QCOMPARE(transport->firstRequest().property, QStringLiteral("Powered"));
++        transport->finishFirstRequest(QStringLiteral("modem refused"));
++        QVERIFY(retry->isActive());
++        QCOMPARE(retry->interval(), interval);
++
++        // What the timer does when it fires.
++        retry->stop();
++        controller->refresh();
++        QCOMPARE(transport->pendingQueryCount(), 1);
++        transport->finishGetProperties(false, managed);
++    }
++
++    // Another card may accept it: retry soon, and start over.
++    transport->finishFirstRequest(QStringLiteral("modem refused"));
++    QCOMPARE(retry->interval(), 300000);
++    controller->setImsi(QStringLiteral("001010987654321"));
++    QVERIFY(retry->isActive());
++    QCOMPARE(retry->interval(), 5000);
++    retry->stop();
++    controller->refresh();
++    transport->finishGetProperties(false, managed);
++    QCOMPARE(transport->requestCount(), 1);
++    transport->finishFirstRequest(QStringLiteral("modem refused"));
++    QCOMPARE(retry->interval(), 5000);
++    retry->stop();
++    controller->refresh();
++    transport->finishGetProperties(false, managed);
++    transport->finishFirstRequest(QStringLiteral("modem refused"));
++    QCOMPARE(retry->interval(), 10000);
++
++    // So may another modem.
++    controller->setModemPath(QStringLiteral("/ril_1"));
++    QVERIFY(retry->isActive());
++    QCOMPARE(retry->interval(), 5000);
++    retry->stop();
++    QCOMPARE(transport->pendingQueryCount(), 1);
++    transport->finishGetProperties(false, managed);
++    QCOMPARE(transport->requestCount(), 1);
++    transport->finishFirstRequest(QStringLiteral("modem refused"));
++    QCOMPARE(retry->interval(), 5000);
++    retry->stop();
++    controller->refresh();
++    transport->finishGetProperties(false, managed);
++    transport->finishFirstRequest(QStringLiteral("modem refused"));
++    QCOMPARE(retry->interval(), 10000);
++
++    // So may oFono once it comes back.
++    transport->dropInterface();
++    QVERIFY(retry->isActive());
++    QCOMPARE(retry->interval(), 5000);
++    retry->stop();
++    transport->reattachInterface();
++    transport->finishGetProperties(false, managed);
++    QCOMPARE(transport->requestCount(), 1);
++    transport->finishFirstRequest(QStringLiteral("modem refused"));
++    QCOMPARE(retry->interval(), 5000);
++    retry->stop();
++    controller->refresh();
++    transport->finishGetProperties(false, managed);
++    transport->finishFirstRequest(QStringLiteral("modem refused"));
++    QCOMPARE(retry->interval(), 10000);
++
++    // A power-on that works ends the back-off.
++    retry->stop();
++    controller->refresh();
++    transport->finishGetProperties(false, managed);
++    QCOMPARE(transport->requestCount(), 1);
++    transport->applyFirstRequest();
++    transport->finishFirstRequest();
++    QCOMPARE(transport->pendingQueryCount(), 1);
++    transport->finishGetProperties(true, managed);
++    // The new card has no topics of its own on record yet. The modem took
++    // the power-on, so a refused topic write starts the back-off over.
++    QCOMPARE(transport->requestCount(), 1);
++    QCOMPARE(transport->firstRequest().property, QStringLiteral("Topics"));
++    transport->finishFirstRequest(QStringLiteral("modem refused"));
++    QCOMPARE(retry->interval(), 5000);
++    retry->stop();
++    controller->refresh();
++    transport->finishGetProperties(true, managed);
++    QCOMPARE(transport->requestCount(), 0);
++    transport->changeEnabled(false);
++    QCOMPARE(transport->requestCount(), 1);
++    transport->finishFirstRequest(QStringLiteral("modem refused"));
++    QCOMPARE(retry->interval(), 5000);
++}
++
+ void TestCellBroadcastController::removeIntentSurvivesPowerAndFailure()
+ {
+     QScopedPointer<CellBroadcastController> controller(new CellBroadcastController);
