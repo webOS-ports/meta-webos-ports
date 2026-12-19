@@ -1,0 +1,636 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qti_ims: ask the modem to register again when IMS stays
+ unregistered
+
+The modem's IMS stack does not always try again by itself. On the Mi A1
+with Wi-Fi calling, when its SIP socket could not be bound because the
+modem did not know the address yet, it dropped the REGISTER and stayed
+unregistered until the radio was cycled.
+
+While IMS is wanted and not registered, ask the modem to register again
+after a minute: first with a plain registration request, then by
+deregistering and, once that is answered, registering, which starts its
+registration from the beginning. Each wait is twice the one before, up
+to ten minutes, so a SIM without IMS service costs a request every ten
+minutes at most. A registration, IMS being asked off or the object going
+away stops it.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/qti_ims.c         | 127 +++++++++++++++++
+ unit/Makefile         |   4 +-
+ unit/fake_radio_ext.c |  52 +++++++
+ unit/fake_radio_ext.h |   5 +
+ unit/test_ims.c       | 313 ++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 500 insertions(+), 1 deletion(-)
+
+diff --git a/src/qti_ims.c b/src/qti_ims.c
+index 007e2ae..e763c52 100644
+--- a/src/qti_ims.c
++++ b/src/qti_ims.c
+@@ -52,6 +52,18 @@
+ #define DBG(fmt, ...) \
+     gutil_log(GLOG_MODULE_CURRENT, GLOG_LEVEL_ALWAYS, "ims:"fmt, ##__VA_ARGS__)
+ 
++/*
++ * How long IMS may stay unregistered while wanted before we ask the modem
++ * to register again, and the longest wait between such asks: each wait is
++ * twice the one before. Overridden in the unit tests.
++ */
++#ifndef QTI_IMS_WATCHDOG_FIRST_MS
++#  define QTI_IMS_WATCHDOG_FIRST_MS (60 * 1000)
++#endif
++#ifndef QTI_IMS_WATCHDOG_MAX_MS
++#  define QTI_IMS_WATCHDOG_MAX_MS (10 * 60 * 1000)
++#endif
++
+ 
+ typedef GObjectClass QtiImsClass;
+ typedef struct qti_ims {
+@@ -68,6 +80,10 @@ typedef struct qti_ims {
+     guint check_left; /* its answers still to come */
+     gboolean check_wrong; /* one of them differs from what we set */
+     gboolean check_failed; /* one of them could not be read */
++    guint watchdog_id; /* timeout while wanted and not registered */
++    guint watchdog_ms; /* what it was set to */
++    guint watchdog_tries; /* asks since IMS was last registered */
++    guint watchdog_req; /* deregistration of a cycle, in flight */
+ } QtiIms;
+ 
+ /* A setConfig or getConfig in flight. Not a reference to the QtiIms:
+@@ -177,6 +193,7 @@ qti_ims_result_request_destroy(
+ 
+ static void qti_ims_configure(QtiIms* self, gboolean arm);
+ static void qti_ims_check(QtiIms* self);
++static void qti_ims_watchdog_update(QtiIms* self);
+ static gint32 qti_ims_wifi_mode(QTI_IMS_WFC_PREFERENCE preference);
+ 
+ static
+@@ -211,10 +228,117 @@ qti_ims_reg_status_changed(
+         if (registered && self->wanted) {
+             qti_ims_check(self);
+         }
++        qti_ims_watchdog_update(self);
+         g_signal_emit(self, qti_ims_signals[SIGNAL_STATE_CHANGED], 0);
+     }
+ }
+ 
++/*==========================================================================*
++ * Watchdog
++ *
++ * The modem's IMS stack does not always try again by itself. When its SIP
++ * socket could not be bound (the address not known to the modem yet), it
++ * dropped the REGISTER and stayed unregistered until the radio was cycled
++ * (Mi A1, Wi-Fi calling, after an oFono restart). So while IMS is wanted
++ * and not registered, ask the modem to register again now and then: first
++ * plainly, then by deregistering and registering, which starts its
++ * registration from the beginning.
++ *==========================================================================*/
++
++static
++void
++qti_ims_watchdog_stop(
++    QtiIms* self)
++{
++    if (self->watchdog_id) {
++        g_source_remove(self->watchdog_id);
++        self->watchdog_id = 0;
++    }
++    if (self->watchdog_req) {
++        /* Its destroy clears watchdog_req */
++        qti_radio_ext_cancel(self->radio_ext, self->watchdog_req);
++        self->watchdog_req = 0;
++    }
++}
++
++static
++void
++qti_ims_watchdog_register(
++    QtiIms* self)
++{
++    qti_radio_ext_set_reg_state(self->radio_ext,
++        BINDER_EXT_IMS_REGISTRATION_ON, NULL, NULL, NULL);
++}
++
++/* The deregistration of a cycle is gone, answered or not */
++static
++void
++qti_ims_watchdog_req_destroy(
++    gpointer user_data)
++{
++    THIS(user_data)->watchdog_req = 0;
++}
++
++/* The deregistration of a cycle is done: now register */
++static
++void
++qti_ims_watchdog_deregistered(
++    QtiRadioExt* radio_ext,
++    GBinderReader* reader,
++    void* user_data)
++{
++    QtiIms* self = THIS(user_data);
++
++    if (self->wanted &&
++        self->ims_state != BINDER_EXT_IMS_STATE_REGISTERED) {
++        qti_ims_watchdog_register(self);
++    }
++}
++
++static
++gboolean
++qti_ims_watchdog_fire(
++    gpointer user_data)
++{
++    QtiIms* self = THIS(user_data);
++    const guint waited = self->watchdog_ms;
++
++    self->watchdog_id = 0;
++    self->watchdog_tries++;
++    if (self->watchdog_tries == 1) {
++        ofono_info("%s: IMS not registered for %u s, asking the modem to "
++            "register", self->slot, waited / 1000);
++        qti_ims_watchdog_register(self);
++    } else if (!self->watchdog_req) {
++        ofono_info("%s: IMS still not registered after %u s, asking the "
++            "modem to deregister and register", self->slot, waited / 1000);
++        self->watchdog_req = qti_radio_ext_set_reg_state(self->radio_ext,
++            BINDER_EXT_IMS_REGISTRATION_OFF, qti_ims_watchdog_deregistered,
++            qti_ims_watchdog_req_destroy, self);
++    }
++    self->watchdog_ms = MIN(waited * 2, QTI_IMS_WATCHDOG_MAX_MS);
++    self->watchdog_id = g_timeout_add(self->watchdog_ms,
++        qti_ims_watchdog_fire, self);
++    return G_SOURCE_REMOVE;
++}
++
++/* Runs while wanted and not registered; a registration starts it afresh */
++static
++void
++qti_ims_watchdog_update(
++    QtiIms* self)
++{
++    if (!self->radio_ext || !self->wanted ||
++        self->ims_state == BINDER_EXT_IMS_STATE_REGISTERED) {
++        qti_ims_watchdog_stop(self);
++        self->watchdog_tries = 0;
++    } else if (!self->watchdog_id && !self->watchdog_tries) {
++        self->watchdog_ms = QTI_IMS_WATCHDOG_FIRST_MS;
++        self->watchdog_id = g_timeout_add(self->watchdog_ms,
++            qti_ims_watchdog_fire, self);
++    }
++}
++
+ 
+ static
+ void
+@@ -562,6 +686,7 @@ qti_ims_set_registration(
+     if (enabled) {
+         qti_ims_configure(self, TRUE);
+     }
++    qti_ims_watchdog_update(self);
+ 
+     // update the state
+     g_signal_emit(self, qti_ims_signals[SIGNAL_GET_STATE], 0);
+@@ -729,6 +854,7 @@ qti_ims_new(
+         qti_ims_get_registrations(BINDER_EXT_IMS(self), NULL);
+         qti_ims_check(self);
+     }
++    qti_ims_watchdog_update(self);
+ 
+     return BINDER_EXT_IMS(self);
+ }
+@@ -744,6 +870,7 @@ qti_ims_finalize(
+ {
+     QtiIms* self = THIS(object);
+ 
++    qti_ims_watchdog_stop(self);
+     g_free(self->slot);
+     /* Cancelling frees them, they are all in radio_ext's table */
+     if (self->config_reqs) {
+diff --git a/unit/Makefile b/unit/Makefile
+index 173e1bc..a10a9d2 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -35,8 +35,10 @@ test_ims_call: test_ims_call.c ../src/qti_ims_call.c ../src/qti_conf_info.c $(FA
+ test_ims_sms: test_ims_sms.c ../src/qti_ims_sms.c $(FAKE)
+ 	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_ims_sms.c fake_radio_ext.c $(LIBS)
+ 
++# The watchdog's waits in milliseconds instead of minutes
+ test_ims: test_ims.c ../src/qti_ims.c $(FAKE)
+-	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_ims.c fake_radio_ext.c $(LIBS)
++	$(CC) $(CFLAGS) $(EXT_CFLAGS) -DQTI_IMS_WATCHDOG_FIRST_MS=200 \
++	  -DQTI_IMS_WATCHDOG_MAX_MS=800 -o $@ test_ims.c fake_radio_ext.c $(LIBS)
+ 
+ test_regtech: test_regtech.c ../src/qti_regtech.c ../src/qti_regtech.h
+ 	$(CC) $(CFLAGS) $(EXT_CFLAGS) -o $@ test_regtech.c $(LIBS)
+diff --git a/unit/fake_radio_ext.c b/unit/fake_radio_ext.c
+index 86c82ef..783d4fb 100644
+--- a/unit/fake_radio_ext.c
++++ b/unit/fake_radio_ext.c
+@@ -399,6 +399,58 @@ qti_radio_ext_cancel(
+     }
+ }
+ 
++guint
++fake_radio_ext_count(
++    QtiRadioExt* self,
++    FAKE_REQ_KIND kind,
++    guint arg)
++{
++    GHashTableIter it;
++    gpointer value;
++    guint n = 0;
++
++    g_hash_table_iter_init(&it, self->requests);
++    while (g_hash_table_iter_next(&it, NULL, &value)) {
++        const FakeReq* req = value;
++
++        if (req->kind == kind && req->arg == arg) {
++            n++;
++        }
++    }
++    return n;
++}
++
++guint
++fake_radio_ext_complete_all(
++    QtiRadioExt* self,
++    FAKE_REQ_KIND kind,
++    guint arg)
++{
++    guint n = 0;
++
++    for (;;) {
++        GHashTableIter it;
++        gpointer value;
++        guint id = 0;
++
++        /* Ids grow: the smallest matching one is the oldest */
++        g_hash_table_iter_init(&it, self->requests);
++        while (g_hash_table_iter_next(&it, NULL, &value)) {
++            const FakeReq* req = value;
++
++            if (req->kind == kind && req->arg == arg &&
++                (!id || req->id < id)) {
++                id = req->id;
++            }
++        }
++        if (!id) {
++            return n;
++        }
++        fake_radio_ext_complete(self, id, 0, NULL);
++        n++;
++    }
++}
++
+ gboolean
+ qti_radio_ext_result_ok(
+     QtiRadioExt* self,
+diff --git a/unit/fake_radio_ext.h b/unit/fake_radio_ext.h
+index f68f7cd..77b4595 100644
+--- a/unit/fake_radio_ext.h
++++ b/unit/fake_radio_ext.h
+@@ -43,6 +43,11 @@ QtiRadioExt* fake_radio_ext_new(void);
+ guint fake_radio_ext_pending(QtiRadioExt* radio);
+ guint fake_radio_ext_cancelled(QtiRadioExt* radio);
+ const FakeReq* fake_radio_ext_find(QtiRadioExt* radio, FAKE_REQ_KIND kind);
++/* How many requests of that kind with that argument are in flight */
++guint fake_radio_ext_count(QtiRadioExt* radio, FAKE_REQ_KIND kind, guint arg);
++/* Completes every request of that kind and argument, oldest first */
++guint fake_radio_ext_complete_all(QtiRadioExt* radio, FAKE_REQ_KIND kind,
++    guint arg);
+ /* The newest set/getConfig of that item */
+ const FakeReq* fake_radio_ext_find_config(QtiRadioExt* radio,
+     FAKE_REQ_KIND kind, gint32 item);
+diff --git a/unit/test_ims.c b/unit/test_ims.c
+index 7e1a7d6..9b69526 100644
+--- a/unit/test_ims.c
++++ b/unit/test_ims.c
+@@ -1107,6 +1107,305 @@ test_start_asked_off(void)
+     g_object_unref(radio);
+ }
+ 
++
++/*==========================================================================*
++ * Watchdog (200 ms first, 800 ms at most in these tests)
++ *==========================================================================*/
++
++static
++gboolean
++test_quit(
++    gpointer loop)
++{
++    g_main_loop_quit(loop);
++    return G_SOURCE_REMOVE;
++}
++
++/* Runs the main loop for ms milliseconds */
++static
++void
++test_run(
++    guint ms)
++{
++    GMainLoop* loop = g_main_loop_new(NULL, FALSE);
++
++    g_timeout_add(ms, test_quit, loop);
++    g_main_loop_run(loop);
++    g_main_loop_unref(loop);
++}
++
++#define TEST_ON BINDER_EXT_IMS_REGISTRATION_ON
++#define TEST_OFF BINDER_EXT_IMS_REGISTRATION_OFF
++
++static
++guint
++test_asks(
++    QtiRadioExt* radio,
++    BINDER_EXT_IMS_REGISTRATION reg)
++{
++    return fake_radio_ext_count(radio, FAKE_REQ_SET_REG_STATE, reg);
++}
++
++/* Unregistered past the first wait: one plain ask to register */
++static
++void
++test_watchdog_registers(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    test_run(100);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,0);
++    test_run(200);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,1);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,0);
++
++    binder_ext_ims_unref(ext);
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_ON);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* Still unregistered: deregister, and register once that is answered */
++static
++void
++test_watchdog_cycles(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    test_run(250); /* first ask */
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_ON);
++    test_run(450); /* second, 400 ms later */
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,1);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,0);
++    g_assert_cmpuint(fake_radio_ext_complete_all(radio,
++        FAKE_REQ_SET_REG_STATE, TEST_OFF), == ,1);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,1);
++    g_assert_cmpuint(THIS(ext)->watchdog_req, == ,0);
++
++    binder_ext_ims_unref(ext);
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_ON);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* Each wait twice the one before, up to the longest */
++static
++void
++test_watchdog_backoff(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++    QtiIms* self = THIS(ext);
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    g_assert_cmpuint(self->watchdog_ms, == ,200);
++    test_run(250);
++    g_assert_cmpuint(self->watchdog_tries, == ,1);
++    g_assert_cmpuint(self->watchdog_ms, == ,400);
++    test_run(450);
++    g_assert_cmpuint(self->watchdog_tries, == ,2);
++    g_assert_cmpuint(self->watchdog_ms, == ,800);
++    test_run(850);
++    g_assert_cmpuint(self->watchdog_tries, == ,3);
++    g_assert_cmpuint(self->watchdog_ms, == ,800);
++
++    binder_ext_ims_unref(ext);
++    g_object_unref(radio);
++}
++
++/* A deregistration not yet answered: no second one on top */
++static
++void
++test_watchdog_one_cycle_at_a_time(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    test_run(250 + 450 + 850);
++    g_assert_cmpuint(THIS(ext)->watchdog_tries, == ,3);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,1);
++
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,0);
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_ON);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* A deregistration that ends unanswered does not block the next cycle */
++static
++void
++test_watchdog_cycle_dropped(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++    const FakeReq* req;
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    test_run(250 + 450);
++    req = fake_radio_ext_find(radio, FAKE_REQ_SET_REG_STATE);
++    g_assert_nonnull(req);
++    g_assert_cmpuint(req->arg, == ,TEST_OFF);
++    qti_radio_ext_cancel(radio, req->id); /* gone, no answer */
++    g_assert_cmpuint(THIS(ext)->watchdog_req, == ,0);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,1); /* the first ask */
++    test_run(850);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,1);
++
++    binder_ext_ims_unref(ext);
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_ON);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* Registered before the first wait is up: nothing asked */
++static
++void
++test_watchdog_registered(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    test_run(100);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    g_assert_cmpuint(THIS(ext)->watchdog_id, == ,0);
++    test_complete_all(radio); /* the settings read-back */
++    test_run(600);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,0);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,0);
++
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* Registered while a cycle's deregistration is out: it is cancelled and
++ * no registration follows */
++static
++void
++test_watchdog_registered_mid_cycle(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++    const guint cancelled = fake_radio_ext_cancelled(radio);
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    test_run(250);
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_ON);
++    test_run(450);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,1);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,0);
++    g_assert_cmpuint(fake_radio_ext_cancelled(radio), == ,cancelled + 1);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,0);
++    g_assert_cmpuint(THIS(ext)->watchdog_tries, == ,0);
++
++    binder_ext_ims_unref(ext);
++    test_complete_all(radio);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* Lost again later: the first ask is a plain one again, after the first
++ * wait again */
++static
++void
++test_watchdog_lost_again(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    test_run(250 + 450);
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_OFF);
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_ON);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_REGISTERED);
++    test_complete_all(radio);
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    g_assert_cmpuint(THIS(ext)->watchdog_ms, == ,200);
++    test_run(250);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,1);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,0);
++
++    binder_ext_ims_unref(ext);
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_ON);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* Asked off: no watchdog; asked on again: it runs again */
++static
++void
++test_watchdog_asked_off(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++    const BinderExtImsInterface* iface = BINDER_EXT_IMS_GET_IFACE(ext);
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    g_assert_cmpuint(iface->set_registration(ext, TEST_OFF, NULL, NULL,
++        NULL), != ,0);
++    g_assert_cmpuint(THIS(ext)->watchdog_id, == ,0);
++    test_run(600);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,0);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,1); /* oFono's own */
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_OFF);
++
++    g_assert_cmpuint(iface->set_registration(ext, TEST_ON, NULL, NULL,
++        NULL), != ,0);
++    test_complete_all(radio); /* the settings and oFono's ask */
++    g_assert_cmpuint(THIS(ext)->watchdog_id, != ,0);
++    test_run(250);
++    g_assert_cmpuint(test_asks(radio, TEST_ON), == ,1);
++
++    binder_ext_ims_unref(ext);
++    test_complete_all(radio);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* Freed with the timer running and a cycle out: nothing runs afterwards */
++static
++void
++test_watchdog_finalize(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++    const guint cancelled = fake_radio_ext_cancelled(radio);
++
++    fake_radio_ext_emit_reg_status(radio, QTI_RADIO_REG_STATE_NOT_REGISTERED);
++    test_run(250 + 450);
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,1);
++    binder_ext_ims_unref(ext);
++    g_assert_cmpuint(fake_radio_ext_cancelled(radio), == ,cancelled + 1);
++    test_run(1000); /* a timer left behind would run on freed memory */
++    g_assert_cmpuint(test_asks(radio, TEST_OFF), == ,0);
++    fake_radio_ext_complete_all(radio, FAKE_REQ_SET_REG_STATE, TEST_ON);
++    g_assert_cmpuint(fake_radio_ext_pending(radio), == ,0);
++    g_object_unref(radio);
++}
++
++/* With no answer to the start-up state query the watchdog runs too */
++static
++void
++test_watchdog_start(void)
++{
++    QtiRadioExt* radio = fake_radio_ext_new();
++    BinderExtIms* ext = test_ims_new(radio, QTI_IMS_WFC_PREFERENCE_NONE);
++
++    g_assert_cmpint(THIS(ext)->ims_state, == ,BINDER_EXT_IMS_STATE_UNKNOWN);
++    g_assert_cmpuint(THIS(ext)->watchdog_id, != ,0);
++
++    binder_ext_ims_unref(ext);
++    g_object_unref(radio);
++}
++
+ int
+ main(
+     int argc,
+@@ -1137,5 +1436,19 @@ main(
+     g_test_add_func("/ims/start_settings_right", test_start_settings_right);
+     g_test_add_func("/ims/start_settings_wrong", test_start_settings_wrong);
+     g_test_add_func("/ims/start_asked_off", test_start_asked_off);
++    g_test_add_func("/ims/watchdog_registers", test_watchdog_registers);
++    g_test_add_func("/ims/watchdog_cycles", test_watchdog_cycles);
++    g_test_add_func("/ims/watchdog_backoff", test_watchdog_backoff);
++    g_test_add_func("/ims/watchdog_one_cycle_at_a_time",
++        test_watchdog_one_cycle_at_a_time);
++    g_test_add_func("/ims/watchdog_cycle_dropped",
++        test_watchdog_cycle_dropped);
++    g_test_add_func("/ims/watchdog_registered", test_watchdog_registered);
++    g_test_add_func("/ims/watchdog_registered_mid_cycle",
++        test_watchdog_registered_mid_cycle);
++    g_test_add_func("/ims/watchdog_lost_again", test_watchdog_lost_again);
++    g_test_add_func("/ims/watchdog_asked_off", test_watchdog_asked_off);
++    g_test_add_func("/ims/watchdog_finalize", test_watchdog_finalize);
++    g_test_add_func("/ims/watchdog_start", test_watchdog_start);
+     return g_test_run();
+ }
