@@ -18,7 +18,7 @@ WEBRUNTIME_REPO_VERSION = "158"
 # tarball carries third_party/litert's prebuilt binaries as Git LFS pointers
 # with no objects behind them, and nothing here uses them.
 SRC_URI = "git://github.com/webos-ports/chromium158.git;protocol=https;branch=main;name=chromium;lfs=0"
-SRCREV = "fbe6244b4a3668fe9dc216150580901049677de6"
+SRCREV = "065ca1ef193e7e23f5a7f8f5088d611c7f583599"
 
 # The prebuilt toolchains below are too big for GitHub (100 MiB per file), so
 # they stay out of the repo and come from the release tarball of the same
@@ -89,3 +89,8 @@ do_configure:prepend() {
 SRC_URI:append:halium = " \
     file://158/0001-Halium-let-a-device-opt-out-of-the-low-4GB-reservation.patch \
 "
+
+# The browser shell (Atlas) follows the per-device ANGLE switch WebAppMgr
+# already reads (WAM_USE_ANGLE=1 in /etc/wam/devices/<device>.conf, from the
+# wam recipe), so the browser gets WebGL wherever web apps do.
+SRC_URI += "file://158/0002-webOS-browser-shell-follow-the-per-device-ANGLE-switch.patch"
