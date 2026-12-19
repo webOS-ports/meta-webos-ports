@@ -12,7 +12,10 @@
 # LICENSE@@@
 #
 if [[ -z ${CAMERA_REGISTRY_PATH} ]]; then
-    REGISTRY_PATH="/mnt/lg/cmn_data/camera/camera_plugin_registry.json"
+    # The same default as the camera service's (com.webos.service.camera.bb):
+    # /var/lib/camera, not webOS TV's /mnt/lg, which is on a read-only rootfs
+    # on LuneOS.
+    REGISTRY_PATH="/var/lib/camera/camera_plugin_registry.json"
 else
     REGISTRY_PATH="${CAMERA_REGISTRY_PATH}"
 fi
@@ -24,7 +27,7 @@ logger "Checking camera plugins registry file: ${REGISTRY_PATH}"
 if [ ! -f ${REGISTRY_PATH} ] || [ ! -f ${CAMERA_REGISTRY_STAMP} ] ; then
     logger "Building camera plugins registry file"
     # This service runs early (DefaultDependencies=no) and the registry lives at
-    # a webOS-TV path (/mnt/lg/...) that does not exist on LuneOS; /var/tmp for
+    # directory (/var/lib/camera) that may not exist yet; /var/tmp for
     # the inspector log may not exist yet either. Without these dirs the
     # redirection fails so camera-plugin-inspect never runs, the registry is
     # never written, and com.webos.service.camera loads zero HAL plugins

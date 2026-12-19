@@ -49,6 +49,22 @@ PACKAGECONFIG:append = " \
 
 FILES:${PN} += "${datadir}/dbus-1/system.d/com.webos.MemoryManager1.conf"
 
+# provision.conf makes /root and /root/.ssh at every boot, for an SSH key passed
+# in as the ssh.authorized_keys.root credential. Root's home on LuneOS is
+# /home/root (ROOT_HOME in luneos.conf), where sshd and our own keys
+# (LUNEOS_SSH_AUTHORIZED_KEYS, developer mode) are, and LuneOS passes no
+# credentials, so a key put in /root would never be used. On a read-only rootfs
+# the lines only log two failures per boot. The rest of the file stays.
+do_install:append() {
+    f=${D}${nonarch_libdir}/tmpfiles.d/provision.conf
+    if [ -f $f ]; then
+        sed -i -e '/^# Provision SSH key for root$/d' -e '\#^[^#]* /root\(/\| \)#d' $f
+        if grep -q '/root' $f; then
+            bbfatal "provision.conf still names /root"
+        fi
+    fi
+}
+
 # By default systemd's Predictable Network Interface Names policy configured for qemu
 # Currently we don't support this policy in qemu, so removing from systemd's configuration
 do_install:append:qemuall() {

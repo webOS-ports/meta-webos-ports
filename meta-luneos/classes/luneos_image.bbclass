@@ -83,8 +83,9 @@ ROOTFS_POSTPROCESS_COMMAND += "luneos_ssh_local_password"
 #     LUNEOS_SSH_AUTHORIZED_KEYS = "/home/me/.ssh/id_ed25519.pub /home/me/.ssh/work.pub"
 # Public key FILES on the build host, separated by spaces, each holding one or
 # more key lines. They go to root's home as the image's /etc/passwd has it
-# (/root), .ssh 0700 and authorized_keys 0600, root's; every line is checked as
-# org.webosports.service.devmode checks a key added in Settings. Empty by
+# (/home/root, ROOT_HOME in luneos.conf), .ssh 0700 and authorized_keys 0600,
+# root's; every line is checked as org.webosports.service.devmode checks a key
+# added in Settings. Empty by
 # default: an image that leaves your desk must not carry anyone's key.
 LUNEOS_SSH_AUTHORIZED_KEYS ??= ""
 
@@ -114,6 +115,44 @@ python luneos_ssh_modes_qa() {
         bb.fatal('SSH files open to others in the image:\n  ' + '\n  '.join(problems))
 }
 ROOTFS_POSTPROCESS_COMMAND += "luneos_ssh_modes_qa"
+
+# The ldconfig at the end of do_rootfs runs under pseudo, chroots into the
+# image, and deletes every link in a library directory whose name has ".so."
+# and whose target it cannot stat there. pdk-installer's /lib/ld-linux.so.3
+# points into the PDK sysroot, which is only downloaded on the device, so no
+# image ever had it: pdk-run then started every title as "loader ./game", and
+# on the Q25 16 titles that ran on the BraX3 died at launch. Put back, after
+# that ldconfig, each such link an installed package lists and the image lacks.
+python luneos_restore_lib_links() {
+    import stat
+    rootfs = d.getVar('IMAGE_ROOTFS')
+    info = os.path.join(rootfs, d.getVar('OPKGLIBDIR').lstrip('/'), 'opkg', 'info')
+    if not os.path.isdir(info):
+        return
+    libdirs = {d.getVar(v) for v in ('base_libdir', 'libdir', 'nonarch_base_libdir', 'nonarch_libdir')}
+    for name in sorted(os.listdir(info)):
+        if not name.endswith('.list'):
+            continue
+        with open(os.path.join(info, name)) as f:
+            for line in f:
+                fields = line.rstrip('\n').split('\t')
+                if len(fields) != 3:
+                    continue
+                path, mode, target = fields
+                try:
+                    if not stat.S_ISLNK(int(mode, 8)):
+                        continue
+                except ValueError:
+                    continue
+                if os.path.dirname(path) not in libdirs or '.so.' not in os.path.basename(path):
+                    continue
+                full = rootfs + path
+                if os.path.lexists(full):
+                    continue
+                os.symlink(target, full)
+                bb.note('%s: %s -> %s put back (ldconfig removed it)' % (name[:-len('.list')], path, target))
+}
+IMAGE_PREPROCESS_COMMAND += "luneos_restore_lib_links"
 
 # We're using devtmpfs so are not required to have a minimal populated /dev in our images
 USE_DEVFS = "1"

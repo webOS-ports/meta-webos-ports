@@ -14,7 +14,11 @@ webos_enable_devmode() {
     # org.webosports.service.devmode keeps it; adbd needs both flags
     # (android-tools_35%.bbappend), so turning either off in Settings sticks.
     touch ${IMAGE_ROOTFS}/var/usb-debugging-enabled
-    touch ${IMAGE_ROOTFS}/.writable_image
+    # A writable rootfs for the machines that do not get read-only-rootfs
+    # (luneos-image.inc); with the feature, / stays read-only here as well.
+    if ${@bb.utils.contains('IMAGE_FEATURES', 'read-only-rootfs', 'false', 'true', d)}; then
+        touch ${IMAGE_ROOTFS}/.writable_image
+    fi
 }
 
 ROOTFS_POSTPROCESS_COMMAND += "webos_enable_devmode"

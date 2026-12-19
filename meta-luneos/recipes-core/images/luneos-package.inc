@@ -58,6 +58,15 @@ do_deploy() {
 
     cp ${DEPLOY_DIR_IMAGE}/busybox-static ${WORKDIR}/build/
 
+    # The space the unpacked rootfs takes on /data, in KiB: every regular file
+    # rounded up to 4 KiB blocks, plus a block per directory. webos_deploy.sh
+    # uses it to decide whether the old rootfs can stay while the new one is
+    # unpacked, has to go first, or whether the new one does not fit at all.
+    # Not a pipe, so that a tar failure fails the task.
+    tar -tvz --numeric-owner -f $IMG > ${WORKDIR}/rootfs-listing.txt
+    awk '/^-/ { kb += int(($3 + 4095) / 4096) * 4 } /^d/ { kb += 4 } END { print kb }' \
+        ${WORKDIR}/rootfs-listing.txt > ${WORKDIR}/build/webos-rootfs.size
+
     sed -i -e s:\#\#\#BOOT_PARTITION\#\#\#:${ANDROID_BOARD_BOOTIMAGE_PARTITION}:g \
         ${WORKDIR}/build/META-INF/com/google/android/updater-script
 
