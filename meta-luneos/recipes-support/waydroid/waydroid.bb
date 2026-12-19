@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r42"
+PR = "r43"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -180,6 +180,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-prepare.sh \
     file://waydroid-luneos-nfc-handoff \
     file://waydroid-container-nfc-handoff.conf \
+    file://luneos-waydroid-enabled.conf \
     file://waydroid-luneos-prepare.service \
     file://waydroid-luneos-session.sh \
     file://waydroid-luneos-session-env.sh \
@@ -269,6 +270,14 @@ do_install() {
     # that install_luneos ships, without shadowing the unit itself.
     install -d ${D}${systemd_system_unitdir}/waydroid-container.service.d
     install -m 0644 ${UNPACKDIR}/waydroid-container-nfc-handoff.conf ${D}${systemd_system_unitdir}/waydroid-container.service.d/nfc-handoff.conf
+    # Skip every Waydroid unit on a device whose deviceinfo turns Waydroid off
+    # (luneos-device-config's generators/39-waydroid).
+    for unit in waydroid-container waydroid-luneos-prepare waydroid-luneos-init \
+                waydroid-luneos-session waydroid-luneos-launchd waydroid-luneos-thaw; do
+        install -d ${D}${systemd_system_unitdir}/$unit.service.d
+        install -m 0644 ${UNPACKDIR}/luneos-waydroid-enabled.conf \
+            ${D}${systemd_system_unitdir}/$unit.service.d/50-luneos-waydroid-enabled.conf
+    done
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-session.sh ${D}${libexecdir}/waydroid-luneos-session
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-session-env.sh ${D}${libexecdir}/waydroid-luneos-session-env
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-app.sh ${D}${libexecdir}/waydroid-luneos-app
