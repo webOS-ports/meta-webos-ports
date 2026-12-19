@@ -26,6 +26,40 @@
 # comes up, which may be before we run) the WQE_PROFILES ids are answered,
 # met at WQE_RSSI_MET dBm and not met below WQE_RSSI_LOST.
 #
+# IMS also asks for no profiles at all while the modem's own Wi-Fi calling
+# switch is off: the "Voice WiFi" setting of its IMS settings service (QMI
+# 0x12, Set 0x8f TLV 0x14 / Get 0x90 TLV 0x15, per subscription after Bind
+# 0x98). A modem's default carrier config can have it off, and the modem
+# applies that config again at every start: Mi A1, 15 Dec 2026, after a
+# failed carrier config activation slot 1 stayed on LTE at -50 dBm. qcril
+# cannot set it there (its setConfig WIFI_CALL answers "Invalid item"), so
+# this keeps it on for the WIFI_CALLING_SUBS subscriptions, checking every
+# IMSS_CHECK seconds so a modem restart is covered too.
+#
+# IMS also stays off a subscription whose voice domain preference (NAS
+# System Selection Preference, Get 0x34 TLV 0x20 / Set 0x33 TLV 0x23, per
+# subscription after Bind 0x45) is "CS preferred": the modem then never
+# registers IMS there, on LTE or Wi-Fi. Mi A1, 16 Dec 2026: slot 1 had "PS
+# preferred" and slot 2 "CS preferred" with no carrier config active on
+# either; setting slot 2 to "PS preferred" registered its IMS within 5 s.
+# So "CS preferred" becomes "PS preferred" on the VOICE_PS_SUBS
+# subscriptions, until the next power cycle (Set TLV 0x17 = 0, nothing is
+# written to the modem's NV), checked with the Wi-Fi calling switch. "PS
+# preferred" still falls back to CS where IMS is not there; "CS only" and
+# "PS only" are left alone.
+#
+# DSD keeps the WQE requests of each subscription apart, and a client that
+# has not bound to one (DSD 0x27, TLV 0x01 u32: 1 = slot 1, 2 = slot 2) only
+# hears and answers those of the first. A second subscription then never
+# gets an answer: Mi A1, 17 Dec 2026, after slot 2's SIM came back (tray out
+# and in) its IMS preferred Wi-Fi, waited for an answer that never came and
+# never set up its PDN, on LTE or Wi-Fi, until the next reboot. (At boot it
+# happened not to wait, because Wi-Fi came up after IMS had chosen LTE.)
+# So there is one client per WQE_SUBS subscription; one the modem refuses
+# to bind to is left out, and with none left (or WQE_SUBS empty) one
+# unbound client answers as before. The Mi A1 modem accepts any number
+# here, so a client on a subscription without a SIM just hears nothing.
+#
 # Run by luneos-vowifi-qti-wqe.service, only where the adaptation sets
 # deviceinfo_vowifi_qti_iwlan="true".
 import ctypes
@@ -41,6 +75,7 @@ import time
 
 IFACE = 'wlan0'
 QMI_DSD = 0x2a
+DSD_BIND_SUBSCRIPTION = 0x27
 DSD_INDICATION_REGISTER = 0x38
 DSD_WQE_PROFILE_IND = 0x3f
 DSD_SET_WQE_PROFILE_QUALITY_STATUS = 0x43
@@ -68,6 +103,33 @@ def env_int(name, default):
 WQE_RSSI_MET = env_int('WQE_RSSI_MET', -80)
 WQE_RSSI_LOST = env_int('WQE_RSSI_LOST', -85)
 WQE_HYSTERESIS = env_int('WQE_HYSTERESIS', 3)
+# Subscriptions (0 = slot 1) whose Wi-Fi calling switch is kept on
+WIFI_CALLING_SUBS = tuple(int(x) for x in
+                          os.environ.get('WIFI_CALLING_SUBS', '0').split() if x.isdigit())
+QMI_IMSS = 0x12
+IMSS_SET_SERVICES = 0x8f
+IMSS_GET_SERVICES = 0x90
+IMSS_BIND = 0x98
+IMSS_SET_VOWIFI = 0x14
+IMSS_GET_VOWIFI = 0x15
+IMSS_CHECK = 60
+# Subscriptions whose voice domain preference is kept off "CS preferred"
+VOICE_PS_SUBS = tuple(int(x) for x in
+                      os.environ.get('VOICE_PS_SUBS', '0 1').split() if x.isdigit())
+QMI_NAS = 0x03
+NAS_SET_SYSTEM_SELECTION = 0x33
+NAS_GET_SYSTEM_SELECTION = 0x34
+NAS_BIND = 0x45
+NAS_GET_VOICE_DOMAIN = 0x20
+NAS_SET_VOICE_DOMAIN = 0x23
+NAS_SET_DURATION = 0x17
+NAS_DURATION_POWER_CYCLE = 0
+VOICE_DOMAIN = {0: 'CS only', 1: 'PS only', 2: 'CS preferred', 3: 'PS preferred'}
+VOICE_CS_PREFERRED = 2
+VOICE_PS_PREFERRED = 3
+# DSD subscriptions (1 = slot 1) whose WQE requests are answered
+WQE_SUBS = tuple(int(x) for x in
+                 os.environ.get('WQE_SUBS', '1 2').split() if x.isdigit())
 DEFAULT_PROFILES = tuple(int(p, 0) for p in
                          os.environ.get('WQE_PROFILES', '18 19 20 35').split())
 
@@ -112,8 +174,8 @@ def parse_tlvs(buf):
     return out
 
 
-class Dsd:
-    """A QMI DSD client that keeps the indications it sees while waiting"""
+class Qmi:
+    """A QMI client that keeps the indications it sees while waiting"""
 
     def __init__(self, node, port):
         self.sock = socket.socket(AF_MSM_IPC, socket.SOCK_DGRAM)
@@ -145,6 +207,10 @@ class Dsd:
 
     def call(self, msg, body, timeout=2.0):
         """The QMI result code of a request, -1 without an answer"""
+        return self.request(msg, body, timeout)[0]
+
+    def request(self, msg, body, timeout=2.0):
+        """(QMI result code, response TLVs), (-1, {}) without an answer"""
         self.send(msg, body)
         txn = self.txn
         end = time.monotonic() + timeout
@@ -157,8 +223,8 @@ class Dsd:
                 self.inds.append((rmsg, tlvs))
             elif typ == 2 and rtxn == txn and rmsg == msg:
                 res = tlvs.get(0x02, b'')
-                return struct.unpack('<HH', res)[1] if len(res) == 4 else -1
-        return -1
+                return (struct.unpack('<HH', res)[1] if len(res) == 4 else -1), tlvs
+        return -1, {}
 
     def next_ind(self, timeout):
         if self.inds:
@@ -187,7 +253,8 @@ def s16(v):
 class Profiles:
     """The profiles DSD asked about, and what we last told it"""
 
-    def __init__(self):
+    def __init__(self, name):
+        self.name = name
         # id -> (met at or above, not met below), or None without thresholds
         self.thresholds = {p: (WQE_RSSI_MET, WQE_RSSI_LOST) for p in DEFAULT_PROFILES}
         self.described = False
@@ -210,8 +277,9 @@ class Profiles:
             lost = met if lost is None else lost
             th = (max(met, lost), min(met, lost) - WQE_HYSTERESIS)
         if self.thresholds.get(pid, ()) != th:
-            log('WQE profile %d: %s' % (pid, 'met at %d dBm, not met below %d' % th
-                                        if th else 'no RSSI condition'))
+            log('WQE profile %d on %s: %s' % (pid, self.name,
+                                              'met at %d dBm, not met below %d' % th
+                                              if th else 'no RSSI condition'))
         self.thresholds[pid] = th
         self.results.pop(pid, None)
 
@@ -222,7 +290,8 @@ class Profiles:
             return
         wanted = any(v)
         if wanted != self.wanted:
-            log('modem %s WQE answers' % ('wants' if wanted else 'wants no'))
+            log('modem %s WQE answers on %s' % ('wants' if wanted else 'wants no',
+                                                self.name))
         self.wanted = wanted
         self.results = {}
 
@@ -244,6 +313,104 @@ class Profiles:
         return out
 
 
+class Keeper:
+    """Keeps a per-subscription modem setting, every IMSS_CHECK seconds,
+    logging only changes"""
+
+    SERVICE = None
+    WHAT = ''
+    NO_SERVICE = ''
+
+    def __init__(self, subs):
+        self.subs = subs
+        self.last = 0.0
+        self.state = {}
+
+    def check(self):
+        now = time.monotonic()
+        if not self.subs or (self.last and now - self.last < IMSS_CHECK):
+            return
+        self.last = now
+        srv = lookup(self.SERVICE)
+        if srv is None:
+            self.note(None, self.NO_SERVICE)
+            return
+        for sub in self.subs:
+            self.note(sub, self.keep(srv, sub))
+
+    def keep(self, srv, sub):
+        raise NotImplementedError
+
+    def note(self, sub, state):
+        if self.state.get(sub) != state or state.startswith('switched'):
+            log('%s%s: %s' % (self.WHAT, '' if sub is None else
+                              ' on subscription %d' % sub, state))
+        self.state[sub] = state
+
+
+class WifiCalling(Keeper):
+    """Keeps the modem's Wi-Fi calling switch on"""
+
+    SERVICE = QMI_IMSS
+    WHAT = 'Wi-Fi calling'
+    NO_SERVICE = 'no IMS settings service'
+
+    def keep(self, srv, sub):
+        return self.keep_on(srv, sub)
+
+    @staticmethod
+    def keep_on(srv, sub):
+        imss = Qmi(*srv)
+        try:
+            rc = imss.call(IMSS_BIND, tlv(0x01, struct.pack('<I', sub)))
+            if rc != 0:
+                return 'bind failed (%d)' % rc
+            rc, tlvs = imss.request(IMSS_GET_SERVICES, b'')
+            on = tlvs.get(IMSS_GET_VOWIFI)
+            if rc != 0 or on is None:
+                return 'unreadable (%d)' % rc
+            if on != b'\x00':
+                return 'on'
+            rc = imss.call(IMSS_SET_SERVICES, tlv(IMSS_SET_VOWIFI, b'\x01'))
+            return 'switched on' if rc == 0 else 'off, switching on failed (%d)' % rc
+        except OSError as e:
+            return 'unreachable (%s)' % e
+        finally:
+            imss.close()
+
+
+class VoiceDomain(Keeper):
+    """Keeps the voice domain preference off CS preferred"""
+
+    SERVICE = QMI_NAS
+    WHAT = 'Voice domain'
+    NO_SERVICE = 'no NAS service'
+
+    def keep(self, srv, sub):
+        nas = Qmi(*srv)
+        try:
+            rc = nas.call(NAS_BIND, tlv(0x01, struct.pack('<B', sub)))
+            if rc != 0:
+                return 'bind failed (%d)' % rc
+            rc, tlvs = nas.request(NAS_GET_SYSTEM_SELECTION, b'')
+            v = tlvs.get(NAS_GET_VOICE_DOMAIN, b'')
+            if rc != 0 or len(v) != 4:
+                return 'unreadable (%d)' % rc
+            pref = struct.unpack('<I', v)[0]
+            name = VOICE_DOMAIN.get(pref, 'unknown %d' % pref)
+            if pref != VOICE_CS_PREFERRED:
+                return name
+            rc = nas.call(NAS_SET_SYSTEM_SELECTION,
+                          tlv(NAS_SET_DURATION, struct.pack('<B', NAS_DURATION_POWER_CYCLE)) +
+                          tlv(NAS_SET_VOICE_DOMAIN, struct.pack('<I', VOICE_PS_PREFERRED)))
+            return ('switched from CS preferred to PS preferred' if rc == 0 else
+                    'CS preferred, switching to PS preferred failed (%d)' % rc)
+        except OSError as e:
+            return 'unreachable (%s)' % e
+        finally:
+            nas.close()
+
+
 def status_request(profile, status):
     body = tlv(0x01, struct.pack('<I', profile)) + tlv(0x10, struct.pack('<I', status))
     if status == QUALITY_NOT_MET:
@@ -251,59 +418,131 @@ def status_request(profile, status):
     return body
 
 
-def run(dsd, profiles):
-    reg = b''.join(tlv(t, b'\x01') for t in REGISTER_TLVS)
-    rc = dsd.call(DSD_INDICATION_REGISTER, reg)
-    log('registered for DSD indications' if rc == 0 else
-        'DSD indication registration failed (%d); answering anyway' % rc)
-    last, failed_rounds = 0.0, 0
-    while True:
-        ind = dsd.next_ind(2 if profiles.results else RESEND)
-        if ind:
-            msg, tlvs = ind
-            if msg == DSD_WQE_PROFILE_INIT_IND:
-                profiles.describe(tlvs)
-            elif msg == DSD_WQE_PROFILE_IND:
-                profiles.request(tlvs)
-        rssi = wifi_rssi()
+class Answerer:
+    """Answers one subscription's WQE requests on its own DSD client"""
+
+    def __init__(self, srv, sub):
+        self.sub = sub
+        self.dsd = Qmi(*srv)
+        self.name = 'subscription %d' % sub if sub else 'default subscription'
+        self.profiles = Profiles(self.name)
+        self.last = 0.0
+        self.failed_rounds = 0
+
+    def close(self):
+        self.dsd.close()
+
+    def bind(self):
+        """True when the client is on its subscription (or needs none)"""
+        if not self.sub:
+            return True
+        rc = self.dsd.call(DSD_BIND_SUBSCRIPTION, tlv(0x01, struct.pack('<I', self.sub)))
+        if rc != 0:
+            log('DSD: cannot bind to %s (%d); not answering there' % (self.name, rc))
+        return rc == 0
+
+    def register(self):
+        reg = b''.join(tlv(t, b'\x01') for t in REGISTER_TLVS)
+        rc = self.dsd.call(DSD_INDICATION_REGISTER, reg)
+        log('registered for DSD indications on %s' % self.name if rc == 0 else
+            'DSD indication registration failed on %s (%d); answering anyway'
+            % (self.name, rc))
+
+    def pending(self):
+        return bool(self.dsd.inds)
+
+    def take(self, timeout):
+        """Handle one indication, if one comes within the timeout"""
+        ind = self.dsd.next_ind(timeout)
+        if not ind:
+            return
+        msg, tlvs = ind
+        if msg == DSD_WQE_PROFILE_INIT_IND:
+            self.profiles.describe(tlvs)
+        elif msg == DSD_WQE_PROFILE_IND:
+            self.profiles.request(tlvs)
+
+    def answer(self, rssi):
+        profiles = self.profiles
         new = profiles.evaluate(rssi)
         now = time.monotonic()
         if not new:
-            continue
+            return
         changed = {p: st for p, st in new.items() if profiles.results.get(p) != st}
-        due = new if now - last >= RESEND else changed
+        due = new if now - self.last >= RESEND else changed
         if not due:
-            continue
+            return
         failed = [p for p, st in due.items()
-                  if dsd.call(DSD_SET_WQE_PROFILE_QUALITY_STATUS,
-                              status_request(p, st)) != 0]
-        failed_rounds = failed_rounds + 1 if len(failed) == len(due) else 0
-        if failed_rounds >= MAX_FAILED_ROUNDS:
-            raise OSError('DSD refused %d rounds of WQE answers' % failed_rounds)
+                  if self.dsd.call(DSD_SET_WQE_PROFILE_QUALITY_STATUS,
+                                   status_request(p, st)) != 0]
+        self.failed_rounds = self.failed_rounds + 1 if len(failed) == len(due) else 0
+        if self.failed_rounds >= MAX_FAILED_ROUNDS:
+            raise OSError('DSD refused %d rounds of WQE answers on %s'
+                          % (self.failed_rounds, self.name))
         if changed:
-            log('WQE at %d dBm: %s%s' % (rssi, ', '.join(
+            log('WQE on %s at %d dBm: %s%s' % (self.name, rssi, ', '.join(
                 '%d %s' % (p, 'met' if st == QUALITY_MET else 'not met')
                 for p, st in sorted(changed.items())),
                 '; refused for %s' % failed if failed else ''))
         profiles.results = {p: st for p, st in new.items() if p not in failed}
         if due is new:
-            last = now
+            self.last = now
+
+
+def connect(srv):
+    """An answerer per WQE_SUBS subscription the modem has, else one unbound"""
+    answerers = []
+    for sub in WQE_SUBS:
+        a = Answerer(srv, sub)
+        try:
+            ok = a.bind()
+        except OSError:
+            a.close()
+            raise
+        if ok:
+            answerers.append(a)
+        else:
+            a.close()
+    if not answerers:
+        answerers.append(Answerer(srv, 0))
+    return answerers
+
+
+def run(answerers, keepers):
+    for k in keepers:
+        k.check()
+    for a in answerers:
+        a.register()
+    while True:
+        busy = any(a.profiles.results for a in answerers)
+        if not any(a.pending() for a in answerers):
+            select.select([a.dsd.sock for a in answerers], [], [], 2 if busy else RESEND)
+        for a in answerers:
+            while a.pending() or select.select([a.dsd.sock], [], [], 0)[0]:
+                a.take(0)
+        for k in keepers:
+            k.check()
+        rssi = wifi_rssi()
+        for a in answerers:
+            a.answer(rssi)
 
 
 def main():
-    profiles = Profiles()
+    keepers = (WifiCalling(WIFI_CALLING_SUBS), VoiceDomain(VOICE_PS_SUBS))
     while True:
         srv = lookup(QMI_DSD)
         if srv is None:
             time.sleep(RETRY)
             continue
-        dsd = Dsd(*srv)
+        answerers = []
         try:
-            run(dsd, profiles)
+            answerers = connect(srv)
+            run(answerers, keepers)
         except OSError as e:
             log('DSD client: %s; reconnecting' % e)
         finally:
-            dsd.close()
+            for a in answerers:
+                a.close()
         time.sleep(RETRY)
 
 
