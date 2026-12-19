@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 15:03:18 +0100
+Subject: [PATCH] hwcomposer: v20: draw a frame when the composer asks for one
+
+HWC2's refresh callback is the composer asking its client for a frame,
+because a display change it holds takes effect only with the next commit.
+The plugin registered an empty handler, so the request was dropped and the
+change waited for whatever the shell drew next.
+
+On a Pixel 6a (bluejay, gs101) that broke fingerprint unlock. Its
+under-display sensor needs the panel's local high brightness mode (LHBM)
+lit under the finger. The fingerprint HAL asks the hwcomposer for it,
+which sets the property, calls onRefresh(), and waits 500 ms for the panel
+to report it on. At the lockscreen nothing was animating, so no frame
+came: "checkSysfsStatus poll .../local_hbm_mode timeout", "setLhbmState:
+failed to enable lhbm", and the HAL took its image with the spot dark.
+A short touch ended in "Up too fast", a held one in a rejected match, and
+five of those locked the sensor out. Enrolment had worked only because a
+pulsing ring was redrawing the screen the whole time.
+
+The callback runs on a binder thread, so it now posts an event to the
+backend. On the GUI thread the backend asks each visible window for a
+frame: QQuickWindow::update() when the window has one, since it renders
+even with nothing changed, and QWindow::requestUpdate() otherwise. While
+the display is off it does nothing; sleepDisplay(false) draws a frame when
+it comes back on.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ hwcomposer_backend_v20.cpp | 34 +++++++++++++++++++++++++++++++++-
+ hwcomposer_backend_v20.h   |  5 +++++
+ 2 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/hwcomposer_backend_v20.cpp b/hwcomposer_backend_v20.cpp
+index 94ca517..df1ad9d 100644
+--- a/hwcomposer_backend_v20.cpp
++++ b/hwcomposer_backend_v20.cpp
+@@ -48,6 +48,9 @@
+ #include <QtCore/QElapsedTimer>
+ #include <QtCore/QTimerEvent>
+ #include <QtCore/QCoreApplication>
++#include <QtCore/QMetaObject>
++#include <QtGui/QGuiApplication>
++#include <QtGui/QWindow>
+ #include <private/qwindow_p.h>
+ 
+ #include "qsystrace_selector.h"
+@@ -106,9 +109,13 @@ void hwc2_callback_hotplug(HWC2EventListener* listener, int32_t sequenceId,
+         sequenceId, display, connected, primaryDisplay);
+ }
+ 
+-void hwc2_callback_refresh(HWC2EventListener* /*listener*/, int32_t /*sequenceId*/,
++// The composer asks its client for a frame: a display property that only a
++// commit applies is pending. Called on a binder thread.
++void hwc2_callback_refresh(HWC2EventListener* listener, int32_t /*sequenceId*/,
+                            hwc2_display_t /*display*/)
+ {
++    QCoreApplication::postEvent(static_cast<const HwcProcs_v20 *>(listener)->backend,
++                                new QEvent(HwComposerBackend_v20::RefreshEvent));
+ }
+ 
+ // A protected video plane, under the UI layer, fed with decoder buffers over a
+@@ -846,6 +853,10 @@ bool HwComposerBackend_v20::event(QEvent *e)
+             m_deliverUpdateTimeout.start(idleTime, this);
+         return true;
+     }
++    if (e->type() == RefreshEvent) {
++        refreshWindows();
++        return true;
++    }
+     if (e->type() == DozeFrameEvent) {
+         if (m_powerMode.loadAcquire() == PowerModeDozeSuspend && m_dozeWoken)
+             m_dozeSuspendTimeout.start(DozeSuspendDelayMs, this);
+@@ -854,6 +865,27 @@ bool HwComposerBackend_v20::event(QEvent *e)
+     return QObject::event(e);
+ }
+ 
++// A frame for every visible window, even one with nothing new to draw.
++// QQuickWindow::update() renders a frame whether or not the scene changed;
++// QWindow::requestUpdate() alone would not make a Qt Quick window draw.
++void HwComposerBackend_v20::refreshWindows()
++{
++    // While the display is off there is nothing to commit; sleepDisplay(false)
++    // draws a frame when it comes back on.
++    if (m_displayOff)
++        return;
++
++    const QWindowList windows = QGuiApplication::topLevelWindows();
++    for (QWindow *w : windows) {
++        if (!w->isVisible() || !w->handle())
++            continue;
++        if (w->metaObject()->indexOfMethod("update()") >= 0)
++            QMetaObject::invokeMethod(w, "update", Qt::DirectConnection);
++        else
++            w->requestUpdate();
++    }
++}
++
+ void HwComposerBackend_v20::handleVSyncEvent()
+ {
+     QSystraceEvent trace("graphics", "QPA::handleVsync");
+diff --git a/hwcomposer_backend_v20.h b/hwcomposer_backend_v20.h
+index 7b8f068..ea221b7 100644
+--- a/hwcomposer_backend_v20.h
++++ b/hwcomposer_backend_v20.h
+@@ -51,6 +51,7 @@
+ #include <hybris/hwc2/hwc2_compatibility_layer.h>
+ 
+ #include <QObject>
++#include <QEvent>
+ #include <QBasicTimer>
+ #include <QAtomicInt>
+ 
+@@ -83,12 +84,16 @@ public:
+ 
+     static int composerSequenceId;
+ 
++    // Posted from the composer's refresh callback: draw a frame now.
++    static const QEvent::Type RefreshEvent = QEvent::Type(QEvent::User + 2);
++
+ private:
+     hwc2_compat_device_t* hwc2_device;
+     hwc2_compat_display_t* hwc2_primary_display;
+     hwc2_compat_layer_t* hwc2_primary_layer;
+ 
+     void wakeFromDozeSuspend();
++    void refreshWindows();
+ 
+     bool m_displayOff;
+     // The PowerMode asked for. Read by the render thread in swap().
