@@ -31,8 +31,8 @@ PACKAGE_ARCH = "${MACHINE_ARCH}"
 COMPATIBLE_MACHINE = "^halium$"
 
 PV = "0.1.0-2+git"
-PR = "r17"
-SRCREV = "5ce95de469c7a54b7920ebb41e1d4788b830efa2"
+PR = "r19"
+SRCREV = "639eff86f009c53fd3b37d8ba4c66c51c6f9b2e1"
 
 inherit webos_ports_repo
 inherit webos_cmake
