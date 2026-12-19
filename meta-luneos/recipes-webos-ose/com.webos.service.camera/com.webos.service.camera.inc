@@ -8,7 +8,7 @@ LIC_FILES_CHKSUM = " \
 
 SRCREV = "8b9bcd08b47afda7a968135c43a923f357f9b1e5"
 PV = "1.0.0-65"
-INC_PR = "r20"
+INC_PR = "r21"
 
 inherit webos_component
 inherit webos_cmake

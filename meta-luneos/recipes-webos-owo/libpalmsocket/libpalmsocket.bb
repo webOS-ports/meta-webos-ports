@@ -9,7 +9,7 @@ DEPENDS = "pmloglib glib-2.0 openssl c-ares pmstatemachineengine"
 
 PV = "2.0.0-33+git"
 PR = "r2"
-SRCREV = "3cbe4f685708d3421c5baf4daf5793d7add9144b"
+SRCREV = "ec38ed985db90bcda2b3efecef7dd5542d0d75a7"
 
 inherit webos_ports_fork_repo
 inherit webos_cmake

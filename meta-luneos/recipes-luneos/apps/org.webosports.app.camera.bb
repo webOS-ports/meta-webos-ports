@@ -8,7 +8,7 @@ LIC_FILES_CHKSUM = " \
 PV = "0.0.2-1+git"
 PE = "1"
 PR = "r1"
-SRCREV = "ec1d2fcbc57d29ad0ca5cdd88d85d8738fae1b42"
+SRCREV = "63d32bb3d6c6280988b2b63dd687ac8f77768b06"
 
 DEPENDS = "qtbase qtdeclarative qtdeclarative-native qtmultimedia libexif"
 

@@ -8,6 +8,8 @@ SECTION = "devel/python"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=1ebbd3e34237af26da5dc08a4e440464"
 
 PV = "1.3.1"
+# 1: the PV "git" builds (from the file name) sort above any number
+PE = "1"
 SRCREV = "86b8feba4cacd0952b010d1c3af6a29a0c146ced"
 # Upstream moved the packaging branch: 1.3.x is tagged on main, the old bullseye
 # branch stopped at 1.1.2. The local distutils->setuptools patch is dropped here
