@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 05:39:38 +0100
+Subject: [PATCH] iptables: move jumps back when entries before their targets
+ go
+
+The Wi-Fi hotspot on a Q25 (MediaTek) stopped working with "Not
+supported" for "connmanctl tether wifi on". connmand logged
+
+  Cannot enable NAT -40/Too many levels of symbolic links
+
+and took the bridge down again, and after a restart already
+
+  Failed to flush table 'nat': Too many levels of symbolic links
+
+MediaTek's IMS daemon, epdg_wod, keeps a chain of its own in the nat
+table and jumps to it from POSTROUTING. When it recreates that chain
+while connman's is there, its chain comes to lie behind connman's:
+
+  -A POSTROUTING -j connman-POSTROUTING
+  -A POSTROUTING -j oem_epdg_nat_POSTROUTING
+
+iptables_flush_chain() and iptables_delete_chain() take entries out of
+the table and renumber the offsets of the entries, but leave the verdicts
+of jumps alone. A jump to a chain behind the removed entries then lands
+between two entries, which the kernel's translate_table() refuses with
+ELOOP, or on the wrong entry. iptables_delete_rule() already moves jumps
+back, through update_targets_reference(). Do the same after a flush and
+after deleting a chain.
+
+Upstream connman has the same code (2.0, and master at 9e46e4a0).
+
+Reproduced on the Q25 in a network namespace with a copy of its nat table,
+using tools/iptables-test: removing the jump to connman-POSTROUTING and
+then flushing the chain failed with ELOOP. With this change the flush
+and the chain's removal go through, and POSTROUTING still reaches the
+vendor's chain.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/iptables.c | 42 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/src/iptables.c b/src/iptables.c
+index cf8e7d1..6594d4d 100644
+--- a/src/iptables.c
++++ b/src/iptables.c
+@@ -897,6 +897,36 @@ static int remove_table_entry(struct connman_iptables *table,
+ 	return removed;
+ }
+ 
++/*
++ * The entries from @start up to @start + @removed have been taken out of
++ * the table. Jumps to entries behind them must move back by as much, or the
++ * kernel finds them pointing between entries and refuses the whole table
++ * with ELOOP. A jump to @start itself stays: it now reaches the entry that
++ * followed the removed ones, which is where a jump into a flushed chain
++ * belongs.
++ */
++static void move_jumps_back(struct connman_iptables *table,
++				unsigned int start, unsigned int removed)
++{
++	struct connman_iptables_entry *e;
++	struct xt_standard_target *t;
++	GList *list;
++
++	for (list = table->entries; list; list = list->next) {
++		e = list->data;
++
++		if (!is_jump(e))
++			continue;
++
++		t = (struct xt_standard_target *)iptables_entry_get_target(e);
++		if (!t || t->verdict < 0)
++			continue;
++
++		if ((unsigned int)t->verdict >= start + removed)
++			t->verdict -= removed;
++	}
++}
++
+ static void delete_update_hooks(struct connman_iptables *table,
+ 				int builtin, GList *chain_head,
+ 				int removed)
+@@ -926,6 +956,7 @@ static int iptables_flush_chain(struct connman_iptables *table,
+ 	GList *chain_head, *chain_tail, *list, *next;
+ 	struct connman_iptables_entry *entry;
+ 	int builtin, removed = 0;
++	unsigned int start;
+ 
+ 	DBG("table %s chain %s", table->name, name);
+ 
+@@ -948,6 +979,9 @@ static int iptables_flush_chain(struct connman_iptables *table,
+ 	if (list == chain_tail->prev)
+ 		return 0;
+ 
++	entry = list->data;
++	start = entry->offset;
++
+ 	while (list != chain_tail->prev) {
+ 		entry = list->data;
+ 		next = g_list_next(list);
+@@ -960,6 +994,7 @@ static int iptables_flush_chain(struct connman_iptables *table,
+ 	if (builtin >= 0)
+ 		delete_update_hooks(table, builtin, chain_tail->prev, removed);
+ 
++	move_jumps_back(table, start, removed);
+ 	update_offsets(table);
+ 
+ 	return 0;
+@@ -1099,6 +1134,7 @@ static int iptables_delete_chain(struct connman_iptables *table,
+ {
+ 	struct connman_iptables_entry *entry;
+ 	GList *chain_head, *chain_tail;
++	unsigned int start, removed;
+ 
+ 	DBG("table %s chain %s", table->name, name);
+ 
+@@ -1120,11 +1156,13 @@ static int iptables_delete_chain(struct connman_iptables *table,
+ 	if (chain_head->next != chain_tail->prev)
+ 		return -EINVAL;
+ 
+-	remove_table_entry(table, entry);
++	start = entry->offset;
++	removed = remove_table_entry(table, entry);
+ 
+ 	entry = chain_tail->prev->data;
+-	remove_table_entry(table, entry);
++	removed += remove_table_entry(table, entry);
+ 
++	move_jumps_back(table, start, removed);
+ 	update_offsets(table);
+ 
+ 	return 0;

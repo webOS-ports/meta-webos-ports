@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 13 Dec 2026 13:54:44 +0100
+Subject: [PATCH] ofono: take the IPv6 address oFono reports instead of waiting
+ for an RA
+
+An IPv6-only data connection never came online on a Tissot (Xiaomi Mi
+A1, Qualcomm) on simyo NL (13 Dec 2026). oFono reported the internet
+context active with IPv6.Settings carrying the address, prefix length,
+a link-local gateway and two DNS servers, and no IPv4. The plugin here
+set the IPv6 method to auto regardless, so connmand sent a router
+solicitation on rmnet_data2 and waited for the advertisement: none
+reached it in four tries (check_dhcpv6() reply (nil)), IPv6 stayed in
+configuration, and two minutes later connect_timeout() failed the
+service and the context was deactivated. The kernel did see the
+network's advertisement (it built its own addresses on the link), but
+it took no default route from it, and connmand never learned of one.
+
+The address oFono reports is the one the network gave the data call,
+so take it as fixed, with oFono's gateway: connmand then adds the
+address and the default route itself, the IPv6 side goes ready, and
+the DNS servers from IPv6.Settings are used. A context whose IPv6
+settings carry no address is autoconfigured as before, and so is one
+whose fixed address could not be allocated.
+
+With unit tests in unit/test-ofono.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ plugins/ofono.c   |  22 +++++++-
+ unit/test-ofono.c | 134 +++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 153 insertions(+), 3 deletions(-)
+
+diff --git a/plugins/ofono.c b/plugins/ofono.c
+index 1bf558c..4f3cf06 100644
+--- a/plugins/ofono.c
++++ b/plugins/ofono.c
+@@ -423,6 +423,9 @@ static void set_connected(struct modem_data *modem,
+ 	}
+ 
+ 	method = context->ipv6_method;
++	if (method == CONNMAN_IPCONFIG_METHOD_FIXED && !context->ipv6_address)
++		method = CONNMAN_IPCONFIG_METHOD_AUTO;
++
+ 	connman_service_create_ip6config(service, index);
+ 	connman_network_set_ipv6_method(context->network, method);
+ 
+@@ -430,6 +433,12 @@ static void set_connected(struct modem_data *modem,
+ 		setip = true;
+ 	}
+ 
++	if (method == CONNMAN_IPCONFIG_METHOD_FIXED) {
++		connman_network_set_ipaddress(context->network,
++						context->ipv6_address);
++		setip = true;
++	}
++
+ 	/* Set the nameservers */
+ 	if (context->ipv4_nameservers &&
+ 		    context->ipv6_nameservers) {
+@@ -1072,7 +1081,18 @@ static void extract_ipv6_settings(DBusMessageIter *array,
+ 	if (index < 0)
+ 		goto out;
+ 
+-	context->ipv6_method = CONNMAN_IPCONFIG_METHOD_AUTO;
++	/*
++	 * The address oFono reports is the one the network gave the data
++	 * call: take it as it is, with oFono's gateway, rather than wait for
++	 * a router advertisement. On the raw-IP rmnet links of Qualcomm
++	 * modems no answer to a router solicitation ever reaches connmand,
++	 * so an IPv6-only context stayed in configuration until the connect
++	 * timeout tore it down. Without an address, autoconfigure as before.
++	 */
++	if (address)
++		context->ipv6_method = CONNMAN_IPCONFIG_METHOD_FIXED;
++	else
++		context->ipv6_method = CONNMAN_IPCONFIG_METHOD_AUTO;
+ 
+ 	context->ipv6_address =
+ 		connman_ipaddress_alloc(AF_INET6);
+diff --git a/unit/test-ofono.c b/unit/test-ofono.c
+index 3ee3128..9db3986 100644
+--- a/unit/test-ofono.c
++++ b/unit/test-ofono.c
+@@ -50,6 +50,8 @@ static int ifup_result;
+ static int connected_order;
+ static bool connected_value;
+ static bool have_service;
++static int ipv6_method_set;
++static struct connman_ipaddress *ipaddress_set;
+ 
+ /* The IPv6 settings written, as "ifname key=value", in order */
+ static GPtrArray *conf_writes;
+@@ -74,6 +76,8 @@ static void reset(void)
+ 	connected_order = 0;
+ 	connected_value = false;
+ 	have_service = true;
++	ipv6_method_set = -1;
++	ipaddress_set = NULL;
+ 
+ 	if (conf_writes)
+ 		g_ptr_array_free(conf_writes, TRUE);
+@@ -138,9 +142,16 @@ int connman_network_set_connected(struct connman_network *network,
+ void connman_network_set_ipv4_method(struct connman_network *network,
+ 				enum connman_ipconfig_method method) {}
+ void connman_network_set_ipv6_method(struct connman_network *network,
+-				enum connman_ipconfig_method method) {}
++				enum connman_ipconfig_method method)
++{
++	ipv6_method_set = method;
++}
+ int connman_network_set_ipaddress(struct connman_network *network,
+-				struct connman_ipaddress *ipaddress) { return 0; }
++				struct connman_ipaddress *ipaddress)
++{
++	ipaddress_set = ipaddress;
++	return 0;
++}
+ int connman_network_set_nameservers(struct connman_network *network,
+ 				const char *nameservers) { return 0; }
+ void connman_network_set_index(struct connman_network *network,
+@@ -555,6 +566,119 @@ static void test_ipv4_off_stays_off(void)
+ 	free_context(context);
+ }
+ 
++/*
++ * oFono's IPv6.Settings dict: Interface rmnet0, then the given Address
++ * where not NULL, prefix length 64, a link-local gateway and one IPv6 DNS
++ * server.
++ */
++static void extract_ipv6(struct network_context *context, const char *address)
++{
++	DBusMessage *msg;
++	DBusMessageIter iter, dict, entry, variant;
++	const char *key = "PrefixLength";
++	unsigned char prefix_length = 64;
++
++	msg = dbus_message_new_signal("/ril_0/context1",
++				"org.ofono.ConnectionContext", "PropertyChanged");
++	g_assert(msg);
++	dbus_message_iter_init_append(msg, &iter);
++	dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
++				&dict);
++	append_string(&dict, "Interface", "rmnet0");
++	if (address) {
++		append_string(&dict, "Address", address);
++		dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY,
++					NULL, &entry);
++		dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
++		dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT,
++					"y", &variant);
++		dbus_message_iter_append_basic(&variant, DBUS_TYPE_BYTE,
++					&prefix_length);
++		dbus_message_iter_close_container(&entry, &variant);
++		dbus_message_iter_close_container(&dict, &entry);
++	}
++	append_string(&dict, "Gateway", "fe80::1");
++	append_string_array(&dict, "DomainNameServers", "2001:db8::53");
++	dbus_message_iter_close_container(&iter, &dict);
++
++	dbus_message_iter_init(msg, &iter);
++	extract_ipv6_settings(&iter, context);
++	dbus_message_unref(msg);
++}
++
++static void free_ipv6(struct network_context *context)
++{
++	/* The address is the test's own, not one the plugin allocated */
++	context->ipv6_address = NULL;
++	g_free(context->ipv6_nameservers);
++	context->ipv6_nameservers = NULL;
++}
++
++/*
++ * An IPv6-only context as a Qualcomm modem reports it: oFono's address is
++ * taken as fixed, connected with it, and without waiting for a router
++ * advertisement.
++ */
++static void test_ipv6_address_is_fixed(void)
++{
++	struct network_context *context = active_context(-1);
++
++	reset();
++	context->ipv4_address = NULL;
++	extract_ipv4(context, "static", NULL, NULL);
++	extract_ipv6(context, "2001:db8::10");
++	g_assert_cmpint(context->ipv6_method, ==,
++				CONNMAN_IPCONFIG_METHOD_FIXED);
++	g_assert(context->ipv6_address);
++	g_assert_cmpint(context->index, ==, 7);
++	g_assert_cmpstr(context->ipv6_nameservers, ==, "2001:db8::53");
++
++	set_connected(&modem, context);
++	g_assert_cmpint(ipv6_method_set, ==, CONNMAN_IPCONFIG_METHOD_FIXED);
++	g_assert(ipaddress_set == context->ipv6_address);
++	g_assert_true(connected_value);
++
++	free_ipv6(context);
++	free_context(context);
++}
++
++/* Without an address, IPv6 is autoconfigured as before */
++static void test_ipv6_no_address_is_auto(void)
++{
++	struct network_context *context = active_context(-1);
++
++	reset();
++	extract_ipv6(context, NULL);
++	g_assert_cmpint(context->ipv6_method, ==,
++				CONNMAN_IPCONFIG_METHOD_AUTO);
++
++	set_connected(&modem, context);
++	g_assert_cmpint(ipv6_method_set, ==, CONNMAN_IPCONFIG_METHOD_AUTO);
++	g_assert_true(connected_value);
++
++	free_ipv6(context);
++	free_context(context);
++}
++
++/* A fixed method with no address to go with it falls back to autoconf */
++static void test_ipv6_fixed_without_ipaddress(void)
++{
++	struct network_context *context = active_context(7);
++
++	reset();
++	context->ipv4_address = NULL;
++	context->ipv4_method = CONNMAN_IPCONFIG_METHOD_UNKNOWN;
++	context->ipv6_method = CONNMAN_IPCONFIG_METHOD_FIXED;
++	context->ipv6_address = NULL;
++
++	set_connected(&modem, context);
++	g_assert_cmpint(ipv6_method_set, ==, CONNMAN_IPCONFIG_METHOD_AUTO);
++	g_assert(!ipaddress_set);
++	g_assert_true(connected_value);
++
++	free_context(context);
++}
++
+ int main(int argc, char *argv[])
+ {
+ 	g_test_init(&argc, &argv, NULL);
+@@ -578,6 +702,12 @@ int main(int argc, char *argv[])
+ 	g_test_add_func("/ofono/ipv4/gone-on-reactivation",
+ 				test_ipv4_gone_on_reactivation);
+ 	g_test_add_func("/ofono/ipv4/off-stays-off", test_ipv4_off_stays_off);
++	g_test_add_func("/ofono/ipv6/address-is-fixed",
++				test_ipv6_address_is_fixed);
++	g_test_add_func("/ofono/ipv6/no-address-is-auto",
++				test_ipv6_no_address_is_auto);
++	g_test_add_func("/ofono/ipv6/fixed-without-ipaddress",
++				test_ipv6_fixed_without_ipaddress);
+ 	g_test_add_func("/ofono/ipv6/write-conf-file",
+ 				test_write_ipv6_conf_file);
+ 
