@@ -1,0 +1,393 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 19:12:28 +0100
+Subject: [PATCH] adapter: let the HAL finish coreInitialized() before
+ discovery starts
+
+coreInitialized() is where an NFC HAL applies its own configuration, and
+Android calls it as soon as CORE_INIT_RSP is in, then waits for
+POST_INIT_CPLT before it goes on. Here it was called only while the NCI
+state machine was idle with nothing next, a window that never opens:
+next_state is RFST_DISCOVERY before the core first reaches RFST_IDLE. So
+no HAL ever ran its post-init, and on toggling NFC it could go out before
+CORE_RESET, after which the ST HAL let no CORE_INIT_RSP through.
+
+CORE_INIT_RSP is now held back from the NCI core, coreInitialized() is
+called, and the response, with whatever came after it, is passed on at
+POST_INIT_CPLT (at most 1.5 s later; the core gives up after 2 s).
+
+Android also tells an NCI 2.0 controller the screen state with
+CORE_SET_POWER_SUB_STATE_CMD, and HALs act on it: the ST HAL, where
+STNFC_CONTROL_CLK is set (the Pixel 6a), switches the controller's clock
+on only when it sees a screen-on sub-state go by. Without it the
+controller reported CORE_GENERIC_ERROR_NTF 0xE6 (no clock) as soon as
+discovery started, and the HAL reset it, so no tag was ever read. Before
+CORE_INIT_RSP is passed on, while the core has no command of its own in
+flight, "screen on, unlocked" is now sent; its response is not passed on.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_nfc_adapter.c  | 241 +++++++++++++++++++++++++++++++++++---
+ src/binder_nfc_api.h      |   3 +-
+ src/binder_nfc_api_aidl.c |   3 +
+ src/binder_nfc_api_hidl.c |   3 +
+ 4 files changed, 232 insertions(+), 18 deletions(-)
+
+diff --git a/src/binder_nfc_adapter.c b/src/binder_nfc_adapter.c
+index ec950ec..2309462 100644
+--- a/src/binder_nfc_adapter.c
++++ b/src/binder_nfc_adapter.c
+@@ -78,6 +78,14 @@ struct binder_nfc_adapter {
+     gulong data_id;
+ 
+     gboolean core_initialized;
++    /* What the HAL sent from CORE_INIT_RSP on, held back from the NCI core
++     * until the HAL has finished coreInitialized() */
++    GQueue* held_rx;
++    guint held_rx_timeout_id;
++    /* The controller speaks NCI 2.0 (it sent CORE_RESET_NTF) */
++    gboolean nci2;
++    /* Our own CORE_SET_POWER_SUB_STATE_CMD awaits its response */
++    gboolean sub_state_pending;
+     gboolean need_power;
+     gboolean power_on;
+     gboolean power_switch_pending;
+@@ -113,6 +121,16 @@ void
+ binder_nfc_adapter_state_check(
+     BinderNfcAdapter* self);
+ 
++static
++void
++binder_nfc_adapter_release_held_rx(
++    BinderNfcAdapter* self);
++
++static
++void
++binder_nfc_adapter_post_init_done(
++    BinderNfcAdapter* self);
++
+ /*==========================================================================*
+  *  Trace
+  *==========================================================================*/
+@@ -189,6 +207,12 @@ binder_nfc_adapter_handle_event(
+         action = self->close_cplt;
+         self->close_cplt = NULL;
+         break;
++    case BINDER_NFC_EVENT_POST_INIT_CPLT:
++        if (self->held_rx) {
++            GDEBUG("HAL initialized");
++            binder_nfc_adapter_post_init_done(self);
++        }
++        break;
+     default:
+         break;
+     }
+@@ -198,6 +222,159 @@ binder_nfc_adapter_handle_event(
+     }
+ }
+ 
++/*
++ * coreInitialized() is where the HAL applies its own configuration: the NXP
++ * HAL its RF configuration, the ST HAL the controller's clock. Android calls
++ * it as soon as CORE_INIT_RSP is in and waits for POST_INIT_CPLT before it
++ * goes on. The NCI core sees CORE_INIT_RSP and goes straight on to
++ * RF_DISCOVER, so the response is held here until the HAL is done; otherwise
++ * coreInitialized() came, if at all, only while the core was idle, a state it
++ * left for RFST_DISCOVERY before it ever got there. An ST controller left
++ * unconfigured faults its clock as soon as discovery starts, and its HAL
++ * resets it under the core's feet.
++ */
++#define BINDER_NFC_POST_INIT_TIMEOUT_MS (1500) /* the NCI core gives up after 2000 */
++
++static
++void
++binder_nfc_adapter_drop_held_rx(
++    BinderNfcAdapter* self)
++{
++    self->sub_state_pending = FALSE;
++    if (self->held_rx_timeout_id) {
++        g_source_remove(self->held_rx_timeout_id);
++        self->held_rx_timeout_id = 0;
++    }
++    if (self->held_rx) {
++        g_queue_free_full(self->held_rx, (GDestroyNotify) g_bytes_unref);
++        self->held_rx = NULL;
++    }
++}
++
++static
++void
++binder_nfc_adapter_release_held_rx(
++    BinderNfcAdapter* self)
++{
++    GQueue* held = self->held_rx;
++    GBytes* bytes;
++
++    if (self->held_rx_timeout_id) {
++        g_source_remove(self->held_rx_timeout_id);
++        self->held_rx_timeout_id = 0;
++    }
++    self->sub_state_pending = FALSE;
++    if (!held) {
++        return;
++    }
++
++    self->held_rx = NULL;
++    while ((bytes = g_queue_pop_head(held)) != NULL) {
++        NciHalClient* hal_client = self->hal_client;
++
++        if (hal_client) {
++            gsize size;
++            const void* data = g_bytes_get_data(bytes, &size);
++
++            hal_client->fn->read(hal_client, data, size);
++        }
++        g_bytes_unref(bytes);
++    }
++    g_queue_free(held);
++}
++
++static
++gboolean
++binder_nfc_adapter_post_init_timeout(
++    gpointer user_data)
++{
++    BinderNfcAdapter* self = THIS(user_data);
++
++    GWARN("No POST_INIT_CPLT from the HAL, going on without it");
++    self->held_rx_timeout_id = 0;
++    binder_nfc_adapter_release_held_rx(self);
++    return G_SOURCE_REMOVE;
++}
++
++static
++void
++binder_nfc_adapter_core_init_done(
++    BinderNfcApi* api,
++    gboolean ok,
++    void* user_data)
++{
++    BinderNfcAdapter* self = THIS(user_data);
++
++    GDEBUG("CORE_INITIALIZED %s", ok ? "ok" : "failed (that's ok)");
++    self->pending_tx = 0;
++    if (!ok) {
++        /* No POST_INIT_CPLT is coming */
++        binder_nfc_adapter_release_held_rx(self);
++    }
++    binder_nfc_adapter_state_check(self);
++}
++
++/*
++ * Android's stack tells an NCI 2.0 controller the screen state with
++ * CORE_SET_POWER_SUB_STATE_CMD once it is initialized, and again whenever the
++ * screen changes. HALs act on it: the ST HAL, where STNFC_CONTROL_CLK is set
++ * (the Pixel 6a), switches the controller's clock on only when it sees a
++ * screen-on sub-state go by, and the controller faults the missing clock
++ * (CORE_GENERIC_ERROR_NTF 0xE6) once discovery starts. The NCI core never
++ * sends one, so it is sent here, screen on and unlocked, before the core gets
++ * CORE_INIT_RSP and can have a command of its own in flight; its response is
++ * not passed on.
++ */
++static
++void
++binder_nfc_adapter_sub_state_written(
++    BinderNfcApi* api,
++    gboolean ok,
++    void* user_data)
++{
++    BinderNfcAdapter* self = THIS(user_data);
++
++    if (!ok && self->sub_state_pending) {
++        GWARN("CORE_SET_POWER_SUB_STATE_CMD not sent");
++        binder_nfc_adapter_release_held_rx(self);
++    }
++}
++
++static
++void
++binder_nfc_adapter_post_init_done(
++    BinderNfcAdapter* self)
++{
++    static const guint8 screen_on_unlocked[] = { 0x20, 0x09, 0x01, 0x00 };
++
++    if (!self->held_rx) {
++        return;
++    }
++    if (self->nci2 && !self->sub_state_pending) {
++        GDEBUG("< CORE_SET_POWER_SUB_STATE_CMD (screen on)");
++        self->sub_state_pending = TRUE;
++        if (binder_nfc_api_write(self->api, screen_on_unlocked,
++            sizeof(screen_on_unlocked), binder_nfc_adapter_sub_state_written,
++            NULL, self)) {
++            /* The response releases what is held */
++            return;
++        }
++        GWARN("CORE_SET_POWER_SUB_STATE_CMD not sent");
++    }
++    binder_nfc_adapter_release_held_rx(self);
++}
++
++static
++gboolean
++binder_nfc_adapter_is_core_init_rsp_ok(
++    const guint8* pkt,
++    gsize size)
++{
++    /* MT=Response, GID=Core, OID=CORE_INIT, Status=STATUS_OK */
++    return size >= 4 && (pkt[0] & 0xef) == 0x40 && (pkt[1] & 0x3f) == 0x01 &&
++        pkt[3] == 0x00;
++}
++
+ static
+ void
+ binder_nfc_adapter_handle_data(
+@@ -211,6 +388,45 @@ binder_nfc_adapter_handle_data(
+ 
+     DUMP("%c data, %u byte(s)", DIR_IN, (guint) size);
+     BINDER_DUMP(DIR_IN, data, size);
++
++    if (size >= 2) {
++        const guint8* pkt = data;
++
++        /* CORE_RESET_NTF only exists in NCI 2.0 */
++        if ((pkt[0] & 0xef) == 0x60 && (pkt[1] & 0x3f) == 0x00) {
++            self->nci2 = TRUE;
++        }
++        /* The response to our own CORE_SET_POWER_SUB_STATE_CMD */
++        if (self->sub_state_pending &&
++            (pkt[0] & 0xef) == 0x40 && (pkt[1] & 0x3f) == 0x09) {
++            GDEBUG("> CORE_SET_POWER_SUB_STATE_RSP %s",
++                (size >= 4 && pkt[3] == 0x00) ? "ok" : "error");
++            binder_nfc_adapter_release_held_rx(self);
++            return;
++        }
++    }
++
++    if (self->held_rx) {
++        g_queue_push_tail(self->held_rx, g_bytes_new(data, size));
++        return;
++    }
++
++    if (!self->core_initialized && !self->pending_tx &&
++        binder_nfc_adapter_is_core_init_rsp_ok(data, size)) {
++        self->core_initialized = TRUE;
++        self->pending_tx = binder_nfc_api_core_initialized(self->api,
++            binder_nfc_adapter_core_init_done, NULL, self);
++        if (self->pending_tx) {
++            GDEBUG("Holding CORE_INIT_RSP until the HAL is initialized");
++            self->held_rx = g_queue_new();
++            g_queue_push_tail(self->held_rx, g_bytes_new(data, size));
++            self->held_rx_timeout_id =
++                g_timeout_add(BINDER_NFC_POST_INIT_TIMEOUT_MS,
++                    binder_nfc_adapter_post_init_timeout, self);
++            return;
++        }
++    }
++
+     if (hal_client) {
+         hal_client->fn->read(hal_client, data, size);
+     }
+@@ -320,6 +536,8 @@ binder_nfc_adapter_open(
+ {
+     GDEBUG("Opening adapter");
+     self->core_initialized = FALSE;
++    self->nci2 = FALSE;
++    binder_nfc_adapter_drop_held_rx(self);
+     self->open_cplt = binder_nfc_adapter_open_cplt;
+     self->pending_tx = binder_nfc_api_open(self->api,
+         binder_nfc_adapter_open_complete, NULL, self);
+@@ -414,6 +632,7 @@ binder_nfc_adapter_close(
+ 
+     GDEBUG("Closing adapter");
+     GASSERT(!self->pending_tx);
++    binder_nfc_adapter_drop_held_rx(self);
+     self->close_cplt = binder_nfc_adapter_close_cplt;
+     self->pending_tx = binder_nfc_api_close(self->api,
+         binder_nfc_adapter_close_complete, NULL, self);
+@@ -448,20 +667,6 @@ binder_nfc_adapter_prediscover_complete(
+     binder_nfc_adapter_state_check(self);
+ }
+ 
+-static
+-void
+-binder_nfc_adapter_core_initialized_complete(
+-    BinderNfcApi* api,
+-    gboolean ok,
+-    void* user_data)
+-{
+-    BinderNfcAdapter* self = THIS(user_data);
+-
+-    GDEBUG("CORE_INITIALIZED %s", ok ? "ok" : "failed (that's ok)");
+-    self->pending_tx = 0;
+-    binder_nfc_adapter_state_check(self);
+-}
+-
+ static
+ void
+ binder_nfc_adapter_nci_check(
+@@ -473,9 +678,10 @@ binder_nfc_adapter_nci_check(
+         if (nci->current_state == NCI_RFST_IDLE &&
+             nci->next_state == NCI_RFST_IDLE) {
+             if (!self->core_initialized) {
+-                self->core_initialized = TRUE;
+-                self->pending_tx = binder_nfc_api_core_initialized(self->api,
+-                    binder_nfc_adapter_core_initialized_complete, NULL, self);
++                /* coreInitialized() goes out once CORE_INIT_RSP is in, see
++                 * binder_nfc_adapter_handle_data(); sent from here it could
++                 * come before CORE_RESET, and the ST HAL then never let
++                 * CORE_INIT through */
+             } else {
+                 /* This includes both first time initialization and the case
+                  * when NCI state machine has switched to IDLE by itself. */
+@@ -773,6 +979,7 @@ binder_nfc_adapter_finalize(
+     BinderNfcAdapter* self = THIS(object);
+     BinderNfcApi* api = self->api;
+ 
++    binder_nfc_adapter_drop_held_rx(self);
+     gbinder_remote_object_remove_handler(api->remote, self->death_id);
+     gbinder_client_cancel(api->client, self->nci_write_id);
+     gbinder_client_cancel(api->client, self->pending_tx);
+diff --git a/src/binder_nfc_api.h b/src/binder_nfc_api.h
+index 5632725..2d299ee 100644
+--- a/src/binder_nfc_api.h
++++ b/src/binder_nfc_api.h
+@@ -54,7 +54,8 @@ struct binder_nfc_api {
+ typedef enum binder_nfc_event {
+     BINDER_NFC_EVENT_ANY,
+     BINDER_NFC_EVENT_OPEN_CPLT,
+-    BINDER_NFC_EVENT_CLOSE_CPLT
++    BINDER_NFC_EVENT_CLOSE_CPLT,
++    BINDER_NFC_EVENT_POST_INIT_CPLT
+ } BINDER_NFC_EVENT;
+ 
+ typedef
+diff --git a/src/binder_nfc_api_aidl.c b/src/binder_nfc_api_aidl.c
+index d8b7517..8072f8c 100644
+--- a/src/binder_nfc_api_aidl.c
++++ b/src/binder_nfc_api_aidl.c
+@@ -155,6 +155,9 @@ binder_nfc_api_aidl_handle_event(
+         case NFC_AIDL_EVT_CLOSE_CPLT:
+             binder_nfc_api_emit_event(api, BINDER_NFC_EVENT_CLOSE_CPLT);
+             break;
++        case NFC_AIDL_EVT_POST_INIT_CPLT:
++            binder_nfc_api_emit_event(api, BINDER_NFC_EVENT_POST_INIT_CPLT);
++            break;
+         default:
+             break;
+         }
+diff --git a/src/binder_nfc_api_hidl.c b/src/binder_nfc_api_hidl.c
+index 8a9376c..f2f960c 100644
+--- a/src/binder_nfc_api_hidl.c
++++ b/src/binder_nfc_api_hidl.c
+@@ -144,6 +144,9 @@ binder_nfc_api_hidl_handle_event(
+         case NFC_HIDL_EVT_CLOSE_CPLT:
+             binder_nfc_api_emit_event(api, BINDER_NFC_EVENT_CLOSE_CPLT);
+             break;
++        case NFC_HIDL_EVT_POST_INIT_CPLT:
++            binder_nfc_api_emit_event(api, BINDER_NFC_EVENT_POST_INIT_CPLT);
++            break;
+         default:
+             break;
+         }
