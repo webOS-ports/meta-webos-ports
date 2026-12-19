@@ -1,0 +1,235 @@
+#!/bin/bash
+# Copyright (c) 2026 Herman van Hazendonk <github.com@herrie.org>
+# SPDX-License-Identifier: Apache-2.0
+#
+# luneos-clatd: the client side of 464XLAT (RFC 6877), as Android's clatd.
+#
+# On mobile data that is IPv6 only (simyo NL on a Tissot) a program that
+# speaks only IPv4 reaches nothing: Qualcomm's xtra-daemon resolves its XTRA
+# servers with gethostbyname() and then has no IPv4 route to them. While a
+# cellular interface (rmnet*, ccmni*) carries the IPv6 default route and
+# there is no IPv4 default route, run tayga as a stateless translator on a
+# "clat" tun device: the local IPv4 address 192.0.0.1 (RFC 7335) maps to an
+# IPv6 address of our own in the cellular /64, every other IPv4 address to
+# the network's NAT64 prefix (RFC 7050, found through ipv4only.arpa). Take it
+# down again when the cellular IPv6 route goes or real IPv4 appears.
+#
+# Driven by "ip monitor route address"; "luneos-clatd stop" undoes it all.
+
+RUN=/run/luneos-clatd
+CONF="$RUN/tayga.conf"
+PIDFILE="$RUN/tayga.pid"
+KEYFILE="$RUN/key"
+FAILFILE="$RUN/failed"
+RETRY=30
+DEV=clat
+HOST4=192.0.0.1
+TAYGA4=192.0.0.2
+METRIC=2048
+WELL_KNOWN=64:ff9b::/96
+
+log() {
+    echo "luneos-clatd: $*"
+}
+
+# The cellular interface with an IPv6 default route, if any
+cell_uplink() {
+    ip -6 route show default | awk '{
+        for (i = 1; i < NF; i++) {
+            if ($i == "dev") {
+                if ($(i + 1) ~ /^(rmnet|ccmni)/) { print $(i + 1); exit }
+                break
+            }
+        }
+    }'
+}
+
+# An IPv4 default route that is not ours
+native_ipv4() {
+    ip -4 route show default | awk -v dev="$DEV" '{
+        for (i = 1; i < NF; i++)
+            if ($i == "dev" && $(i + 1) != dev) { print; exit }
+    }'
+}
+
+# The first four groups of the first global, not deprecated address on $1
+uplink_prefix() {
+    ip -6 -o addr show dev "$1" scope global | awk '
+        / deprecated / { next }
+        {
+            for (i = 1; i < NF; i++) if ($i == "inet6") { a = $(i + 1); break }
+            sub(/\/.*/, "", a)
+            n = split(a, g, ":")
+            if (index(a, "::")) {
+                # expand "::" into the missing zero groups
+                left = substr(a, 1, index(a, "::") - 1)
+                right = substr(a, index(a, "::") + 2)
+                nl = (left == "") ? 0 : split(left, L, ":")
+                nr = (right == "") ? 0 : split(right, R, ":")
+                out = ""
+                for (k = 1; k <= nl; k++) out = out L[k] ":"
+                for (k = 0; k < 8 - nl - nr; k++) out = out "0:"
+                for (k = 1; k <= nr; k++) out = out R[k] ":"
+                n = split(substr(out, 1, length(out) - 1), g, ":")
+            }
+            if (n == 8) { print g[1] ":" g[2] ":" g[3] ":" g[4]; exit }
+        }'
+}
+
+# The NAT64 prefix: a /96 whose last 32 bits are ipv4only.arpa's 192.0.0.170
+# or .171 (RFC 7050). Other prefix lengths are not handled; then the
+# well-known prefix, which the network may well still route.
+nat64_prefix() {
+    getent ahostsv6 ipv4only.arpa 2>/dev/null | awk '
+        $1 ~ /:c000:a[ab]$/ { p = $1; sub(/c000:a[ab]$/, "", p); print p "/96"; exit }'
+}
+
+# Not "kill -0": that succeeds on the zombie a dead tayga leaves until
+# this shell reaps it, and tayga was never started again.
+tayga_running() {
+    [ -f "$PIDFILE" ] || return 1
+    state=$(awk '{ print $3 }' "/proc/$(cat "$PIDFILE")/stat" 2>/dev/null)
+    [ -n "$state" ] && [ "$state" != Z ]
+}
+
+firewall() {
+    # $1: -I or -D
+    if [ "$1" = -I ]; then
+        ip6tables -w -I FORWARD 1 -i "$DEV" -j ACCEPT &&
+        ip6tables -w -I FORWARD 2 -o "$DEV" -m conntrack \
+            --ctstate RELATED,ESTABLISHED -j ACCEPT
+    else
+        while ip6tables -w -D FORWARD -i "$DEV" -j ACCEPT 2>/dev/null; do :; done
+        while ip6tables -w -D FORWARD -o "$DEV" -m conntrack \
+            --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+    fi
+}
+
+clat_stop() {
+    if [ -f "$PIDFILE" ]; then
+        pid=$(cat "$PIDFILE")
+        # tayga spins on a tun device deleted under it: gone first
+        if kill "$pid" 2>/dev/null; then
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.2
+            done
+            kill -9 "$pid" 2>/dev/null
+        fi
+        rm -f "$PIDFILE"
+    fi
+    firewall -D
+    if ip link show "$DEV" >/dev/null 2>&1; then
+        ip link del "$DEV" 2>/dev/null
+    fi
+    if [ -f "$KEYFILE" ]; then
+        log "stopped ($(cat "$KEYFILE"))"
+        rm -f "$KEYFILE"
+    fi
+    rm -f "$CONF"
+}
+
+# $1 uplink, $2 its /64 as four groups, $3 the NAT64 prefix
+clat_start() {
+    up="$1"
+    clat6=$(printf '%s:c1a7:464:%x:%x' "$2" $((SRANDOM & 0xffff)) \
+        $((SRANDOM & 0xffff)))
+    # The IPv6 minimum MTU less the 20 bytes the translation adds: what any
+    # IPv6 path carries. The rmnet interface claimed 1500 while large
+    # packets through it went nowhere. Set on the IPv4 route only: below
+    # 1280 on the link the kernel turns IPv6 off on it.
+    mtu=1260
+
+    mkdir -p "$RUN"
+    cat > "$CONF" <<EOF
+tun-device $DEV
+ipv4-addr $TAYGA4
+prefix $3
+map $HOST4 $clat6
+EOF
+    if ! tayga -c "$CONF" --mktun >/dev/null ||
+       ! ip link set "$DEV" up ||
+       ! ip -4 addr add "$HOST4/32" dev "$DEV" ||
+       ! ip -6 route add "$clat6/128" dev "$DEV" ||
+       ! ip -4 route add default dev "$DEV" src "$HOST4" metric "$METRIC" mtu "$mtu" ||
+       ! firewall -I; then
+        log "could not set up $DEV on $up"
+        clat_stop
+        date +%s > "$FAILFILE"
+        return 1
+    fi
+    echo 0 > "/proc/sys/net/ipv4/conf/$DEV/rp_filter"
+    echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+
+    tayga -c "$CONF" --nodetach 9>&- &
+    echo $! > "$PIDFILE"
+    log "IPv4 through $up: $HOST4 is $clat6, NAT64 $3, MTU $mtu"
+}
+
+reconcile() {
+    up=$(cell_uplink)
+    base=
+    if [ -n "$up" ] && [ -z "$(native_ipv4)" ]; then
+        prefix=$(uplink_prefix "$up")
+        [ -n "$prefix" ] && base="$up $prefix"
+    fi
+
+    have=
+    [ -f "$KEYFILE" ] && have=$(cat "$KEYFILE")
+    # Same uplink and /64 and tayga still there: nothing to do, and no
+    # DNS query for the NAT64 prefix on every route change.
+    if [ -n "$base" ] && [ "${have% *}" = "$base" ] && tayga_running; then
+        return 0
+    fi
+    [ -z "$base" ] && [ -z "$have" ] && ! ip link show "$DEV" >/dev/null 2>&1 &&
+        return 0
+
+    # The failed attempt's own link and route changes come back here at once:
+    # try again after a while, not in a loop.
+    if [ -n "$base" ] && [ -f "$FAILFILE" ] &&
+       [ $(( $(date +%s) - $(cat "$FAILFILE") )) -lt "$RETRY" ]; then
+        return 0
+    fi
+    rm -f "$FAILFILE"
+
+    want=
+    if [ -n "$base" ]; then
+        nat64=$(nat64_prefix)
+        [ -n "$nat64" ] || nat64=$WELL_KNOWN
+        want="$base $nat64"
+    fi
+    if [ -n "$have" ] || ip link show "$DEV" >/dev/null 2>&1; then
+        clat_stop
+    fi
+    if [ -n "$want" ]; then
+        # shellcheck disable=SC2086
+        set -- $want
+        clat_start "$1" "$2" "$3" && echo "$want" > "$KEYFILE"
+    fi
+}
+
+case "$1" in
+stop)
+    clat_stop
+    exit 0
+    ;;
+esac
+
+mkdir -p "$RUN"
+# One instance: two would take each other's device down in turn.
+exec 9> "$RUN/lock"
+if ! flock -n 9; then
+    log "already running"
+    exit 1
+fi
+rm -f "$FAILFILE"
+trap 'clat_stop; exit 0' TERM INT
+reconcile
+# Each route or address change: up or down, or the uplink moved. Once a
+# minute without one as well, in case tayga has gone.
+ip -o monitor route address | while :; do
+    read -r -t 60 _
+    rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -gt 128 ] || break
+    reconcile
+done
