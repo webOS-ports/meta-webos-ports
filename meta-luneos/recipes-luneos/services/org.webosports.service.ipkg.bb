@@ -5,11 +5,12 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=eb723b61539feef013de476e68b5c50a"
 
 DEPENDS = "luna-service2 glib-2.0 json-c zlib"
 
+PE = "1"
 PV = "2.0.0-3+git"
 PR = "r1"
-SRCREV = "484d569a19224386abd22211a9d60c904eb1115a"
-# 484d569a is on herrie/preware2-legacy-packages (preware PR #61), not yet merged into webOS-ports/webOS-OSE; back to that branch once it is.
-WEBOS_GIT_PARAM_BRANCH = "herrie/preware2-legacy-packages"
+require recipes-luneos/apps/preware-srcrev.inc
+SRCREV = "${PREWARE_SRCREV}"
+WEBOS_GIT_PARAM_BRANCH = "${PREWARE_BRANCH}"
 
 inherit webos_ports_ose_repo
 inherit webos_cmake
