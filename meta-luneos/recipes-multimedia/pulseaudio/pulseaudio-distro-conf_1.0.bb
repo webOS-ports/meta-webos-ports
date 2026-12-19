@@ -78,6 +78,17 @@ do_install:append:halium() {
     ln -sf /run/droid-audio/daemon.conf ${D}${sysconfdir}/pulse/daemon.conf.d/50-droid-rate.conf
 }
 
+# Tenderloin (HP TouchPad): the dual-core APQ8060 is weak and the stock unit
+# forces the heavy --resample-method=ffmpeg. Drop in an ExecStart override (only
+# for this machine) that uses the lighter fixed-point speex resampler, trimming
+# PulseAudio's CPU during playback. The pulseaudio.service.d dir is already in
+# FILES:${PN}:append:halium, so this drop-in is packaged without extra FILES.
+do_install:append:tenderloin-halium() {
+    install -d ${D}${systemd_system_unitdir}/pulseaudio.service.d
+    printf '[Service]\nExecStart=\nExecStart=/usr/bin/pulseaudio --system --resample-method=speex-fixed-1 -nF /etc/pulse/webos-system.pa\n' \
+        > ${D}${systemd_system_unitdir}/pulseaudio.service.d/60-tenderloin-resampler.conf
+}
+
 # webos-virtual-devices.pa creates the virtual sources (record, webcall,
 # btcallsource, ...) with module-null-source, but oe-core only lists
 # module-null-sink in RDEPENDS:pulseaudio-server, so nothing pulled the source

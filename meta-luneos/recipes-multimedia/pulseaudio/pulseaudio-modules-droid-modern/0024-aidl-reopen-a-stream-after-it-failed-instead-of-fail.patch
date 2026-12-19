@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:05:13 +0100
+Subject: [PATCH] aidl: reopen a stream after it failed instead of failing for
+ good
+
+A stream whose command queue timed out, whose reply was lost, or whose
+standby went wrong was marked failed, and every later call returned
+-EIO until the card was reloaded: one 5 s stall in the HAL silenced the
+sink or source for good.
+
+Keep the open parameters and, on the next write or read of a failed
+stream, close it and open a new one on the same mix port config (the
+patch still connects it), at most once a second; errors continue until
+that works, and the sink and source back off meanwhile as before. A new
+stream with another frame size is refused, as the sink and source were
+sized for the old one. Closing a failed stream sends no more commands,
+and calls that need the stream's handles check that a failed reopen
+left some.
+
+A dead HAL is still not recovered: that needs the module reconnected
+and the card rebuilt, and module_died() keeps saying so.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/common/aidl-binder.c | 107 ++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 93 insertions(+), 14 deletions(-)
+
+diff --git a/src/common/aidl-binder.c b/src/common/aidl-binder.c
+index 3fe25b6..ec2e463 100644
+--- a/src/common/aidl-binder.c
++++ b/src/common/aidl-binder.c
+@@ -82,6 +82,8 @@ static void debug_dump(const char *what, const void *data, gsize size) {
+ #define SERVICE_POLL_MS          250
+ #define STREAM_REPLY_TIMEOUT_MS  5000
+ #define DEFAULT_BUFFER_FRAMES    480
++/* A failed stream is reopened on next use, at most this often. */
++#define STREAM_REOPEN_INTERVAL_USEC  PA_USEC_PER_SEC
+ 
+ /* Transaction codes are FIRST_CALL_TRANSACTION (1) plus the method's index
+  * in the interface. Interface versions only append methods. */
+@@ -283,6 +285,8 @@ struct aidl_audio_stream {
+     GBinderFmq *data;
+     int32_t state;
+     bool failed;
++    struct aidl_stream_params params;  /* to reopen after a failure */
++    pa_usec_t next_reopen;
+     int32_t frame_size_bytes;
+     int64_t buffer_size_frames;
+     int32_t latency_ms;
+@@ -1715,18 +1719,23 @@ static void write_sink_metadata(GBinderWriter *w, const struct aidl_stream_param
+     gbinder_writer_finish_parcelable(&meta);
+ }
+ 
+-static void stream_free(aidl_audio_stream *s) {
+-    if (s->common)
+-        gbinder_client_unref(s->common);
+-    if (s->common_obj)
+-        gbinder_remote_object_unref(s->common_obj);
+-    if (s->stream)
+-        gbinder_client_unref(s->stream);
+-    if (s->stream_obj)
+-        gbinder_remote_object_unref(s->stream_obj);
++static void stream_release(aidl_audio_stream *s) {
++    gbinder_client_unref(s->common);
++    gbinder_remote_object_unref(s->common_obj);
++    gbinder_client_unref(s->stream);
++    gbinder_remote_object_unref(s->stream_obj);
+     gbinder_fmq_unref(s->command);
+     gbinder_fmq_unref(s->reply);
+     gbinder_fmq_unref(s->data);
++    s->common = NULL;
++    s->common_obj = NULL;
++    s->stream = NULL;
++    s->stream_obj = NULL;
++    s->command = s->reply = s->data = NULL;
++}
++
++static void stream_free(aidl_audio_stream *s) {
++    stream_release(s);
+     pthread_mutex_destroy(&s->lock);
+     pa_xfree(s);
+ }
+@@ -1750,6 +1759,7 @@ static aidl_audio_stream *stream_open(aidl_audio_module *m, int direction,
+     s = pa_xnew0(aidl_audio_stream, 1);
+     s->module = m;
+     s->direction = direction;
++    s->params = *params;
+     s->state = STATE_STANDBY;
+     s->observable_frames = -1;
+     pthread_mutex_init(&s->lock, NULL);
+@@ -1944,11 +1954,74 @@ static int stream_command(aidl_audio_stream *s, int32_t tag, int32_t value, stru
+     return 0;
+ }
+ 
++static void stream_close_remote(aidl_audio_stream *s) {
++    if (s->common)
++        transact_void(s->common, ISTREAM_COMMON_CLOSE,
++                      request_new(s->common, ISTREAM_COMMON_CLOSE, NULL), "close");
++}
++
++/* Replies carry no sequence number, so after a lost reply or a queue error
++ * the stream cannot be trusted again: close it and open a new one on the
++ * same mix port config, which the patch still connects. The caller sees
++ * errors until that works; the sink and source back off meanwhile. A dead
++ * HAL is not recovered here (module_died()). */
++static int stream_reopen_locked(aidl_audio_stream *s) {
++    aidl_audio_stream *n;
++    pa_usec_t now = pa_rtclock_now();
++
++    if (module_is_dead(s->module))
++        return -ENOTCONN;
++    if (now < s->next_reopen)
++        return -EIO;
++    s->next_reopen = now + STREAM_REOPEN_INTERVAL_USEC;
++
++    stream_close_remote(s);
++    stream_release(s);
++
++    n = stream_open(s->module, s->direction, &s->params, NULL);
++    if (!n) {
++        pa_log_warn(LOG_PFX "reopening the failed stream did not work, trying again later");
++        return -EIO;
++    }
++    /* The sink and source were sized for the old frame size. */
++    if (n->frame_size_bytes != s->frame_size_bytes) {
++        pa_log_warn(LOG_PFX "reopened stream has frame size %d, not %d", n->frame_size_bytes,
++                    s->frame_size_bytes);
++        stream_close_remote(n);
++        stream_free(n);
++        return -EIO;
++    }
++
++    s->stream_obj = n->stream_obj;
++    s->stream = n->stream;
++    s->common_obj = n->common_obj;
++    s->common = n->common;
++    s->command = n->command;
++    s->reply = n->reply;
++    s->data = n->data;
++    s->buffer_size_frames = n->buffer_size_frames;
++    n->stream_obj = NULL;
++    n->stream = NULL;
++    n->common_obj = NULL;
++    n->common = NULL;
++    n->command = n->reply = n->data = NULL;
++    stream_free(n);
++
++    s->state = STATE_STANDBY;
++    s->observable_frames = -1;
++    s->failed = false;
++    pa_log_info(LOG_PFX "reopened the failed stream");
++    return 0;
++}
++
+ /* The legacy API has no explicit start: leave STANDBY on first use. */
+ static int stream_ensure_started(aidl_audio_stream *s) {
+     struct stream_reply reply;
+     int ret;
+ 
++    if (s->failed && (ret = stream_reopen_locked(s)) < 0)
++        return ret;
++
+     if (s->state != STATE_STANDBY)
+         return 0;
+ 
+@@ -2088,13 +2161,15 @@ int aidl_audio_stream_close(aidl_audio_stream *s) {
+     pa_assert(s);
+ 
+     pthread_mutex_lock(&s->lock);
+-    if (s->state != STATE_STANDBY)
++    if (!s->failed && s->state != STATE_STANDBY)
+         stream_standby_locked(s);
+ 
+-    transact_void(s->common, ISTREAM_COMMON_PREPARE_TO_CLOSE,
+-                  request_new(s->common, ISTREAM_COMMON_PREPARE_TO_CLOSE, NULL), "prepareToClose");
+-    transact_void(s->common, ISTREAM_COMMON_CLOSE,
+-                  request_new(s->common, ISTREAM_COMMON_CLOSE, NULL), "close");
++    /* No handles left if reopening a failed stream did not work. */
++    if (s->common) {
++        transact_void(s->common, ISTREAM_COMMON_PREPARE_TO_CLOSE,
++                      request_new(s->common, ISTREAM_COMMON_PREPARE_TO_CLOSE, NULL), "prepareToClose");
++        stream_close_remote(s);
++    }
+     pthread_mutex_unlock(&s->lock);
+ 
+     stream_free(s);
+@@ -2141,6 +2216,10 @@ int aidl_audio_stream_set_hw_volume(aidl_audio_stream *s, float left, float righ
+         return -ENOSYS;
+ 
+     pthread_mutex_lock(&s->lock);
++    if (!s->stream) {
++        pthread_mutex_unlock(&s->lock);
++        return -ENOSYS;
++    }
+     req = request_new(s->stream, ISTREAM_OUT_SET_HW_VOLUME, &w);
+     gbinder_writer_append_int32(&w, 2);
+     gbinder_writer_append_float(&w, left);

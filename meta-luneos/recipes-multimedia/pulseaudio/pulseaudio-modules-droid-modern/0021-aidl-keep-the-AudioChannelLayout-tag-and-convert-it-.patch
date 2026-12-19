@@ -1,0 +1,611 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:02:11 +0100
+Subject: [PATCH] aidl: keep the AudioChannelLayout tag and convert it like
+ AOSP
+
+read_channel_layout() dropped the union tag and kept only the value, and
+write_port_config() always sent it back as layoutMask. The value was then
+used as a legacy mask: for outputs as is, for inputs by counting bits.
+That breaks every layout but plain output positions:
+
+- an index mask (layout 0x3) became the position mask FL|FR;
+- a voice mask (0x4000 / 0x8000) became TOP_FRONT_RIGHT / TOP_BACK_LEFT;
+- the haptic bits differ (AIDL A 1 << 30, B 1 << 29; legacy A 1 << 29,
+  B 1 << 28);
+- an input with three channels became IN_MONO | IN_STEREO, any other
+  count IN_MONO.
+
+Keep tag and value (struct aidl_channel_layout) and convert in a new
+aidl-channel.c, as AOSP's aidl2legacy_AudioChannelLayout_audio_channel_mask_t
+and its inverse do: index masks under the legacy index header, output
+positions bit for bit with the haptic bits moved, input layouts and voice
+masks through a table of the layouts legacy has an input mask for.
+Profile layouts with no legacy mask are skipped with a log line, and a
+legacy mask AIDL cannot express is sent as null, leaving the choice to
+the HAL.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/common/aidl-binder.c                      |  39 ++--
+ src/common/aidl-channel.c                     | 179 ++++++++++++++++++
+ src/common/aidl-config-builder.c              |  39 ++--
+ src/common/aidl-hal-wrapper.c                 |  45 ++---
+ src/common/include/droid/aidl-channel.h       |  30 +++
+ .../include/droid/aidl-config-builder.h       |   5 -
+ src/common/include/droid/aidl-types.h         |  18 +-
+ src/common/meson.build                        |   1 +
+ 8 files changed, 277 insertions(+), 79 deletions(-)
+ create mode 100644 src/common/aidl-channel.c
+ create mode 100644 src/common/include/droid/aidl-channel.h
+
+diff --git a/src/common/aidl-binder.c b/src/common/aidl-binder.c
+index a1de881..3fe25b6 100644
+--- a/src/common/aidl-binder.c
++++ b/src/common/aidl-binder.c
+@@ -149,14 +149,6 @@ enum {
+     PCM_INT_24_BIT = 5,
+ };
+ 
+-enum {
+-    CHANNEL_LAYOUT_NONE = 0,
+-    CHANNEL_LAYOUT_INVALID = 1,
+-    CHANNEL_LAYOUT_INDEX_MASK = 2,
+-    CHANNEL_LAYOUT_LAYOUT_MASK = 3,
+-    CHANNEL_LAYOUT_VOICE_MASK = 4,
+-};
+-
+ enum { IO_FLAGS_INPUT = 0, IO_FLAGS_OUTPUT = 1 };
+ 
+ enum {
+@@ -371,20 +363,22 @@ static bool read_union_header(GBinderReader *r, int32_t *tag, bool *non_null) {
+     return read_int32(r, tag);
+ }
+ 
+-/* AudioChannelLayout: mask is 0 unless the tag is layoutMask or indexMask. */
+-static bool read_channel_layout(GBinderReader *r, int32_t *mask) {
++/* AudioChannelLayout, tag and value; a null layout reads as NONE. */
++static bool read_channel_layout(GBinderReader *r, struct aidl_channel_layout *layout) {
+     int32_t tag, value;
+     bool non_null;
+ 
+-    *mask = 0;
++    layout->tag = AIDL_CHANNEL_LAYOUT_NONE;
++    layout->value = 0;
+     if (!read_union_header(r, &tag, &non_null))
+         return false;
+     if (!non_null)
+         return true;
++    /* Every member of the union is an int. */
+     if (!read_int32(r, &value))
+         return false;
+-    if (tag == CHANNEL_LAYOUT_LAYOUT_MASK || tag == CHANNEL_LAYOUT_INDEX_MASK)
+-        *mask = value;
++    layout->tag = tag;
++    layout->value = value;
+     return true;
+ }
+ 
+@@ -702,11 +696,12 @@ static bool read_profile(GBinderReader *r, struct aidl_audio_profile *dst) {
+ 
+     ok = ok && read_int32(&p, &n);
+     for (int32_t i = 0; ok && i < n; i++) {
+-        int32_t mask;
++        struct aidl_channel_layout layout;
+ 
+-        ok = read_channel_layout(&p, &mask);
+-        if (ok && mask && dst->channel_masks_count < AIDL_AUDIO_MAX_CHANNELS_PER_PROFILE)
+-            dst->channel_masks[dst->channel_masks_count++] = mask;
++        ok = read_channel_layout(&p, &layout);
++        if (ok && layout.tag != AIDL_CHANNEL_LAYOUT_NONE &&
++            dst->channel_masks_count < AIDL_AUDIO_MAX_CHANNELS_PER_PROFILE)
++            dst->channel_masks[dst->channel_masks_count++] = layout;
+     }
+ 
+     ok = ok && read_int32(&p, &n);
+@@ -1361,9 +1356,9 @@ static void write_port_config(GBinderWriter *w, const struct aidl_port_config *c
+         write_null(&p);
+ 
+     /* @nullable AudioChannelLayout channelMask */
+-    if (cfg->channel_mask != 0) {
+-        write_union_header(&p, CHANNEL_LAYOUT_LAYOUT_MASK);
+-        gbinder_writer_append_int32(&p, cfg->channel_mask);
++    if (cfg->channel_mask.tag != AIDL_CHANNEL_LAYOUT_NONE) {
++        write_union_header(&p, cfg->channel_mask.tag);
++        gbinder_writer_append_int32(&p, cfg->channel_mask.value);
+     } else
+         write_null(&p);
+ 
+@@ -1695,7 +1690,7 @@ static void write_source_metadata(GBinderWriter *w, const struct aidl_stream_par
+     gbinder_writer_append_int32(&track, params->audio_usage);
+     gbinder_writer_append_int32(&track, params->audio_content_type);
+     gbinder_writer_append_float(&track, 1.0f);          /* gain */
+-    write_union_header(&track, CHANNEL_LAYOUT_NONE);    /* channelMask */
++    write_union_header(&track, AIDL_CHANNEL_LAYOUT_NONE);    /* channelMask */
+     gbinder_writer_append_int32(&track, 0);
+     write_null(&track);                                 /* sourceDevice */
+     gbinder_writer_append_int32(&track, 0);             /* tags */
+@@ -1713,7 +1708,7 @@ static void write_sink_metadata(GBinderWriter *w, const struct aidl_stream_param
+     gbinder_writer_append_int32(&track, params->audio_source);
+     gbinder_writer_append_float(&track, 1.0f);          /* gain */
+     write_null(&track);                                 /* destinationDevice */
+-    write_union_header(&track, CHANNEL_LAYOUT_NONE);    /* channelMask */
++    write_union_header(&track, AIDL_CHANNEL_LAYOUT_NONE);    /* channelMask */
+     gbinder_writer_append_int32(&track, 0);
+     gbinder_writer_append_int32(&track, 0);             /* tags */
+     gbinder_writer_finish_parcelable(&track);
+diff --git a/src/common/aidl-channel.c b/src/common/aidl-channel.c
+new file mode 100644
+index 0000000..62226d2
+--- /dev/null
++++ b/src/common/aidl-channel.c
+@@ -0,0 +1,179 @@
++/* AudioChannelLayout <-> legacy audio_channel_mask_t, as AOSP's
++ * aidl2legacy_AudioChannelLayout_audio_channel_mask_t and its inverse:
++ *
++ * - indexMask: the same bits under the legacy index header;
++ * - layoutMask, output: bits 0-25 are the legacy AUDIO_CHANNEL_OUT_* bits,
++ *   the haptic bits are not (AIDL A 1 << 30, B 1 << 29; legacy A 1 << 29,
++ *   B 1 << 28);
++ * - layoutMask, input: legacy AUDIO_CHANNEL_IN_* bits are unrelated, so only
++ *   whole layouts that have a legacy input mask convert;
++ * - voiceMask: input only. */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stddef.h>
++
++#include "droid/aidl-channel.h"
++
++#define LAYOUT_FL   (1u << 0)
++#define LAYOUT_FR   (1u << 1)
++#define LAYOUT_FC   (1u << 2)
++#define LAYOUT_LFE  (1u << 3)
++#define LAYOUT_BL   (1u << 4)
++#define LAYOUT_BR   (1u << 5)
++#define LAYOUT_BC   (1u << 8)
++#define LAYOUT_TSL  (1u << 18)
++#define LAYOUT_TSR  (1u << 19)
++#define LAYOUT_HAPTIC_B (1u << 29)
++#define LAYOUT_HAPTIC_A (1u << 30)
++/* CHANNEL_FRONT_LEFT .. CHANNEL_FRONT_WIDE_RIGHT */
++#define LAYOUT_POSITION_BITS ((1u << 26) - 1)
++#define LAYOUT_INDEX_BITS    ((1u << 24) - 1)
++
++#define VOICE_UPLINK 0x4000u
++#define VOICE_DNLINK 0x8000u
++
++struct channel_pair {
++    uint32_t aidl;
++    audio_channel_mask_t legacy;
++};
++
++static const struct channel_pair input_layouts[] = {
++    { LAYOUT_FL,                                         AUDIO_CHANNEL_IN_MONO },
++    { LAYOUT_FL | LAYOUT_FR,                             AUDIO_CHANNEL_IN_STEREO },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_LFE,                AUDIO_CHANNEL_IN_2POINT1 },
++    { LAYOUT_FC | LAYOUT_BC,                             AUDIO_CHANNEL_IN_FRONT_BACK },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_FC,                 AUDIO_CHANNEL_IN_TRI },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_FC | LAYOUT_LFE,    AUDIO_CHANNEL_IN_3POINT1 },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_TSL | LAYOUT_TSR,   AUDIO_CHANNEL_IN_2POINT0POINT2 },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_TSL | LAYOUT_TSR | LAYOUT_LFE,
++                                                         AUDIO_CHANNEL_IN_2POINT1POINT2 },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_FC | LAYOUT_TSL | LAYOUT_TSR,
++                                                         AUDIO_CHANNEL_IN_3POINT0POINT2 },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_FC | LAYOUT_TSL | LAYOUT_TSR | LAYOUT_LFE,
++                                                         AUDIO_CHANNEL_IN_3POINT1POINT2 },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_BL | LAYOUT_BR,     AUDIO_CHANNEL_IN_QUAD },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_BL | LAYOUT_BR | LAYOUT_FC,
++                                                         AUDIO_CHANNEL_IN_PENTA },
++    { LAYOUT_FL | LAYOUT_FR | LAYOUT_FC | LAYOUT_LFE | LAYOUT_BL | LAYOUT_BR,
++                                                         AUDIO_CHANNEL_IN_5POINT1 },
++};
++
++static const struct channel_pair voice_masks[] = {
++    { VOICE_UPLINK,                AUDIO_CHANNEL_IN_VOICE_UPLINK_MONO },
++    { VOICE_DNLINK,                AUDIO_CHANNEL_IN_VOICE_DNLINK_MONO },
++    { VOICE_UPLINK | VOICE_DNLINK, AUDIO_CHANNEL_IN_VOICE_CALL_MONO },
++};
++
++#define N_ELEMENTS(a) (sizeof(a) / sizeof((a)[0]))
++
++static const struct channel_pair *find_aidl(const struct channel_pair *t, size_t n, uint32_t v) {
++    for (size_t i = 0; i < n; i++)
++        if (t[i].aidl == v)
++            return &t[i];
++    return NULL;
++}
++
++static const struct channel_pair *find_legacy(const struct channel_pair *t, size_t n,
++                                              audio_channel_mask_t v) {
++    for (size_t i = 0; i < n; i++)
++        if (t[i].legacy == v)
++            return &t[i];
++    return NULL;
++}
++
++audio_channel_mask_t droid_aidl_channel_layout_to_legacy(const struct aidl_channel_layout *layout,
++                                                         bool is_input) {
++    const struct channel_pair *p;
++    uint32_t v = (uint32_t)layout->value;
++    uint32_t legacy;
++
++    switch (layout->tag) {
++        case AIDL_CHANNEL_LAYOUT_NONE:
++            return AUDIO_CHANNEL_NONE;
++
++        case AIDL_CHANNEL_LAYOUT_INDEX:
++            if (v == 0 || (v & ~LAYOUT_INDEX_BITS))
++                return AUDIO_CHANNEL_INVALID;
++            return (audio_channel_mask_t)(AUDIO_CHANNEL_INDEX_HDR | v);
++
++        case AIDL_CHANNEL_LAYOUT_LAYOUT:
++            if (is_input) {
++                p = find_aidl(input_layouts, N_ELEMENTS(input_layouts), v);
++                return p ? p->legacy : AUDIO_CHANNEL_INVALID;
++            }
++            if (v == 0 || (v & ~(LAYOUT_POSITION_BITS | LAYOUT_HAPTIC_A | LAYOUT_HAPTIC_B)))
++                return AUDIO_CHANNEL_INVALID;
++            legacy = v & LAYOUT_POSITION_BITS;
++            if (v & LAYOUT_HAPTIC_A)
++                legacy |= AUDIO_CHANNEL_OUT_HAPTIC_A;
++            if (v & LAYOUT_HAPTIC_B)
++                legacy |= AUDIO_CHANNEL_OUT_HAPTIC_B;
++            return (audio_channel_mask_t)legacy;
++
++        case AIDL_CHANNEL_LAYOUT_VOICE:
++            if (!is_input)
++                return AUDIO_CHANNEL_INVALID;
++            p = find_aidl(voice_masks, N_ELEMENTS(voice_masks), v);
++            return p ? p->legacy : AUDIO_CHANNEL_INVALID;
++
++        default:
++            return AUDIO_CHANNEL_INVALID;
++    }
++}
++
++bool droid_aidl_channel_layout_from_legacy(audio_channel_mask_t mask, bool is_input,
++                                           struct aidl_channel_layout *layout) {
++    const struct channel_pair *p;
++    uint32_t m = (uint32_t)mask;
++    uint32_t bits = m & ((1u << AUDIO_CHANNEL_COUNT_MAX) - 1);
++    uint32_t v;
++
++    layout->tag = AIDL_CHANNEL_LAYOUT_NONE;
++    layout->value = 0;
++
++    if (m == AUDIO_CHANNEL_NONE)
++        return true;
++
++    switch (m >> AUDIO_CHANNEL_COUNT_MAX) {
++        case AUDIO_CHANNEL_REPRESENTATION_INDEX:
++            if (bits == 0 || (bits & ~LAYOUT_INDEX_BITS))
++                return false;
++            layout->tag = AIDL_CHANNEL_LAYOUT_INDEX;
++            layout->value = (int32_t)bits;
++            return true;
++
++        case AUDIO_CHANNEL_REPRESENTATION_POSITION:
++            break;
++
++        default:
++            return false;
++    }
++
++    if (is_input) {
++        if ((p = find_legacy(voice_masks, N_ELEMENTS(voice_masks), mask))) {
++            layout->tag = AIDL_CHANNEL_LAYOUT_VOICE;
++            layout->value = (int32_t)p->aidl;
++            return true;
++        }
++        if ((p = find_legacy(input_layouts, N_ELEMENTS(input_layouts), mask))) {
++            layout->tag = AIDL_CHANNEL_LAYOUT_LAYOUT;
++            layout->value = (int32_t)p->aidl;
++            return true;
++        }
++        return false;
++    }
++
++    if (bits & ~(LAYOUT_POSITION_BITS | AUDIO_CHANNEL_OUT_HAPTIC_A | AUDIO_CHANNEL_OUT_HAPTIC_B))
++        return false;
++    v = bits & LAYOUT_POSITION_BITS;
++    if (bits & AUDIO_CHANNEL_OUT_HAPTIC_A)
++        v |= LAYOUT_HAPTIC_A;
++    if (bits & AUDIO_CHANNEL_OUT_HAPTIC_B)
++        v |= LAYOUT_HAPTIC_B;
++    layout->tag = AIDL_CHANNEL_LAYOUT_LAYOUT;
++    layout->value = (int32_t)v;
++    return true;
++}
+diff --git a/src/common/aidl-config-builder.c b/src/common/aidl-config-builder.c
+index 66b37dc..760caa6 100644
+--- a/src/common/aidl-config-builder.c
++++ b/src/common/aidl-config-builder.c
+@@ -14,6 +14,7 @@
+ 
+ #include <hardware/audio.h>
+ 
++#include "droid/aidl-channel.h"
+ #include "droid/aidl-config-builder.h"
+ #include "droid/droid-config.h"
+ #include "droid/sllist.h"
+@@ -31,26 +32,6 @@ audio_format_t droid_aidl_format_legacy(int aidl_format) {
+     }
+ }
+ 
+-audio_channel_mask_t droid_aidl_channel_mask_legacy(int aidl_mask, bool is_input) {
+-    if (!is_input) {
+-        /* AIDL AudioChannelLayout output position bits use the same numeric
+-         * values as legacy AUDIO_CHANNEL_OUT_*; pass through. */
+-        return (audio_channel_mask_t)aidl_mask;
+-    }
+-
+-    /* Inputs: legacy uses a different bit layout for the typical
+-     * mono/stereo masks, so translate by channel count. */
+-    int popcount = __builtin_popcount(aidl_mask);
+-    switch (popcount) {
+-        case 1:  return AUDIO_CHANNEL_IN_MONO;
+-        case 2:  return AUDIO_CHANNEL_IN_STEREO;
+-        case 3:  return AUDIO_CHANNEL_IN_MONO | AUDIO_CHANNEL_IN_STEREO;
+-        default:
+-            /* Fall back to mono; richer layouts can be added if a HAL needs them. */
+-            return AUDIO_CHANNEL_IN_MONO;
+-    }
+-}
+-
+ /* dm_config_port construction */
+ 
+ static dm_config_profile *make_profile(const struct aidl_audio_profile *src, bool is_input) {
+@@ -73,11 +54,19 @@ static dm_config_profile *make_profile(const struct aidl_audio_profile *src, boo
+         p->sampling_rates[i] = (uint32_t)src->sample_rates[i];
+     p->sampling_rates[n_rates] = 0;  /* 0 terminates the list */
+ 
+-    int n_cm = src->channel_masks_count;
+-    if (n_cm > AUDIO_MAX_CHANNEL_MASKS - 1)
+-        n_cm = AUDIO_MAX_CHANNEL_MASKS - 1;
+-    for (int i = 0; i < n_cm; i++)
+-        p->channel_masks[i] = droid_aidl_channel_mask_legacy(src->channel_masks[i], is_input);
++    int n_cm = 0;
++    for (int i = 0; i < src->channel_masks_count && n_cm < AUDIO_MAX_CHANNEL_MASKS - 1; i++) {
++        audio_channel_mask_t mask = droid_aidl_channel_layout_to_legacy(&src->channel_masks[i],
++                                                                        is_input);
++
++        if (mask == AUDIO_CHANNEL_INVALID || mask == AUDIO_CHANNEL_NONE) {
++            pa_log_info("AIDL channel layout %d/0x%x has no legacy %s mask, skipped",
++                        src->channel_masks[i].tag, (unsigned) src->channel_masks[i].value,
++                        is_input ? "input" : "output");
++            continue;
++        }
++        p->channel_masks[n_cm++] = mask;
++    }
+     p->channel_masks[n_cm] = 0;
+ 
+     return p;
+diff --git a/src/common/aidl-hal-wrapper.c b/src/common/aidl-hal-wrapper.c
+index 5ce1b69..28bbdbd 100644
+--- a/src/common/aidl-hal-wrapper.c
++++ b/src/common/aidl-hal-wrapper.c
+@@ -17,6 +17,7 @@
+ 
+ #include <hardware/audio.h>
+ 
++#include "droid/aidl-channel.h"
+ #include "droid/aidl-config-builder.h"
+ #include "droid/aidl-binder.h"
+ #include "droid/aidl-hal-wrapper.h"
+@@ -99,22 +100,13 @@ static audio_format_t legacy_format_for_aidl(int aidl) {
+     }
+ }
+ 
+-static int aidl_channel_mask_for(audio_channel_mask_t legacy, bool is_input) {
+-    if (!is_input)
+-        return (int)legacy;
++/* A mask AIDL cannot express is left to the HAL (null in the port config). */
++static struct aidl_channel_layout aidl_channel_layout_for(audio_channel_mask_t legacy, bool is_input) {
++    struct aidl_channel_layout layout;
+ 
+-    switch (audio_channel_count_from_in_mask(legacy)) {
+-        case 1:  return AUDIO_CHANNEL_OUT_MONO;
+-        case 2:  return AUDIO_CHANNEL_OUT_STEREO;
+-        default: return (int)legacy;
+-    }
+-}
+-
+-static audio_channel_mask_t legacy_channel_mask_for_aidl(int aidl, bool is_input) {
+-    if (!is_input)
+-        return (audio_channel_mask_t)aidl;
+-
+-    return droid_aidl_channel_mask_legacy(aidl, true);
++    if (!droid_aidl_channel_layout_from_legacy(legacy, is_input, &layout))
++        pa_log_info("aidl-hal-wrapper: channel mask 0x%x has no AIDL layout, HAL picks", legacy);
++    return layout;
+ }
+ 
+ static void apply_suggested_config(struct audio_config *config,
+@@ -128,8 +120,13 @@ static void apply_suggested_config(struct audio_config *config,
+     if (suggested->sample_rate > 0)
+         config->sample_rate = (uint32_t)suggested->sample_rate;
+ 
+-    if (suggested->channel_mask != 0)
+-        config->channel_mask = legacy_channel_mask_for_aidl(suggested->channel_mask, is_input);
++    if (suggested->channel_mask.tag != AIDL_CHANNEL_LAYOUT_NONE) {
++        audio_channel_mask_t mask = droid_aidl_channel_layout_to_legacy(&suggested->channel_mask,
++                                                                        is_input);
++
++        if (mask != AUDIO_CHANNEL_INVALID && mask != AUDIO_CHANNEL_NONE)
++            config->channel_mask = mask;
++    }
+ 
+     if (suggested->format >= 0 &&
+         (legacy_format = legacy_format_for_aidl(suggested->format)) != AUDIO_FORMAT_DEFAULT)
+@@ -189,7 +186,7 @@ static dm_config_port *find_device_port_by_type(struct aidl_hal_wrapper *w,
+ 
+ static int set_port_config_by_aidl_id(struct aidl_hal_wrapper *w, int port_id) {
+     struct aidl_port_config cfg = { .config_id = 0, .port_id = port_id,
+-                                    .sample_rate = 0, .channel_mask = 0,
++                                    .sample_rate = 0, .channel_mask = { 0, 0 },
+                                     .format = -1, .io_flags = -1 };
+ 
+     if (port_id <= 0)
+@@ -572,7 +569,7 @@ static int dev_open_output_stream(struct audio_hw_device *d,
+ 
+     /* Configure device port (let HAL pick most fields). */
+     struct aidl_port_config dev_cfg = { .config_id = 0, .port_id = dev_aidl,
+-                                        .sample_rate = 0, .channel_mask = 0,
++                                        .sample_rate = 0, .channel_mask = { 0, 0 },
+                                         .format = -1, .io_flags = -1 };
+     struct aidl_port_config dev_suggested; int dev_applied;
+     if (aidl_audio_module_set_port_config(w->aidl_module, &dev_cfg, &dev_suggested, &dev_applied) < 0)
+@@ -583,7 +580,7 @@ static int dev_open_output_stream(struct audio_hw_device *d,
+     /* Configure mix port with requested params. */
+     struct aidl_port_config mix_cfg = { .config_id = 0, .port_id = mix_aidl,
+                                         .sample_rate = (int)config->sample_rate,
+-                                        .channel_mask = (int)config->channel_mask,
++                                        .channel_mask = aidl_channel_layout_for(config->channel_mask, false),
+                                         .format = aidl_format_id_for(config->format),
+                                         .io_flags = (int)flags };
+     struct aidl_port_config mix_suggested; int mix_applied;
+@@ -679,7 +676,7 @@ static int dev_open_input_stream(struct audio_hw_device *d,
+     if (!mix_aidl || !dev_aidl) return -ENOENT;
+ 
+     struct aidl_port_config dev_cfg = { .config_id = 0, .port_id = dev_aidl,
+-                                        .sample_rate = 0, .channel_mask = 0,
++                                        .sample_rate = 0, .channel_mask = { 0, 0 },
+                                         .format = -1, .io_flags = -1 };
+     struct aidl_port_config dev_suggested; int dev_applied;
+     if (aidl_audio_module_set_port_config(w->aidl_module, &dev_cfg, &dev_suggested, &dev_applied) < 0)
+@@ -689,7 +686,7 @@ static int dev_open_input_stream(struct audio_hw_device *d,
+ 
+     struct aidl_port_config mix_cfg = { .config_id = 0, .port_id = mix_aidl,
+                                         .sample_rate = (int)config->sample_rate,
+-                                        .channel_mask = aidl_channel_mask_for(config->channel_mask, true),
++                                        .channel_mask = aidl_channel_layout_for(config->channel_mask, true),
+                                         .format = aidl_format_id_for(config->format),
+                                         .io_flags = (int)flags };
+     struct aidl_port_config mix_suggested; int mix_applied;
+@@ -871,7 +868,7 @@ static int dev_create_audio_patch(struct audio_hw_device *d,
+         }
+ 
+         struct aidl_port_config dev_cfg = { .config_id = 0, .port_id = dev_aidl,
+-                                            .sample_rate = 0, .channel_mask = 0,
++                                            .sample_rate = 0, .channel_mask = { 0, 0 },
+                                             .format = -1, .io_flags = -1 };
+         struct aidl_port_config dev_suggested; int dev_applied;
+         if (aidl_audio_module_set_port_config(w->aidl_module, &dev_cfg, &dev_suggested, &dev_applied) < 0)
+@@ -909,7 +906,7 @@ static int dev_create_audio_patch(struct audio_hw_device *d,
+         }
+ 
+         struct aidl_port_config dev_cfg = { .config_id = 0, .port_id = dev_aidl,
+-                                            .sample_rate = 0, .channel_mask = 0,
++                                            .sample_rate = 0, .channel_mask = { 0, 0 },
+                                             .format = -1, .io_flags = -1 };
+         struct aidl_port_config dev_suggested; int dev_applied;
+         if (aidl_audio_module_set_port_config(w->aidl_module, &dev_cfg, &dev_suggested, &dev_applied) < 0)
+diff --git a/src/common/include/droid/aidl-channel.h b/src/common/include/droid/aidl-channel.h
+new file mode 100644
+index 0000000..3c70404
+--- /dev/null
++++ b/src/common/include/droid/aidl-channel.h
+@@ -0,0 +1,30 @@
++/* AudioChannelLayout <-> legacy audio_channel_mask_t. */
++
++#ifndef DROID_AIDL_CHANNEL_H
++#define DROID_AIDL_CHANNEL_H
++
++#include <stdbool.h>
++
++#include <system/audio.h>
++
++#include "aidl-types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Returns AUDIO_CHANNEL_INVALID for a layout with no legacy equivalent
++ * (unknown bits, an input layout legacy has no mask for, a voice mask on an
++ * output) and AUDIO_CHANNEL_NONE for an unset one. */
++audio_channel_mask_t droid_aidl_channel_layout_to_legacy(const struct aidl_channel_layout *layout,
++                                                         bool is_input);
++
++/* Returns false, and an unset layout, for a mask AIDL cannot express. */
++bool droid_aidl_channel_layout_from_legacy(audio_channel_mask_t mask, bool is_input,
++                                           struct aidl_channel_layout *layout);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DROID_AIDL_CHANNEL_H */
+diff --git a/src/common/include/droid/aidl-config-builder.h b/src/common/include/droid/aidl-config-builder.h
+index 4499f01..77413a2 100644
+--- a/src/common/include/droid/aidl-config-builder.h
++++ b/src/common/include/droid/aidl-config-builder.h
+@@ -18,11 +18,6 @@ dm_config_device *droid_aidl_build_config(aidl_audio_module *aidl_module,
+                                           const char *module_name,
+                                           pa_hashmap **aidl_port_ids_out);
+ 
+-/* Translate AIDL layoutMask (channel mask value from
+- * aidl_audio_profile.channel_masks[]) into legacy audio_channel_mask_t,
+- * direction-aware. */
+-audio_channel_mask_t droid_aidl_channel_mask_legacy(int aidl_mask, bool is_input);
+-
+ /* Translate AIDL_AUDIO_FORMAT_* into legacy audio_format_t. */
+ audio_format_t droid_aidl_format_legacy(int aidl_format);
+ 
+diff --git a/src/common/include/droid/aidl-types.h b/src/common/include/droid/aidl-types.h
+index 21ec425..e9339b7 100644
+--- a/src/common/include/droid/aidl-types.h
++++ b/src/common/include/droid/aidl-types.h
+@@ -44,13 +44,25 @@
+ /* AudioPortDeviceExt.flags bit FLAG_INDEX_DEFAULT_DEVICE. */
+ #define AIDL_AUDIO_PORT_DEVICE_FLAG_DEFAULT  (1 << 0)
+ 
++/* AudioChannelLayout: the union tag and its value. NONE also stands for a
++ * null (unset) layout, which is never meaningful in a profile or config. */
++#define AIDL_CHANNEL_LAYOUT_NONE     0
++#define AIDL_CHANNEL_LAYOUT_INVALID  1
++#define AIDL_CHANNEL_LAYOUT_INDEX    2
++#define AIDL_CHANNEL_LAYOUT_LAYOUT   3
++#define AIDL_CHANNEL_LAYOUT_VOICE    4
++
++struct aidl_channel_layout {
++    int tag;                   /* AIDL_CHANNEL_LAYOUT_* */
++    int32_t value;             /* indexMask, layoutMask or voiceMask */
++};
++
+ struct aidl_audio_profile {
+     int format;                /* AIDL_AUDIO_FORMAT_*, -1 for non-PCM */
+     int sample_rates_count;
+     int sample_rates[AIDL_AUDIO_MAX_RATES_PER_PROFILE];
+     int channel_masks_count;
+-    /* AudioChannelLayout layoutMask / indexMask values. */
+-    int channel_masks[AIDL_AUDIO_MAX_CHANNELS_PER_PROFILE];
++    struct aidl_channel_layout channel_masks[AIDL_AUDIO_MAX_CHANNELS_PER_PROFILE];
+ };
+ 
+ struct aidl_audio_port {
+@@ -105,7 +117,7 @@ struct aidl_port_config {
+     int config_id;             /* In: 0 = new. Out: HAL-assigned id. */
+     int port_id;
+     int sample_rate;           /* 0 = unset */
+-    int channel_mask;          /* 0 = unset */
++    struct aidl_channel_layout channel_mask; /* tag NONE = unset */
+     int format;                /* -1 = unset */
+     int io_flags;              /* -1 = unset, 0 = use the port's own flags */
+ };
+diff --git a/src/common/meson.build b/src/common/meson.build
+index 7d0eb67..0cda3a7 100644
+--- a/src/common/meson.build
++++ b/src/common/meson.build
+@@ -30,6 +30,7 @@ libdroid_util_deps = [
+ if have_aidl
+   libdroid_util_sources += [
+     'aidl-binder.c',
++    'aidl-channel.c',
+     'gbinder-eventloop.c',
+     'aidl-config-builder.c',
+     'aidl-hal-wrapper.c',

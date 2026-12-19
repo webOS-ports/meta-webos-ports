@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 19:15:00 +0100
+Subject: [PATCH] aidl: convert output IO flags to and from the legacy values
+
+AudioIoFlags carries 1 << AudioOutputFlags. Those equal the legacy
+audio_output_flags_t values only up to IEC958_NONAUDIO (0x400): the
+legacy enum leaves 0x800 and 0x1000 unused, so from DIRECT_PCM on each
+AIDL bit is two below the legacy one. The port flags were used as legacy
+flags unchanged, and the wrapper's legacy flags sent back unchanged:
+AIDL DIRECT_PCM (0x800) was no flag at all, AIDL VOIP_RX (0x2000) read
+as DIRECT_PCM, INCALL_MUSIC as MMAP_NOIRQ, GAPLESS_OFFLOAD as VOIP_RX.
+
+Convert with an explicit table both ways where ports and port configs
+are read and written. Input flags have the same values in both and are
+passed through.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/common/aidl-binder.c | 69 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 66 insertions(+), 3 deletions(-)
+
+diff --git a/src/common/aidl-binder.c b/src/common/aidl-binder.c
+index 28a528b..753c61d 100644
+--- a/src/common/aidl-binder.c
++++ b/src/common/aidl-binder.c
+@@ -805,6 +805,65 @@ static bool read_mix_ext(GBinderReader *r, struct aidl_audio_port *dst) {
+     return ok;
+ }
+ 
++/*
++ * AudioIoFlags holds 1 << AudioOutputFlags / AudioInputFlags. Input flags
++ * have the legacy audio_input_flags_t values bit for bit. Output flags only
++ * up to IEC958_NONAUDIO (bit 10): audio_output_flags_t leaves 0x800 and
++ * 0x1000 unused, so from DIRECT_PCM on every AIDL bit is two below the
++ * legacy one (AIDL DIRECT_PCM 0x800 is legacy 0x2000, AIDL VOIP_RX 0x2000
++ * is legacy DIRECT_PCM). Values from AudioOutputFlags.aidl and
++ * audio-hal-enums.h; numbers, so older android-headers build too.
++ */
++static const struct {
++    uint32_t aidl;
++    uint32_t legacy;
++} output_flag_map[] = {
++    { 1u << 0,  0x1 },      /* DIRECT */
++    { 1u << 1,  0x2 },      /* PRIMARY */
++    { 1u << 2,  0x4 },      /* FAST */
++    { 1u << 3,  0x8 },      /* DEEP_BUFFER */
++    { 1u << 4,  0x10 },     /* COMPRESS_OFFLOAD */
++    { 1u << 5,  0x20 },     /* NON_BLOCKING */
++    { 1u << 6,  0x40 },     /* HW_AV_SYNC */
++    { 1u << 7,  0x80 },     /* TTS */
++    { 1u << 8,  0x100 },    /* RAW */
++    { 1u << 9,  0x200 },    /* SYNC */
++    { 1u << 10, 0x400 },    /* IEC958_NONAUDIO */
++    { 1u << 11, 0x2000 },   /* DIRECT_PCM */
++    { 1u << 12, 0x4000 },   /* MMAP_NOIRQ */
++    { 1u << 13, 0x8000 },   /* VOIP_RX */
++    { 1u << 14, 0x10000 },  /* INCALL_MUSIC */
++    { 1u << 15, 0x20000 },  /* GAPLESS_OFFLOAD */
++    { 1u << 16, 0x40000 },  /* SPATIALIZER */
++    { 1u << 17, 0x80000 },  /* ULTRASOUND */
++    { 1u << 18, 0x100000 }, /* BIT_PERFECT */
++};
++
++/* Flags with no counterpart are dropped (and logged): passing them through
++ * unconverted would set some other flag. */
++static int32_t io_flags_convert(int tag, int32_t value, bool to_legacy) {
++    uint32_t in = (uint32_t)value, out = 0;
++
++    if (tag != IO_FLAGS_OUTPUT)
++        return value;
++
++    for (size_t i = 0; i < PA_ELEMENTSOF(output_flag_map); i++) {
++        uint32_t from = to_legacy ? output_flag_map[i].aidl : output_flag_map[i].legacy;
++        uint32_t to = to_legacy ? output_flag_map[i].legacy : output_flag_map[i].aidl;
++
++        if (in & from) {
++            out |= to;
++            in &= ~from;
++        }
++    }
++
++    if (in)
++        pa_log_debug(LOG_PFX "dropping %s output flags %#x with no %s equivalent",
++                     to_legacy ? "AIDL" : "legacy", in, to_legacy ? "legacy" : "AIDL");
++
++    return (int32_t)out;
++}
++
+ static bool read_port(GBinderReader *r, struct aidl_audio_port *dst, struct port_info *info) {
+     GBinderReader p;
+     gboolean non_null;
+@@ -833,7 +892,7 @@ static bool read_port(GBinderReader *r, struct aidl_audio_port *dst, struct port
+         info->io_flags_tag = tag;
+         info->io_flags = value;
+         dst->aidl_io_flags = value;
+-        dst->io_flags = value;
++        dst->io_flags = io_flags_convert(tag, value, true);
+         dst->direction = tag == IO_FLAGS_OUTPUT ? AIDL_AUDIO_DIR_OUTPUT : AIDL_AUDIO_DIR_INPUT;
+     }
+ 
+@@ -914,6 +973,7 @@ out:
+ 
+ static bool read_port_config(GBinderReader *r, struct aidl_port_config *cfg);
+ 
++
+ /* Like AOSP's Hal2AidlMapper, remember the device port configs the HAL starts
+  * with. Some HALs (Pixel) only follow voice call patches built on these. */
+ static int load_initial_port_configs(aidl_audio_module *m) {
+@@ -1323,7 +1383,10 @@ static void write_port_config(GBinderWriter *w, const struct aidl_port_config *c
+     /* A mix config must keep its port's flags, or the HAL may reject it. */
+     if (info->port_type == AIDL_AUDIO_PORT_TYPE_MIX) {
+         write_union_header(&p, info->io_flags_tag);
+-        gbinder_writer_append_int32(&p, cfg->io_flags > 0 ? cfg->io_flags : info->io_flags);
++        /* cfg->io_flags is legacy, info->io_flags as the HAL sent it. */
++        gbinder_writer_append_int32(&p, cfg->io_flags > 0 ?
++                                    io_flags_convert(info->io_flags_tag, cfg->io_flags, false) :
++                                    info->io_flags);
+     } else
+         write_null(&p);
+ 
+@@ -1384,7 +1447,7 @@ static bool read_port_config(GBinderReader *r, struct aidl_port_config *cfg) {
+     ok = ok && read_union_header(&p, &tag, &present);
+     if (ok && present) {
+         ok = read_int32(&p, &value);
+-        cfg->io_flags = value;
++        cfg->io_flags = io_flags_convert(tag, value, true);
+     }
+ 
+     /* ext is not needed by callers. */

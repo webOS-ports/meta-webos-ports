@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 19:14:59 +0100
+Subject: [PATCH] droid-util: keep stereo outputs stereo after opening them
+
+pa_droid_open_output_stream() converted the config the HAL applied back
+with stream_config_convert(), which walks the mask bit by bit through
+conversion_table_output_channel. That table lists MONO before
+FRONT_LEFT and both are 0x1 in Android, so stereo (0x3) became
+"mono,front-right" - on every device, legacy HALs included, since the
+call is not limited to the AIDL path.
+
+Convert the applied config here with 0x1 as MONO only when it is the
+whole mask, and keep the requested spec when the HAL's has no
+PulseAudio equivalent (index masks, unknown bits), as before the change.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/common/droid-util.c | 67 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/src/common/droid-util.c b/src/common/droid-util.c
+index c173fe6..c286edd 100644
+--- a/src/common/droid-util.c
++++ b/src/common/droid-util.c
+@@ -1697,6 +1697,58 @@ done:
+     return selected_port;
+ }
+ 
++/*
++ * The sample spec and channel map of an output config the HAL applied.
++ * conversion_table_output_channel lists MONO before FRONT_LEFT and both are
++ * 0x1 in Android, so a mask converted bit by bit through it would turn
++ * stereo (0x3) into "mono,front-right": 0x1 is MONO only when it is the
++ * whole mask. Index masks and bits without a PulseAudio position give
++ * false.
++ */
++static bool output_config_from_hal(const struct audio_config *config,
++                                   pa_sample_spec *sample_spec,
++                                   pa_channel_map *channel_map) {
++    uint32_t format;
++    uint32_t mask = config->channel_mask;
++    unsigned channels = 0;
++    uint32_t bit;
++
++    if (!pa_convert_format(config->format, CONV_FROM_HAL, &format))
++        return false;
++
++    pa_channel_map_init(channel_map);
++
++    if (mask == AUDIO_CHANNEL_OUT_MONO) {
++        channel_map->map[channels++] = PA_CHANNEL_POSITION_MONO;
++    } else {
++        for (bit = 0; bit < 32 && mask; bit++) {
++            uint32_t current = 1u << bit;
++            uint32_t position;
++
++            if (!(mask & current))
++                continue;
++
++            if (current == AUDIO_CHANNEL_OUT_FRONT_LEFT)
++                position = PA_CHANNEL_POSITION_FRONT_LEFT;
++            else if (!pa_convert_output_channel(current, CONV_FROM_HAL, &position))
++                return false;
++
++            if (channels >= PA_CHANNELS_MAX)
++                return false;
++
++            channel_map->map[channels++] = position;
++            mask &= ~current;
++        }
++    }
++
++    channel_map->channels = channels;
++    sample_spec->format = format;
++    sample_spec->rate = config->sample_rate;
++    sample_spec->channels = channels;
++
++    return pa_sample_spec_valid(sample_spec) && pa_channel_map_valid(channel_map);
++}
++
+ pa_droid_stream *pa_droid_open_output_stream(pa_droid_hw_module *module,
+                                              const pa_sample_spec *spec,
+                                              const pa_channel_map *map,
+@@ -1755,8 +1807,19 @@ pa_droid_stream *pa_droid_open_output_stream(pa_droid_hw_module *module,
+ 
+     option_audio_cal(module, mix_port->flags);
+ 
+-    if (!stream_config_convert(PA_DIRECTION_OUTPUT, &config_out, &sample_spec, &channel_map))
+-        goto fail;
++    /* Follow what the HAL applied, where it can be described; otherwise keep
++     * the spec stream_config_fill() asked for, as before. */
++    {
++        pa_sample_spec hal_spec;
++        pa_channel_map hal_map;
++
++        if (output_config_from_hal(&config_out, &hal_spec, &hal_map)) {
++            sample_spec = hal_spec;
++            channel_map = hal_map;
++        } else
++            pa_log_info("Output config %#010x from the HAL has no PulseAudio equivalent, "
++                        "keeping the requested one.", config_out.channel_mask);
++    }
+ 
+     /* The sink must describe the format selected for the HAL. */
+     output->sample_spec = sample_spec;

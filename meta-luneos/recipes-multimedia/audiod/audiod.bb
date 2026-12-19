@@ -15,6 +15,9 @@ LIC_FILES_CHKSUM = " \
 # headers come from LG's PulseAudio fork; LuneOS builds the module standalone
 # against upstream PulseAudio instead, so the header dependency is explicit.
 DEPENDS = "glib-2.0 libpbnjson luna-service2 pmloglib luna-prefs boost pulseaudio pulseaudio-module-palm-policy"
+# alsa-lib: on a mainline phone audiod routes calls through the card's UCM
+# profile (palmLegacyManager/ucmRoute.h), which PulseAudio does not see.
+DEPENDS += "alsa-lib"
 # Deliberately not the bare "pulseaudio" package that the upstream recipe lists:
 # it is empty in this configuration, and pulseaudio-server below is what actually
 # carries the daemon.
@@ -46,8 +49,8 @@ RDEPENDS:${PN} += "pulseaudio-module-combine-sink"
 #WEBOS_VERSION = "1.0.0-78_127c6cd6c9247979b4ead42d9b8fc8b5c48b47a2"
 PE = "1"
 PV = "1.0.0-79+git"
-SRCREV = "6872be1248f32f7e56da3ce3c0b1315905318192"
-PR = "r40"
+SRCREV = "46678252bedab3c854ebf6925cfb19330185a5eb"
+PR = "r42"
 
 inherit webos_component
 inherit webos_cmake

@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:08:18 +0100
+Subject: [PATCH] gbinder-eventloop: free pending timer events at teardown
+
+A libgbinder timer still pending when the event loop was torn down kept
+its PulseAudio time event, whose userdata is the timer: when the object
+that owns the timer later removed it, timeout_remove() saw no core and
+freed the timer without the event, which could then fire on freed
+memory.
+
+Keep a list of pending timers, free their events in teardown() while
+the main loop is still there, and let timeout_remove() free only what is
+left. A timer added after teardown gets no event.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/common/gbinder-eventloop.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/common/gbinder-eventloop.c b/src/common/gbinder-eventloop.c
+index 369d008..61419e7 100644
+--- a/src/common/gbinder-eventloop.c
++++ b/src/common/gbinder-eventloop.c
+@@ -64,6 +64,7 @@ static struct {
+     pa_io_event *io;
+     pthread_mutex_t lock;
+     GQueue queue;              /* struct el_callback*, holds a reference each */
++    GQueue timers;             /* struct el_timeout* with a pending event */
+ } el = { .efd = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
+ 
+ static const GBinderEventLoopIntegration el_integration;
+@@ -105,6 +106,7 @@ static void timeout_cb(pa_mainloop_api *a, pa_time_event *e, const struct timeva
+         return;
+     }
+ 
++    g_queue_remove(&el.timers, t);
+     a->time_free(e);
+     pa_xfree(t);
+ }
+@@ -116,15 +118,24 @@ static GBinderEventLoopTimeout *timeout_add(guint millis, GSourceFunc func, gpoi
+     t->func = func;
+     t->data = data;
+     t->millis = millis;
++    if (!el.core) {
++        /* Torn down: a timer that never fires, as after teardown(). */
++        pa_log_warn("gbinder-eventloop: timeout added after teardown, ignored");
++        return &t->base;
++    }
+     t->event = pa_core_rttime_new(el.core, pa_rtclock_now() + (pa_usec_t) millis * PA_USEC_PER_MSEC, timeout_cb, t);
++    g_queue_push_tail(&el.timers, t);
+     return &t->base;
+ }
+ 
+ static void timeout_remove(GBinderEventLoopTimeout *timeout) {
+     struct el_timeout *t = (struct el_timeout *) timeout;
+ 
+-    if (el.core)
++    /* No event left if teardown() already freed it. */
++    if (t->event) {
++        g_queue_remove(&el.timers, t);
+         el.core->mainloop->time_free(t->event);
++    }
+     pa_xfree(t);
+ }
+ 
+@@ -208,10 +219,20 @@ static void callback_drop_queued(void) {
+ }
+ 
+ static void teardown(void) {
++    struct el_timeout *t;
++
+     if (el.io)
+         el.core->mainloop->io_free(el.io);
+     el.io = NULL;
+ 
++    /* Timers still pending belong to libgbinder objects that may outlive
++     * us and remove them later; free their events now, while the main
++     * loop exists, so none fires into freed state. */
++    while ((t = g_queue_pop_head(&el.timers))) {
++        el.core->mainloop->time_free(t->event);
++        t->event = NULL;
++    }
++
+     pthread_mutex_lock(&el.lock);
+     if (el.efd >= 0)
+         close(el.efd);

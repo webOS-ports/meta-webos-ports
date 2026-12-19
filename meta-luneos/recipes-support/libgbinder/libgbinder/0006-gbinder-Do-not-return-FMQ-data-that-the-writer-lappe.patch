@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:12:52 +0100
+Subject: [PATCH] [gbinder] Do not return FMQ data that the writer lapped
+
+On an unsynchronized queue the writer can overwrite items while the
+reader copies them. gbinder_fmq_read() noticed the overflow only in
+gbinder_fmq_end_read(), which reset the read pointer but still let the
+read return TRUE with the torn data. Like libfmq's read(), return FALSE
+then.
+
+The counter difference was also taken as a gsize, which on 32-bit
+systems truncates it: a lapped or broken queue could report a plausible
+amount of data to read, and room to write. Compute it in 64 bits; a
+queue holding more than the ring now has nothing to read and no room to
+write until the read pointer is reset.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/gbinder_fmq.c        | 86 ++++++++++++++++++++++++++++------------
+ unit/unit_fmq/unit_fmq.c |  4 ++
+ 2 files changed, 64 insertions(+), 26 deletions(-)
+
+diff --git a/src/gbinder_fmq.c b/src/gbinder_fmq.c
+index b98eabd..2ce0afa 100644
+--- a/src/gbinder_fmq.c
++++ b/src/gbinder_fmq.c
+@@ -73,24 +73,46 @@ gbinder_fmq_get_grantor_descriptor(
+         index;
+ }
+ 
++/*
++ * Bytes between the counters, as 64 bits: a gsize would truncate the
++ * difference on 32-bit systems, and a lapped (or broken) queue could then
++ * look like one with a plausible amount of data in it.
++ */
++static
++guint64
++gbinder_fmq_used_bytes(
++    GBinderFmq* self,
++    guint64* read_ptr_out)
++{
++    const guint64 read_ptr = __atomic_load_n(self->read_ptr, __ATOMIC_ACQUIRE);
++    const guint64 write_ptr = __atomic_load_n(self->write_ptr,
++        __ATOMIC_ACQUIRE);
++
++    if (read_ptr_out) {
++        *read_ptr_out = read_ptr;
++    }
++    return write_ptr - read_ptr;
++}
++
+ static
+ gsize
+ gbinder_fmq_available_to_read_bytes(
+     GBinderFmq* self,
+     gboolean contiguous)
+ {
+-    const guint64 read_ptr = __atomic_load_n(self->read_ptr, __ATOMIC_ACQUIRE);
+-    const gsize available_total = __atomic_load_n(self->write_ptr,
+-        __ATOMIC_ACQUIRE) - read_ptr;
++    const gsize size = gbinder_fmq_get_grantor_descriptor(self,
++        DATA_PTR_POS)->extent;
++    guint64 read_ptr;
++    const guint64 used = gbinder_fmq_used_bytes(self, &read_ptr);
++    /* More than the ring holds: overwritten, nothing valid to read */
++    const gsize available_total = used > size ? 0 : (gsize)used;
+ 
+     if (contiguous) {
+         /*
+          * The number of bytes that can be read contiguously from
+          * read offset without wrapping around the ring buffer.
+          */
+-        const gsize size = gbinder_fmq_get_grantor_descriptor(self,
+-            DATA_PTR_POS)->extent;
+-        const gsize available_contiguous = size - (read_ptr % size);
++        const gsize available_contiguous = size - (gsize)(read_ptr % size);
+ 
+         return (available_contiguous < available_total) ?
+             available_contiguous : available_total;
+@@ -107,8 +129,8 @@ gbinder_fmq_available_to_write_bytes(
+ {
+     const gsize size = gbinder_fmq_get_grantor_descriptor(self,
+         DATA_PTR_POS)->extent;
+-    const gsize used = gbinder_fmq_available_to_read_bytes(self, FALSE);
+-    const gsize available_total = used > size ? 0 : size - used;
++    const guint64 used = gbinder_fmq_used_bytes(self, NULL);
++    const gsize available_total = used > size ? 0 : size - (gsize)used;
+ 
+     if (contiguous) {
+         /*
+@@ -117,7 +139,7 @@ gbinder_fmq_available_to_write_bytes(
+          */
+         const guint64 write_ptr = __atomic_load_n(self->write_ptr,
+             __ATOMIC_RELAXED);
+-        const gsize available_contiguous = size - (write_ptr % size);
++        const gsize available_contiguous = size - (gsize)(write_ptr % size);
+ 
+         return (available_contiguous < available_total) ?
+             available_contiguous : available_total;
+@@ -688,27 +710,39 @@ gbinder_fmq_begin_write(
+     return ptr;
+ }
+ 
++/*
++ * Returns FALSE if the writer lapped the reader meanwhile (possible on an
++ * unsynchronized queue): the items just read may have been overwritten
++ * while they were copied, and the read pointer is reset instead.
++ */
++static
++gboolean
++gbinder_fmq_commit_read(
++    GBinderFmq* self,
++    gsize items)
++{
++    gsize size = gbinder_fmq_get_grantor_descriptor(self,
++        DATA_PTR_POS)->extent;
++    guint64 read_ptr = __atomic_load_n(self->read_ptr, __ATOMIC_RELAXED);
++    guint64 write_ptr = __atomic_load_n(self->write_ptr, __ATOMIC_ACQUIRE);
++
++    if (write_ptr - read_ptr > size) {
++        __atomic_store_n(self->read_ptr, write_ptr, __ATOMIC_RELEASE);
++        return FALSE;
++    } else {
++        read_ptr += items * self->desc->quantum;
++        __atomic_store_n(self->read_ptr, read_ptr, __ATOMIC_RELEASE);
++        return TRUE;
++    }
++}
++
+ void
+ gbinder_fmq_end_read(
+     GBinderFmq* self,
+     gsize items)
+ {
+     if (G_LIKELY(self) && G_LIKELY(items > 0)) {
+-        gsize size = gbinder_fmq_get_grantor_descriptor(self,
+-            DATA_PTR_POS)->extent;
+-        guint64 read_ptr = __atomic_load_n(self->read_ptr, __ATOMIC_RELAXED);
+-        guint64 write_ptr = __atomic_load_n(self->write_ptr, __ATOMIC_ACQUIRE);
+-
+-        /*
+-         * If queue type is unsynchronized, it is possible that a write
+-         * overflow may have occurred.
+-         */
+-        if (write_ptr - read_ptr > size) {
+-            __atomic_store_n(self->read_ptr, write_ptr, __ATOMIC_RELEASE);
+-        } else {
+-            read_ptr += items * self->desc->quantum;
+-            __atomic_store_n(self->read_ptr, read_ptr, __ATOMIC_RELEASE);
+-        }
++        gbinder_fmq_commit_read(self, items);
+     }
+ }
+ 
+@@ -771,8 +805,8 @@ gbinder_fmq_read(
+                 memcpy((char*)data + first, self->ring, bytes - first);
+             }
+ 
+-            gbinder_fmq_end_read(self, items);
+-            return TRUE;
++            /* As libfmq's read(): data the writer lapped is not returned */
++            return gbinder_fmq_commit_read(self, items);
+         }
+     }
+     return FALSE;
+diff --git a/unit/unit_fmq/unit_fmq.c b/unit/unit_fmq/unit_fmq.c
+index 71a1aa9..141401b 100644
+--- a/unit/unit_fmq/unit_fmq.c
++++ b/unit/unit_fmq/unit_fmq.c
+@@ -186,10 +186,14 @@ test_read_write_guint8(
+     if (test->type == GBINDER_FMQ_TYPE_UNSYNC_WRITE) {
+         g_assert(gbinder_fmq_write(fmq, in_data, test->max_num_items));
+         g_assert(gbinder_fmq_write(fmq, in_data, 1));
++        /* A lapped queue has nothing valid to read */
++        g_assert(gbinder_fmq_available_to_read(fmq) == 0);
++        g_assert(gbinder_fmq_available_to_write(fmq) == 0);
+         /* Writing too much data to unsync queue causes read pointer to reset
+          * on next read */
+         g_assert(!gbinder_fmq_read(fmq, &out_data, 1));
+         g_assert(gbinder_fmq_available_to_read(fmq) == 0);
++        g_assert(gbinder_fmq_available_to_write(fmq) == test->max_num_items);
+     }
+ 
+     gbinder_fmq_unref(fmq);

@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:03:07 +0100
+Subject: [PATCH] aidl: look ports up by their AIDL id, not their name
+
+The config builder kept a second map from port name to AIDL port id,
+and the wrapper and the route builder resolved ports through it. Port
+names need not be unique in an AIDL HAL: with two ports of one name the
+second pa_hashmap_put() failed, its entry leaked, and both ports then
+resolved to the first one's id, in routes and in opened streams.
+
+dm_config_port already carries the AIDL port id (id), so use it and drop
+the map.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/common/aidl-config-builder.c              | 39 +++----------------
+ src/common/aidl-hal-wrapper.c                 | 15 ++-----
+ src/common/droid-util.c                       | 14 +++----
+ .../include/droid/aidl-config-builder.h       |  7 ++--
+ src/common/include/droid/aidl-hal-wrapper.h   |  8 ++--
+ 5 files changed, 21 insertions(+), 62 deletions(-)
+
+diff --git a/src/common/aidl-config-builder.c b/src/common/aidl-config-builder.c
+index 760caa6..cba87ef 100644
+--- a/src/common/aidl-config-builder.c
++++ b/src/common/aidl-config-builder.c
+@@ -149,20 +149,12 @@ static bool aidl_audio_port_is_default_device(const struct aidl_audio_port *src)
+     return (src->device_flags & AIDL_AUDIO_PORT_DEVICE_FLAG_DEFAULT) != 0;
+ }
+ 
+-/* Helper: find dm_config_port by AIDL port id (via the id-map) */
+-
+-struct port_id_entry {
+-    int aidl_id;
+-};
+-
+-static dm_config_port *find_port_by_aidl_id(dm_config_module *module,
+-                                            pa_hashmap *aidl_port_ids,
+-                                            int aidl_id) {
++/* Port names need not be unique; the AIDL id is. */
++static dm_config_port *find_port_by_aidl_id(dm_config_module *module, int aidl_id) {
+     dm_config_port *p;
+     void *state;
+     DM_LIST_FOREACH_DATA(p, module->ports, state) {
+-        struct port_id_entry *e = pa_hashmap_get(aidl_port_ids, p->name);
+-        if (e && e->aidl_id == aidl_id)
++        if (p->id == aidl_id)
+             return p;
+     }
+     return NULL;
+@@ -171,8 +163,7 @@ static dm_config_port *find_port_by_aidl_id(dm_config_module *module,
+ /* Top-level builder */
+ 
+ dm_config_device *droid_aidl_build_config(aidl_audio_module *aidl_module,
+-                                          const char *module_name,
+-                                          pa_hashmap **aidl_port_ids_out) {
++                                          const char *module_name) {
+     struct aidl_audio_port *ports = NULL;
+     int ports_count = 0;
+     struct aidl_audio_route *routes = NULL;
+@@ -182,12 +173,10 @@ dm_config_device *droid_aidl_build_config(aidl_audio_module *aidl_module,
+     dm_config_port *first_output_device = NULL;
+     dm_config_port *flagged_default_output = NULL;
+     dm_config_port *speaker_output = NULL;
+-    pa_hashmap *port_ids = NULL;
+     int rc;
+ 
+     pa_assert(aidl_module);
+     pa_assert(module_name);
+-    pa_assert(aidl_port_ids_out);
+ 
+     rc = aidl_audio_module_get_ports(aidl_module, &ports, &ports_count);
+     if (rc < 0) {
+@@ -218,10 +207,6 @@ dm_config_device *droid_aidl_build_config(aidl_audio_module *aidl_module,
+ 
+     dm_list_push_back(config->modules, module);
+ 
+-    port_ids = pa_hashmap_new_full(pa_idxset_string_hash_func,
+-                                   pa_idxset_string_compare_func,
+-                                   NULL, pa_xfree);
+-
+     for (int i = 0; i < ports_count; i++) {
+         if (ports[i].port_type != AIDL_AUDIO_PORT_TYPE_DEVICE) continue;
+ 
+@@ -232,10 +217,6 @@ dm_config_device *droid_aidl_build_config(aidl_audio_module *aidl_module,
+         if (aidl_audio_port_is_attached_device(&ports[i]))
+             dm_list_push_back(module->attached_devices, cp);
+ 
+-        struct port_id_entry *e = pa_xnew0(struct port_id_entry, 1);
+-        e->aidl_id = ports[i].id;
+-        pa_hashmap_put(port_ids, cp->name, e);
+-
+         if (cp->role == DM_CONFIG_ROLE_SINK) {
+             if (!first_output_device)
+                 first_output_device = cp;
+@@ -261,18 +242,13 @@ dm_config_device *droid_aidl_build_config(aidl_audio_module *aidl_module,
+         dm_config_port *cp = make_mix_port(module, &ports[i]);
+         dm_list_push_back(module->ports, cp);
+         dm_list_push_back(module->mix_ports, cp);
+-
+-        struct port_id_entry *e = pa_xnew0(struct port_id_entry, 1);
+-        e->aidl_id = ports[i].id;
+-        pa_hashmap_put(port_ids, cp->name, e);
+     }
+ 
+     for (int i = 0; i < routes_count; i++) {
+         dm_config_route *cr = pa_xnew0(dm_config_route, 1);
+         cr->sources = dm_list_new();
+ 
+-        dm_config_port *sink = find_port_by_aidl_id(module, port_ids,
+-                                                    routes[i].sink_port_id);
++        dm_config_port *sink = find_port_by_aidl_id(module, routes[i].sink_port_id);
+         if (!sink) {
+             pa_log_warn("aidl-config-builder: route sink port id %d not found",
+                         routes[i].sink_port_id);
+@@ -286,8 +262,7 @@ dm_config_device *droid_aidl_build_config(aidl_audio_module *aidl_module,
+         cr->type = sink->port_type;
+ 
+         for (int j = 0; j < routes[i].sources_count; j++) {
+-            dm_config_port *src = find_port_by_aidl_id(module, port_ids,
+-                                                       routes[i].source_port_ids[j]);
++            dm_config_port *src = find_port_by_aidl_id(module, routes[i].source_port_ids[j]);
+             if (src) {
+                 if (src->port_type == DM_CONFIG_TYPE_MIX_PORT)
+                     src->role = DM_CONFIG_ROLE_SOURCE;
+@@ -311,13 +286,11 @@ dm_config_device *droid_aidl_build_config(aidl_audio_module *aidl_module,
+     pa_xfree(ports);
+     pa_xfree(routes);
+ 
+-    *aidl_port_ids_out = port_ids;
+     return config;
+ 
+ fail:
+     if (ports) pa_xfree(ports);
+     if (routes) pa_xfree(routes);
+-    if (port_ids) pa_hashmap_free(port_ids);
+     if (config) {
+         dm_config_free(config);
+     }
+diff --git a/src/common/aidl-hal-wrapper.c b/src/common/aidl-hal-wrapper.c
+index 28bbdbd..e1b331b 100644
+--- a/src/common/aidl-hal-wrapper.c
++++ b/src/common/aidl-hal-wrapper.c
+@@ -30,7 +30,6 @@ struct aidl_hal_wrapper {
+     struct audio_hw_device base;
+     aidl_audio_module *aidl_module;
+     dm_config_device *config;
+-    pa_hashmap *aidl_port_ids;     /* dm_config_port name -> port_id_entry */
+     pa_hashmap *io_streams_out;    /* audio_io_handle_t -> aidl_stream_out_wrapper* */
+     pa_hashmap *io_streams_in;     /* audio_io_handle_t -> aidl_stream_in_wrapper* */
+     pa_hashmap *device_patches;    /* patch id -> aidl_device_patch* */
+@@ -74,7 +73,6 @@ struct aidl_device_patch {
+     bool reset_sink_port_config;
+ };
+ 
+-struct port_id_entry { int aidl_id; };
+ 
+ /* Helpers */
+ 
+@@ -134,9 +132,8 @@ static void apply_suggested_config(struct audio_config *config,
+ }
+ 
+ static int aidl_port_id_for(struct aidl_hal_wrapper *w, const dm_config_port *p) {
+-    if (!p) return 0;
+-    struct port_id_entry *e = pa_hashmap_get(w->aidl_port_ids, p->name);
+-    return e ? e->aidl_id : 0;
++    (void)w;
++    return p ? p->id : 0;
+ }
+ 
+ /* Look up mix port in our config by direction + flags match. */
+@@ -1016,9 +1013,6 @@ static int dev_close(hw_device_t *device) {
+ 
+     aidl_audio_module_disconnect(w->aidl_module);
+ 
+-    if (w->aidl_port_ids)
+-        pa_hashmap_free(w->aidl_port_ids);
+-
+     pthread_mutex_destroy(&w->mtx);
+     pa_xfree(w);
+     return 0;
+@@ -1027,16 +1021,13 @@ static int dev_close(hw_device_t *device) {
+ /* Public entry point */
+ 
+ struct audio_hw_device *aidl_hal_wrapper_open(aidl_audio_module *aidl_module,
+-                                              dm_config_device *config,
+-                                              pa_hashmap *aidl_port_ids) {
++                                              dm_config_device *config) {
+     pa_assert(aidl_module);
+     pa_assert(config);
+-    pa_assert(aidl_port_ids);
+ 
+     struct aidl_hal_wrapper *w = pa_xnew0(struct aidl_hal_wrapper, 1);
+     w->aidl_module = aidl_module;
+     w->config = config;
+-    w->aidl_port_ids = aidl_port_ids;
+     w->io_streams_out = pa_hashmap_new(pa_idxset_trivial_hash_func,
+                                        pa_idxset_trivial_compare_func);
+     w->io_streams_in  = pa_hashmap_new(pa_idxset_trivial_hash_func,
+diff --git a/src/common/droid-util.c b/src/common/droid-util.c
+index ee6023d..903054f 100644
+--- a/src/common/droid-util.c
++++ b/src/common/droid-util.c
+@@ -1089,7 +1089,6 @@ static pa_droid_hw_module *droid_hw_module_open_aidl(pa_core *core,
+     pa_droid_hw_module *hw = NULL;
+     aidl_audio_module *aidl_module = NULL;
+     dm_config_device *config = NULL;
+-    pa_hashmap *aidl_port_ids = NULL;
+     struct audio_hw_device *device = NULL;
+ 
+     pa_assert(core);
+@@ -1108,7 +1107,7 @@ static pa_droid_hw_module *droid_hw_module_open_aidl(pa_core *core,
+         goto fail;
+     }
+ 
+-    config = droid_aidl_build_config(aidl_module, module_id, &aidl_port_ids);
++    config = droid_aidl_build_config(aidl_module, module_id);
+     if (!config) {
+         pa_log("AIDL backend: failed to build dm_config_device from AIDL");
+         goto fail;
+@@ -1119,15 +1118,14 @@ static pa_droid_hw_module *droid_hw_module_open_aidl(pa_core *core,
+         goto fail;
+     }
+ 
+-    device = aidl_hal_wrapper_open(aidl_module, config, aidl_port_ids);
++    device = aidl_hal_wrapper_open(aidl_module, config);
+     if (!device) {
+         pa_log("AIDL backend: failed to synthesize audio_hw_device_t");
+         /* The caller keeps ownership if opening the wrapper fails. */
+         goto fail;
+     }
+-    /* After this point, aidl_module and aidl_port_ids are owned by the wrapper. */
++    /* After this point, aidl_module is owned by the wrapper. */
+     aidl_module = NULL;
+-    aidl_port_ids = NULL;
+ 
+     hw = pa_xnew0(pa_droid_hw_module, 1);
+     set_options(&hw->options, device, user_options);
+@@ -1163,11 +1161,9 @@ static pa_droid_hw_module *droid_hw_module_open_aidl(pa_core *core,
+ 
+ fail:
+     if (device) audio_hw_device_close(device);  /* Cleans up wrapper. */
+-    else {
++    else if (aidl_module)
+         /* Wrapper never took ownership — clean up ourselves. */
+-        if (aidl_port_ids) pa_hashmap_free(aidl_port_ids);
+-        if (aidl_module) aidl_audio_module_disconnect(aidl_module);
+-    }
++        aidl_audio_module_disconnect(aidl_module);
+     if (config) dm_config_free(config);
+     if (hw) pa_xfree(hw);
+     return NULL;
+diff --git a/src/common/include/droid/aidl-config-builder.h b/src/common/include/droid/aidl-config-builder.h
+index 77413a2..60b9c41 100644
+--- a/src/common/include/droid/aidl-config-builder.h
++++ b/src/common/include/droid/aidl-config-builder.h
+@@ -12,11 +12,10 @@
+ extern "C" {
+ #endif
+ 
+-/* The caller owns the returned config and port-id map. Map keys borrow port names;
+- * values belong to the map. The module remains borrowed. Returns NULL on failure. */
++/* The caller owns the returned config; each port's id is its AIDL port id.
++ * The module remains borrowed. Returns NULL on failure. */
+ dm_config_device *droid_aidl_build_config(aidl_audio_module *aidl_module,
+-                                          const char *module_name,
+-                                          pa_hashmap **aidl_port_ids_out);
++                                          const char *module_name);
+ 
+ /* Translate AIDL_AUDIO_FORMAT_* into legacy audio_format_t. */
+ audio_format_t droid_aidl_format_legacy(int aidl_format);
+diff --git a/src/common/include/droid/aidl-hal-wrapper.h b/src/common/include/droid/aidl-hal-wrapper.h
+index e4c646a..2918cce 100644
+--- a/src/common/include/droid/aidl-hal-wrapper.h
++++ b/src/common/include/droid/aidl-hal-wrapper.h
+@@ -13,11 +13,11 @@
+ extern "C" {
+ #endif
+ 
+-/* Takes ownership of aidl_module and aidl_port_ids on success; config is borrowed.
+- * Close with audio_hw_device_close() before freeing config. Returns NULL on failure. */
++/* Takes ownership of aidl_module on success; config is borrowed and its
++ * ports' ids are AIDL port ids. Close with audio_hw_device_close() before
++ * freeing config. Returns NULL on failure. */
+ struct audio_hw_device *aidl_hal_wrapper_open(aidl_audio_module *aidl_module,
+-                                              dm_config_device *config,
+-                                              pa_hashmap *aidl_port_ids);
++                                              dm_config_device *config);
+ 
+ #ifdef __cplusplus
+ }
