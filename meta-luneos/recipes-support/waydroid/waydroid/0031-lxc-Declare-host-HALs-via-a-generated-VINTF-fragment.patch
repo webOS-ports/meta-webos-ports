@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheKit <thekit@disroot.org>
+Date: Sat, 25 Jul 2026 23:39:56 +0300
+Subject: [PATCH] lxc: Declare host HALs via a generated VINTF fragment
+
+Halium hosts newer than gralloc4 provide an AIDL IAllocator and a
+passthrough IMapper 5.0, but the container only declares the HIDL gralloc
+HALs, so libui allocates through those and hands the vendor EGL blob
+buffers its IMapper cannot resolve.
+
+The IMapper instance name is vendor specific, so read it from the host
+VINTF and generate a fragment instead of shipping a static one. One
+fragment carries every host HAL declared this way, bind-mounted over an
+empty placeholder in the vendor image, so a further HAL needs no image
+change. The mount is optional so older images still work.
+
+(cherry picked from commit 25f91f9fba0bcf60b2d266286a462010d313b095)
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Submitted [https://github.com/waydroid/waydroid/pull/2410]
+---
+ tools/helpers/lxc.py | 102 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 102 insertions(+)
+
+diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
+index c9c4f68..6158946 100644
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -15,6 +15,7 @@ import tools.config
+ import tools.helpers.run
+ from contextlib import suppress
+ from pathlib import Path
++from xml.etree import ElementTree
+ 
+ def get_lxc_version(args):
+     if shutil.which("lxc-info") is not None:
+@@ -37,6 +38,100 @@ def add_node_entry(nodes, src, dist, mnt_type, options, check):
+     nodes.append(entry)
+     return True
+ 
++def host_mapper_fqnames(hal):
++    """Collect the mapper fqnames a host <hal> element declares.
++
++    Newer fragments use <fqname>@5.0/instance</fqname>, but most vendors still
++    spell the same thing out as <version> plus <interface><instance>.
++    """
++    fqnames = [(f.text or "").strip() for f in hal.findall("fqname")]
++    for version in hal.findall("version"):
++        fqnames += ["@" + (version.text or "").strip() + "/" + (i.text or "").strip()
++                    for i in hal.iterfind("interface/instance")]
++    return fqnames
++
++def find_host_gralloc5():
++    """Look for a gralloc5 stack in the host VINTF.
++
++    Returns (allocator_version, mapper_fqname), both None if the host does not
++    provide one. The fqname carries a vendor specific instance name ("pixel",
++    "mediatek", ...), so it has to be read instead of assumed.
++    """
++    manifests = []
++    for base in ["/vendor/etc/vintf", "/odm/etc/vintf"]:
++        manifests.append(base + "/manifest.xml")
++        manifests.extend(sorted(glob.glob(base + "/manifest/*.xml")))
++
++    allocator = None
++    mapper = None
++    for manifest in manifests:
++        try:
++            root = ElementTree.parse(manifest).getroot()
++        except (OSError, ElementTree.ParseError):
++            continue
++
++        for hal in root.findall("hal"):
++            name = hal.findtext("name", "").strip()
++            fmt = hal.get("format")
++
++            if fmt == "aidl" and name == "android.hardware.graphics.allocator":
++                allocator = hal.findtext("version", "1").strip()
++            elif fmt == "native" and name == "mapper":
++                for fqname in host_mapper_fqnames(hal):
++                    version, _, instance = fqname.partition("/")
++                    if version.startswith("@5.") and instance:
++                        mapper = fqname
++
++    if allocator and mapper:
++        return allocator, mapper
++    return None, None
++
++def add_host_gralloc5(manifest):
++    """Declare the host gralloc5 stack, if it has one.
++
++    Without the declaration libui falls back to HIDL gralloc and hands the
++    vendor EGL blob buffers its IMapper cannot resolve.
++    """
++    allocator_version, mapper_fqname = find_host_gralloc5()
++    if not mapper_fqname:
++        return False
++
++    hal = ElementTree.SubElement(manifest, "hal", {"format": "aidl"})
++    ElementTree.SubElement(hal, "name").text = "android.hardware.graphics.allocator"
++    ElementTree.SubElement(hal, "version").text = allocator_version
++    ElementTree.SubElement(hal, "fqname").text = "IAllocator/default"
++
++    hal = ElementTree.SubElement(manifest, "hal", {"format": "native"})
++    ElementTree.SubElement(hal, "name").text = "mapper"
++    ElementTree.SubElement(hal, "fqname").text = mapper_fqname
++
++    logging.info("Host gralloc5 detected, using IMapper " + mapper_fqname)
++    return True
++
++# Each one appends the HALs it found on the host to the fragment.
++host_hal_providers = [add_host_gralloc5]
++
++def generate_host_manifest(args):
++    """Write a VINTF fragment declaring the host HALs the container may use.
++
++    Returns the path to the fragment, or None if the host provides none of
++    them. It is bind-mounted over an empty placeholder in the vendor image, so
++    declaring a further host HAL needs no image change.
++    """
++    if args.vendor_type == "MAINLINE":
++        return None
++
++    manifest = ElementTree.Element("manifest", {"version": "1.0", "type": "device"})
++    found = [provider(manifest) for provider in host_hal_providers]
++    if not any(found):
++        return None
++
++    tmp_path = args.work + "/manifest_host.xml"
++    path = tools.config.defaults["lxc"] + "/waydroid/manifest_host.xml"
++    ElementTree.ElementTree(manifest).write(tmp_path, encoding="utf-8", xml_declaration=True)
++    tools.helpers.run.user(args, ["mv", tmp_path, path])
++    return path
++
+ def generate_nodes_lxc_config(args):
+     nodes = []
+     def make_entry(src, dist=None, mnt_type="none", options="bind,create=file,optional 0 0", check=True):
+@@ -95,6 +190,13 @@ def generate_nodes_lxc_config(args):
+     make_entry(tools.config.defaults["host_perms"],
+                "vendor/etc/host-permissions", options="bind,optional 0 0")
+ 
++    # Declare the host HALs, over the placeholder fragment in the image
++    host_manifest = generate_host_manifest(args)
++    if host_manifest:
++        make_entry(host_manifest,
++                   "vendor/etc/vintf/manifest/manifest_host.xml",
++                   options="bind,optional 0 0")
++
+     # Necessary sw_sync node for HWC
+     make_entry("/dev/sw_sync")
+     make_entry("/sys/kernel/debug", options="rbind,create=dir,optional 0 0")

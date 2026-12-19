@@ -178,6 +178,18 @@ waydroid_luneos_session_env 60 || exit 1
 # and it is close to a gigabyte, so the user is asked first; see
 # waydroid-luneos-download for how.
 . /usr/libexec/waydroid-luneos-download
+# Restart, reinstall or remove, when a button asked for it. Reinstalling
+# leaves Waydroid uninitialised, which the first start below then handles.
+. /usr/libexec/waydroid-luneos-manage
+if [ -z "$PKG" ]; then
+    waydroid_luneos_manage "$PARAMS" || exit 0
+    # The Google registration's notification and alert.
+    case "$(_wd_param "$PARAMS" gapps)" in
+        show|done)
+            /usr/libexec/waydroid-luneos-gapps "$(_wd_param "$PARAMS" gapps)"
+            exit 0 ;;
+    esac
+fi
 if ! waydroid_initialised; then
     # Binder nodes and the image mount have to exist before the container is
     # asked for anything, and before Waydroid can say what it would download:
@@ -303,8 +315,33 @@ if ! launch_once; then
         i=$((i + WPROP_TIMEOUT + 2))
         sleep 2
     done
-    [ "$booted" -eq 1 ] || { log "Android did not finish booting"; exit 1; }
-    launch_once || { log "launch failed"; exit 1; }
+    if [ "$booted" -ne 1 ]; then
+        log "Android did not finish booting"
+        [ "$closing" -eq 0 ] && waydroid_luneos_manage_menu "Waydroid" \
+            "Android is taking too long to start. Restart it, or reinstall it: your Android apps and their data stay."
+        exit 1
+    fi
+    if ! launch_once; then
+        log "launch failed"
+        waydroid_luneos_manage_menu "Waydroid" \
+            "Android started, but ${PKG:-it} didn't open. Restart Android, or reinstall it: your Android apps and their data stay."
+        exit 1
+    fi
+fi
+
+# Once Android is up: the shared folders, which only reach Android's storage
+# views when mounted after it has booted (see waydroid-luneos-shares), microG
+# when it was asked for, and the Google registration for Android with Google
+# apps. Each returns at once when there is nothing to do. microG and the
+# registration run as their own units, so that the card closing does not stop
+# them half way.
+/usr/libexec/waydroid-luneos-shares sync >/dev/null 2>&1
+if [ -z "$PKG" ]; then
+    [ -f /var/lib/waydroid/luneos-microg ] &&
+        systemd-run --no-block --quiet --collect --unit=waydroid-luneos-microg \
+            /usr/libexec/waydroid-luneos-microg >/dev/null 2>&1
+    systemd-run --no-block --quiet --collect --unit=waydroid-luneos-gapps \
+        /usr/libexec/waydroid-luneos-gapps >/dev/null 2>&1
 fi
 
 # Give Android a moment to put something up before watching for it to go away,

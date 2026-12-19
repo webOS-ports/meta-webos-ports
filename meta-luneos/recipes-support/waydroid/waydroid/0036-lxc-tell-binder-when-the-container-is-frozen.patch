@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 22:06:11 +0100
+Subject: [PATCH] lxc: tell binder when the container is frozen
+
+The cgroup freezer stops the container's processes, but binder goes on
+treating them as callable: a host process that makes a synchronous call
+into one of them waits until the container is thawed. On a host that
+shares its HALs with the container that is the vendor's camera
+provider, with which the container's cameraserver registers a status
+callback. Each open and close of the host's camera has it report the
+torch as taken or free again to every callback, the frozen one too.
+
+Measured on a BraX3 (MediaTek, kernel 5.15) with the container frozen,
+which on LuneOS is its normal state: opening the camera took 5 to 13 s
+and closing it 26 to 29 s, against 0.2 s and nothing with the
+container thawed.
+
+BINDER_FREEZE is what Android uses for the apps it freezes itself: a
+synchronous call into a process marked frozen fails at once, a oneway
+call waits for the thaw as before. Mark the container's processes once
+the cgroup is frozen, and clear the mark before it is thawed, so that
+no process of the container runs while marked - a call between two of
+them would fail too (the container's surfaceflinger crashed when a
+thaw left the mark in place).
+
+A process with a call into it still under way cannot be marked; it is
+left alone and its callers wait as they did. Kernels without the ioctl
+are left alone too.
+
+With this the camera opens in 0.2 to 0.3 s and closes at once with the
+container frozen.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ tools/helpers/binder_freezer.py | 100 ++++++++++++++++++++++++++++++++
+ tools/helpers/lxc.py            |   6 ++
+ 2 files changed, 106 insertions(+)
+ create mode 100644 tools/helpers/binder_freezer.py
+
+diff --git a/tools/helpers/binder_freezer.py b/tools/helpers/binder_freezer.py
+new file mode 100644
+index 0000000..8eae633
+--- /dev/null
++++ b/tools/helpers/binder_freezer.py
+@@ -0,0 +1,100 @@
++# Copyright 2026 Herman van Hazendonk
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Tell the binder driver about a frozen container.
++
++The cgroup freezer stops the container's processes, and binder does not know:
++a host process that makes a synchronous call into one of them - a HAL with a
++callback registered by the container's cameraserver, say - waits until the
++container is thawed. BINDER_FREEZE is what Android uses for its own frozen
++apps: a synchronous call into a process marked frozen fails at once, and a
++oneway call is queued for the thaw as before.
++
++Only a few modules of the standard library are used, and none that a file
++next to this one shadows (logging, http), so that a script which freezes the
++container by hand can run this file on its own:
++
++    python3 binder_freezer.py freeze|thaw
++"""
++import errno
++import fcntl
++import glob
++import os
++import struct
++import sys
++
++# _IOW('b', 14, struct binder_freeze_info { __u32 pid, enable, timeout_ms; })
++BINDER_FREEZE = 0x400c620e
++
++# The container's cgroup, in the v1 freezer hierarchy or in the unified one.
++CGROUPS = [
++    "/sys/fs/cgroup/freezer/lxc.payload.waydroid",
++    "/sys/fs/cgroup/lxc.payload.waydroid",
++]
++
++# Any binder device will do: the driver looks the process up by pid among the
++# users of all of them.
++DEVICES = ["/dev/binder", "/dev/hwbinder", "/dev/vndbinder", "/dev/binderfs/*",
++           "/dev/anbox-binder", "/dev/puddlejumper"]
++
++
++def _pids():
++    pids = set()
++    for cgroup in CGROUPS:
++        for path, _dirs, files in os.walk(cgroup):
++            if "cgroup.procs" not in files:
++                continue
++            try:
++                with open(os.path.join(path, "cgroup.procs")) as f:
++                    pids.update(int(line) for line in f if line.strip())
++            except (OSError, ValueError):
++                pass
++    return sorted(pids)
++
++
++def _open_binder():
++    for pattern in DEVICES:
++        for node in sorted(glob.glob(pattern)):
++            try:
++                return os.open(node, os.O_RDWR | os.O_CLOEXEC)
++            except OSError:
++                pass
++    return -1
++
++
++def set_frozen(frozen):
++    """Mark the container's processes frozen, or not, for binder.
++
++    Call it with True once the cgroup is frozen and with False before it is
++    thawed, so that no process of the container runs while marked: a call
++    from one of its own processes into another would fail too.
++
++    Returns (marked, busy): the processes the driver took the request for,
++    and those it refused because a call into them is still under way. Those
++    are left as they were, and a caller waits for them as it did before.
++    A kernel without BINDER_FREEZE gives (0, 0).
++    """
++    fd = _open_binder()
++    if fd < 0:
++        return 0, 0
++    marked = busy = 0
++    try:
++        for pid in _pids():
++            try:
++                fcntl.ioctl(fd, BINDER_FREEZE,
++                            struct.pack("III", pid, 1 if frozen else 0, 0))
++                marked += 1
++            except OSError as e:
++                if e.errno == errno.EAGAIN:
++                    busy += 1
++                elif e.errno in (errno.ENOTTY, errno.ENOSYS):
++                    # An old kernel: EINVAL is what "not a binder user" gives.
++                    break
++    finally:
++        os.close(fd)
++    return marked, busy
++
++
++if __name__ == "__main__":
++    if len(sys.argv) != 2 or sys.argv[1] not in ("freeze", "thaw"):
++        sys.exit("usage: binder_freezer.py freeze|thaw")
++    print("binder: %d processes, %d busy" % set_frozen(sys.argv[1] == "freeze"))
+diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
+index f7a6b0c..07c0fff 100644
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -13,6 +13,7 @@ import platform
+ import gbinder
+ import tools.config
+ import tools.helpers.run
++import tools.helpers.binder_freezer
+ from contextlib import suppress
+ from pathlib import Path
+ from xml.etree import ElementTree
+@@ -640,8 +641,13 @@ def stop(args):
+ def freeze(args):
+     command = ["lxc-freeze", "-P", tools.config.defaults["lxc"], "-n", "waydroid"]
+     tools.helpers.run.user(args, command)
++    # lxc-freeze returns once the cgroup is frozen. Now let the host's binder
++    # callers know, so that they do not wait for the thaw.
++    marked, busy = tools.helpers.binder_freezer.set_frozen(True)
++    logging.debug("binder: marked %d processes frozen, %d busy", marked, busy)
+ 
+ def unfreeze(args):
++    tools.helpers.binder_freezer.set_frozen(False)
+     command = ["lxc-unfreeze", "-P",
+                tools.config.defaults["lxc"], "-n", "waydroid"]
+     tools.helpers.run.user(args, command)
