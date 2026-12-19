@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 07:27:43 +0100
+Subject: [PATCH] [gbinder-radio] Offer every IRadioConfigIndication version
+
+The indication object handed to a HIDL IRadioConfig offered only the
+indication versions up to the service's own. Samsung's
+IRadioConfig@1.1 on the Pixel 6a sends simSlotsStatusChanged only as
+simSlotsStatusChanged_1_2, and drops it when the object can't be cast
+to IRadioConfigIndication@1.2:
+
+  E RadioConfig: simSlotsStatusChanged_1_2() radioconfigService[0]->mRadioConfigIndicationV1_2 == NULL
+
+So a nano-SIM put in while the phone was running was never noticed,
+and oFono kept reporting no SIM until a reboot (20 Dec 2026).
+
+Offer every indication version whatever the service's version is, as
+Android's own RadioConfigIndication does. The indication handler took
+every version already. A unit test connects to an IRadioConfig@1.1
+service and sends a simSlotsStatusChanged_1_2 to the indication
+object.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/radio_config.c                      | 11 +++-
+ unit/common/test_gbinder.h              |  5 ++
+ unit/common/test_gbinder_local_object.c |  8 +++
+ unit/unit_config/unit_config.c          | 87 +++++++++++++++++++++++++
+ 4 files changed, 109 insertions(+), 2 deletions(-)
+
+diff --git a/src/radio_config.c b/src/radio_config.c
+index 3b29a30..5713019 100644
+--- a/src/radio_config.c
++++ b/src/radio_config.c
+@@ -259,14 +259,21 @@ radio_config_ind_name_hidl(
+ }
+ 
+ #define RADIO_CONFIG_INTERFACE_INDEX(x) (RADIO_CONFIG_INTERFACE_COUNT - x - 1)
++/*
++ * The indication object offers every version whatever the service's
++ * version is, as Android's own does. A service may send indications
++ * only to the newest indication interface it can cast the object to:
++ * Samsung's IRadioConfig@1.1 on the Pixel 6a sends simSlotsStatusChanged
++ * only as simSlotsStatusChanged_1_2, and drops it if the object can't
++ * be cast to IRadioConfigIndication@1.2.
++ */
+ #define RADIO_CONFIG_INTERFACE_DESC(v) \
+         "hidl_" #v, \
+         RADIO_INTERFACE_TYPE_HIDL, \
+         RADIO_CONFIG_INTERFACE_##v, \
+         RADIO_CONFIG_##v##_FQNAME, \
+         RADIO_CONFIG_##v, \
+-        radio_config_indication_ifaces + \
+-        RADIO_CONFIG_INTERFACE_INDEX(RADIO_CONFIG_INTERFACE_##v), \
++        radio_config_indication_ifaces, \
+         radio_config_response_ifaces + \
+         RADIO_CONFIG_INTERFACE_INDEX(RADIO_CONFIG_INTERFACE_##v),   \
+         radio_config_iface_info, G_N_ELEMENTS(radio_config_iface_info), \
+diff --git a/unit/common/test_gbinder.h b/unit/common/test_gbinder.h
+index 270aa47..99f244a 100644
+--- a/unit/common/test_gbinder.h
++++ b/unit/common/test_gbinder.h
+@@ -124,6 +124,11 @@ test_gbinder_local_object_handle_tx(
+     guint flags,
+     int* status);
+ 
++gboolean
++test_gbinder_local_object_has_interface(
++    GBinderLocalObject* self,
++    const char* iface);
++
+ /* test_gbinder_remote_object.c */
+ 
+ GBinderRemoteObject*
+diff --git a/unit/common/test_gbinder_local_object.c b/unit/common/test_gbinder_local_object.c
+index 1d90a7a..f7b2a37 100644
+--- a/unit/common/test_gbinder_local_object.c
++++ b/unit/common/test_gbinder_local_object.c
+@@ -107,6 +107,14 @@ test_gbinder_local_object_handle_tx(
+         NULL;
+ }
+ 
++gboolean
++test_gbinder_local_object_has_interface(
++    GBinderLocalObject* self,
++    const char* iface)
++{
++    return self && gutil_strv_contains((const GStrV*)self->ifaces, iface);
++}
++
+ /*==========================================================================*
+  * libgbinder API
+  *==========================================================================*/
+diff --git a/unit/unit_config/unit_config.c b/unit/unit_config/unit_config.c
+index 6993fc0..a8d772a 100644
+--- a/unit/unit_config/unit_config.c
++++ b/unit/unit_config/unit_config.c
+@@ -155,6 +155,7 @@ typedef struct test_config_service {
+     GBinderLocalObject* obj;
+     GBinderClient* resp_client;
+     GBinderClient* ind_client;
++    GBinderRemoteObject* ind_obj;
+     GHashTable* req_count;
+ } TestConfigService;
+ 
+@@ -203,6 +204,8 @@ test_config_service_txproc(
+             g_assert(ind_obj);
+             gbinder_client_unref(service->resp_client);
+             gbinder_client_unref(service->ind_client);
++            gbinder_remote_object_unref(service->ind_obj);
++            service->ind_obj = gbinder_remote_object_ref(ind_obj);
+             service->resp_client = gbinder_client_new2(resp_obj,
+                 TEST_ARRAY_AND_COUNT(radio_config_resp_iface_info));
+             service->ind_client = gbinder_client_new2(ind_obj,
+@@ -274,6 +277,7 @@ test_config_service_cleanup(
+     g_hash_table_destroy(service->req_count);
+     gbinder_client_unref(service->resp_client);
+     gbinder_client_unref(service->ind_client);
++    gbinder_remote_object_unref(service->ind_obj);
+     gbinder_local_object_unref(service->obj);
+     memset(service, 0, sizeof(*service));
+ }
+@@ -638,6 +642,88 @@ test_ind(
+     test_common_cleanup(&test.common);
+ }
+ 
++/*==========================================================================*
++ * ind_1_2
++ *==========================================================================*/
++
++static const GBinderClientIfaceInfo radio_config_ind_1_2_iface_info[] = {
++    {RADIO_CONFIG_INDICATION_1_2, RADIO_CONFIG_1_2_IND_LAST }
++};
++
++static
++void
++test_ind_1_2_cb(
++    RadioConfig* config,
++    RADIO_CONFIG_IND code,
++    const GBinderReader* args,
++    gpointer user_data)
++{
++    TestInd* test = user_data;
++
++    GDEBUG("indication %d", code);
++    g_assert_cmpint(code, == ,RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED_1_2);
++    g_assert_cmpint(test->ind, == ,RADIO_CONFIG_IND_NONE);
++    test->ind = code;
++    test_quit_later(test->loop);
++}
++
++static
++void
++test_ind_1_2(
++    void)
++{
++    GBinderLocalObject* ind_local;
++    GBinderLocalRequest* req;
++    GBinderClient* ind_client;
++    RadioConfig* client;
++    TestInd test;
++    gulong id;
++
++    /*
++     * A service that is only IRadioConfig@1.1 may still send its
++     * indications to IRadioConfigIndication@1.2, so the indication
++     * object must be castable to it and must take them.
++     */
++    memset(&test, 0, sizeof(test));
++    test.loop = g_main_loop_new(NULL, FALSE);
++    client = test_common_init(&test.common, RADIO_CONFIG_INTERFACE_1_1);
++    g_assert_cmpint(radio_config_interface(client), == ,
++        RADIO_CONFIG_INTERFACE_1_1);
++
++    ind_local = test_gbinder_remote_object_to_local
++        (test.common.service.ind_obj);
++    g_assert(test_gbinder_local_object_has_interface(ind_local,
++        RADIO_CONFIG_INDICATION_1_2));
++    g_assert(test_gbinder_local_object_has_interface(ind_local,
++        RADIO_CONFIG_INDICATION_1_0));
++
++    id = radio_config_add_indication_observer(client,
++        RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED_1_2,
++        test_ind_1_2_cb, &test);
++
++    ind_client = gbinder_client_new2(test.common.service.ind_obj,
++        TEST_ARRAY_AND_COUNT(radio_config_ind_1_2_iface_info));
++    req = gbinder_client_new_request2(ind_client,
++        RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED_1_2);
++    g_assert_cmpstr(test_gbinder_local_request_interface(req), == ,
++        RADIO_CONFIG_INDICATION_1_2);
++    gbinder_local_request_append_int32(req, RADIO_IND_UNSOLICITED);
++    g_assert_cmpint(gbinder_client_transact(ind_client,
++        RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED_1_2, GBINDER_TX_FLAG_ONEWAY,
++        req, NULL, NULL, NULL), != ,0);
++    gbinder_local_request_unref(req);
++
++    test_run(&test_opt, test.loop);
++    g_assert_cmpint(test.ind, == ,
++        RADIO_CONFIG_IND_SIM_SLOTS_STATUS_CHANGED_1_2);
++
++    /* Cleanup */
++    radio_config_remove_handler(client, id);
++    gbinder_client_unref(ind_client);
++    g_main_loop_unref(test.loop);
++    test_common_cleanup(&test.common);
++}
++
+ /*==========================================================================*
+  * resp
+  *==========================================================================*/
+@@ -913,6 +999,7 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("none"), test_none);
+     g_test_add_func(TEST_("basic"), test_basic);
+     g_test_add_func(TEST_("ind"), test_ind);
++    g_test_add_func(TEST_("ind_1_2"), test_ind_1_2);
+     g_test_add_func(TEST_("resp"), test_resp);
+     g_test_add_func(TEST_("cancel"), test_cancel);
+     g_test_add_func(TEST_("fail_tx"), test_fail_tx);
+-- 
+2.53.0
+

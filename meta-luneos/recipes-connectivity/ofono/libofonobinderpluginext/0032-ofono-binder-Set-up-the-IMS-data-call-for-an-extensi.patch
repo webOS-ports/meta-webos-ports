@@ -1,0 +1,179 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Set up the IMS data call for an extension that
+ needs it
+
+Samsung's Shannon modems run IMS (SIP, IPsec, media) in the modem, but
+leave the IMS PDN to the host: Android's IMS service asks for a network
+with the IMS capability and hands its addresses and P-CSCF servers down
+to the modem. Nothing did that here. An extension can't set the call up
+itself either: BinderData takes a call it didn't set up for a stray one
+and deactivates it.
+
+Add version 4 of the IMS extension interface. An extension sets
+BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL, says with get_data_call_wanted()
+whether it wants the call (and emits its state handler when that
+changes), and gets the call with set_data_call(): cid, MTU, interface,
+addresses, gateways, DNS and P-CSCF servers, again on every change, and
+NULL once it is gone. Older extensions and those without the flag are
+never asked.
+
+BinderImsData, created with the modem when the slot does IMS, sets the
+call up on the IMS data profile with the "ims" context's APN, or 23.003's
+"ims" when there is no such context, holds on to it, and keeps the
+extension posted. It takes the call down when the extension stops
+wanting it, follows the slot's data role like any other call (BinderData
+takes the calls down when data is disallowed), and retries a failed or
+lost call after the modem's suggested time, or 5 s doubling up to 5 min.
+The call is not an oFono context: the modem does SIP and media itself.
+
+[unit] unit_ext_ims: the new calls on version 3 and 4 implementations,
+with and without the flag. unit_ims_data: set-up, APN, wanted and
+unwanted, cancellation, disallowed data, failures and back-off, the
+modem's retry time, changes and loss of the call.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ lib/include/binder_ext_ims.h      | 34 ++++++++++++++++++++++++++++++-
+ lib/include/binder_ext_ims_impl.h |  9 +++++---
+ lib/src/binder_ext_ims.c          | 33 ++++++++++++++++++++++++++++++
+ 3 files changed, 72 insertions(+), 4 deletions(-)
+
+diff --git a/lib/include/binder_ext_ims.h b/lib/include/binder_ext_ims.h
+index faa7a6d..daee775 100644
+--- a/lib/include/binder_ext_ims.h
++++ b/lib/include/binder_ext_ims.h
+@@ -27,7 +27,9 @@ typedef enum binder_ext_ims_interface_flags {
+     BINDER_EXT_IMS_INTERFACE_FLAG_SMS_SUPPORT = 0x01,
+     BINDER_EXT_IMS_INTERFACE_FLAG_VOICE_SUPPORT = 0x02,
+     /* get_wfc_preference */
+-    BINDER_EXT_IMS_INTERFACE_FLAG_WFC_PREFERENCE_SUPPORT = 0x04
++    BINDER_EXT_IMS_INTERFACE_FLAG_WFC_PREFERENCE_SUPPORT = 0x04,
++    /* get_data_call_wanted and set_data_call */
++    BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL = 0x08
+ } BINDER_EXT_IMS_INTERFACE_FLAGS;
+ 
+ typedef enum binder_ext_ims_state {
+@@ -55,6 +57,27 @@ typedef enum binder_ext_ims_wfc_preference {
+     BINDER_EXT_IMS_WFC_PREFERENCE_WLAN_ONLY
+ } BINDER_EXT_IMS_WFC_PREFERENCE;
+ 
++/*
++ * The IMS data call, for a modem whose IMS stack runs over a PDN that the
++ * host has to set up (Android's IMS service does this on Samsung Shannon
++ * modems; Qualcomm and MediaTek modems set it up themselves). Such an
++ * implementation sets BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL, says
++ * through get_data_call_wanted() whether it wants the call now and emits
++ * the state handler when that changes. The plugin then sets the call up
++ * on the IMS data profile, and hands it over with set_data_call(): again
++ * whenever it changes, and NULL once it is gone or could not be set up.
++ * The strings are only valid for the duration of the call.
++ */
++typedef struct binder_ext_ims_data_call {
++    int cid;
++    int mtu;
++    const char* ifname;
++    const char* const* addresses; /* "address/prefix" or "address" */
++    const char* const* gateways;
++    const char* const* dnses;
++    const char* const* pcscf;
++} BinderExtImsDataCall;
++
+ typedef enum binder_ext_ims_flags {
+     BINDER_EXT_IMS_NO_FLAGS = 0,
+     BINDER_EXT_IMS_FLAG_AUTO = 0x01
+@@ -112,6 +135,15 @@ BINDER_EXT_IMS_WFC_PREFERENCE
+ binder_ext_ims_get_wfc_preference(
+     BinderExtIms* ext);
+ 
++gboolean
++binder_ext_ims_get_data_call_wanted(
++    BinderExtIms* ext);
++
++void
++binder_ext_ims_set_data_call(
++    BinderExtIms* ext,
++    const BinderExtImsDataCall* call);
++
+ guint
+ binder_ext_ims_set_registration(
+     BinderExtIms* ext,
+diff --git a/lib/include/binder_ext_ims_impl.h b/lib/include/binder_ext_ims_impl.h
+index 3157f53..a44656b 100644
+--- a/lib/include/binder_ext_ims_impl.h
++++ b/lib/include/binder_ext_ims_impl.h
+@@ -22,7 +22,7 @@
+ 
+ G_BEGIN_DECLS
+ 
+-#define BINDER_EXT_IMS_INTERFACE_VERSION 3
++#define BINDER_EXT_IMS_INTERFACE_VERSION 4
+ 
+ /*
+  * Implementation sets field to BINDER_EXT_IMS_INTERFACE_VERSION.
+@@ -56,6 +56,11 @@ typedef struct binder_ext_ims_interface {
+     /* Version 3 */
+     BINDER_EXT_IMS_WFC_PREFERENCE (*get_wfc_preference)(BinderExtIms* ext);
+ 
++    /* Version 4 */
++    gboolean (*get_data_call_wanted)(BinderExtIms* ext);
++    void (*set_data_call)(BinderExtIms* ext,
++        const BinderExtImsDataCall* call);
++
+     /* Padding for future expansion */
+     void (*_reserved1)(void);
+     void (*_reserved2)(void);
+@@ -63,8 +68,6 @@ typedef struct binder_ext_ims_interface {
+     void (*_reserved4)(void);
+     void (*_reserved5)(void);
+     void (*_reserved6)(void);
+-    void (*_reserved7)(void);
+-    void (*_reserved8)(void);
+ } BinderExtImsInterface;
+ 
+ #define BINDER_EXT_IMS_GET_IFACE(obj) G_TYPE_INSTANCE_GET_INTERFACE(obj, \
+diff --git a/lib/src/binder_ext_ims.c b/lib/src/binder_ext_ims.c
+index c6eb43d..e5e3e72 100644
+--- a/lib/src/binder_ext_ims.c
++++ b/lib/src/binder_ext_ims.c
+@@ -92,6 +92,39 @@ binder_ext_ims_get_wfc_preference(
+     return BINDER_EXT_IMS_WFC_PREFERENCE_UNKNOWN;
+ }
+ 
++gboolean
++binder_ext_ims_get_data_call_wanted(
++    BinderExtIms* self)
++{
++    if (G_LIKELY(self)) {
++        BinderExtImsInterface* iface = GET_IFACE(self);
++
++        /* Implementations before version 4 have no such slot */
++        if (iface->version >= 4 &&
++            (iface->flags & BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL) &&
++            iface->get_data_call_wanted) {
++            return iface->get_data_call_wanted(self);
++        }
++    }
++    return FALSE;
++}
++
++void
++binder_ext_ims_set_data_call(
++    BinderExtIms* self,
++    const BinderExtImsDataCall* call)
++{
++    if (G_LIKELY(self)) {
++        BinderExtImsInterface* iface = GET_IFACE(self);
++
++        if (iface->version >= 4 &&
++            (iface->flags & BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL) &&
++            iface->set_data_call) {
++            iface->set_data_call(self, call);
++        }
++    }
++}
++
+ guint
+ binder_ext_ims_set_registration(
+     BinderExtIms* self,

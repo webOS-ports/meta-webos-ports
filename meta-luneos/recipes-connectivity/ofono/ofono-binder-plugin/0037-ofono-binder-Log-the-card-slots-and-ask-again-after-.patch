@@ -1,0 +1,537 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] [ofono-binder] Log the card slots, and ask again after a switch
+
+On the Android 12 Pixel 6a (round 15, 7 Dec 2026) ActiveCardSlot still
+read 1 minutes after the switch to the eSIM in slot 2, with the eSIM
+registered; after a reboot, which came up on slot 2, it read 2. The
+switch itself succeeded, so a slot status reply with the old map put it
+back, and no slot status indication came to correct it. Nothing in the
+log said what the modem reported: the map is only in debug output.
+
+Log the slot status at info level when it changes (each physical slot:
+card or not, active and as which logical slot). After our own switch,
+while the modem's map still has the old slot, read it again every 2 s,
+up to 5 times; then warn that the modem kept the old map.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_sim.c         |  97 ++++++++++++++
+ unit/unit_sim/unit_sim.c | 278 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 372 insertions(+), 3 deletions(-)
+
+diff --git a/src/binder_sim.c b/src/binder_sim.c
+index 01740ee..4637794 100644
+--- a/src/binder_sim.c
++++ b/src/binder_sim.c
+@@ -98,6 +98,10 @@ typedef struct binder_sim {
+     gboolean slot_auto_wanted; /* Pick a slot once the status is in */
+     guint slot_auto_target; /* The physical slot switched to on our own */
+     gboolean slots_status_again; /* The pending status may predate a change */
++    gboolean slot_switched; /* Switched on our own, the map not yet seen */
++    guint slot_stale_tries; /* Status queries since, with the old map */
++    guint slot_stale_id;
++    char* slots_desc; /* The slot status as last logged */
+     guint slot_auto_id;
+     gulong slot_ind_id[2];
+     RadioRequest* query_pin_retries_req;
+@@ -2485,6 +2489,9 @@ binder_sim_refresh_cb(
+  * applications for a moment.
+  */
+ #define BINDER_SIM_AUTO_SLOT_DELAY_SEC 15
++/* After a switch, while the modem still reports the old map */
++#define BINDER_SIM_SLOT_STALE_DELAY_SEC 2
++#define BINDER_SIM_SLOT_STALE_TRIES 5
+ #define BINDER_SIM_SLOT_BIT(i) ((i) < 32 ? (1u << (i)) : 0u)
+ 
+ typedef struct binder_sim_slot_set {
+@@ -2514,6 +2521,43 @@ binder_sim_slot_set_finish(
+     }
+ }
+ 
++/*
++ * The slot status at info level, when it changes: what ActiveCardSlot
++ * follows. A Pixel 6a stayed at ActiveCardSlot 1 after switching to its
++ * eSIM in slot 2 (round 15, 7 Dec 2026), with nothing in the log to say
++ * what the modem reported.
++ */
++static
++void
++binder_sim_log_slots(
++    BinderSim* self,
++    const guint8* vec,
++    gsize count,
++    gsize elemsize)
++{
++    GString* buf = g_string_new(NULL);
++    gsize i;
++
++    for (i = 0; i < count; i++) {
++        RadioSimSlotStatus slot;
++
++        memcpy(&slot, vec + i * elemsize, sizeof(slot));
++        g_string_append_printf(buf, "%s%u %s", i ? ", " : "", (guint) i + 1,
++            slot.cardState == RADIO_CARD_STATE_PRESENT ? "card" : "no card");
++        if (slot.slotState == RADIO_SLOT_STATE_ACTIVE) {
++            g_string_append_printf(buf, " (active, logical %u)",
++                slot.logicalSlotId);
++        }
++    }
++    if (g_strcmp0(buf->str, self->slots_desc)) {
++        ofono_info("Card slots: %s", buf->str);
++        g_free(self->slots_desc);
++        self->slots_desc = g_string_free(buf, FALSE);
++    } else {
++        g_string_free(buf, TRUE);
++    }
++}
++
+ static
+ gboolean
+ binder_sim_parse_slots_status(
+@@ -2582,6 +2626,7 @@ binder_sim_parse_slots_status(
+     g_free(self->slot_map);
+     self->slot_map = map;
+     self->slot_map_len = nlogical;
++    binder_sim_log_slots(self, vec, count, elemsize);
+ 
+     DBG_(self, "%u physical slot(s), %u logical, cards 0x%x, inactive 0x%x",
+         (guint) count, nlogical, self->slot_present, self->slot_inactive);
+@@ -2685,6 +2730,8 @@ binder_sim_auto_slot_done(
+          * right after the switch with the old map, so say it now.
+          */
+         ofono_sim_set_active_card_slot(self->sim, self->slot_auto_target + 1);
++        self->slot_switched = TRUE;
++        self->slot_stale_tries = 0;
+     }
+ }
+ 
+@@ -2795,6 +2842,50 @@ binder_sim_slots_status_ind(
+     binder_sim_auto_slot_check(self);
+ }
+ 
++static
++gboolean
++binder_sim_slot_stale_timeout(
++    gpointer user_data)
++{
++    BinderSim* self = user_data;
++
++    self->slot_stale_id = 0;
++    binder_sim_requery_slots_status(self);
++    return G_SOURCE_REMOVE;
++}
++
++/*
++ * After our own switch: does the modem's map have it yet? A status that
++ * still has the old one puts ActiveCardSlot back, so ask again a few
++ * times, in case it answered before it had switched and sends no
++ * SIM_SLOTS_STATUS_CHANGED once it has.
++ */
++static
++void
++binder_sim_slot_stale_check(
++    BinderSim* self)
++{
++    const guint phys = self->card->slot < self->slot_map_len ?
++        self->slot_map[self->card->slot] : G_MAXUINT;
++
++    if (phys == self->slot_auto_target) {
++        self->slot_switched = FALSE;
++    } else if (self->slot_stale_tries < BINDER_SIM_SLOT_STALE_TRIES) {
++        self->slot_stale_tries++;
++        ofono_info("The modem still reports the old slot map, not slot %u:"
++            " asking again", self->slot_auto_target + 1);
++        if (!self->slot_stale_id) {
++            self->slot_stale_id = g_timeout_add_seconds(
++                BINDER_SIM_SLOT_STALE_DELAY_SEC,
++                binder_sim_slot_stale_timeout, self);
++        }
++    } else {
++        ofono_warn("The modem kept the old slot map after the switch to"
++            " slot %u", self->slot_auto_target + 1);
++        self->slot_switched = FALSE;
++    }
++}
++
+ static
+ void
+ binder_sim_slots_status_cb(
+@@ -2832,6 +2923,10 @@ binder_sim_slots_status_cb(
+         }
+     }
+ 
++    if (ok && self->slot_switched) {
++        binder_sim_slot_stale_check(self);
++    }
++
+     /* Something changed while this one was on its way */
+     if (self->slots_status_again) {
+         self->slots_status_again = FALSE;
+@@ -3076,6 +3171,8 @@ static void binder_sim_remove(struct ofono_sim *sim)
+     radio_request_drop(self->slots_status_req);
+     radio_request_drop(self->slot_mapping_req);
+     gutil_source_remove(self->slot_auto_id);
++    gutil_source_remove(self->slot_stale_id);
++    g_free(self->slots_desc);
+     if (self->radio_config) {
+         radio_config_remove_all_handlers(self->radio_config,
+             self->slot_ind_id);
+diff --git a/unit/unit_sim/unit_sim.c b/unit/unit_sim/unit_sim.c
+index 9e62f80..0019285 100644
+--- a/unit/unit_sim/unit_sim.c
++++ b/unit/unit_sim/unit_sim.c
+@@ -58,6 +58,11 @@ static struct test_state {
+     gulong config_handler_id; /* Last indication observer id */
+     guint config_handlers; /* Indication observers added, not removed */
+     guint active_slot; /* Last ofono_sim_set_active_card_slot() value */
++    guint infos; /* ofono_info() calls */
++    guint slot_count; /* Last ofono_sim_set_card_slot_count() value */
++    const RadioSimSlotStatus* slots; /* What the slot status reply holds */
++    gsize nslots;
++    char info[256]; /* The last one */
+ } test;
+ 
+ /*==========================================================================*
+@@ -67,7 +72,27 @@ static struct test_state {
+ void ofono_dbg(const struct ofono_debug_desc* desc,
+     const char* format, ...) {}
+ void ofono_debug(const char* format, ...) {}
+-void ofono_info(const char* format, ...) {}
++/* The slot status replies: test.slots, whatever the reader */
++const void*
++gbinder_reader_read_hidl_vec(
++    GBinderReader* reader,
++    gsize* count,
++    gsize* elemsize)
++{
++    *count = test.nslots;
++    *elemsize = sizeof(RadioSimSlotStatus);
++    return test.slots;
++}
++
++void ofono_info(const char* format, ...)
++{
++    va_list va;
++
++    va_start(va, format);
++    g_vsnprintf(test.info, sizeof(test.info), format, va);
++    va_end(va);
++    test.infos++;
++}
+ void ofono_warn(const char* format, ...) { test.warnings++; }
+ void ofono_error(const char* format, ...) { test.errors++; }
+ 
+@@ -136,7 +161,7 @@ void ofono_sim_register(struct ofono_sim* sim)
+ void ofono_sim_set_active_card_slot(struct ofono_sim* sim, unsigned int val)
+     { test.active_slot = val; }
+ void ofono_sim_set_card_slot_count(struct ofono_sim* sim, unsigned int val)
+-    { g_assert_not_reached(); }
++    { test.slot_count = val; }
+ void ofono_sim_set_data(struct ofono_sim* sim, void* data)
+     { test.sim_data = data; }
+ int ofono_sim_driver_register_version(const struct ofono_sim_driver* d,
+@@ -1000,6 +1025,8 @@ test_slots_deinit(
+     BinderSim* self = setup->self;
+ 
+     gutil_source_remove(self->slot_auto_id);
++    gutil_source_remove(self->slot_stale_id);
++    g_free(self->slots_desc);
+     radio_request_drop(self->slots_status_req);
+     radio_request_drop(self->slot_mapping_req);
+     if (self->slot_set) {
+@@ -1042,12 +1069,30 @@ test_config_requests(
+     return n;
+ }
+ 
++/* Complete the pending config request with this code and response */
++static
++void
++test_config_complete_resp(
++    RADIO_CONFIG_REQ code,
++    RADIO_CONFIG_RESP resp,
++    RADIO_ERROR error);
++
+ /* Complete the pending config request with this code */
+ static
+ void
+ test_config_complete(
+     RADIO_CONFIG_REQ code,
+     RADIO_ERROR error)
++{
++    test_config_complete_resp(code, RADIO_CONFIG_RESP_NONE, error);
++}
++
++static
++void
++test_config_complete_resp(
++    RADIO_CONFIG_REQ code,
++    RADIO_CONFIG_RESP resp,
++    RADIO_ERROR error)
+ {
+     guint i;
+ 
+@@ -1060,7 +1105,7 @@ test_config_complete(
+             memset(&reader, 0, sizeof(reader));
+             g_ptr_array_remove_index(test.pending, i);
+             req->config_complete(req, RADIO_TX_STATUS_OK,
+-                RADIO_CONFIG_RESP_NONE, error, &reader, req->user_data);
++                resp, error, &reader, req->user_data);
+             radio_request_unref(req);
+             return;
+         }
+@@ -1153,6 +1198,7 @@ test_slot_mapping_sent(
+         RADIO_ERROR_NONE);
+     g_assert(!self->slot_set);
+     g_assert_cmpuint(test.active_slot, ==, 2);
++    g_assert(self->slot_switched);
+     g_assert_cmpuint(test.warnings, ==, 0);
+     g_assert_cmpuint(test_config_pending(
+         RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS), ==, 1);
+@@ -1179,6 +1225,7 @@ test_slot_mapping_fails(
+         RADIO_ERROR_GENERIC_FAILURE);
+     g_assert(!self->slot_set);
+     g_assert_cmpuint(test.active_slot, ==, 0);
++    g_assert(!self->slot_switched);
+     g_assert_cmpuint(test.warnings, ==, 1);
+     /* Not that slot again until a card works */
+     binder_sim_auto_slot(self);
+@@ -1385,6 +1432,225 @@ test_slot_mapping_requery(
+     test_slots_deinit(&setup);
+ }
+ 
++/* Switched, the modem's map still the old one: asked again, then given up */
++static
++void
++test_slot_stale(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++    guint i, id;
++
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    binder_sim_auto_slot(self);
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_NONE);
++    g_assert(self->slot_switched);
++
++    /* A status that cannot be read says nothing about the map */
++    test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_ERROR_GENERIC_FAILURE);
++    g_assert_cmpuint(self->slot_stale_tries, ==, 0);
++    g_assert(!self->slot_stale_id);
++
++    for (i = 1; i <= BINDER_SIM_SLOT_STALE_TRIES; i++) {
++        /* The map still has physical slot 0 */
++        test.infos = 0;
++        binder_sim_slot_stale_check(self);
++        g_assert_cmpuint(self->slot_stale_tries, ==, i);
++        g_assert(self->slot_stale_id);
++        g_assert_cmpuint(test.infos, ==, 1);
++        g_assert_cmpstr(test.info, ==, "The modem still reports the old slot"
++            " map, not slot 2: asking again");
++        g_assert_cmpuint(test_config_requests(), ==, 0);
++
++        /* After the delay: the status again */
++        id = self->slot_stale_id;
++        g_assert(!binder_sim_slot_stale_timeout(self));
++        g_source_remove(id);
++        g_assert(!self->slot_stale_id);
++        g_assert_cmpuint(test_config_pending(
++            RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS), ==, 1);
++        test_config_complete(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++            RADIO_ERROR_GENERIC_FAILURE);
++    }
++
++    /* Enough: a warning, and no more queries */
++    binder_sim_slot_stale_check(self);
++    g_assert_cmpuint(test.warnings, ==, 1);
++    g_assert(!self->slot_switched);
++    g_assert(!self->slot_stale_id);
++    test_slots_deinit(&setup);
++}
++
++/* One timer, however often the old map comes in meanwhile */
++static
++void
++test_slot_stale_one_timer(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++    guint id;
++
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    self->slot_switched = TRUE;
++    self->slot_auto_target = 1;
++    binder_sim_slot_stale_check(self);
++    id = self->slot_stale_id;
++    g_assert(id);
++    binder_sim_slot_stale_check(self);
++    g_assert_cmpuint(self->slot_stale_id, ==, id);
++    g_assert_cmpuint(self->slot_stale_tries, ==, 2);
++    test_slots_deinit(&setup);
++}
++
++/* The new map is there: done, nothing logged, no timer */
++static
++void
++test_slot_switch_seen(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    self->slot_switched = TRUE;
++    self->slot_auto_target = 1;
++    self->slot_stale_tries = 3;
++    self->slot_map[0] = 1;
++    test.infos = 0;
++    binder_sim_slot_stale_check(self);
++    g_assert(!self->slot_switched);
++    g_assert(!self->slot_stale_id);
++    g_assert_cmpuint(test.infos, ==, 0);
++    g_assert_cmpuint(test.warnings, ==, 0);
++
++    /* A logical slot without a physical one is not the target */
++    self->slot_switched = TRUE;
++    self->slot_stale_tries = 0;
++    setup.card->slot = 1;
++    binder_sim_slot_stale_check(self);
++    g_assert(self->slot_switched);
++    g_assert(self->slot_stale_id);
++    test_slots_deinit(&setup);
++}
++
++/* The status replies after a switch, through the parser */
++static
++void
++test_slot_status_after_switch(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++    RadioSimSlotStatus slots[2];
++    guint id;
++
++    test_slots_init(&setup, 0, 0x2);
++    self = setup.self;
++    test_card_status(&setup, RADIO_CARD_STATE_ABSENT, 0);
++    binder_sim_auto_slot(self);
++    test_config_complete(RADIO_CONFIG_REQ_SET_SIM_SLOTS_MAPPING,
++        RADIO_ERROR_NONE);
++    g_assert_cmpuint(test.active_slot, ==, 2);
++
++    /* The first answer still has the old map: ActiveCardSlot follows it */
++    memset(slots, 0, sizeof(slots));
++    slots[0].cardState = RADIO_CARD_STATE_ABSENT;
++    slots[0].slotState = RADIO_SLOT_STATE_ACTIVE;
++    slots[1].cardState = RADIO_CARD_STATE_PRESENT;
++    slots[1].slotState = RADIO_SLOT_STATE_INACTIVE;
++    test.slots = slots;
++    test.nslots = 2;
++    test.infos = 0;
++    test_config_complete_resp(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_CONFIG_RESP_GET_SIM_SLOTS_STATUS, RADIO_ERROR_NONE);
++    g_assert_cmpuint(test.active_slot, ==, 1);
++    g_assert_cmpuint(test.infos, ==, 2);
++    g_assert_cmpstr(test.info, ==, "The modem still reports the old slot"
++        " map, not slot 2: asking again");
++    g_assert(self->slot_stale_id);
++
++    /* Asked again: the new map */
++    id = self->slot_stale_id;
++    g_assert(!binder_sim_slot_stale_timeout(self));
++    g_source_remove(id);
++    slots[0].slotState = RADIO_SLOT_STATE_INACTIVE;
++    slots[1].slotState = RADIO_SLOT_STATE_ACTIVE;
++    test.infos = 0;
++    test_config_complete_resp(RADIO_CONFIG_REQ_GET_SIM_SLOTS_STATUS,
++        RADIO_CONFIG_RESP_GET_SIM_SLOTS_STATUS, RADIO_ERROR_NONE);
++    g_assert_cmpuint(test.active_slot, ==, 2);
++    g_assert_cmpuint(test.slot_count, ==, 2);
++    g_assert_cmpuint(test.infos, ==, 1);
++    g_assert_cmpstr(test.info, ==, "Card slots: 1 no card, 2 card (active,"
++        " logical 0)");
++    g_assert(!self->slot_switched);
++    g_assert(!self->slot_stale_id);
++    g_assert_cmpuint(test.warnings, ==, 0);
++    test.slots = NULL;
++    test.nslots = 0;
++    test_slots_deinit(&setup);
++}
++
++/* The slot status is logged when it changes */
++static
++void
++test_slots_logged(
++    void)
++{
++    TestSetup setup;
++    BinderSim* self;
++    RadioSimSlotStatus slots[2];
++
++    test_setup_init(&setup);
++    self = setup.self;
++    memset(slots, 0, sizeof(slots));
++    slots[0].cardState = RADIO_CARD_STATE_ABSENT;
++    slots[0].slotState = RADIO_SLOT_STATE_ACTIVE;
++    slots[1].cardState = RADIO_CARD_STATE_PRESENT;
++    slots[1].slotState = RADIO_SLOT_STATE_INACTIVE;
++    binder_sim_log_slots(self, (const guint8*) slots, 2, sizeof(slots[0]));
++    g_assert_cmpuint(test.infos, ==, 1);
++    g_assert_cmpstr(test.info, ==, "Card slots: 1 no card (active, logical 0),"
++        " 2 card");
++
++    /* The same again: nothing */
++    binder_sim_log_slots(self, (const guint8*) slots, 2, sizeof(slots[0]));
++    g_assert_cmpuint(test.infos, ==, 1);
++
++    /* Switched */
++    slots[0].slotState = RADIO_SLOT_STATE_INACTIVE;
++    slots[1].slotState = RADIO_SLOT_STATE_ACTIVE;
++    binder_sim_log_slots(self, (const guint8*) slots, 2, sizeof(slots[0]));
++    g_assert_cmpuint(test.infos, ==, 2);
++    g_assert_cmpstr(test.info, ==, "Card slots: 1 no card, 2 card (active,"
++        " logical 0)");
++
++    /* A longer element: the stride is elemsize */
++    {
++        guint8 buf[2 * 64];
++
++        memset(buf, 0, sizeof(buf));
++        memcpy(buf, &slots[0], sizeof(slots[0]));
++        memcpy(buf + 64, &slots[1], sizeof(slots[1]));
++        test.infos = 0;
++        g_free(self->slots_desc);
++        self->slots_desc = NULL;
++        binder_sim_log_slots(self, buf, 2, 64);
++        g_assert_cmpstr(test.info, ==, "Card slots: 1 no card, 2 card"
++            " (active, logical 0)");
++    }
++    g_free(self->slots_desc);
++    test_setup_deinit(&setup);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -1418,6 +1684,12 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("slot_indication_requery"),
+         test_slot_indication_requery);
+     g_test_add_func(TEST_("slot_mapping_requery"), test_slot_mapping_requery);
++    g_test_add_func(TEST_("slot_stale"), test_slot_stale);
++    g_test_add_func(TEST_("slot_stale_one_timer"), test_slot_stale_one_timer);
++    g_test_add_func(TEST_("slot_switch_seen"), test_slot_switch_seen);
++    g_test_add_func(TEST_("slots_logged"), test_slots_logged);
++    g_test_add_func(TEST_("slot_status_after_switch"),
++        test_slot_status_after_switch);
+     return g_test_run();
+ }
+ 
