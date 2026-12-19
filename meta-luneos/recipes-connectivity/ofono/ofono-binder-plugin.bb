@@ -62,10 +62,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0048-ofono-binder-Keep-the-radio-on-for-a-call-through-all-.patch \
            file://0049-ofono-binder-Don-t-send-setDataAllowed-with-a-single.patch \
            file://0050-ofono-binder-Keep-a-card-slot-the-user-picked-until-.patch \
+           file://0051-ofono-binder-Offer-only-as-many-card-slots-as-cardSl.patch \
 "
 
 PV = "1.1.44"
-PR = "r41"
+PR = "r42"
 SRCREV = "89e78ff2faec474510c995301dd4e6b0717d6613"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
