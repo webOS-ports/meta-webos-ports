@@ -1,0 +1,229 @@
+From 5d7228a05ae4dc22409dbc95d333e40bd4fe9aa3 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 13 Dec 2026 14:58:44 +0100
+Subject: [PATCH] plugins/ofono: register for the modem that carries mobile data
+
+On a dual-SIM phone the plugin took the first modem with a SIM and a
+packet data context. On the Brax3 (13 Dec 2026) that was /ril_0, a
+physical SIM that was not the data SIM, after an oFono restart: it had
+no MMS context and was not attached, so a message sent from the phone
+stayed "sending".
+
+ofono-ext's slot manager knows which modem carries data
+(org.nemomobile.ofono.ModemManager at "/": GetDefaultDataModem and
+DefaultDataModemChanged). Ask it when oFono appears, follow its signal,
+and register the service for that modem, moving it when data moves.
+Without a slot manager (plain oFono), or with no data modem set, the
+first modem that qualifies is used as before.
+
+No modem is chosen until the slot manager has answered or turned out
+not to be there; otherwise the service went to the first modem and left
+it again a moment later, which a slow answer (seen under ASan) showed.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ plugins/ofono.c | 113 +++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 106 insertions(+), 7 deletions(-)
+
+diff --git a/plugins/ofono.c b/plugins/ofono.c
+index 08914c8..f97739d 100644
+--- a/plugins/ofono.c
++++ b/plugins/ofono.c
+@@ -26,10 +26,14 @@
+  *
+  * oFono is always on the system bus, whichever bus mmsd-tng itself is on.
+  * mmsd-tng has one MMS service, so the plugin serves it on one modem at a
+- * time: the first one, in the order oFono lists them, that has a SIM with
+- * an IMSI, a connection manager and push notifications. On a dual SIM
+- * phone that need not be the first modem. When the modem stops qualifying
+- * or goes away, the next one that qualifies takes over. The plugin gets
++ * time. A modem qualifies when it has a SIM with an IMSI, a connection
++ * manager and push notifications. On a dual SIM phone, MMS has to go over
++ * the modem that has mobile data: when oFono has a slot manager
++ * (org.nemomobile.ofono.ModemManager, from ofono-ext), the plugin uses its
++ * DefaultDataModem, and follows it when the data SIM changes. Without one,
++ * or while it names no modem that qualifies, the plugin takes the first
++ * modem that qualifies, in the order oFono lists them, and stays on it
++ * until it stops qualifying or goes away. The plugin gets
+  * WAP push PDUs through a push notification agent on that modem only, and
+  * brings up its MMS context when the service asks for the bearer. When the MMS context has the same APN as the internet context,
+  * modems generally refuse to activate it as well, so the plugin uses the
+@@ -54,6 +58,8 @@
+ #define OFONO_CONTEXT_INTERFACE   OFONO_SERVICE ".ConnectionContext"
+ #define OFONO_PUSH_INTERFACE      OFONO_SERVICE ".PushNotification"
+ #define OFONO_AGENT_INTERFACE     OFONO_SERVICE ".PushNotificationAgent"
++/* ofono-ext's slot manager, on its root object */
++#define OFONO_SLOT_MANAGER_INTERFACE "org.nemomobile.ofono.ModemManager"
+ 
+ /* oFono can take a while to bring up a context */
+ #define OFONO_CALL_TIMEOUT_MS     (120 * 1000)
+@@ -109,8 +115,17 @@ static gboolean service_registered;
+ static GPtrArray *modem_list;
+ /* the modem the service is registered for, if any */
+ static struct modem *active_modem;
++/* the slot manager's DefaultDataModem; NULL without one, or if it has none */
++static char *data_modem;
++/*
++ * Whether the slot manager has said which modem that is, or turned out not
++ * to be there. Until then no modem is chosen, so that the service does not
++ * go to the first one only to move away a moment later.
++ */
++static gboolean data_modem_known;
+ 
+ static void update_bearer (struct modem *m);
++static struct modem *find_modem (const char *path);
+ static void unregister_agent (struct modem *m);
+ 
+ /* "as" to "a,b,c", or NULL for none */
+@@ -647,16 +662,36 @@ release_modem (struct modem *m)
+     m->activated = FALSE;
+ }
+ 
+-/* Register the service for the first modem that qualifies, if none has it */
++/* The slot manager's data modem, if it qualifies */
++static struct modem *
++data_modem_usable (void)
++{
++  struct modem *m = data_modem != NULL ? find_modem (data_modem) : NULL;
++
++  return m != NULL && modem_usable (m) ? m : NULL;
++}
++
++/*
++ * Register the service for the data modem, or else for the first modem
++ * that qualifies, if none has it; move it to the data modem when that
++ * changes.
++ */
+ static void
+ update_service (void)
+ {
+-  struct modem *m = NULL;
++  struct modem *m;
+ 
+   if (active_modem != NULL && !modem_usable (active_modem))
+     release_modem (active_modem);
+ 
+-  if (active_modem != NULL || modem_list == NULL)
++  m = data_modem_usable ();
++  if (m != NULL && active_modem != NULL && m != active_modem)
++    {
++      DBG ("mobile data is on modem %s now", m->path);
++      release_modem (active_modem);
++    }
++
++  if (active_modem != NULL || modem_list == NULL || !data_modem_known)
+     return;
+ 
+   for (guint i = 0; i < modem_list->len && m == NULL; i++)
+@@ -1012,6 +1047,49 @@ get_modems_reply (GObject      *source,
+     }
+ }
+ 
++/* "" or NULL: the slot manager has no data modem */
++static void
++set_data_modem (const char *path)
++{
++  if (path != NULL && *path == '\0')
++    path = NULL;
++
++  data_modem_known = TRUE;
++  if (g_strcmp0 (path, data_modem) != 0)
++    {
++      DBG ("oFono's data modem is %s", path ? path : "none");
++      g_free (data_modem);
++      data_modem = g_strdup (path);
++    }
++  update_service ();
++}
++
++static void
++get_data_modem_reply (GObject      *source,
++                      GAsyncResult *result,
++                      gpointer      user_data)
++{
++  g_autoptr(GVariant) reply = NULL;
++  g_autoptr(GError) error = NULL;
++  const char *path;
++
++  reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, &error);
++  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++    return;
++
++  /* An oFono without ofono-ext's slot manager: the first modem it is */
++  if (error != NULL)
++    {
++      DBG ("no slot manager: %s", error->message);
++      data_modem_known = TRUE;
++      update_service ();
++      return;
++    }
++
++  g_variant_get (reply, "(&s)", &path);
++  set_data_modem (path);
++}
++
+ static void
+ on_signal (GDBusConnection *conn,
+            const char      *sender,
+@@ -1047,6 +1125,18 @@ on_signal (GDBusConnection *conn,
+       return;
+     }
+ 
++  if (g_str_equal (interface, OFONO_SLOT_MANAGER_INTERFACE))
++    {
++      if (g_str_equal (path, "/") &&
++          g_str_equal (signal, "DefaultDataModemChanged") &&
++          g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(s)")))
++        {
++          g_variant_get (parameters, "(&s)", &object);
++          set_data_modem (object);
++        }
++      return;
++    }
++
+   if (g_str_equal (interface, OFONO_CONTEXT_INTERFACE))
+     {
+       if (!g_str_equal (signal, "PropertyChanged") ||
+@@ -1147,6 +1237,7 @@ ofono_appeared (GDBusConnection *conn,
+   g_cancellable_cancel (ofono_cancellable);
+   g_clear_object (&ofono_cancellable);
+   ofono_cancellable = g_cancellable_new ();
++  data_modem_known = FALSE;
+ 
+   subscribe (OFONO_MANAGER_INTERFACE, "ModemAdded");
+   subscribe (OFONO_MANAGER_INTERFACE, "ModemRemoved");
+@@ -1156,11 +1247,17 @@ ofono_appeared (GDBusConnection *conn,
+   subscribe (OFONO_GPRS_INTERFACE, "ContextAdded");
+   subscribe (OFONO_GPRS_INTERFACE, "ContextRemoved");
+   subscribe (OFONO_CONTEXT_INTERFACE, "PropertyChanged");
++  subscribe (OFONO_SLOT_MANAGER_INTERFACE, "DefaultDataModemChanged");
+ 
+   g_dbus_connection_call (connection, OFONO_SERVICE, "/", OFONO_MANAGER_INTERFACE,
+                           "GetModems", NULL, G_VARIANT_TYPE ("(a(oa{sv}))"),
+                           G_DBUS_CALL_FLAGS_NONE, -1, ofono_cancellable,
+                           get_modems_reply, NULL);
++
++  g_dbus_connection_call (connection, OFONO_SERVICE, "/", OFONO_SLOT_MANAGER_INTERFACE,
++                          "GetDefaultDataModem", NULL, G_VARIANT_TYPE ("(s)"),
++                          G_DBUS_CALL_FLAGS_NONE, -1, ofono_cancellable,
++                          get_data_modem_reply, NULL);
+ }
+ 
+ static void
+@@ -1176,6 +1273,7 @@ ofono_vanished (GDBusConnection *conn,
+   unsubscribe_all ();
+   modem_remove_all ();
+   g_clear_pointer (&ofono_owner, g_free);
++  g_clear_pointer (&data_modem, g_free);
+ }
+ 
+ static int
+@@ -1224,6 +1322,7 @@ ofono_exit (void)
+   modem_remove_all ();
+   g_clear_pointer (&modem_list, g_ptr_array_unref);
+   g_clear_pointer (&ofono_owner, g_free);
++  g_clear_pointer (&data_modem, g_free);
+ 
+   mms_service_unref (service);
+   service = NULL;
