@@ -73,9 +73,12 @@ WEBOS_PACKAGESET_ENYO_1 = " \
     luna-init-fonts \
 "
 
-# Mojo 1, for applications predating Enyo.
+# Mojo 1 and Mojo 2, for applications predating Enyo. HP Palm's frameworks are
+# not in the image: mojo-framework-installer downloads them when the owner opts
+# in at First Use (the enableLegacyMojo preference). mojo-framework, which
+# installs them in the image, remains for builds that want that.
 WEBOS_PACKAGESET_MOJO_1 ?= " \
-    mojo-framework \
+    mojo-framework-installer \
 "
 
 WEBOS_PACKAGESET_SYSTEMAPPS = " \
