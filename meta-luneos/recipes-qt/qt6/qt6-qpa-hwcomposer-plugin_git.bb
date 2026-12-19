@@ -24,6 +24,7 @@ SRC_URI = " \
     file://0004-hwcomposer-v11-log-a-prepare-or-set-failure-once.patch \
     file://0005-hwcomposer-v20-a-protected-video-plane-under-the-UI.patch \
     file://0006-hwcomposer-the-doze-power-modes-for-a-low-power-disp.patch \
+    file://0007-hwcomposer-v20-draw-a-frame-when-the-composer-asks-f.patch \
 "
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}/hwcomposer"
 
