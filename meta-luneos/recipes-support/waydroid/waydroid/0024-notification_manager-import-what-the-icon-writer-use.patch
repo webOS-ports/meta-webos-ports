@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Wed, 9 Dec 2026 05:13:37 +0100
+Subject: [PATCH] notification_manager: import what the icon writer uses,
+ and calm updates
+
+write_png() uses struct, binascii and zlib, none of which was imported.
+Every notification that carried its own icon raised NameError ("name
+'struct' is not defined") and was never shown, and Android got no id
+back for it. Seen three times in one session on a Pixel 6a, 8 Dec 2026.
+
+webOS cannot update a toast in place: an update closed the old toast and
+created a new one, with a banner of its own, and gave Android a new id
+each time. A download's progress arrives twice a second, so F-Droid's
+first index update raised 39 banners in 20 s. Now:
+
+ * the id Android gets back stays the same across updates;
+ * an update that changes nothing is dropped;
+ * the others are posted at most once every 5 s, the latest one
+   winning, from a timer, so the last state always ends up shown;
+ * a close from Android drops a held update, and closes a toast that
+   was still being posted when it came.
+
+A quiet in-place update would need a createToast option that
+notificationmgr and the card shell do not have yet.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [LuneOS specific: com.webos.notification]
+---
+ tools/services/notification_manager.py | 103 ++++++++++++++++++++++---
+ 1 file changed, 91 insertions(+), 12 deletions(-)
+
+diff --git a/tools/services/notification_manager.py b/tools/services/notification_manager.py
+index f795d00..8edcc7d 100644
+--- a/tools/services/notification_manager.py
++++ b/tools/services/notification_manager.py
+@@ -1,10 +1,14 @@
+ # Copyright 2025 Alessandro Astone
+ # SPDX-License-Identifier: GPL-3.0-or-later
++import binascii
+ import json
+ import logging
+ import os
++import struct
+ import subprocess
+ import threading
++import time
++import zlib
+ import tools.config
+ from tools.interfaces import INotifications
+ from gi.repository import GLib
+@@ -65,6 +69,21 @@ def start(args, session):
+     posted = {}
+     next_id = [1]
+ 
++    # Android updates a notification as often as it likes - a download's
++    # progress twice a second - and webOS cannot update one in place: each
++    # update closes the toast and creates a new one, with a banner of its own.
++    # F-Droid's first index update made 39 banners in 20 s on a Pixel 6a. So
++    # an update that changes nothing is dropped, and the others are posted at
++    # most once per UPDATE_INTERVAL, the latest one winning. The id Android
++    # gets back stays the same across updates.
++    UPDATE_INTERVAL = 5.0
++    lock = threading.Lock()
++    shown = {}       # notification id -> the payload last posted
++    last_post = {}   # notification id -> time.monotonic() of that post
++    held = {}        # notification id -> (kind, method, payload) waiting
++    in_flight = set()
++    closed_in_flight = set()
++
+     URGENCY_CRITICAL = 2
+ 
+     def luna(method, payload):
+@@ -186,9 +205,6 @@ def start(args, session):
+ 
+         launch = {"appId": app_id}
+ 
+-        if replaces_id != INotifications.ID_NONE and replaces_id in posted:
+-            close_posted(*posted.pop(replaces_id))
+-
+         if actions:
+             kind, method = "alert", "createAlert"
+             payload = {
+@@ -219,20 +235,83 @@ def start(args, session):
+         if icon:
+             payload["iconUrl"] = icon
+ 
+-        reply = luna(method, payload)
+-        if not reply or not reply.get("returnValue"):
+-            return INotifications.ID_NONE
+-        webos_id = reply.get("alertId" if kind == "alert" else "toastId")
+-        if not webos_id:
++        if replaces_id != INotifications.ID_NONE:
++            with lock:
++                known = replaces_id in shown or replaces_id in held
++            if known:
++                return update(replaces_id, kind, method, payload)
++
++        with lock:
++            notification_id = next_id[0]
++            next_id[0] += 1
++        if not post(notification_id, kind, method, payload):
+             return INotifications.ID_NONE
++        return notification_id
++
++    def post(notification_id, kind, method, payload):
++        """Replace what is shown for notification_id. False if nothing is."""
++        with lock:
++            old = posted.pop(notification_id, None)
++            in_flight.add(notification_id)
++        try:
++            if old:
++                close_posted(*old)
++            reply = luna(method, payload)
++            webos_id = None
++            if reply and reply.get("returnValue"):
++                webos_id = reply.get("alertId" if kind == "alert" else "toastId")
++            with lock:
++                in_flight.discard(notification_id)
++                closed = notification_id in closed_in_flight
++                closed_in_flight.discard(notification_id)
++                if webos_id and not closed:
++                    posted[notification_id] = (kind, webos_id)
++                    shown[notification_id] = payload
++                    last_post[notification_id] = time.monotonic()
++            if webos_id and closed:
++                # Android closed it while it was being posted.
++                close_posted(kind, webos_id)
++                return False
++            return bool(webos_id)
++        except Exception:
++            with lock:
++                in_flight.discard(notification_id)
++                closed_in_flight.discard(notification_id)
++            raise
+ 
+-        notification_id = next_id[0]
+-        next_id[0] += 1
+-        posted[notification_id] = (kind, webos_id)
++    def update(notification_id, kind, method, payload):
++        with lock:
++            if notification_id not in held and shown.get(notification_id) == payload:
++                return notification_id
++            wait = last_post.get(notification_id, 0) + UPDATE_INTERVAL - time.monotonic()
++            if wait > 0:
++                first = notification_id not in held
++                held[notification_id] = (kind, method, payload)
++                if first:
++                    timer = threading.Timer(wait, flush, (notification_id,))
++                    timer.daemon = True
++                    timer.start()
++                return notification_id
++        post(notification_id, kind, method, payload)
+         return notification_id
+ 
++    def flush(notification_id):
++        with lock:
++            item = held.pop(notification_id, None)
++            if item and shown.get(notification_id) == item[2]:
++                item = None
++        if item:
++            post(notification_id, *item)
++
+     def closeNotification(notification_id):
+-        entry = posted.pop(int(notification_id), None)
++        notification_id = int(notification_id)
++        with lock:
++            held.pop(notification_id, None)
++            shown.pop(notification_id, None)
++            last_post.pop(notification_id, None)
++            entry = posted.pop(notification_id, None)
++            if notification_id in in_flight:
++                closed_in_flight.add(notification_id)
+         if entry:
+             close_posted(*entry)
+ 
