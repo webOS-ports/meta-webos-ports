@@ -31,6 +31,17 @@ do_install() {
     fi
 }
 
+# On Halium, sensord-daemon-conf-setup always switches the link to
+# sensord-hybris.conf where the hybris plugin is installed, over a machine's
+# own config too. Ship it that way, so the script finds nothing to change: on a
+# read-only rootfs its "ln -sf" fails, the script exits 1 and, as the unit's
+# ExecStartPre, takes sensorfwd down with it (seen on q25, whose generic
+# halium-arm64 rootfs pointed at a sensord-halium-arm64.conf that does not
+# exist). sensord-hybris.conf comes with sensorfw.
+do_install:append:halium() {
+    ln -sf sensord-hybris.conf ${D}${sysconfdir}/sensorfw/primaryuse.conf
+}
+
 FILES:${PN} = "${sysconfdir}"
 
 # These files were in the sensorfw package until the split (epoch 1 and

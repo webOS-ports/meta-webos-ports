@@ -18,7 +18,7 @@ SRCREV = "1723828a4c546f61e3dc1b5a586ff32aa1bf600f"
 
 PV = "2.0.0-20"
 
-PR = "r20"
+PR = "r21"
 
 inherit webos_component
 inherit webos_ports_ose_repo
