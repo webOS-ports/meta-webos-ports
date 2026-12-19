@@ -3,9 +3,8 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # oe-core's ofono_2.19.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r13"
+PR = "r23"
 
-DEPENDS += "dbus-glib libmce-glib"
 # The modem stack differs per machine class. The default is the mainline
 # kernel stack; a Halium device instead drives its modem through
 # ofono-binder-plugin, which needs the extension APIs, and must not pull in
@@ -109,6 +108,36 @@ SRC_URI:append = " \
   file://0163-unit-test-sending-an-SMS-over-IMS-while-the-modem-is.patch \
   file://0164-ims-say-which-Wi-Fi-calling-preference-the-modem-has.patch \
   file://0165-unit-test-the-IMS-Wi-Fi-calling-preference.patch \
+  file://0166-simfs-keep-the-path-of-a-file-for-its-records-and-it.patch \
+  file://0167-phonebook-give-each-SIM-record-its-index-and-let-it-.patch \
+  file://0168-phonebook-add-a-generic-driver-for-the-SIM-s-own-pho.patch \
+  file://0169-unit-test-the-SIM-phonebook.patch \
+  file://0170-qmimodem-list-the-applications-on-the-card.patch \
+  file://0171-unit-test-the-application-list-from-the-QMI-card-sta.patch \
+  file://0172-gobi-create-the-SIM-authentication-atom.patch \
+  file://0173-qmimodem-fetch-a-T-0-card-s-answer-with-GET-RESPONSE.patch \
+  file://0174-unit-test-fetching-a-T-0-answer-with-GET-RESPONSE.patch \
+  file://0175-qmimodem-report-a-call-s-IMS-flag-and-its-cellular-b.patch \
+  file://0176-qmimodem-report-the-modem-s-IMS-registration.patch \
+  file://0177-qmimodem-route-SMS-status-reports-to-ofono_sms_statu.patch \
+  file://0178-qmimodem-implement-CHLD-supplementary-call-control.patch \
+  file://0179-sim-auth-end-every-request-one-way-closing-its-chann.patch \
+  file://0180-sim-auth-tell-the-card-rejecting-AUTN-apart-from-oth.patch \
+  file://0181-sim-auth-queue-authentication-requests-instead-of-an.patch \
+  file://0182-qmimodem-open-a-logical-channel-with-the-AID-s-own-l.patch \
+  file://0183-sim-close-the-channel-just-opened-when-its-watchers.patch \
+  file://0184-unit-test-UmtsAuthenticate-and-GsmAuthenticate.patch \
+  file://0185-qmimodem-report-each-call-list-change-once-in-call-i.patch \
+  file://0186-qmimodem-ignore-a-call-status-whose-remote-numbers-a.patch \
+  file://0187-qmimodem-show-an-IMS-conference-as-a-multiparty-call.patch \
+  file://0188-qmimodem-report-when-the-far-end-holds-a-call-or-mak.patch \
+  file://0189-qmimodem-switch-the-modem-s-IMS-off-and-on.patch \
+  file://0190-ims-let-WfcPreference-be-set-where-the-modem-has-non.patch \
+  file://0191-voicecall-show-calls-of-an-IMS-client-on-the-host-be.patch \
+  file://0192-hfp_ag_bluez5-take-the-HUP-watch-out-of-epoll-before.patch \
+  file://0193-unit-test-hfp-ag-bluez5-drops-the-HUP-watch-from-epo.patch \
+  file://0194-data-reach-Free-Mobile-s-MMSC-directly-at-its-address.patch \
+  file://0195-sim-ignore-a-SIM-refresh-while-no-card-is-present.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data

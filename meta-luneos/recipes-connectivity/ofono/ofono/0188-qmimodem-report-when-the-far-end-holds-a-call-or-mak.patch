@@ -1,0 +1,164 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qmimodem: report when the far end holds a call or makes it a conference
+
+oFono's RemoteHeld and RemoteMultiparty stayed false with a QMI modem:
+the supplementary service notifications that carry them were neither
+asked for nor read. They now are, and the call on hold, retrieved and
+in a multiparty call ones are passed on as SS_MT notifications.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ drivers/qmimodem/call-list.c   | 14 +++++++++++++
+ drivers/qmimodem/call-list.h   | 10 ++++++++++
+ drivers/qmimodem/voicecall.c   | 36 +++++++++++++++++++++++++++++++++-
+ unit/test-qmimodem-call-list.c | 20 +++++++++++++++++++
+ 4 files changed, 79 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/qmimodem/call-list.c b/drivers/qmimodem/call-list.c
+index 465aa04..079d480 100644
+--- a/drivers/qmimodem/call-list.c
++++ b/drivers/qmimodem/call-list.c
+@@ -118,3 +118,17 @@ void qmi_call_list_merge(struct l_queue *old_calls, struct l_queue *new_calls,
+ 		new_entry = skip_ended(new_calls, new_entry->next);
+ 	}
+ }
++
++int qmi_call_ssn_mt_code(uint8_t notification_type)
++{
++	switch (notification_type) {
++	case 0x0e:	/* call is on hold */
++		return SS_MT_VOICECALL_ON_HOLD;
++	case 0x0f:	/* call is retrieved */
++		return SS_MT_VOICECALL_RETRIEVED;
++	case 0x10:	/* call is in a multiparty call */
++		return SS_MT_MULTIPARTY_VOICECALL;
++	default:
++		return -1;
++	}
++}
+diff --git a/drivers/qmimodem/call-list.h b/drivers/qmimodem/call-list.h
+index 750b9d0..bce03f7 100644
+--- a/drivers/qmimodem/call-list.h
++++ b/drivers/qmimodem/call-list.h
+@@ -13,6 +13,8 @@
+  * first, so build the new list with qmi_call_list_add().
+  */
+ 
++#include <stdint.h>
++
+ struct l_queue;
+ struct ofono_call;
+ 
+@@ -35,3 +37,11 @@ void qmi_call_list_add(struct l_queue *calls, struct ofono_call *call);
+ void qmi_call_list_merge(struct l_queue *old_calls, struct l_queue *new_calls,
+ 				const struct qmi_call_list_ops *ops,
+ 				void *user_data);
++
++/*
++ * The SS_MT_* code (src/common.h) of a supplementary service notification
++ * type of the QMI voice service, for what the far end did with a call:
++ * held it, retrieved it, or made it part of a conference. -1 for the
++ * others.
++ */
++int qmi_call_ssn_mt_code(uint8_t notification_type);
+diff --git a/drivers/qmimodem/voicecall.c b/drivers/qmimodem/voicecall.c
+index 1bedd5e..8d2b57a 100644
+--- a/drivers/qmimodem/voicecall.c
++++ b/drivers/qmimodem/voicecall.c
+@@ -1053,6 +1053,36 @@ static void conference_info_ind(struct qmi_result *result, void *user_data)
+ 		end_conference(vc);
+ }
+ 
++/* What the far end did with a call: held it, retrieved it, or merged it */
++static void sups_notification_ind(struct qmi_result *result, void *user_data)
++{
++	struct ofono_voicecall *vc = user_data;
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++	const uint8_t *info;
++	uint16_t len;
++	int code;
++
++	static const uint8_t RESULT_NOTIFICATION_INFO = 0x01;
++
++	info = qmi_result_get(result, RESULT_NOTIFICATION_INFO, &len);
++	if (!info || len < 2) {
++		DBG("Malformed supplementary service notification");
++		return;
++	}
++
++	DBG("call %u notification type 0x%02x", info[0], info[1]);
++
++	code = qmi_call_ssn_mt_code(info[1]);
++	if (code < 0)
++		return;
++
++	/* Our own conference call is not one oFono shows */
++	if (vd->conf.host && info[0] == vd->conf.host)
++		return;
++
++	ofono_voicecall_ssn_mt_notify(vc, info[0], code, 0, NULL);
++}
++
+ static int qmi_voicecall_probe(struct ofono_voicecall *vc,
+ 					unsigned int vendor, void *user_data)
+ {
+@@ -1060,6 +1090,7 @@ static int qmi_voicecall_probe(struct ofono_voicecall *vc,
+ 	struct voicecall_data *data;
+ 	struct qmi_param *param;
+ 
++	static const uint8_t PARAM_SUPS_NOTIFICATION_EVENTS = 0x12;
+ 	static const uint8_t PARAM_CONFERENCE_EVENTS = 0x1b;
+ 
+ 	DBG("");
+@@ -1076,9 +1107,12 @@ static int qmi_voicecall_probe(struct ofono_voicecall *vc,
+ 	data->conf_info = qmi_conf_info_buffer_new();
+ 	qmi_service_register(data->voice, QMI_VOICE_CONFERENCE_INFO_IND,
+ 				conference_info_ind, vc, NULL);
++	qmi_service_register(data->voice, QMI_VOICE_SUPS_NOTIFICATION_IND,
++				sups_notification_ind, vc, NULL);
+ 
+-	/* The conference information comes only when asked for */
++	/* These come only when asked for */
+ 	param = qmi_param_new();
++	qmi_param_append_uint8(param, PARAM_SUPS_NOTIFICATION_EVENTS, 1);
+ 	qmi_param_append_uint8(param, PARAM_CONFERENCE_EVENTS, 1);
+ 
+ 	if (!qmi_service_send(data->voice, QMI_VOICE_INDICATION_REGISTER,
+diff --git a/unit/test-qmimodem-call-list.c b/unit/test-qmimodem-call-list.c
+index 061a952..5bce5c4 100644
+--- a/unit/test-qmimodem-call-list.c
++++ b/unit/test-qmimodem-call-list.c
+@@ -344,6 +344,23 @@ static void test_other_fields_reported(void)
+ 	l_queue_destroy(new_calls, l_free);
+ }
+ 
++/* What the far end did with a call, as oFono's SS_MT_* codes */
++static void test_ssn_mt_code(void)
++{
++	g_assert_cmpint(qmi_call_ssn_mt_code(0x0e), ==, SS_MT_VOICECALL_ON_HOLD);
++	g_assert_cmpint(qmi_call_ssn_mt_code(0x0f), ==,
++					SS_MT_VOICECALL_RETRIEVED);
++	g_assert_cmpint(qmi_call_ssn_mt_code(0x10), ==,
++					SS_MT_MULTIPARTY_VOICECALL);
++
++	/* Forwarding, barring, CUG and transfer are not passed on */
++	g_assert_cmpint(qmi_call_ssn_mt_code(0x00), ==, -1);
++	g_assert_cmpint(qmi_call_ssn_mt_code(0x01), ==, -1);
++	g_assert_cmpint(qmi_call_ssn_mt_code(0x0d), ==, -1);
++	g_assert_cmpint(qmi_call_ssn_mt_code(0x11), ==, -1);
++	g_assert_cmpint(qmi_call_ssn_mt_code(0xff), ==, -1);
++}
++
+ int main(int argc, char **argv)
+ {
+ 	g_test_init(&argc, &argv, NULL);
+@@ -371,5 +388,8 @@ int main(int argc, char **argv)
+ 	g_test_add_func("/qmimodem call list/other fields reported",
+ 					test_other_fields_reported);
+ 
++	g_test_add_func("/qmimodem call list/remote notifications",
++							test_ssn_mt_code);
++
+ 	return g_test_run();
+ }

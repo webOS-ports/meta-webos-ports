@@ -1,0 +1,241 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qmimodem: list the applications on the card
+
+The core learns of the USIM and ISIM through the SIM driver's list_apps,
+which the AT drivers answer from EF_DIR. The QMI SIM driver had none, so
+on a QMI modem no application was known, and SimAuthentication never
+registered ("No AID list"): no EAP-AKA for VoWiFi and no IMS-AKA, although
+the logical channels it needs are there.
+
+Answer list_apps from QMI_UIM_GET_CARD_STATUS instead, which the modem
+keeps without a file read: each application of the slot the logical
+channels are opened on becomes an EF_DIR style template, 61 { 4F <AID> }.
+The Card Status TLV is walked with its length checked at every step,
+since its entries vary in size with each AID; an AID outside the 5 to 16
+bytes of TS 102 221 is skipped.
+
+Seen on a PinePhone Pro (Quectel EG25-G) with an Odido SIM: the USIM
+appears under SimAuthentication, and a UMTS AUTHENTICATE reaches the
+card over a logical channel.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am                 |  2 +
+ drivers/qmimodem/sim.c      | 57 +++++++++++++++++++++++++
+ drivers/qmimodem/uim-apps.c | 84 +++++++++++++++++++++++++++++++++++++
+ drivers/qmimodem/uim-apps.h | 19 +++++++++
+ 4 files changed, 162 insertions(+)
+ create mode 100644 drivers/qmimodem/uim-apps.c
+ create mode 100644 drivers/qmimodem/uim-apps.h
+
+diff --git a/Makefile.am b/Makefile.am
+index b874849..ce10e8a 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -384,6 +384,8 @@ builtin_sources += $(qmi_sources) \
+ 			drivers/qmimodem/network-registration.c \
+ 			drivers/qmimodem/sim-legacy.c \
+ 			drivers/qmimodem/sim.c \
++			drivers/qmimodem/uim-apps.h \
++			drivers/qmimodem/uim-apps.c \
+ 			drivers/qmimodem/sms.c \
+ 			drivers/qmimodem/ussd.c \
+ 			drivers/qmimodem/gprs.c \
+diff --git a/drivers/qmimodem/sim.c b/drivers/qmimodem/sim.c
+index 8730370..5854186 100644
+--- a/drivers/qmimodem/sim.c
++++ b/drivers/qmimodem/sim.c
+@@ -20,6 +20,7 @@
+ #include "qmi.h"
+ #include "dms.h"
+ #include "uim.h"
++#include "uim-apps.h"
+ #include "util.h"
+ #include "simutil.h"
+ 
+@@ -1100,6 +1101,61 @@ static void qmi_sim_remove(struct ofono_sim *sim)
+  * inventing one here would be guesswork.
+  */
+ 
++/*
++ * The applications on the card, for the core's list_apps: what EF_DIR holds,
++ * rebuilt from the card status the modem already keeps. Without this the
++ * core never learns of the USIM or ISIM, so SimAuthentication (and with it
++ * EAP-AKA for VoWiFi and IMS-AKA) has nothing to offer on QMI modems.
++ *
++ * Only the slot the logical channels below are opened on: an AID from any
++ * other slot could not be used.
++ */
++static void qmi_list_apps_cb(struct qmi_result *result, void *user_data)
++{
++	struct cb_data *cbd = user_data;
++	ofono_sim_list_apps_cb_t cb = cbd->cb;
++	unsigned char apps[256];
++	const void *ptr;
++	uint16_t len;
++	int n;
++
++	DBG("");
++
++	if (qmi_result_set_error(result, NULL))
++		goto error;
++
++	ptr = qmi_result_get(result, QMI_UIM_RESULT_CARD_STATUS, &len);
++	if (!ptr)
++		goto error;
++
++	n = qmi_uim_card_status_to_apps(ptr, len, QMI_UIM_SLOT_1 - 1,
++						apps, sizeof(apps));
++	if (n <= 0)
++		goto error;
++
++	CALLBACK_WITH_SUCCESS(cb, apps, n, cbd->data);
++	return;
++
++error:
++	CALLBACK_WITH_FAILURE(cb, NULL, 0, cbd->data);
++}
++
++static void qmi_list_apps(struct ofono_sim *sim,
++				ofono_sim_list_apps_cb_t cb, void *user_data)
++{
++	struct sim_data *data = ofono_sim_get_data(sim);
++	struct cb_data *cbd = cb_data_new(cb, user_data);
++
++	DBG("");
++
++	if (qmi_service_send(data->uim, QMI_UIM_GET_CARD_STATUS, NULL,
++				qmi_list_apps_cb, cbd, l_free) > 0)
++		return;
++
++	CALLBACK_WITH_FAILURE(cb, NULL, 0, user_data);
++	l_free(cbd);
++}
++
+ static void qmi_open_channel_cb(struct qmi_result *result, void *user_data)
+ {
+ 	struct cb_data *cbd = user_data;
+@@ -1282,6 +1338,7 @@ static const struct ofono_sim_driver driver = {
+ 	.query_facility_lock	= qmi_query_locked,
+ 	.lock			= qmi_lock,
+ 	.change_passwd		= qmi_change_passwd,
++	.list_apps		= qmi_list_apps,
+ 	.open_channel		= qmi_open_channel,
+ 	.close_channel		= qmi_close_channel,
+ 	.logical_access		= qmi_logical_access,
+diff --git a/drivers/qmimodem/uim-apps.c b/drivers/qmimodem/uim-apps.c
+new file mode 100644
+index 0000000..8ff959a
+--- /dev/null
++++ b/drivers/qmimodem/uim-apps.c
+@@ -0,0 +1,84 @@
++/*
++ * oFono - Open Source Telephony
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <limits.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "uim.h"
++#include "uim-apps.h"
++
++int qmi_uim_card_status_to_apps(const void *status, size_t len, uint8_t slot,
++					unsigned char *buf, size_t buflen)
++{
++	const unsigned char *p = status;
++	const struct qmi_uim_card_status *cs;
++	size_t offset;
++	size_t out = 0;
++	uint8_t i;
++
++	if (len < sizeof(*cs))
++		return -1;
++
++	/* The result is returned as an int */
++	if (buflen > INT_MAX)
++		buflen = INT_MAX;
++
++	cs = status;
++	offset = sizeof(*cs);
++
++	for (i = 0; i < cs->num_slot; i++) {
++		const struct qmi_uim_slot_info *si;
++		uint8_t n;
++
++		if (len - offset < sizeof(*si))
++			return -1;
++
++		si = (const void *) (p + offset);
++		offset += sizeof(*si);
++
++		for (n = 0; n < si->num_app; n++) {
++			const struct qmi_uim_app_info1 *info1;
++
++			if (len - offset < sizeof(*info1))
++				return -1;
++
++			info1 = (const void *) (p + offset);
++			offset += sizeof(*info1);
++
++			if (len - offset < info1->aid_len)
++				return -1;
++
++			offset += info1->aid_len;
++
++			if (len - offset < sizeof(struct qmi_uim_app_info2))
++				return -1;
++
++			offset += sizeof(struct qmi_uim_app_info2);
++
++			/* TS 102 221: an AID is 5 to 16 bytes */
++			if (i != slot || info1->aid_len < 5 ||
++					info1->aid_len > 16)
++				continue;
++
++			if (buflen - out < 4u + info1->aid_len)
++				return -1;
++
++			buf[out++] = 0x61;
++			buf[out++] = 2 + info1->aid_len;
++			buf[out++] = 0x4f;
++			buf[out++] = info1->aid_len;
++			memcpy(buf + out, info1->aid_value, info1->aid_len);
++			out += info1->aid_len;
++		}
++	}
++
++	return (int) out;
++}
+diff --git a/drivers/qmimodem/uim-apps.h b/drivers/qmimodem/uim-apps.h
+new file mode 100644
+index 0000000..f5bf012
+--- /dev/null
++++ b/drivers/qmimodem/uim-apps.h
+@@ -0,0 +1,19 @@
++/*
++ * oFono - Open Source Telephony
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#include <stddef.h>
++#include <stdint.h>
++
++/*
++ * Build EF_DIR style application templates (TS 102 221 13.1: one tag 61
++ * holding a tag 4F AID per application) from the Card Status TLV of
++ * QMI_UIM_GET_CARD_STATUS, for the applications of one slot (0-based).
++ *
++ * Returns the number of bytes written to buf, or -1 if the TLV is malformed
++ * or buf is too small.
++ */
++int qmi_uim_card_status_to_apps(const void *status, size_t len, uint8_t slot,
++					unsigned char *buf, size_t buflen);

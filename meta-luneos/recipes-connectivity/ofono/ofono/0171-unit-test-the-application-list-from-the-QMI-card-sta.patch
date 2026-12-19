@@ -1,0 +1,300 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] unit: test the application list from the QMI card status
+
+A USIM and an ISIM become two templates in order; only the slot asked
+for is listed, while the others are still walked over; an application
+with no AID, or one shorter than 5 bytes, is skipped; every truncation
+of a valid TLV, an AID length running past its end and an output buffer
+one byte too small are refused. Each truncation is passed in a heap
+block of exactly that size, so a sanitizer or valgrind sees any read
+past the end.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am                   |   6 +
+ unit/test-qmimodem-uim-apps.c | 251 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 257 insertions(+)
+ create mode 100644 unit/test-qmimodem-uim-apps.c
+
+diff --git a/Makefile.am b/Makefile.am
+index ce10e8a..0945e7e 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -857,6 +857,7 @@ unit_tests = unit/test-common unit/test-util \
+ 				unit/test-sms \
+ 				unit/test-mbim \
+ 				unit/test-qmimodem-qmi \
++				unit/test-qmimodem-uim-apps \
+ 				unit/test-rilmodem-cs \
+ 				unit/test-rilmodem-sms \
+ 				unit/test-rilmodem-cb \
+@@ -965,6 +966,11 @@ unit_test_qmimodem_qmi_SOURCES = unit/test-qmimodem-qmi.c src/common.c \
+ unit_test_qmimodem_qmi_LDADD = @GLIB_LIBS@ $(ell_ldadd) -ldl
+ unit_objects += $(unit_test_qmimodem_qmi_OBJECTS)
+ 
++unit_test_qmimodem_uim_apps_SOURCES = unit/test-qmimodem-uim-apps.c \
++			drivers/qmimodem/uim-apps.c
++unit_test_qmimodem_uim_apps_LDADD = @GLIB_LIBS@
++unit_objects += $(unit_test_qmimodem_uim_apps_OBJECTS)
++
+ unit/test-provision.db: unit/test-provision.json
+ 	$(AM_V_at)$(MKDIR_P) unit
+ 	$(AM_V_GEN)$(srcdir)/tools/provisiontool generate \
+diff --git a/unit/test-qmimodem-uim-apps.c b/unit/test-qmimodem-uim-apps.c
+new file mode 100644
+index 0000000..de5d157
+--- /dev/null
++++ b/unit/test-qmimodem-uim-apps.c
+@@ -0,0 +1,251 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * The application list the QMI SIM driver gives the core for list_apps,
++ * built from the Card Status TLV of QMI_UIM_GET_CARD_STATUS: one EF_DIR
++ * style template (61 { 4F <AID> }) per application of the slot asked for,
++ * and nothing read past the end of a short or malformed TLV.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <glib.h>
++
++#include "drivers/qmimodem/uim-apps.h"
++
++/* The USIM and ISIM of a real Odido card, as the EG25 reported them */
++static const uint8_t usim_aid[] = {
++	0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02, 0xff,
++	0x49, 0x94, 0x20, 0x89, 0x03, 0x10, 0x00, 0x00,
++};
++
++static const uint8_t isim_aid[] = {
++	0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x04, 0xff,
++	0x49, 0x94, 0x20, 0x89, 0x03, 0x10, 0x00, 0x00,
++};
++
++struct builder {
++	uint8_t buf[512];
++	size_t len;
++};
++
++static void put(struct builder *b, const void *data, size_t len)
++{
++	if (!len)
++		return;
++
++	g_assert(b->len + len <= sizeof(b->buf));
++	memcpy(b->buf + b->len, data, len);
++	b->len += len;
++}
++
++static void put_u8(struct builder *b, uint8_t v)
++{
++	put(b, &v, 1);
++}
++
++/* index_gw_pri etc., then the slot count */
++static void put_status(struct builder *b, uint8_t num_slot)
++{
++	static const uint8_t indexes[8] = {
++		0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	};
++
++	put(b, indexes, sizeof(indexes));
++	put_u8(b, num_slot);
++}
++
++/* card_state, upin_state, upin/upuk retries, error_code, num_app */
++static void put_slot(struct builder *b, uint8_t num_app)
++{
++	static const uint8_t slot[5] = { 0x01, 0x00, 0x03, 0x0a, 0x00 };
++
++	put(b, slot, sizeof(slot));
++	put_u8(b, num_app);
++}
++
++/* app_info1 with its AID, then app_info2 */
++static void put_app(struct builder *b, uint8_t type, const uint8_t *aid,
++							uint8_t aid_len)
++{
++	static const uint8_t info1[6] = { 0x00, 0x07, 0x00, 0x00, 0x00, 0x00 };
++	static const uint8_t info2[7] = { 0x00, 0x01, 0x03, 0x0a,
++						0x01, 0x03, 0x0a };
++
++	put_u8(b, type);
++	put(b, info1 + 1, sizeof(info1) - 1);
++	put_u8(b, aid_len);
++	put(b, aid, aid_len);
++	put(b, info2, sizeof(info2));
++}
++
++static void check_template(const uint8_t *out, const uint8_t *aid,
++							size_t aid_len)
++{
++	g_assert_cmpuint(out[0], ==, 0x61);
++	g_assert_cmpuint(out[1], ==, 2 + aid_len);
++	g_assert_cmpuint(out[2], ==, 0x4f);
++	g_assert_cmpuint(out[3], ==, aid_len);
++	g_assert(memcmp(out + 4, aid, aid_len) == 0);
++}
++
++static void test_usim_and_isim(void)
++{
++	struct builder b = { .len = 0 };
++	uint8_t out[256];
++	int n;
++
++	put_status(&b, 1);
++	put_slot(&b, 2);
++	put_app(&b, 0x02, usim_aid, sizeof(usim_aid));
++	put_app(&b, 0x05, isim_aid, sizeof(isim_aid));
++
++	n = qmi_uim_card_status_to_apps(b.buf, b.len, 0, out, sizeof(out));
++
++	g_assert_cmpint(n, ==, 2 * (4 + 16));
++	check_template(out, usim_aid, sizeof(usim_aid));
++	check_template(out + 20, isim_aid, sizeof(isim_aid));
++}
++
++/* The apps of the other slot are skipped, but walked over correctly */
++static void test_only_the_slot_asked_for(void)
++{
++	struct builder b = { .len = 0 };
++	uint8_t out[256];
++	int n;
++
++	put_status(&b, 2);
++	put_slot(&b, 1);
++	put_app(&b, 0x02, usim_aid, sizeof(usim_aid));
++	put_slot(&b, 1);
++	put_app(&b, 0x05, isim_aid, sizeof(isim_aid));
++
++	n = qmi_uim_card_status_to_apps(b.buf, b.len, 1, out, sizeof(out));
++
++	g_assert_cmpint(n, ==, 4 + 16);
++	check_template(out, isim_aid, sizeof(isim_aid));
++
++	n = qmi_uim_card_status_to_apps(b.buf, b.len, 0, out, sizeof(out));
++
++	g_assert_cmpint(n, ==, 4 + 16);
++	check_template(out, usim_aid, sizeof(usim_aid));
++}
++
++/* A 2G SIM has no AID; TS 102 221 AIDs are 5 to 16 bytes */
++static void test_no_aid_is_skipped(void)
++{
++	struct builder b = { .len = 0 };
++	uint8_t out[256];
++	int n;
++
++	put_status(&b, 1);
++	put_slot(&b, 3);
++	put_app(&b, 0x01, NULL, 0);
++	put_app(&b, 0x02, usim_aid, 4);
++	put_app(&b, 0x02, usim_aid, sizeof(usim_aid));
++
++	n = qmi_uim_card_status_to_apps(b.buf, b.len, 0, out, sizeof(out));
++
++	g_assert_cmpint(n, ==, 4 + 16);
++	check_template(out, usim_aid, sizeof(usim_aid));
++}
++
++/*
++ * Every truncation of a valid TLV is refused, without reading past its
++ * end: each one is copied to a heap block of exactly that size, so a
++ * sanitizer or valgrind sees an overrun.
++ */
++static void test_truncated(void)
++{
++	struct builder b = { .len = 0 };
++	uint8_t out[256];
++	size_t cut;
++
++	put_status(&b, 1);
++	put_slot(&b, 2);
++	put_app(&b, 0x02, usim_aid, sizeof(usim_aid));
++	put_app(&b, 0x05, isim_aid, sizeof(isim_aid));
++
++	for (cut = 0; cut < b.len; cut++) {
++		uint8_t *copy = g_malloc(cut ? cut : 1);
++
++		memcpy(copy, b.buf, cut);
++		g_assert_cmpint(qmi_uim_card_status_to_apps(copy, cut, 0,
++						out, sizeof(out)), ==, -1);
++		g_free(copy);
++	}
++}
++
++/* An AID length that runs past the TLV */
++static void test_aid_past_the_end(void)
++{
++	struct builder b = { .len = 0 };
++	uint8_t out[256];
++
++	put_status(&b, 1);
++	put_slot(&b, 1);
++	put_app(&b, 0x02, usim_aid, sizeof(usim_aid));
++	/* aid_len is the 7th byte of app_info1 */
++	b.buf[9 + 6 + 6] = 0xff;
++
++	g_assert_cmpint(qmi_uim_card_status_to_apps(b.buf, b.len, 0,
++					out, sizeof(out)), ==, -1);
++}
++
++static void test_output_too_small(void)
++{
++	struct builder b = { .len = 0 };
++	uint8_t out[4 + 16 + 4 + 16];
++
++	put_status(&b, 1);
++	put_slot(&b, 2);
++	put_app(&b, 0x02, usim_aid, sizeof(usim_aid));
++	put_app(&b, 0x05, isim_aid, sizeof(isim_aid));
++
++	/* Room for the first template and part of the second */
++	g_assert_cmpint(qmi_uim_card_status_to_apps(b.buf, b.len, 0,
++					out, sizeof(out) - 1), ==, -1);
++	g_assert_cmpint(qmi_uim_card_status_to_apps(b.buf, b.len, 0,
++					out, sizeof(out)), ==, 40);
++}
++
++static void test_no_apps(void)
++{
++	struct builder b = { .len = 0 };
++	uint8_t out[16];
++
++	put_status(&b, 1);
++	put_slot(&b, 0);
++
++	g_assert_cmpint(qmi_uim_card_status_to_apps(b.buf, b.len, 0,
++					out, sizeof(out)), ==, 0);
++}
++
++int main(int argc, char **argv)
++{
++	g_test_init(&argc, &argv, NULL);
++
++	g_test_add_func("/qmimodem-uim-apps/USIM and ISIM",
++						test_usim_and_isim);
++	g_test_add_func("/qmimodem-uim-apps/Only the slot asked for",
++						test_only_the_slot_asked_for);
++	g_test_add_func("/qmimodem-uim-apps/No AID is skipped",
++						test_no_aid_is_skipped);
++	g_test_add_func("/qmimodem-uim-apps/Truncated", test_truncated);
++	g_test_add_func("/qmimodem-uim-apps/AID past the end",
++						test_aid_past_the_end);
++	g_test_add_func("/qmimodem-uim-apps/Output too small",
++						test_output_too_small);
++	g_test_add_func("/qmimodem-uim-apps/No apps", test_no_apps);
++
++	return g_test_run();
++}

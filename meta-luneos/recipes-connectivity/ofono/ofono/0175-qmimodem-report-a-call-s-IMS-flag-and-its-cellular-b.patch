@@ -1,0 +1,192 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Mon, 7 Dec 2026 08:19:52 +0100
+Subject: [PATCH] qmimodem: report a call's IMS flag and its cellular bearer
+
+The QMI voice driver read each call's mode from its call information
+and dropped it, and reported every call with an unknown bearer, so a
+VoLTE call on the PinePhone Pro's EG25 showed as IMS=false and
+Bearer=unknown (7 Dec 2026), and the phone app could not tell it from a
+CSFB call.
+
+Take a call on LTE for an IMS call: LTE carries no circuit-switched
+voice, and a CSFB call is reported as GSM or UMTS. Report the calls the
+modem places as cellular, the only bearer its voice service has. The
+mode is logged with the call's state.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am                     |  5 +++
+ drivers/qmimodem/voice.h        | 19 +++++++++++
+ drivers/qmimodem/voicecall.c    | 15 ++++++---
+ unit/test-qmimodem-voice-mode.c | 58 +++++++++++++++++++++++++++++++++
+ 4 files changed, 92 insertions(+), 5 deletions(-)
+ create mode 100644 unit/test-qmimodem-voice-mode.c
+
+diff --git a/Makefile.am b/Makefile.am
+index 6d97aaa..3378cd4 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -860,6 +860,7 @@ unit_tests = unit/test-common unit/test-util \
+ 				unit/test-mbim \
+ 				unit/test-qmimodem-qmi \
+ 				unit/test-qmimodem-uim-apps \
++				unit/test-qmimodem-voice-mode \
+ 				unit/test-qmimodem-uim-apdu \
+ 				unit/test-rilmodem-cs \
+ 				unit/test-rilmodem-sms \
+@@ -974,6 +975,10 @@ unit_test_qmimodem_uim_apps_SOURCES = unit/test-qmimodem-uim-apps.c \
+ unit_test_qmimodem_uim_apps_LDADD = @GLIB_LIBS@
+ unit_objects += $(unit_test_qmimodem_uim_apps_OBJECTS)
+ 
++unit_test_qmimodem_voice_mode_SOURCES = unit/test-qmimodem-voice-mode.c
++unit_test_qmimodem_voice_mode_LDADD = @GLIB_LIBS@
++unit_objects += $(unit_test_qmimodem_voice_mode_OBJECTS)
++
+ unit_test_qmimodem_uim_apdu_SOURCES = unit/test-qmimodem-uim-apdu.c \
+ 			drivers/qmimodem/uim-apdu.c
+ unit_test_qmimodem_uim_apdu_LDADD = @GLIB_LIBS@ $(ell_ldadd)
+diff --git a/drivers/qmimodem/voice.h b/drivers/qmimodem/voice.h
+index 2c07813..dfdd2dc 100644
+--- a/drivers/qmimodem/voice.h
++++ b/drivers/qmimodem/voice.h
+@@ -77,6 +77,25 @@ enum qmi_voice_call_state {
+ 	QMI_VOICE_CALL_STATE_SETUP
+ };
+ 
++/* The network a call is on, the "mode" of a call information instance */
++enum qmi_voice_call_mode {
++	QMI_VOICE_CALL_MODE_UNKNOWN =	0x00,
++	QMI_VOICE_CALL_MODE_CDMA =	0x01,
++	QMI_VOICE_CALL_MODE_GSM =	0x02,
++	QMI_VOICE_CALL_MODE_UMTS =	0x03,
++	QMI_VOICE_CALL_MODE_LTE =	0x04,
++};
++
++/*
++ * Whether a call in this mode is an IMS (VoLTE) call. LTE carries no
++ * circuit-switched voice: a call on LTE is the modem's IMS call, and a
++ * call the network fell back for (CSFB) is reported as GSM or UMTS.
++ */
++static inline bool qmi_voice_call_mode_is_ims(uint8_t mode)
++{
++	return mode == QMI_VOICE_CALL_MODE_LTE;
++}
++
+ enum qmi_voice_call_dtmf_param {
+ 	QMI_VOICE_DTMF_DATA = 0x01,
+ };
+diff --git a/drivers/qmimodem/voicecall.c b/drivers/qmimodem/voicecall.c
+index 142fe86..03f5685 100644
+--- a/drivers/qmimodem/voicecall.c
++++ b/drivers/qmimodem/voicecall.c
+@@ -114,7 +114,8 @@ static void ofono_call_list_dial_callback(struct ofono_voicecall *vc,
+ 
+ 	l_queue_insert(call_list, call, ofono_call_compare, NULL);
+ 
+-	ofono_voicecall_notify(vc, call);
++	ofono_voicecall_notify_with_bearer(vc, call,
++					OFONO_VOICECALL_BEARER_CELLULAR);
+ }
+ 
+ static void ofono_call_list_notify(struct ofono_voicecall *vc,
+@@ -157,10 +158,12 @@ static void ofono_call_list_notify(struct ofono_voicecall *vc,
+ 			DBG("Notify new call %d", new_call->id);
+ 			/* new call, signal it */
+ 			if (new_call->type == 0)
+-				ofono_voicecall_notify(vc, new_call);
++				ofono_voicecall_notify_with_bearer(vc, new_call,
++					OFONO_VOICECALL_BEARER_CELLULAR);
+ 		} else if (memcmp(new_call, old_call, sizeof(*new_call)) &&
+ 				new_call->type == 0)
+-			ofono_voicecall_notify(vc, new_call);
++			ofono_voicecall_notify_with_bearer(vc, new_call,
++					OFONO_VOICECALL_BEARER_CELLULAR);
+ 
+ 		if (old_entry)
+ 			old_entry = old_entry->next;
+@@ -354,6 +357,7 @@ static void all_call_status_ind(struct qmi_result *result, void *user_data)
+ 		call->id = call_info.id;
+ 		call->direction = qmi_to_ofono_direction(call_info.direction);
+ 		call->type = 0; /* always voice */
++		call->ims = qmi_voice_call_mode_is_ims(call_info.mode);
+ 
+ 		number_size = MIN(remote_party->number_size,
+ 						OFONO_MAX_PHONE_NUMBER_LENGTH);
+@@ -374,9 +378,10 @@ static void all_call_status_ind(struct qmi_result *result, void *user_data)
+ 			continue;
+ 		}
+ 
+-		DBG("Call %d in state %s(%d)", call_info.id,
++		DBG("Call %d in state %s(%d), mode %d%s", call_info.id,
+ 			qmi_voice_call_state_name(call_info.state),
+-			call_info.state);
++			call_info.state, call_info.mode,
++			call->ims ? " (IMS)" : "");
+ 
+ 		l_queue_push_tail(calls, call);
+ 	}
+diff --git a/unit/test-qmimodem-voice-mode.c b/unit/test-qmimodem-voice-mode.c
+new file mode 100644
+index 0000000..0b0bf67
+--- /dev/null
++++ b/unit/test-qmimodem-voice-mode.c
+@@ -0,0 +1,58 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * Which calls the QMI voice driver reports as IMS calls, from the mode of
++ * their call information: LTE alone, as LTE carries no circuit-switched
++ * voice, and a CSFB call is reported as GSM or UMTS.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <glib.h>
++
++#include "drivers/qmimodem/voice.h"
++
++static void test_lte_is_ims(void)
++{
++	g_assert_true(qmi_voice_call_mode_is_ims(QMI_VOICE_CALL_MODE_LTE));
++	g_assert_true(qmi_voice_call_mode_is_ims(0x04));
++}
++
++static void test_circuit_switched_is_not_ims(void)
++{
++	g_assert_false(qmi_voice_call_mode_is_ims(QMI_VOICE_CALL_MODE_GSM));
++	g_assert_false(qmi_voice_call_mode_is_ims(QMI_VOICE_CALL_MODE_UMTS));
++	g_assert_false(qmi_voice_call_mode_is_ims(QMI_VOICE_CALL_MODE_CDMA));
++}
++
++static void test_unknown_modes_are_not_ims(void)
++{
++	unsigned int mode;
++
++	g_assert_false(qmi_voice_call_mode_is_ims(QMI_VOICE_CALL_MODE_UNKNOWN));
++
++	/* Modes newer than this list are not taken for IMS */
++	for (mode = QMI_VOICE_CALL_MODE_LTE + 1; mode <= 0xff; mode++)
++		g_assert_false(qmi_voice_call_mode_is_ims(mode));
++}
++
++int main(int argc, char **argv)
++{
++	g_test_init(&argc, &argv, NULL);
++
++	g_test_add_func("/qmimodem voice mode/LTE is IMS", test_lte_is_ims);
++	g_test_add_func("/qmimodem voice mode/CS is not IMS",
++				test_circuit_switched_is_not_ims);
++	g_test_add_func("/qmimodem voice mode/unknown is not IMS",
++				test_unknown_modes_are_not_ims);
++
++	return g_test_run();
++}

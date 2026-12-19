@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 05:40:53 +0100
+Subject: [PATCH] hfp_ag_bluez5: take the HUP watch out of epoll before closing
+ its fd
+
+ofonod on a Q25 crashed four times in a day (SIGSEGV in ell's
+io_callback(), called from l_main_iterate()), each time as a Bluetooth
+headset disconnected. Mobile data did not come back after the restart
+that followed until the context was activated again by hand.
+
+"hfp_ag_bluez5: remove the HUP watch together with its socket" watches a
+dup() of the headset's socket, the emulator keeps the original, and the
+watch is an l_io with close_on_destroy. With that flag l_io_destroy()
+does not remove the fd from ell's epoll set: it closes the fd and counts
+on the kernel to drop the registration. The kernel only does that when
+the last fd of the socket is closed, and the emulator still holds one.
+When the headset then hangs up, epoll reports EPOLLHUP with the freed
+watch as its data, and l_main_iterate() calls through it.
+
+Leave close_on_destroy off, so that l_io_destroy() takes the fd out of
+the epoll set (EPOLL_CTL_DEL), and close the dup after it.
+
+The core dumps show the event for the freed watch (events 0x10, a
+watch_data that had already gone back to the allocator) on every crash.
+strace of the unit test shows the same before the change, epoll_wait()
+returning EPOLLHUP for the closed fd over and over; after it there is an
+EPOLL_CTL_DEL before the close and no further events. Upstream oFono
+uses a GIOChannel here and is not affected.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ plugins/hfp_ag_bluez5.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/plugins/hfp_ag_bluez5.c b/plugins/hfp_ag_bluez5.c
+index d391bb91..75912d7c 100644
+--- a/plugins/hfp_ag_bluez5.c
++++ b/plugins/hfp_ag_bluez5.c
+@@ -224,11 +224,20 @@ static struct ofono_handsfree_card_driver hfp_ag_driver = {
+ static void connection_destroy(gpointer data)
+ {
+ 	struct l_io *io = data;
++	int fd = l_io_get_fd(io);
+ 
+-	DBG("fd %d", l_io_get_fd(io));
++	DBG("fd %d", fd);
+ 
+-	/* Stops watching the fd before closing it */
++	/*
++	 * Not close_on_destroy: ell then leaves the fd in its epoll set and
++	 * counts on close() to take it out, which only happens once every fd
++	 * on the socket is closed. This one is a dup and the emulator still
++	 * holds the original, so the hangup that follows would be reported
++	 * for a watch that is already freed. Without the flag l_io_destroy()
++	 * removes the fd from the epoll set itself.
++	 */
+ 	l_io_destroy(io);
++	close(fd);
+ }
+ 
+ static void io_hup_cb(struct l_io *io, void *user_data)
+@@ -327,7 +336,6 @@ static DBusMessage *profile_new_connection(DBusConnection *conn,
+ 	ofono_emulator_register(em, fd);
+ 
+ 	io = l_io_new(dup(fd));
+-	l_io_set_close_on_destroy(io, true);
+ 	l_io_set_disconnect_handler(io, io_hup_cb, l_strdup(device), l_free);
+ 
+ 	card = ofono_handsfree_card_create(0,

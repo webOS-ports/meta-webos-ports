@@ -1,0 +1,1074 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] unit: test UmtsAuthenticate and GsmAuthenticate
+
+The real src/sim-auth.c runs on a model of the SIM atom's sessions, which
+opens a session's channel for its first watch and closes it after its
+last, the way src/sim.c does. The channel opens, and the card answers each
+APDU, when a test says so.
+
+Covered:
+
+- the AUTHENTICATE APDU (TS 31.102 7.1.2);
+- RES/CK/IK, AUTS, a MAC failure ('98 62') as AuthenticationFailed,
+  and another status word;
+- a modem error, a driver failing at once and ofono refusing the APDU:
+  each answered, with its watch removed and the next request opening a
+  fresh channel;
+- a channel that does not open;
+- a second caller waiting for the first, and the queue limit;
+- the atom removed with calls pending and waiting, and the card answering
+  afterwards;
+- GSM RANDs answered after the request has ended.
+
+The D-Bus tests need a bus and are skipped without one, as in
+test-sim-euicc.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am          |   11 +
+ unit/test-sim-auth.c | 1014 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 1025 insertions(+)
+
+diff --git a/Makefile.am b/Makefile.am
+index 268a3fd..1fd620a 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -1042,6 +1042,17 @@ unit_test_sim_euicc_LDADD = gdbus/libgdbus-internal.la @GLIB_LIBS@ \
+ 				@DBUS_LIBS@ $(ell_ldadd) -ldl
+ unit_objects += $(unit_test_sim_euicc_OBJECTS)
+ 
++unit_tests += unit/test-sim-auth
++
++unit_test_sim_auth_SOURCES = unit/test-sim-auth.c unit/test-dbus.c \
++				unit/test-dbus.h src/sim-auth.c \
++				src/simutil.c src/smsutil.c src/storage.c \
++				src/util.c src/dbus.c
++
++unit_test_sim_auth_LDADD = gdbus/libgdbus-internal.la @GLIB_LIBS@ \
++				@DBUS_LIBS@ $(ell_ldadd) -ldl
++unit_objects += $(unit_test_sim_auth_OBJECTS)
++
+ unit_tests += unit/test-smshistory
+ 
+ unit_test_smshistory_SOURCES = unit/test-smshistory.c unit/test-dbus.c \
+diff --git a/unit/test-sim-auth.c b/unit/test-sim-auth.c
+new file mode 100644
+index 0000000..5f053ea
+--- /dev/null
++++ b/unit/test-sim-auth.c
+@@ -0,0 +1,1014 @@
++/*
++ * oFono - Open Source Telephony
++ *
++ * org.ofono.USimApplication: UmtsAuthenticate and GsmAuthenticate, as an
++ * EAP-AKA client and an IMS client both use them. Each call is answered
++ * exactly once; however a request ends, its session watch goes, so the
++ * logical channel is closed and the next request opens a fresh one; a
++ * card rejecting AUTN ('98 62') is told apart from failures of our own;
++ * and a call made while another is with the card waits its turn.
++ *
++ * The real src/sim-auth.c is built into this test, on a model of the SIM
++ * atom's sessions as src/sim.c keeps them: a session opens its channel for
++ * its first watch and closes it when its last watch goes. The channel
++ * opens, and each APDU is answered, when the test says so. Clients are a
++ * second connection to the bus: run it under dbus-run-session. Without a
++ * bus the test reports itself skipped.
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdarg.h>
++#include <errno.h>
++/* The checks are asserts, some with side effects: keep them in any build */
++#undef NDEBUG
++#include <assert.h>
++
++#include <glib.h>
++#include <gdbus.h>
++
++#include "ofono.h"
++#include "simutil.h"
++#include "util.h"
++#include "test-dbus.h"
++
++#define MODEM_PATH "/test_0"
++#define USIM_IFACE "org.ofono.USimApplication"
++#define ERR_FAILED "org.ofono.Error.Failed"
++#define ERR_BUSY "org.ofono.Error.InProgress"
++#define ERR_NOT_SUPPORTED "org.ofono.Error.NotSupported"
++#define ERR_AUTH_FAILED "org.ofono.Error.AuthenticationFailed"
++#define ERR_SIM_NOT_READY "org.ofono.Error.SimNotReady"
++
++#define CHANNEL 3
++
++/* ---- logging ------------------------------------------------------------ */
++
++static void vlog(const char *format, va_list ap) G_GNUC_PRINTF(1, 0);
++
++static void vlog(const char *format, va_list ap)
++{
++	if (g_test_verbose()) {
++		vfprintf(stderr, format, ap);
++		fputc('\n', stderr);
++	}
++}
++
++void ofono_debug(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_info(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_warn(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_error(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++/* ---- a model of the modem and its atoms --------------------------------- */
++
++struct ofono_modem {
++	GSList *atoms;
++	GSList *interfaces;
++};
++
++struct ofono_atom {
++	enum ofono_atom_type type;
++	void (*destruct)(struct ofono_atom *atom);
++	void (*unregister)(struct ofono_atom *atom);
++	void *data;
++	struct ofono_modem *modem;
++};
++
++struct ofono_atom *__ofono_modem_add_atom(struct ofono_modem *modem,
++					enum ofono_atom_type type,
++					void (*destruct)(struct ofono_atom *),
++					void *data)
++{
++	struct ofono_atom *atom = g_new0(struct ofono_atom, 1);
++
++	atom->type = type;
++	atom->destruct = destruct;
++	atom->data = data;
++	atom->modem = modem;
++	modem->atoms = g_slist_prepend(modem->atoms, atom);
++
++	return atom;
++}
++
++struct ofono_atom *__ofono_modem_find_atom(struct ofono_modem *modem,
++						enum ofono_atom_type type)
++{
++	GSList *l;
++
++	for (l = modem->atoms; l; l = l->next) {
++		struct ofono_atom *atom = l->data;
++
++		if (atom->type == type)
++			return atom;
++	}
++
++	return NULL;
++}
++
++void *__ofono_atom_get_data(struct ofono_atom *atom)
++{
++	return atom->data;
++}
++
++const char *__ofono_atom_get_path(struct ofono_atom *atom)
++{
++	return MODEM_PATH;
++}
++
++struct ofono_modem *__ofono_atom_get_modem(struct ofono_atom *atom)
++{
++	return atom->modem;
++}
++
++void __ofono_atom_register(struct ofono_atom *atom,
++				void (*unregister)(struct ofono_atom *))
++{
++	atom->unregister = unregister;
++}
++
++/* As __ofono_atom_free() in src/modem.c: unregister, then destruct */
++void __ofono_atom_free(struct ofono_atom *atom)
++{
++	struct ofono_modem *modem = atom->modem;
++
++	modem->atoms = g_slist_remove(modem->atoms, atom);
++
++	if (atom->unregister) {
++		atom->unregister(atom);
++		atom->unregister = NULL;
++	}
++
++	if (atom->destruct)
++		atom->destruct(atom);
++
++	g_free(atom);
++}
++
++void ofono_modem_add_interface(struct ofono_modem *modem,
++				const char *interface)
++{
++	modem->interfaces = g_slist_append(modem->interfaces,
++						g_strdup(interface));
++}
++
++void ofono_modem_remove_interface(struct ofono_modem *modem,
++				const char *interface)
++{
++	GSList *l = g_slist_find_custom(modem->interfaces, interface,
++						(GCompareFunc) strcmp);
++
++	g_assert(l);
++	g_free(l->data);
++	modem->interfaces = g_slist_delete_link(modem->interfaces, l);
++}
++
++/* ---- a model of the SIM atom: one USIM, its session, the card ----------- */
++
++struct ofono_sim {
++	int unused;
++};
++
++struct watch {
++	unsigned int id;
++	ofono_sim_session_event_cb_t notify;
++	void *data;
++};
++
++/* As src/sim.c keeps a session: open for its first watch, closed after */
++struct ofono_sim_aid_session {
++	GSList *watches;
++	unsigned int next_id;
++	gboolean opening;
++	gboolean open;
++	unsigned int opens;
++	unsigned int closes;
++};
++
++struct apdu {
++	ofono_sim_logical_access_cb_t cb;
++	void *data;
++	int session_id;
++	unsigned char pdu[64];
++	unsigned int len;
++};
++
++static struct ofono_sim the_sim;
++static struct ofono_sim_aid_session session;
++static struct sim_app_record usim_app = {
++	.aid = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02, 0xff,
++		 0x33, 0xff, 0x01, 0x89, 0x06, 0x01, 0x00, 0xff },
++	.aid_len = 16,
++	.type = SIM_APP_TYPE_USIM,
++};
++static GSList *aid_list;
++static GQueue apdus = G_QUEUE_INIT;
++/* the next logical access fails before it is sent, as a driver can */
++static gboolean fail_next_send;
++/* ofono_sim_logical_access refuses it: no driver op, a bad session id */
++static gboolean refuse_next_send;
++
++GSList *__ofono_sim_get_aid_list(struct ofono_sim *sim)
++{
++	g_assert(sim == &the_sim);
++	return aid_list;
++}
++
++const char *__ofono_sim_get_impi(struct ofono_sim *sim)
++{
++	return NULL;
++}
++
++const char *ofono_sim_get_imsi(struct ofono_sim *sim)
++{
++	return "204160123456789";
++}
++
++ofono_bool_t __ofono_sim_ust_service_available(struct ofono_sim *sim,
++						int ust_service)
++{
++	return FALSE;
++}
++
++struct ofono_sim_aid_session *__ofono_sim_get_session_by_aid(
++		struct ofono_sim *sim, unsigned char *aid)
++{
++	g_assert(sim == &the_sim);
++
++	if (!memcmp(aid, usim_app.aid, 16))
++		return &session;
++
++	return NULL;
++}
++
++unsigned int __ofono_sim_add_session_watch(
++		struct ofono_sim_aid_session *s,
++		ofono_sim_session_event_cb_t notify, void *data,
++		ofono_destroy_func destroy)
++{
++	struct watch *w;
++
++	if (s == NULL || notify == NULL)
++		return 0;
++
++	w = g_new0(struct watch, 1);
++	w->id = ++s->next_id;
++	w->notify = notify;
++	w->data = data;
++
++	if (!s->watches && !s->open && !s->opening) {
++		s->watches = g_slist_append(s->watches, w);
++		s->opening = TRUE;
++		s->opens++;
++	} else if (s->open) {
++		s->watches = g_slist_append(s->watches, w);
++		/* as src/sim.c: an open session notifies the new watch now */
++		notify(TRUE, CHANNEL, data);
++	} else {
++		s->watches = g_slist_append(s->watches, w);
++	}
++
++	return w->id;
++}
++
++static gint watch_has_id(gconstpointer a, gconstpointer b)
++{
++	const struct watch *w = a;
++
++	return w->id == GPOINTER_TO_UINT(b) ? 0 : 1;
++}
++
++void __ofono_sim_remove_session_watch(struct ofono_sim_aid_session *s,
++					unsigned int id)
++{
++	GSList *l = g_slist_find_custom(s->watches, GUINT_TO_POINTER(id),
++						watch_has_id);
++
++	g_assert(l);
++	g_free(l->data);
++	s->watches = g_slist_delete_link(s->watches, l);
++
++	if (!s->watches && s->open) {
++		s->open = FALSE;
++		s->closes++;
++	}
++}
++
++/* The modem answers the open; notifies every watch, as open_channel_cb */
++static void finish_open(gboolean ok)
++{
++	GSList *l;
++
++	g_assert(session.opening);
++	session.opening = FALSE;
++
++	if (ok && !session.watches) {
++		session.closes++;
++		return;
++	}
++
++	session.open = ok;
++
++	for (l = session.watches; l; ) {
++		struct watch *w = l->data;
++
++		l = l->next;
++		w->notify(ok, CHANNEL, w->data);
++	}
++}
++
++int ofono_sim_logical_access(struct ofono_sim *sim, int session_id,
++				unsigned char *pdu, unsigned int len,
++				ofono_sim_logical_access_cb_t cb, void *data)
++{
++	struct apdu *a;
++
++	g_assert(sim == &the_sim);
++	g_assert(len <= sizeof(a->pdu));
++
++	if (refuse_next_send) {
++		refuse_next_send = FALSE;
++		return -EINVAL;
++	}
++
++	if (fail_next_send) {
++		struct ofono_error err = {
++			.type = OFONO_ERROR_TYPE_FAILURE,
++		};
++
++		fail_next_send = FALSE;
++		cb(&err, NULL, 0, data);
++		return 0;
++	}
++
++	a = g_new0(struct apdu, 1);
++	a->cb = cb;
++	a->data = data;
++	a->session_id = session_id;
++	memcpy(a->pdu, pdu, len);
++	a->len = len;
++	g_queue_push_tail(&apdus, a);
++
++	return 0;
++}
++
++/* The card answers the oldest APDU: data and status word, or an error */
++static void answer(const unsigned char *resp, unsigned int len,
++			gboolean transport_ok)
++{
++	struct apdu *a = g_queue_pop_head(&apdus);
++	struct ofono_error err = {
++		.type = transport_ok ? OFONO_ERROR_TYPE_NO_ERROR :
++						OFONO_ERROR_TYPE_FAILURE,
++	};
++
++	g_assert(a);
++	g_assert_cmpint(a->session_id, ==, CHANNEL);
++	a->cb(&err, transport_ok ? resp : NULL, transport_ok ? len : 0,
++		a->data);
++	g_free(a);
++}
++
++/* ---- the test frame ----------------------------------------------------- */
++
++struct call {
++	unsigned int replies;
++	char *error;
++	DBusMessage *reply;
++};
++
++static struct test_dbus_context dbus;
++static struct ofono_modem modem;
++static struct ofono_sim_auth *sa;
++static char *usim_path;
++static unsigned int stray_replies;
++static guint timeout_id;
++
++static gboolean test_timeout(gpointer data)
++{
++	g_assert_not_reached();
++	return G_SOURCE_REMOVE;
++}
++
++/* A reply the client is not waiting for comes this way: a second answer */
++static DBusHandlerResult client_filter(DBusConnection *conn, DBusMessage *msg,
++					void *data)
++{
++	int type = dbus_message_get_type(msg);
++
++	if (type == DBUS_MESSAGE_TYPE_METHOD_RETURN ||
++			type == DBUS_MESSAGE_TYPE_ERROR)
++		stray_replies++;
++
++	return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++}
++
++static void on_reply(DBusPendingCall *pending, void *data)
++{
++	struct call *call = data;
++	DBusMessage *reply = dbus_pending_call_steal_reply(pending);
++
++	call->replies++;
++
++	if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_ERROR)
++		call->error = g_strdup(dbus_message_get_error_name(reply));
++
++	if (call->reply)
++		dbus_message_unref(call->reply);
++
++	call->reply = reply;
++	dbus_pending_call_unref(pending);
++}
++
++static void call_done(struct call *call)
++{
++	g_free(call->error);
++
++	if (call->reply)
++		dbus_message_unref(call->reply);
++
++	memset(call, 0, sizeof(*call));
++}
++
++/* Returns when everything sent so far was handled and answered */
++static void flush(void)
++{
++	struct call ping = { 0 };
++
++	test_dbus_send(&dbus, test_dbus_new_call(&dbus, "/",
++				"org.freedesktop.DBus.Peer", "Ping"),
++				on_reply, &ping);
++
++	while (!ping.replies)
++		g_main_context_iteration(NULL, TRUE);
++
++	g_assert_cmpstr(ping.error, ==, NULL);
++	call_done(&ping);
++}
++
++static void test_begin(void)
++{
++	char aid_hex[33];
++
++	memset(&dbus, 0, sizeof(dbus));
++	memset(&modem, 0, sizeof(modem));
++	memset(&session, 0, sizeof(session));
++	stray_replies = 0;
++	fail_next_send = FALSE;
++	refuse_next_send = FALSE;
++
++	timeout_id = g_timeout_add_seconds(30, test_timeout, NULL);
++
++	test_dbus_setup(&dbus);
++	assert(dbus_connection_add_filter(dbus.client_connection,
++						client_filter, NULL, NULL));
++
++	aid_list = g_slist_append(NULL, &usim_app);
++	__ofono_modem_add_atom(&modem, OFONO_ATOM_TYPE_SIM, NULL, &the_sim);
++
++	sa = ofono_sim_auth_create(&modem);
++	g_assert(sa);
++
++	encode_hex_own_buf(usim_app.aid, 16, 0, aid_hex);
++	usim_path = g_strdup_printf("%s/%s", MODEM_PATH, aid_hex);
++}
++
++static void test_end(void)
++{
++	while (modem.atoms)
++		__ofono_atom_free(modem.atoms->data);
++
++	flush();
++	g_assert_cmpuint(stray_replies, ==, 0);
++	g_assert(g_queue_is_empty(&apdus));
++	g_assert(session.watches == NULL);
++	g_assert(!session.open);
++
++	dbus_connection_remove_filter(dbus.client_connection, client_filter,
++					NULL);
++	test_dbus_shutdown(&dbus);
++	g_source_remove(timeout_id);
++	g_slist_free_full(modem.interfaces, g_free);
++	g_slist_free(aid_list);
++	aid_list = NULL;
++	g_free(usim_path);
++}
++
++static const unsigned char rand_a[16] = {
++	0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
++	0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10 };
++static const unsigned char autn_a[16] = {
++	0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
++	0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20 };
++
++static void umts_authenticate(struct call *call)
++{
++	const unsigned char *r = rand_a;
++	const unsigned char *a = autn_a;
++	DBusMessage *msg = test_dbus_new_call(&dbus, usim_path, USIM_IFACE,
++						"UmtsAuthenticate");
++
++	g_assert(dbus_message_append_args(msg,
++			DBUS_TYPE_ARRAY, DBUS_TYPE_BYTE, &r, 16,
++			DBUS_TYPE_ARRAY, DBUS_TYPE_BYTE, &a, 16,
++			DBUS_TYPE_INVALID));
++	test_dbus_send(&dbus, msg, on_reply, call);
++}
++
++static void gsm_authenticate(struct call *call)
++{
++	const unsigned char *r = rand_a;
++	DBusMessage *msg = test_dbus_new_call(&dbus, usim_path, USIM_IFACE,
++						"GsmAuthenticate");
++	DBusMessageIter iter, array, bytes;
++	int i;
++
++	dbus_message_iter_init_append(msg, &iter);
++	dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "ay", &array);
++
++	for (i = 0; i < 2; i++) {
++		dbus_message_iter_open_container(&array, DBUS_TYPE_ARRAY, "y",
++							&bytes);
++		dbus_message_iter_append_fixed_array(&bytes, DBUS_TYPE_BYTE,
++							&r, 16);
++		dbus_message_iter_close_container(&array, &bytes);
++	}
++
++	dbus_message_iter_close_container(&iter, &array);
++	test_dbus_send(&dbus, msg, on_reply, call);
++}
++
++/* The keys of an a{say} reply, comma separated */
++static char *reply_keys(struct call *call)
++{
++	DBusMessageIter iter, dict, entry;
++	GString *s = g_string_new(NULL);
++
++	g_assert(call->reply);
++	g_assert(dbus_message_iter_init(call->reply, &iter));
++	dbus_message_iter_recurse(&iter, &dict);
++
++	while (dbus_message_iter_get_arg_type(&dict) ==
++						DBUS_TYPE_DICT_ENTRY) {
++		const char *key;
++
++		dbus_message_iter_recurse(&dict, &entry);
++		dbus_message_iter_get_basic(&entry, &key);
++		g_string_append_printf(s, "%s%s", s->len ? "," : "", key);
++		dbus_message_iter_next(&dict);
++	}
++
++	return g_string_free(s, FALSE);
++}
++
++static void assert_keys(struct call *call, const char *keys)
++{
++	char *got;
++
++	g_assert_cmpuint(call->replies, ==, 1);
++	g_assert_cmpstr(call->error, ==, NULL);
++	got = reply_keys(call);
++	g_assert_cmpstr(got, ==, keys);
++	g_free(got);
++}
++
++static void assert_error(struct call *call, const char *error)
++{
++	g_assert_cmpuint(call->replies, ==, 1);
++	g_assert_cmpstr(call->error, ==, error);
++}
++
++/* TS 31.102 7.1.2: 'DB' RES CK IK, the status word '90 00' after it */
++static const unsigned char umts_success[] = {
++	0xdb, 0x08, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8,
++	0x10, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8,
++	0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0,
++	0x10, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8,
++	0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf0,
++	0x90, 0x00 };
++
++/* 'DC' AUTS: the SQN in AUTN was not acceptable, resynchronise */
++static const unsigned char umts_sync_failure[] = {
++	0xdc, 0x0e, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
++	0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x90, 0x00 };
++
++static const unsigned char sw_mac_failure[] = { 0x98, 0x62 };
++static const unsigned char sw_not_allowed[] = { 0x69, 0x82 };
++
++/* 'SRES' 4 bytes, 'Kc' 8 bytes, as sim_parse_gsm_authenticate reads it */
++static const unsigned char gsm_success[] = {
++	0x04, 0x01, 0x02, 0x03, 0x04,
++	0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
++	0x90, 0x00 };
++
++/* ---- the tests ---------------------------------------------------------- */
++
++/* The keys come back, and the channel opened for them is closed again */
++static void test_umts_success(void)
++{
++	struct call a = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	flush();
++	g_assert_cmpuint(session.opens, ==, 1);
++	finish_open(TRUE);
++
++	/* TS 31.102 7.1.2: INS 88, P2 81 = 3G context, Lc 22, Le 00 */
++	{
++		struct apdu *ap = g_queue_peek_head(&apdus);
++
++		g_assert(ap);
++		g_assert_cmpuint(ap->len, ==, 40);
++		g_assert_cmpint(ap->pdu[39], ==, 0x00);
++		g_assert_cmpint(ap->pdu[1], ==, 0x88);
++		g_assert_cmpint(ap->pdu[3], ==, 0x81);
++		g_assert_cmpint(ap->pdu[4], ==, 0x22);
++		g_assert(!memcmp(ap->pdu + 6, rand_a, 16));
++		g_assert(!memcmp(ap->pdu + 23, autn_a, 16));
++	}
++
++	answer(umts_success, sizeof(umts_success), TRUE);
++	flush();
++	assert_keys(&a, "RES,CK,IK");
++	g_assert(session.watches == NULL);
++	g_assert_cmpuint(session.closes, ==, 1);
++
++	call_done(&a);
++	test_end();
++}
++
++/* A sequence number out of range: AUTS for the client's resync */
++static void test_umts_sync_failure(void)
++{
++	struct call a = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	flush();
++	finish_open(TRUE);
++	answer(umts_sync_failure, sizeof(umts_sync_failure), TRUE);
++	flush();
++	assert_keys(&a, "AUTS");
++	g_assert_cmpuint(session.closes, ==, 1);
++
++	call_done(&a);
++	test_end();
++}
++
++/* '98 62': the card did not accept AUTN, and the caller is told so */
++static void test_umts_mac_failure(void)
++{
++	struct call a = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	flush();
++	finish_open(TRUE);
++	answer(sw_mac_failure, sizeof(sw_mac_failure), TRUE);
++	flush();
++	assert_error(&a, ERR_AUTH_FAILED);
++	g_assert_cmpuint(session.closes, ==, 1);
++
++	call_done(&a);
++	test_end();
++}
++
++/* Any other status word is not the network's doing */
++static void test_umts_other_status(void)
++{
++	struct call a = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	flush();
++	finish_open(TRUE);
++	answer(sw_not_allowed, sizeof(sw_not_allowed), TRUE);
++	flush();
++	assert_error(&a, ERR_NOT_SUPPORTED);
++	g_assert_cmpuint(session.closes, ==, 1);
++
++	call_done(&a);
++	test_end();
++}
++
++/*
++ * The modem failing the APDU ends the request like any other answer: the
++ * watch goes, the channel closes, and the next request opens a new one
++ * instead of reusing the channel the modem may have dropped.
++ */
++static void test_transport_error_closes_channel(void)
++{
++	struct call a = { 0 };
++	struct call b = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	flush();
++	finish_open(TRUE);
++	answer(NULL, 0, FALSE);
++	flush();
++	assert_error(&a, ERR_FAILED);
++	g_assert(session.watches == NULL);
++	g_assert(!session.open);
++	g_assert_cmpuint(session.closes, ==, 1);
++
++	umts_authenticate(&b);
++	flush();
++	g_assert_cmpuint(session.opens, ==, 2);
++	finish_open(TRUE);
++	answer(umts_success, sizeof(umts_success), TRUE);
++	flush();
++	assert_keys(&b, "RES,CK,IK");
++
++	call_done(&a);
++	call_done(&b);
++	test_end();
++}
++
++/* A driver failing the APDU before sending it: the same, at once */
++static void test_send_failure(void)
++{
++	struct call a = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	flush();
++	fail_next_send = TRUE;
++	finish_open(TRUE);
++	flush();
++	assert_error(&a, ERR_FAILED);
++	g_assert(session.watches == NULL);
++	g_assert_cmpuint(session.closes, ==, 1);
++
++	call_done(&a);
++	test_end();
++}
++
++/* Refused without a callback: answered all the same, not left pending */
++static void test_send_refused(void)
++{
++	struct call a = { 0 };
++	struct call b = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	flush();
++	refuse_next_send = TRUE;
++	finish_open(TRUE);
++	flush();
++	assert_error(&a, ERR_FAILED);
++	g_assert(session.watches == NULL);
++
++	/* and the next caller is not stuck behind it */
++	umts_authenticate(&b);
++	flush();
++	finish_open(TRUE);
++	answer(umts_success, sizeof(umts_success), TRUE);
++	flush();
++	assert_keys(&b, "RES,CK,IK");
++
++	call_done(&a);
++	call_done(&b);
++	test_end();
++}
++
++/* The channel did not open: the caller hears, the watch goes */
++static void test_open_failure(void)
++{
++	struct call a = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	flush();
++	finish_open(FALSE);
++	flush();
++	assert_error(&a, ERR_FAILED);
++	g_assert(session.watches == NULL);
++
++	call_done(&a);
++	test_end();
++}
++
++/* A second caller waits for the first, instead of being refused */
++static void test_queued(void)
++{
++	struct call a = { 0 };
++	struct call b = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	umts_authenticate(&b);
++	flush();
++	g_assert_cmpuint(a.replies + b.replies, ==, 0);
++	finish_open(TRUE);
++	g_assert_cmpuint(g_queue_get_length(&apdus), ==, 1);
++
++	answer(umts_sync_failure, sizeof(umts_sync_failure), TRUE);
++	flush();
++	assert_keys(&a, "AUTS");
++	g_assert_cmpuint(b.replies, ==, 0);
++
++	/* b went to the card once a was answered: on a fresh channel */
++	g_assert_cmpuint(session.opens, ==, 2);
++	finish_open(TRUE);
++	answer(umts_success, sizeof(umts_success), TRUE);
++	flush();
++	assert_keys(&b, "RES,CK,IK");
++
++	call_done(&a);
++	call_done(&b);
++	test_end();
++}
++
++/* The queue has a limit: past it, Busy as before */
++static void test_queue_full(void)
++{
++	struct call calls[10];
++	unsigned int i;
++
++	memset(calls, 0, sizeof(calls));
++	test_begin();
++
++	for (i = 0; i < G_N_ELEMENTS(calls); i++)
++		umts_authenticate(&calls[i]);
++
++	flush();
++	assert_error(&calls[9], ERR_BUSY);
++
++	for (i = 0; i < 9; i++) {
++		g_assert_cmpuint(calls[i].replies, ==, 0);
++		finish_open(TRUE);
++		answer(umts_success, sizeof(umts_success), TRUE);
++		flush();
++		assert_keys(&calls[i], "RES,CK,IK");
++	}
++
++	for (i = 0; i < G_N_ELEMENTS(calls); i++)
++		call_done(&calls[i]);
++
++	test_end();
++}
++
++/* The atom going away answers the pending call and the waiting ones */
++static void test_remove_while_busy(void)
++{
++	struct call a = { 0 };
++	struct call b = { 0 };
++
++	test_begin();
++	umts_authenticate(&a);
++	umts_authenticate(&b);
++	flush();
++	finish_open(TRUE);
++
++	ofono_sim_auth_remove(sa);
++	flush();
++	assert_error(&a, ERR_SIM_NOT_READY);
++	assert_error(&b, ERR_SIM_NOT_READY);
++	g_assert(session.watches == NULL);
++
++	/* the card answers late: that must touch nothing that was freed */
++	answer(umts_success, sizeof(umts_success), TRUE);
++	g_assert(g_queue_is_empty(&apdus));
++
++	call_done(&a);
++	call_done(&b);
++	test_end();
++}
++
++/*
++ * GSM authentication sends one APDU per RAND. An error on the first ends
++ * the request; the answer to the second, coming after the next request
++ * has started, must not be taken for that request's.
++ */
++static void test_gsm_late_answer(void)
++{
++	struct call a = { 0 };
++	struct call b = { 0 };
++
++	test_begin();
++	gsm_authenticate(&a);
++	umts_authenticate(&b);
++	flush();
++	finish_open(TRUE);
++	g_assert_cmpuint(g_queue_get_length(&apdus), ==, 2);
++
++	answer(NULL, 0, FALSE);
++	flush();
++	assert_error(&a, ERR_FAILED);
++
++	/* b is with the card now, on a reopened channel */
++	finish_open(TRUE);
++	g_assert_cmpuint(g_queue_get_length(&apdus), ==, 2);
++
++	/* a's second RAND answered: dropped, b still waits */
++	answer(gsm_success, sizeof(gsm_success), TRUE);
++	flush();
++	g_assert_cmpuint(b.replies, ==, 0);
++
++	answer(umts_success, sizeof(umts_success), TRUE);
++	flush();
++	assert_keys(&b, "RES,CK,IK");
++
++	call_done(&a);
++	call_done(&b);
++	test_end();
++}
++
++/* Both RANDs answered: one SRES/Kc pair each */
++static void test_gsm_success(void)
++{
++	struct call a = { 0 };
++
++	test_begin();
++	gsm_authenticate(&a);
++	flush();
++	finish_open(TRUE);
++	answer(gsm_success, sizeof(gsm_success), TRUE);
++	answer(gsm_success, sizeof(gsm_success), TRUE);
++	flush();
++	g_assert_cmpuint(a.replies, ==, 1);
++	g_assert_cmpstr(a.error, ==, NULL);
++	g_assert(session.watches == NULL);
++
++	call_done(&a);
++	test_end();
++}
++
++/* The parser the AuthenticationFailed answer rests on */
++static void test_mac_failure_status(void)
++{
++	static const unsigned char other[] = { 0x98, 0x64 };
++
++	g_assert(sim_umts_authenticate_mac_failure(sw_mac_failure, 2));
++	g_assert(!sim_umts_authenticate_mac_failure(other, 2));
++	g_assert(!sim_umts_authenticate_mac_failure(sw_mac_failure, 1));
++	g_assert(!sim_umts_authenticate_mac_failure(umts_sync_failure,
++						sizeof(umts_sync_failure)));
++	g_assert(!sim_umts_authenticate_mac_failure(NULL, 2));
++}
++
++int main(int argc, char **argv)
++{
++	g_test_init(&argc, &argv, NULL);
++
++#define T(name) g_test_add_func("/sim-auth/" #name, test_ ## name)
++	T(mac_failure_status);
++
++	if (getenv("DBUS_SESSION_BUS_ADDRESS")) {
++		T(umts_success);
++		T(umts_sync_failure);
++		T(umts_mac_failure);
++		T(umts_other_status);
++		T(transport_error_closes_channel);
++		T(send_failure);
++		T(send_refused);
++		T(open_failure);
++		T(queued);
++		T(queue_full);
++		T(remove_while_busy);
++		T(gsm_late_answer);
++		T(gsm_success);
++	}
++#undef T
++
++	return g_test_run();
++}

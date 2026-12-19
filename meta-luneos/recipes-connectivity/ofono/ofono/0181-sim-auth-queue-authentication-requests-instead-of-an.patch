@@ -1,0 +1,194 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] sim-auth: queue authentication requests instead of answering Busy
+
+Only one request at a time goes to the card, and a call made while
+another was pending got org.ofono.Error.InProgress. The USIM has more than
+one user: an IMS client running IMS-AKA and strongSwan's EAP-AKA for the
+ePDG tunnel can both authenticate at the same moment, for example right
+after boot or when Wi-Fi comes back. Each client then has to retry,
+and a client that treats the error as a failed authentication reports it
+to the network.
+
+A call made while another is pending now waits its turn, up to eight of
+them; beyond that it is answered Busy as before. When the atom goes away,
+waiting calls are answered SimNotReady, like the pending one.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/sim-auth.c | 87 ++++++++++++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 69 insertions(+), 18 deletions(-)
+
+diff --git a/src/sim-auth.c b/src/sim-auth.c
+index 5579c85..8c4215f 100644
+--- a/src/sim-auth.c
++++ b/src/sim-auth.c
+@@ -24,6 +24,9 @@
+ 
+ #define SIM_AUTH_MAX_RANDS	3
+ 
++/* Requests that wait while another one is with the card */
++#define SIM_AUTH_MAX_QUEUED	8
++
+ /*
+  * Temporary handle used for the command authentication sequence.
+  */
+@@ -69,6 +72,8 @@ struct ofono_sim_auth {
+ 	uint8_t gsm_access : 1;
+ 	uint8_t gsm_context : 1;
+ 	struct auth_request *pending;
++	/* method calls that arrived while pending was set */
++	GQueue queue;
+ 	char *nai;
+ };
+ 
+@@ -134,10 +139,19 @@ static void sim_auth_unregister(struct ofono_atom *atom)
+ {
+ 	struct ofono_sim_auth *sa = __ofono_atom_get_data(atom);
+ 
++	DBusMessage *msg;
++
+ 	free_apps(sa);
+ 	l_free(sa->nai);
+ 	sa->nai = NULL;
+ 
++	/* Drop the waiting calls first, so that finishing starts none */
++	while ((msg = g_queue_pop_head(&sa->queue))) {
++		g_dbus_send_message(ofono_dbus_get_connection(),
++					__ofono_error_sim_not_ready(msg));
++		dbus_message_unref(msg);
++	}
++
+ 	if (sa->pending)
+ 		auth_request_finish(sa,
+ 				__ofono_error_sim_not_ready(sa->pending->msg));
+@@ -201,10 +215,12 @@ static void auth_request_unref(struct auth_request *req)
+ 	g_free(req);
+ }
+ 
++static void start_queued(struct ofono_sim_auth *sa);
++
+ /*
+- * The one way a request ends: answer the caller and drop the session watch,
+- * the last one of which closes the logical channel. A driver callback still
+- * due for this request only drops its reference.
++ * The one way a request ends: answer the caller, drop the session watch -
++ * the last one closes the logical channel - and start the next request.
++ * A driver callback still due for this request only drops its reference.
+  */
+ static void auth_request_finish(struct ofono_sim_auth *sa,
+ 					DBusMessage *reply)
+@@ -227,6 +243,8 @@ static void auth_request_finish(struct ofono_sim_auth *sa,
+ 
+ 	req->watch_id = 0;
+ 	auth_request_unref(req);
++
++	start_queued(sa);
+ }
+ 
+ static void handle_umts(struct ofono_sim_auth *sa, const uint8_t *resp,
+@@ -458,9 +476,6 @@ static DBusMessage *usim_gsm_authenticate(DBusConnection *conn,
+ 	DBusMessageIter iter;
+ 	DBusMessageIter array;
+ 
+-	if (sa->pending)
+-		return __ofono_error_busy(msg);
+-
+ 	if (!dbus_message_iter_init(msg, &iter))
+ 		return __ofono_error_invalid_args(msg);
+ 
+@@ -515,9 +530,6 @@ static DBusMessage *umts_common(DBusConnection *conn, DBusMessage *msg,
+ 	uint32_t alen;
+ 	struct ofono_sim_auth *sa = data;
+ 
+-	if (sa->pending)
+-		return __ofono_error_busy(msg);
+-
+ 	/* get RAND/AUTN and setup handle args */
+ 	if (!dbus_message_get_args(msg, NULL, DBUS_TYPE_ARRAY,
+ 			DBUS_TYPE_BYTE, &rand, &rlen, DBUS_TYPE_ARRAY,
+@@ -662,16 +674,55 @@ static DBusMessage *isim_get_properties(DBusConnection *conn,
+ 	return send_properties(conn, msg, data, "Ims", "ISim");
+ }
+ 
+-static DBusMessage *isim_ims_authenticate(DBusConnection *conn,
+-		DBusMessage *msg, void *data)
++/* Runs one call to an authenticate method: it ends or becomes pending */
++static DBusMessage *authenticate(DBusConnection *conn, DBusMessage *msg,
++					struct ofono_sim_auth *sa)
+ {
+-	return umts_common(conn, msg, data, SIM_APP_TYPE_ISIM);
++	if (dbus_message_is_method_call(msg, OFONO_USIM_APPLICATION_INTERFACE,
++					"GsmAuthenticate"))
++		return usim_gsm_authenticate(conn, msg, sa);
++
++	if (dbus_message_is_method_call(msg, OFONO_USIM_APPLICATION_INTERFACE,
++					"UmtsAuthenticate"))
++		return umts_common(conn, msg, sa, SIM_APP_TYPE_USIM);
++
++	return umts_common(conn, msg, sa, SIM_APP_TYPE_ISIM);
+ }
+ 
+-static DBusMessage *usim_umts_authenticate(DBusConnection *conn,
+-		DBusMessage *msg, void *data)
++/*
++ * One request at a time goes to the card. Others wait their turn rather
++ * than fail with Busy: the IMS client and the ePDG's EAP-AKA both use the
++ * USIM, and a failed EAP-AKA run is told to the network.
++ */
++static DBusMessage *authenticate_or_queue(DBusConnection *conn,
++					DBusMessage *msg, void *data)
+ {
+-	return umts_common(conn, msg, data, SIM_APP_TYPE_USIM);
++	struct ofono_sim_auth *sa = data;
++
++	if (!sa->pending)
++		return authenticate(conn, msg, sa);
++
++	if (g_queue_get_length(&sa->queue) >= SIM_AUTH_MAX_QUEUED)
++		return __ofono_error_busy(msg);
++
++	g_queue_push_tail(&sa->queue, dbus_message_ref(msg));
++
++	return NULL;
++}
++
++static void start_queued(struct ofono_sim_auth *sa)
++{
++	DBusConnection *conn = ofono_dbus_get_connection();
++	DBusMessage *msg;
++
++	while (!sa->pending && (msg = g_queue_pop_head(&sa->queue))) {
++		DBusMessage *reply = authenticate(conn, msg, sa);
++
++		if (reply)
++			g_dbus_send_message(conn, reply);
++
++		dbus_message_unref(msg);
++	}
+ }
+ 
+ static const GDBusMethodTable sim_authentication[] = {
+@@ -694,11 +745,11 @@ static const GDBusMethodTable sim_auth_usim_app[] = {
+ 	{ GDBUS_ASYNC_METHOD("GsmAuthenticate",
+ 			GDBUS_ARGS({"rands", "aay"}),
+ 			GDBUS_ARGS({"keys", "a{say}"}),
+-			usim_gsm_authenticate) },
++			authenticate_or_queue) },
+ 	{ GDBUS_ASYNC_METHOD("UmtsAuthenticate",
+ 			GDBUS_ARGS({"rand", "ay"}, {"autn", "ay"}),
+ 			GDBUS_ARGS({"return", "a{sv}"}),
+-			usim_umts_authenticate) },
++			authenticate_or_queue) },
+ 	{ }
+ };
+ 
+@@ -710,7 +761,7 @@ static const GDBusMethodTable sim_auth_isim_app[] = {
+ 	{ GDBUS_ASYNC_METHOD("ImsAuthenticate",
+ 			GDBUS_ARGS({"rand", "ay"}, {"autn", "ay"}),
+ 			GDBUS_ARGS({"return", "a{sv}"}),
+-			isim_ims_authenticate) },
++			authenticate_or_queue) },
+ 	{ }
+ };
+ 

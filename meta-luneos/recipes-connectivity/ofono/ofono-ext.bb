@@ -18,10 +18,13 @@ DEPENDS = "ofono glib-2.0 dbus libglibutil"
 # every assumption this package makes about oFono's internals.
 PV = "1.0-1+git"
 PE = "1"
+PR = "r1"
 SRCREV = "b24fecb5a6205bb0e21fb5a62c47f83d5dbce627"
 WEBOS_GIT_PARAM_BRANCH = "master"
 
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
+SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
+    file://0001-slot-manager-give-a-missing-data-SIM-time-to-come-ba.patch \
+"
 
 inherit webos_ports_repo
 inherit pkgconfig
