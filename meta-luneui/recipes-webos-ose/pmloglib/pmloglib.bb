@@ -12,8 +12,9 @@ LIC_FILES_CHKSUM = " \
 
 DEPENDS = "glib-2.0 libpbnjson"
 
-PV = "3.3.0-13+git"
-SRCREV = "2243bfb49b8feaf7d5c86b5a91345b37b007a071"
+require recipes-webos-ose/pmloglib/pmloglib-srcrev.inc
+SRCREV = "${PMLOGLIB_SRCREV}"
+WEBOS_GIT_PARAM_BRANCH = "${PMLOGLIB_BRANCH}"
 PR = "r14"
 
 LEAD_SONAME = "libPmLogLib.so"
