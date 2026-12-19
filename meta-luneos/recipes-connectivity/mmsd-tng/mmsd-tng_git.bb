@@ -10,6 +10,7 @@ DEPENDS = "glib-2.0 glib-2.0-native libsoup c-ares libphonenumber protobuf mobil
 
 SRCREV = "341117141f8d30949fb1294cc71ee44af9b4c90f"
 PV = "2.6.4+git"
+PR = "r1"
 
 # The patches are the work submitted upstream, in order: parser bounds and
 # leak fixes, the system bus option, the optional ModemManager plugin and the
@@ -45,6 +46,12 @@ SRC_URI = " \
     file://0027-main-add-an-option-to-run-on-the-system-bus.patch \
     file://0028-meson-make-the-ModemManager-plugin-optional.patch \
     file://0029-plugins-add-an-oFono-plugin.patch \
+    file://0030-service-don-t-ask-the-MMSC-again-after-it-refused-a-.patch \
+    file://0031-service-don-t-send-a-message-again-after-MAX_ATTEMPT.patch \
+    file://0032-plugins-ofono-tell-the-service-the-APN-of-the-MMS-co.patch \
+    file://0033-service-make-a-new-message-table-when-a-service-regi.patch \
+    file://0034-service-don-t-resolve-an-MMSC-that-is-given-as-an-ad.patch \
+    file://0035-plugins-ofono-register-for-the-modem-that-carries-mo.patch \
     file://mmsd.conf \
     file://mmsd.service \
     file://mmsd-migrate-store \
