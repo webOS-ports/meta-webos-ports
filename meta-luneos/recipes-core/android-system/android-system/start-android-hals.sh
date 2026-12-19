@@ -343,6 +343,66 @@ if [ -n "$gates" ]; then
     [ -n "$pending" ] && sleep 3
 fi
 
+# Repair a linker configuration generated before the APEX list was complete.
+#
+# init runs linkerconfig ("perform_apex_config") as soon as apexd reports
+# "activated", and linkerconfig learns the APEXes from /apex/apex-info-list.xml.
+# On the mindphone (MT6739, 16.0 GSI, 13 Dec 2026) it wrote ld.config.txt at
+# 18:46:23.033 and apexd wrote apex-info-list.xml at 18:46:23.273, so the config
+# came out without a single APEX namespace and without "vndk" in [system], while
+# its sphal namespace still links to vndk. The linker rejects such a file
+# outright ("ld.config.txt:281: error: undefined namespace: vndk") and falls back
+# to a default configuration for every process, which cannot see the APEXes:
+#
+#     CANNOT LINK EXECUTABLE "/system/bin/minimediaservice":
+#         library "libandroidicu.so" not found: needed by /system/lib/libmedia.so
+#
+# The same for mediaextractor and mediametrics, in a restart loop. Without
+# minimediaservice nothing registers droidmedia's fake
+# android.frameworks.sensorservice@1.0::ISensorManager, and mnld, which looks
+# it up at start, waits for it for ever: its main thread never gets to its
+# sockets and GPS answers nothing ("Connection refused" to the HAL). The previous
+# boot of the same image got a complete config, so this is a race, not the image.
+#
+# A complete config names com_android_runtime among [system]'s namespaces (1785
+# lines on the a3-2015 and on the mindphone once repaired, 1094 when broken).
+# Running linkerconfig again once apexd is ready produces it, and init restarts
+# the looping services within its 5 s back-off; mnld got its sensor manager and
+# went on to hal_gps_init by itself. Not before APEX: no /linkerconfig, nothing
+# to check. LUNEOS_LINKERCONFIG_REPAIR=0 turns this off.
+repair_linkerconfig() {
+    [ "${LUNEOS_LINKERCONFIG_REPAIR:-1}" = 0 ] && return 0
+    _pid=$(lxc-info -n android -p -H 2>/dev/null)
+    [ -n "$_pid" ] || return 0
+    _root=/proc/$_pid/root
+    _gen=/apex/com.android.runtime/bin/linkerconfig
+    [ -x "$_root$_gen" ] || return 0
+
+    # init writes the config right after "activated"; give apexd until ready.
+    _i=0
+    while [ $_i -lt 20 ] && [ "$(getprop apexd.status)" != ready ]; do
+        _i=$((_i + 1))
+        sleep 0.5
+    done
+
+    _cfg=$_root/linkerconfig/ld.config.txt
+    [ -f "$_cfg" ] || return 0
+    # Only judge a config that has a [system] section: the bootstrap one is "#".
+    grep -q '^\[system\]' "$_cfg" || return 0
+    awk '/^\[system\]/ { s = 1; next } /^\[/ { s = 0 }
+         s && /^additional\.namespaces/ && /com_android_runtime/ { ok = 1 }
+         END { exit !ok }' "$_cfg" && return 0
+
+    echo "linker config has no APEX namespaces ($(wc -l < "$_cfg") lines), regenerating"
+    if ! lxc-attach -n android -- "$_gen" --target /linkerconfig; then
+        echo "WARNING: linkerconfig failed, services that need APEX libraries will not link"
+        return 0
+    fi
+    echo "linker config regenerated ($(wc -l < "$_cfg") lines);" \
+        "looping:$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[restarting\]$/ \1/p' | tr -d '\n')"
+}
+repair_linkerconfig
+
 # This device's own adaptation only. The rootfs carries every device's, and
 # sourcing them all let the one that sorts last win (n2awifi's skip list replaced
 # the Galaxy A3's). luneos-adaptation (luneos-device-config) resolves it the same
@@ -373,6 +433,26 @@ for _p in ${deviceinfo_android_props:-}; do
         echo "set ${_p%%=*}=${_p#*=} from deviceinfo"
     else
         echo "could not set ${_p%%=*} from deviceinfo"
+    fi
+done
+
+# A GSI ships no product build.prop, so ro.product.product.* stays empty, and
+# Google's camera HAL (Lyric) reads ro.product.product.manufacturer and .model
+# for the EXIF header of every JPEG: with them empty it aborts the still
+# capture ("Failed to get make from system properties"; on the Pixel 6a the
+# provider then dies, or Camera2Client times out waiting for the shutter).
+# The phone's identity is in ro.product.vendor.*, which the vendor sets; copy
+# it over where the product one is missing. These are write-once, so a value
+# from deviceinfo_android_props above or from a real product build.prop wins.
+# Found by the bluejay port (achunt2143) and the Pixel 6a Android 12 tester.
+for _k in brand device manufacturer model name; do
+    [ -z "$(getprop "ro.product.product.$_k")" ] || continue
+    _v=$(getprop "ro.product.vendor.$_k")
+    [ -n "$_v" ] || continue
+    if setprop "ro.product.product.$_k" "$_v"; then
+        echo "set ro.product.product.$_k=$_v from ro.product.vendor.$_k"
+    else
+        echo "could not set ro.product.product.$_k"
     fi
 done
 

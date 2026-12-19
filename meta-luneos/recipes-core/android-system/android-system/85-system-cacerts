@@ -1,0 +1,76 @@
+#!/bin/sh
+
+# Some vendor daemons verify TLS against /system/etc/security/cacerts, the CA
+# directory libcurl is built with on Android, and the GSIs we run (Halium 16)
+# have no /system/etc/security at all. Android 14 moved the system's CA store
+# into the conscrypt APEX, which the framework reads and a vendor libcurl
+# does not.
+#
+# The case that found it: MediaTek's mnld fetches its satellite orbit
+# predictions (EPO) over HTTPS. On the BraX3, Titan 2 and moto g06 (lagos)
+# its curl_easy_download sets CURLOPT_SSL_VERIFYPEER, and every download
+# failed with curl error 26: strace showed TLS connecting and then
+# ENOENT on /system/etc/security/cacerts/<hash>.0 for each issuer it tried.
+# Their vendor partitions ship the same store in /vendor/etc/security/cacerts,
+# including the root it needed. Older mnld builds (radon, Q25, Titan, Titan
+# Pocket, Mindphone) do not verify and never noticed.
+#
+# So when the Android image has no CA directory and the vendor has one, put
+# an overlay on the container's /system/etc that adds security/cacerts with
+# the vendor's certificates. Everything else in /system/etc stays as the image
+# has it. The upper directory is rebuilt from the vendor's store on every
+# start, so a vendor update is picked up and nothing is kept on /data that the
+# vendor does not ship. Tested on the BraX3: EPO downloaded on the next
+# network change (EPO_DONE result=0), where it had failed with 26 before.
+#
+# Done here, on the host, as pre-start.sh binds its sub-mounts: LXC then binds
+# the rootfs recursively, so the overlay comes along into the container.
+# Mounting it from inside the running container would work too, but has to
+# reach the right mount namespace; this is simpler.
+
+ETC="$LXC_ROOTFS_PATH/system/etc"
+VENDOR_CA=/android/vendor/etc/security/cacerts
+DATA=/android/data
+WORK="${DATA}/luneos/system-etc-overlay"
+NAME=$(basename "$0")
+
+[ -n "$LXC_ROOTFS_PATH" ] || exit 0
+
+# Only when the image really is there (system-as-root: /system/build.prop)
+# and really lacks the directory.
+if [ ! -e "$LXC_ROOTFS_PATH/system/build.prop" ]; then
+    echo "${NAME}: no $LXC_ROOTFS_PATH/system/build.prop, skipping"
+    exit 0
+fi
+[ -d "${ETC}/security/cacerts" ] && exit 0
+
+[ -d "$VENDOR_CA" ] || exit 0
+[ -n "$(ls -A "$VENDOR_CA" 2>/dev/null)" ] || exit 0
+
+if ! grep -q " ${DATA} " /proc/self/mounts; then
+    echo "${NAME}: ${DATA} not mounted, skipping"
+    exit 0
+fi
+
+# A container restart runs this again with the overlay still in place.
+if grep -q " ${ETC} overlay " /proc/self/mounts; then
+    echo "${NAME}: overlay already on ${ETC}"
+    exit 0
+fi
+
+rm -rf "${WORK}"
+mkdir -p "${WORK}/upper/security" "${WORK}/work" || exit 0
+cp -a "$VENDOR_CA" "${WORK}/upper/security/" || exit 0
+
+# The image's own security directory is absent, so give the new one the
+# usual 0755 root:root of /system/etc/security.
+chown 0:0 "${WORK}/upper/security" && chmod 0755 "${WORK}/upper/security"
+
+if mount -t overlay overlay \
+        -o "lowerdir=${ETC},upperdir=${WORK}/upper,workdir=${WORK}/work" "${ETC}"; then
+    echo "${NAME}: added $(find "${ETC}/security/cacerts" -type f | wc -l) CA certificates from the vendor"
+else
+    echo "${NAME}: overlay on ${ETC} failed"
+fi
+
+exit 0
