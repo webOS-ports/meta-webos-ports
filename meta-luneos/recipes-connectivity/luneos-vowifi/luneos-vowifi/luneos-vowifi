@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # Bring up the IKEv2 tunnel to the mobile operator's ePDG (VoWiFi,
 # 3GPP TS 24.302) whenever Wi-Fi is up and a SIM is ready, for devices whose
-# modem does no IMS itself (deviceinfo_vowifi_userspace="true").
+# modem does no IMS itself (deviceinfo_vowifi_userspace="true"), or whose
+# modem runs IMS but leaves the ePDG to the host (deviceinfo_vowifi_modem=
+# "true", Samsung Shannon: ofono-binder-plugin-ext-slsi registers over it
+# and the vendor's wfc-pkt-router carries the modem's packets).
 #
 # - The SIM and operator come from oFono, Wi-Fi from connman.
 # - The ePDG is epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org (TS 23.003
@@ -25,10 +28,37 @@
 # - A failed attempt backs off (1 min doubling to 1 h). An ePDG that rejects
 #   with a back-off timer (TS 24.302 BACKOFF_TIMER) is honoured.
 #
-# The connection file holds the subscriber's NAI, so it lives in a 0700
-# directory under /run and the IMSI is never logged.
+# Modem mode differs in this:
+# - The CHILD_SA is route-based: an XFRM interface (ipsec42, if_id 42) on
+#   the Wi-Fi, and the updown hook moves the inner address onto it.
+#   wfc-pkt-router finds the tunnel as the one non-rmnet interface that
+#   holds the inner address, taps it with AF_PACKET and sends from it.
+# - IPv4 and IPv6 inner addresses are asked for. Only packets routed into
+#   ipsec42 meet the policies (if_id), so ::/0 takes no other traffic.
+# - ofonod (ext-slsi) holds the tunnel down as luneos-imsd does. For a
+#   handover from LTE it first writes /run/luneos-vowifi/handover with the
+#   LTE IMS PDN's addresses, and the ePDG is asked for those and for no
+#   other family (TS 24.302 7.2.2: an IP address the UE asks for keeps the
+#   PDN). An ePDG that will not keep them answers INTERNAL_ADDRESS_FAILURE
+#   (T-Mobile US, 7 Dec 2026, whether or not IPv4 was asked for as well);
+#   the tunnel is then tried at once with new addresses, and ofonod's IMS
+#   registers again over it. Those addresses are not asked for again.
+# - Each attempt logs what it asks the ePDG for, and a failed one which
+#   configuration attributes went out and came back and the error notifies
+#   the ePDG answered with, from swanctl's log at level 2.
+#
+# /run/luneos-vowifi is root:radio 1770: ofonod runs as radio (uid 1001,
+# binder.conf Identity) and writes its hold and handover files there and
+# reads ims.env, and the sticky bit keeps it off the files root wrote. What
+# only charon and this daemon read - the connection file, which holds the
+# subscriber's NAI, the access details and the modem for eap-simaka-ofono -
+# lives in the 0700 charon/ below it, so ofonod can neither read nor plant
+# any of it. The IMSI is never logged.
 
+import grp
+import math
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -37,21 +67,43 @@ import time
 from gi.repository import Gio, GLib
 
 RUN = "/run/luneos-vowifi"
-CONF = RUN + "/swanctl.conf"
+PRIVATE = RUN + "/charon"
+CONF = PRIVATE + "/swanctl.conf"
+# charon includes it into charon.plugins.eap-simaka-ofono
+# (charon-luneos-vowifi.conf)
+SIMAKA_CONF = PRIVATE + "/eap-simaka-ofono.conf"
 UPDOWN = "/usr/libexec/luneos-vowifi/updown"
 ENV = RUN + "/ims.env"
+ACCESS = PRIVATE + "/access.env"
+# ofonod's group once it has changed identity
+RUN_GROUP = "radio"
 HOLD = RUN + "/hold"
 PENDING = RUN + "/pending"
 RESTART = RUN + "/restart"
 PROC_COMM = "/proc/%d/comm"
+HANDOVER = RUN + "/handover"
+MODEM_FLAG = "/run/luneos-device/vowifi-modem"
+# Processes whose hold counts: the userspace IMS client, and oFono with the
+# Shannon IMS extension
+HOLDERS = ("luneos-imsd", "ofonod")
+XFRM_IF = "ipsec42"
+XFRM_IF_ID = 42
+# The tunnel's MTU in modem mode, as Android's IWLAN reports it
+XFRM_MTU = 1280
 CONN = "vowifi"
 CHILD = "ims"
 APN = "ims"
 
 BACKOFF_MIN = 60
 BACKOFF_MAX = 3600
-# never initiate more often than this, whatever happened last time
-MIN_INTERVAL = 60
+# never initiate more often than this, whatever happened last time. Failures
+# back off on top (BACKOFF_MIN doubling). Android's QNS hands IMS between
+# LTE and Wi-Fi at most this often ("hysteresis timer ... to avoid
+# ping-pong", 30000 ms by default). 5 s was too little: on tegu, Odido's
+# ePDG refused the fifth tunnel in 90 s (9003), then sent BACKOFF_TIMER.
+# 60 s, from before ofonod/imsd held the tunnel for IMS over LTE, made a
+# handover to Wi-Fi wait out the rest of the minute.
+MIN_INTERVAL = 30
 # How long a tunnel that is up outlives its SIM going missing. When ofonod
 # restarts (it crashed during a conference merge on 1 Dec 2026) the SIM is
 # unread for a few seconds; tearing the tunnel down then also ended the
@@ -71,6 +123,24 @@ bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
 
 def log(msg):
     print("luneos-vowifi: " + msg, flush=True)
+
+
+def make_run():
+    """RUN as root:radio 1770 (0700 without a radio group), PRIVATE 0700.
+
+    Also run before ofono.service (luneos-vowifi-rundir.service): ofonod
+    watches ims.env from its start, and its sandbox makes /run read-only
+    but for a RUN that already exists then (ReadWritePaths=).
+    """
+    os.makedirs(RUN, exist_ok=True)
+    try:
+        os.chown(RUN, -1, grp.getgrnam(RUN_GROUP).gr_gid)
+        mode = 0o1770
+    except (KeyError, OSError):
+        mode = 0o700
+    os.chmod(RUN, mode)
+    os.makedirs(PRIVATE, mode=0o700, exist_ok=True)
+    os.chmod(PRIVATE, 0o700)
 
 
 def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
@@ -106,6 +176,22 @@ def sim_state():
     return None
 
 
+def usim_ready(modem_path):
+    """Whether eap-simaka-ofono can run AKA on the modem's USIM yet.
+
+    oFono offers SimAuthentication only once it has read the card's
+    applications, which can be well after the SIM shows Present with its
+    IMSI: on a QMI modem the atom comes only after the SIM is initialized.
+    An attempt before that fails inside EAP-AKA, and a failed EAP-AKA is
+    seen by the ePDG, which may then keep refusing us for a while.
+    """
+    r = call("org.ofono", modem_path, "org.ofono.SimAuthentication",
+             "GetApplications", "(a{oa{sv}})")
+    if not r:
+        return False
+    return any(props.get("Type") == "Umts" for props in r[0].values())
+
+
 def wifi_state():
     """(service path, interface, address, gateway) of the connected Wi-Fi."""
     r = call("net.connman", "/", "net.connman.Manager", "GetServices", "(a(oa{sv}))")
@@ -122,12 +208,55 @@ def wifi_state():
 
 
 def by_imsd(pid):
-    """pid is a running luneos-imsd."""
+    """pid is a running luneos-imsd (or ofonod: it holds the tunnel too)."""
     try:
         with open(PROC_COMM % pid) as f:
-            return f.read().strip() == "luneos-imsd"
+            return f.read().strip() in HOLDERS
     except OSError:
         return False
+
+
+def modem_mode():
+    """The modem runs IMS and only needs the tunnel (deviceinfo_vowifi_modem)."""
+    return os.path.exists(MODEM_FLAG)
+
+
+def handover_vips():
+    """The addresses ofonod wants kept for a handover from LTE: (v4, v6)."""
+    v4 = v6 = None
+    try:
+        with open(HANDOVER) as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                try:
+                    if k == "VOWIFI_HO_VIP4":
+                        socket.inet_pton(socket.AF_INET, v)
+                        v4 = v
+                    elif k == "VOWIFI_HO_VIP6":
+                        socket.inet_pton(socket.AF_INET6, v)
+                        v6 = v
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return v4, v6
+
+
+def wifi_bssid(iface):
+    """The access point wpa_supplicant is associated with, aa:bb:cc:dd:ee:ff."""
+    w = "fi.w1.wpa_supplicant1"
+    r = call(w, "/fi/w1/wpa_supplicant1", w, "GetInterface", "(o)", GLib.Variant("(s)", (iface,)))
+    if not r:
+        return None
+    bss = call(w, r[0], "org.freedesktop.DBus.Properties", "Get", "(v)",
+               GLib.Variant("(ss)", (w + ".Interface", "CurrentBSS")))
+    if not bss or not bss[0] or bss[0] == "/":
+        return None
+    b = call(w, bss[0], "org.freedesktop.DBus.Properties", "Get", "(v)",
+             GLib.Variant("(ss)", (w + ".BSS", "BSSID")))
+    if not b or len(b[0]) != 6:
+        return None
+    return ":".join("%02x" % x for x in bytes(b[0]))
 
 
 def held():
@@ -191,14 +320,101 @@ def run(*cmd, quiet=False):
     return p
 
 
-def write_conf(imsi, mcc, mnc, epdg_addrs):
+# IKEv2 notifies as charon prints them (its short names for RFC 7296 3.10.1)
+# and what an ePDG means by them. 3GPP's own (TS 24.302 8.1.2.2) are left as
+# charon prints them: the number in brackets.
+NOTIFY_MEANING = {
+    "INT_ADDR_FAIL": "it could not assign the inner address asked for",
+    "AUTH_FAILED": "it did not accept the authentication",
+    "NO_PROP": "it accepted none of the proposals",
+    "TS_UNACCEPT": "it did not accept the traffic selectors",
+    "FAIL_CP_REQ": "it wanted a configuration request",
+    "INVAL_SYN": "it found the message malformed",
+    "INVAL_KE": "it wanted another Diffie-Hellman group",
+    "NO_ADD_SAS": "it takes no more SAs",
+}
+
+
+def describe_vips(vips):
+    """What a vips line asks the ePDG for, in words for the log."""
+    out = []
+    for a in vips.split(","):
+        if a == "0.0.0.0":
+            out.append("any IPv4 address")
+        elif a == "::":
+            out.append("any IPv6 address")
+        else:
+            out.append("%s %s (kept from LTE)" % ("IPv6" if ":" in a else "IPv4", a))
+    return ", ".join(out)
+
+
+# charon's short names of the RFC 7296 error notifies (types below 16384);
+# the others are status (NATD_S_IP, ...) and say nothing went wrong
+NOTIFY_ERRORS = frozenset((
+    "CRIT", "INVAL_IKE_SPI", "INVAL_MAJOR", "INVAL_SYN", "INVAL_MID", "INVAL_SPI",
+    "ATTR_UNSUP", "NO_PROP", "PLD_MAL", "INVAL_KE", "INVAL_ID", "INVAL_CERTEN",
+    "INVAL_CERT", "CERT_UNSUP", "INVAL_CA", "INVAL_HASH", "AUTH_FAILED",
+    "SINGLE_PAIR", "NO_ADD_SAS", "INT_ADDR_FAIL", "FAIL_CP_REQ", "TS_UNACCEPT",
+    "INVAL_SEL", "UNACCEPT_ADDR", "UNEXPECT_NAT", "TEMP_FAIL", "NO_CHILD_SA",
+    "NO_STATE", "MAX_QUEUE", "ME_CONN_FAIL"))
+
+
+def ike_report(text):
+    """From swanctl --loglevel 2: the configuration attributes asked for and
+    received (charon's short names, from the CPRQ and CPRP payloads), and the
+    error notifies the ePDG sent, as lines for the log. 3GPP's own notifies
+    charon prints as numbers; they are all kept."""
+    sent = got = None
+    errors = []
+    for line in text.splitlines():
+        m = re.search(r"(generating|parsed) (\S+) (?:response|request) (\d+) \[(.*)\]", line)
+        if not m:
+            continue
+        payloads = m.group(4)
+        cp = re.search(r"CPR([QP])\(([^)]*)\)", payloads)
+        if cp and cp.group(1) == "Q" and m.group(1) == "generating" and sent is None:
+            sent = cp.group(2).split()
+        elif cp and m.group(1) == "parsed":
+            got = cp.group(2).split()
+        if m.group(1) == "parsed":
+            for n in re.findall(r"N\((\(\d+\)|[^()]+)\)", payloads):
+                if n in NOTIFY_ERRORS or n.startswith("("):
+                    meaning = NOTIFY_MEANING.get(n)
+                    errors.append("ePDG sent N(%s) in %s %s%s" % (
+                        n, m.group(2), m.group(3), ": " + meaning if meaning else ""))
+    lines = ["asked for %s" % " ".join(sent)] if sent else []
+    lines.append("got %s" % (" ".join(got) if got else "no attributes"))
+    return lines + errors
+
+
+def write_conf(imsi, mcc, mnc, epdg_addrs, modem=False, keep=True):
+    """Write the connection; returns the vips line's value. keep: ask for
+    the handover file's addresses, if there is one."""
     mnc3 = mnc.zfill(3)
     nai = "0%s@nai.epc.mnc%s.mcc%s.3gppnetwork.org" % (imsi, mnc3, mcc)
+    if modem:
+        v4, v6 = handover_vips() if keep else (None, None)
+        if v4 or v6:
+            # a handover: only the LTE PDN's own families
+            vips = ",".join(a for a in (v4, v6) if a)
+        else:
+            vips = "0.0.0.0,::"
+        remote_ts = "0.0.0.0/0,::/0"
+        # Route-based: only what is routed into the XFRM interface
+        child_extra = "                if_id_in = %d\n                if_id_out = %d\n" % (XFRM_IF_ID, XFRM_IF_ID)
+        remote_ts_comment = ("# Both families: with if_id the policies take only what\n"
+                             "                # is routed into %s." % XFRM_IF)
+    else:
+        vips = "0.0.0.0"
+        remote_ts = "0.0.0.0/0"
+        child_extra = ""
+        remote_ts_comment = ("# IPv4 only: without an IPv6 inner address a ::/0 policy would\n"
+                             "                # take all of the phone's IPv6 traffic into the IMS APN.")
     conf = """connections {
     %(conn)s {
         version = 2
         remote_addrs = %(addrs)s
-        vips = 0.0.0.0
+        vips = %(vips)s
         encap = yes
         mobike = no
         fragmentation = yes
@@ -220,10 +436,9 @@ def write_conf(imsi, mcc, mnc, epdg_addrs):
         children {
             %(child)s {
                 local_ts = dynamic
-                # IPv4 only: without an IPv6 inner address a ::/0 policy would
-                # take all of the phone's IPv6 traffic into the IMS APN.
-                remote_ts = 0.0.0.0/0
-                esp_proposals = aes128-sha1,aes128-sha256,aes256-sha256,aes256-sha1,aes128gcm16
+                %(remote_ts_comment)s
+                remote_ts = %(remote_ts)s
+%(child_extra)s                esp_proposals = aes128-sha1,aes128-sha256,aes256-sha256,aes256-sha1,aes128gcm16
                 updown = %(updown)s
                 start_action = none
                 dpd_action = clear
@@ -232,14 +447,40 @@ def write_conf(imsi, mcc, mnc, epdg_addrs):
     }
 }
 """ % {"conn": CONN, "addrs": ",".join(epdg_addrs), "nai": nai, "apn": APN,
-       "child": CHILD, "updown": UPDOWN}
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
-    os.chmod(RUN, 0o700)
+       "child": CHILD, "updown": UPDOWN, "vips": vips, "remote_ts": remote_ts,
+       "child_extra": child_extra, "remote_ts_comment": remote_ts_comment}
+    make_run()
     tmp = CONF + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(conf)
     os.replace(tmp, CONF)
+    return vips
+
+
+def write_simaka_conf(modem):
+    """Have eap-simaka-ofono run AKA on the USIM of the modem sim_state() chose.
+
+    Left to itself the plugin takes the first modem oFono lists, which on a
+    dual-SIM phone can be the one without the SIM (bluejay with its eSIM on
+    /ril_0: GetApplications on /ril_1, "no USIM application found", 6 Dec
+    2026). Returns whether the setting changed; charon then needs
+    --reload-settings.
+    """
+    text = "modem = %s\n" % modem
+    try:
+        with open(SIMAKA_CONF) as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    make_run()
+    tmp = SIMAKA_CONF + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, SIMAKA_CONF)
+    return True
 
 
 def backoff_from_log(text):
@@ -261,9 +502,13 @@ class VoWiFi:
         self.routes = []
         self.sim_lost_at = None     # when the SIM went missing under a tunnel that is up
         self.wake_in = None         # wake_in(seconds): have tick() run again then
+        self.wake_for = None        # the next_try/MIN_INTERVAL deadline a wake is set for
         self.pending = None         # PENDING as last written; None: not yet
         self.restart_wait = RESTART_WAIT
         self.restarted_at = None    # the last restart luneos-imsd asked for
+        self.xfrm_dev = None        # modem mode: the Wi-Fi ipsec42 is on
+        self.usim_waiting = False   # logged that oFono has no USIM to run AKA on yet
+        self.ho_refused = None      # handover addresses the ePDG would not keep
 
     def set_pending(self, on):
         """Tell luneos-imsd that the tunnel would come up but for its hold."""
@@ -271,7 +516,7 @@ class VoWiFi:
             return
         try:
             if on:
-                os.makedirs(os.path.dirname(PENDING), mode=0o700, exist_ok=True)
+                make_run()
                 with open(PENDING, "w"):
                     pass
             else:
@@ -291,6 +536,34 @@ class VoWiFi:
         for r in self.routes:
             run("ip", "route", "del", *r, quiet=True)
         self.routes = []
+        if self.xfrm_dev:
+            run("ip", "link", "del", XFRM_IF, quiet=True)
+            self.xfrm_dev = None
+
+    def xfrm_up(self, iface):
+        """Modem mode: the XFRM interface the CHILD_SA's packets go through."""
+        if self.xfrm_dev == iface:
+            return True
+        run("ip", "link", "del", XFRM_IF, quiet=True)
+        if run("ip", "link", "add", XFRM_IF, "type", "xfrm", "dev", iface,
+               "if_id", str(XFRM_IF_ID)).returncode:
+            return False
+        run("ip", "link", "set", XFRM_IF, "mtu", str(XFRM_MTU), "up")
+        self.xfrm_dev = iface
+        return True
+
+    def write_access(self, iface):
+        """What the updown hook adds to ims.env about the Wi-Fi."""
+        bssid = wifi_bssid(iface)
+        try:
+            make_run()
+            with open(ACCESS, "w") as f:
+                f.write("VOWIFI_IFNAME=%s\n" % XFRM_IF)
+                f.write("VOWIFI_MTU=%d\n" % XFRM_MTU)
+                if bssid:
+                    f.write("VOWIFI_BSSID=%s\n" % bssid)
+        except OSError as e:
+            log("access: %s" % e)
 
     def forget_env(self):
         """Withdraw ims.env, so the IMS client stops using the tunnel.
@@ -354,7 +627,7 @@ class VoWiFi:
             self.sim_lost_at = None
             if self.up_key is not None and self.up_key[:3] == sim[1:]:
                 log("SIM back, tunnel kept")
-        _modem, imsi, mcc, mnc = sim
+        modem_path, imsi, mcc, mnc = sim
         service, iface, _addr, gw = wifi
         # Not the address: it can change under DHCP without the ePDG minding,
         # and the tunnel must never chase its own inner address.
@@ -376,7 +649,21 @@ class VoWiFi:
                 self.up_key = None
         now = time.monotonic()
         if now < self.next_try or now - self.last_try < MIN_INTERVAL:
+            # tick again when it may go, not at the next 30 s tick (once
+            # per deadline: every tick in a long back-off comes here)
+            go = max(self.next_try, self.last_try + MIN_INTERVAL)
+            if self.wake_in and go != self.wake_for:
+                self.wake_for = go
+                self.wake_in(max(1, math.ceil(go - now)))
             return
+        if not usim_ready(modem_path):
+            # not an attempt, so no back-off: oFono adding the interface is a
+            # Modem PropertyChanged, which ticks again
+            if not self.usim_waiting:
+                log("waiting for oFono's USIM application")
+                self.usim_waiting = True
+            return
+        self.usim_waiting = False
         self.last_try = now
 
         fqdn = "epdg.epc.mnc%s.mcc%s.pub.3gppnetwork.org" % (mnc.zfill(3), mcc)
@@ -391,23 +678,64 @@ class VoWiFi:
             r = ("%s/32" % a, "via", gw, "dev", iface)
             if run("ip", "route", "replace", *r).returncode == 0:
                 self.routes.append(r)
-        write_conf(imsi, mcc, mnc, addrs)
-        if run("swanctl", "--load-conns", "--file", CONF).returncode:
+        modem = modem_mode()
+        if modem:
+            if not self.xfrm_up(iface):
+                self.drop_routes()
+                self.fail(0)
+                return
+            self.write_access(iface)
+        if write_simaka_conf(modem_path):
+            run("swanctl", "--reload-settings")
+        ho = handover_vips() if modem else (None, None)
+        if ho != self.ho_refused:
+            self.ho_refused = None
+        ok, out = self.initiate(imsi, mcc, mnc, addrs, modem, fqdn, iface,
+                                keep=self.ho_refused is None)
+        if ok is None:
             self.fail(0)
             return
-        log("initiating the ePDG tunnel to %s over %s" % (fqdn, iface))
-        p = run("swanctl", "--initiate", "--child", CHILD, "--ike", CONN, "--timeout", "60", quiet=True)
-        if p.returncode == 0 and self.tunnel_established():
-            log("ePDG tunnel up")
+        if not ok and any(ho) and self.ho_refused is None and "N(INT_ADDR_FAIL)" in out:
+            # The ePDG will not keep LTE's addresses: new ones, and ofonod's
+            # IMS registers again over the tunnel, inside its handover time
+            self.ho_refused = ho
+            log("the ePDG did not keep the LTE address: asking for new ones")
+            ok, out = self.initiate(imsi, mcc, mnc, addrs, modem, fqdn, iface, keep=False)
+            if ok is None:
+                self.fail(0)
+                return
+        if ok:
             self.up_key = key
             self.backoff = BACKOFF_MIN
             return
-        out = p.stdout + p.stderr
-        reason = [l for l in out.splitlines() if "AUTH" in l or "failed" in l or "notify" in l]
-        log("ePDG tunnel failed: %s" % ("; ".join(reason[-3:]) or "see charon's log"))
-        run("swanctl", "--terminate", "--ike", CONN, "--timeout", "5", quiet=True)
         self.drop_routes()
         self.fail(backoff_from_log(out))
+
+    def initiate(self, imsi, mcc, mnc, addrs, modem, fqdn, iface, keep):
+        """One IKE attempt: (True, log) up, (False, log) refused, (None, "")
+        when the connection could not be loaded."""
+        vips = write_conf(imsi, mcc, mnc, addrs, modem, keep)
+        if run("swanctl", "--load-conns", "--file", CONF).returncode:
+            return None, ""
+        log("initiating the ePDG tunnel to %s over %s%s" % (
+            fqdn, iface, ", asking for " + describe_vips(vips) if vips else ""))
+        # Level 2: the configuration attributes, for the reports below
+        p = run("swanctl", "--initiate", "--child", CHILD, "--ike", CONN, "--timeout", "60",
+                "--loglevel", "2", quiet=True)
+        out = p.stdout + p.stderr
+        if p.returncode == 0 and self.tunnel_established():
+            log("ePDG tunnel up")
+            # what the ePDG gave: the attributes that came back
+            for line in ike_report(out):
+                if line.startswith("got "):
+                    log("  " + line)
+            return True, out
+        reason = [l for l in out.splitlines() if "AUTH" in l or "failed" in l or "notify" in l]
+        log("ePDG tunnel failed: %s" % ("; ".join(reason[-3:]) or "see charon's log"))
+        for line in ike_report(out):
+            log("  " + line)
+        run("swanctl", "--terminate", "--ike", CONN, "--timeout", "5", quiet=True)
+        return False, out
 
     def restart_later(self):
         """Down for a restart: up again after restart_wait, whatever MIN_INTERVAL says."""
@@ -421,6 +749,7 @@ class VoWiFi:
         self.last_try = -MIN_INTERVAL
         self.next_try = now + wait
         if self.wake_in:
+            self.wake_for = self.next_try
             self.wake_in(wait)
 
     def fail(self, network_backoff):
@@ -431,6 +760,9 @@ class VoWiFi:
 
 
 def main():
+    if sys.argv[1:] == ["--rundir"]:
+        make_run()
+        return 0
     v = VoWiFi()
     loop = GLib.MainLoop()
     pending = [False]
@@ -469,7 +801,7 @@ def main():
 
     GLib.timeout_add_seconds(30, periodic)
     # luneos-imsd's hold, as it comes and goes
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    make_run()
     hold_monitor = Gio.File.new_for_path(HOLD).monitor_file(Gio.FileMonitorFlags.NONE, None)
     hold_monitor.connect("changed", kick)
     restart_monitor = Gio.File.new_for_path(RESTART).monitor_file(Gio.FileMonitorFlags.NONE, None)
