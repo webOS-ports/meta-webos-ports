@@ -1,0 +1,129 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] eap-aka: send Client-Error, not Authentication-Reject, for local failures
+
+RFC 4187 6.3.1 has the peer answer an AKA-Challenge with
+AKA-Authentication-Reject "if the peer does not accept AUTN", and with
+AKA-Client-Error in other error cases. The peer sent Authentication-Reject
+whenever no card produced a quintuplet: when no card was there at all, when
+a card could not run the AKA at that moment, and when a card reported a
+sequence failure but then had no AUTS to give. To the network all of these
+look like the subscriber rejecting its authentication, and an ePDG may bar
+the subscriber for a while after that.
+
+Authentication-Reject is now sent only when a card answers FAILED, the
+status simaka_card_t uses for an AUTN it does not accept. Any other failure
+gets AKA-Client-Error with "unable to process packet".
+
+simaka_manager returned the status of the last card it tried, so a card
+that rejected AUTN could be hidden behind a later one that does not do AKA
+(NOT_SUPPORTED). FAILED now wins over the other errors, whatever the order
+of the cards.
+
+Of the cards in the tree, eap-aka-3gpp, eap-aka-3gpp2 and eap-simaka-sql
+return FAILED for a MAC that does not match and also for a missing key or
+quintuplet: those still go out as Authentication-Reject. Cards that do not
+do AKA at all (NOT_SUPPORTED) now lead to a client error when no other card
+answers.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/libcharon/plugins/eap_aka/eap_aka_peer.c | 16 ++++++++++++++--
+ src/libsimaka/simaka_card.h                  |  4 +++-
+ src/libsimaka/simaka_manager.c               | 20 +++++++++++++++-----
+ 3 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/src/libcharon/plugins/eap_aka/eap_aka_peer.c b/src/libcharon/plugins/eap_aka/eap_aka_peer.c
+index 3bdbafc..1b87d81 100644
+--- a/src/libcharon/plugins/eap_aka/eap_aka_peer.c
++++ b/src/libcharon/plugins/eap_aka/eap_aka_peer.c
+@@ -271,9 +271,10 @@ static status_t process_challenge(private_eap_aka_peer_t *this,
+ 		}
+ 		return NEED_MORE;
+ 	}
+-	if (status != SUCCESS)
++	if (status == FAILED)
+ 	{
+-		DBG1(DBG_IKE, "no USIM found with quintuplets for '%Y', sending %N",
++		/* RFC 4187, 6.3.1: only for an AUTN the peer does not accept */
++		DBG1(DBG_IKE, "AUTN for '%Y' not accepted, sending %N",
+ 			 this->permanent, simaka_subtype_names, AKA_AUTHENTICATION_REJECT);
+ 		message = simaka_message_create(FALSE, in->get_identifier(in), EAP_AKA,
+ 										AKA_AUTHENTICATION_REJECT, this->crypto);
+@@ -283,6 +284,17 @@ static status_t process_challenge(private_eap_aka_peer_t *this,
+ 		}
+ 		return NEED_MORE;
+ 	}
++	if (status != SUCCESS)
++	{
++		/* no card could run the AKA, or resync failed: an error of our own,
++		 * which does not say the network failed to authenticate */
++		DBG1(DBG_IKE, "no USIM could run AKA for '%Y'", this->permanent);
++		if (!create_client_error(this, out))
++		{
++			return FAILED;
++		}
++		return NEED_MORE;
++	}
+ 
+ 	id = this->permanent;
+ 	if (this->pseudonym)
+diff --git a/src/libsimaka/simaka_card.h b/src/libsimaka/simaka_card.h
+index 7af8bc2..ac446c9 100644
+--- a/src/libsimaka/simaka_card.h
++++ b/src/libsimaka/simaka_card.h
+@@ -68,7 +68,9 @@ struct simaka_card_t {
+ 	 * @param ik		buffer receiving integrity key ik
+ 	 * @param res		buffer receiving authentication result res
+ 	 * @param res_len	number of bytes written to res buffer
+-	 * @return			SUCCESS, FAILED, or INVALID_STATE if out of sync
++	 * @return			SUCCESS; INVALID_STATE if out of sync; FAILED if
++	 *					AUTN is not accepted; NOT_SUPPORTED if the card
++	 *					cannot run the AKA now
+ 	 */
+ 	status_t (*get_quintuplet)(simaka_card_t *this, identification_t *id,
+ 							   char rand[AKA_RAND_LEN], char autn[AKA_AUTN_LEN],
+diff --git a/src/libsimaka/simaka_manager.c b/src/libsimaka/simaka_manager.c
+index cd69ee7..3186b4e 100644
+--- a/src/libsimaka/simaka_manager.c
++++ b/src/libsimaka/simaka_manager.c
+@@ -111,24 +111,34 @@ METHOD(simaka_manager_t, card_get_quintuplet, status_t,
+ {
+ 	enumerator_t *enumerator;
+ 	simaka_card_t *card;
+-	status_t status = NOT_FOUND;
++	status_t status = NOT_FOUND, card_status;
+ 	int tried DBG_UNUSED = 0;
+ 
+ 	this->lock->read_lock(this->lock);
+ 	enumerator = this->cards->create_enumerator(this->cards);
+ 	while (enumerator->enumerate(enumerator, &card))
+ 	{
+-		status = card->get_quintuplet(card, id, rand, autn, ck, ik, res, res_len);
+-		switch (status)
++		card_status = card->get_quintuplet(card, id, rand, autn, ck, ik, res,
++										   res_len);
++		switch (card_status)
+ 		{	/* try next on error, but not on INVALID_STATE */
+ 			case SUCCESS:
+ 			case INVALID_STATE:
+ 				enumerator->destroy(enumerator);
+ 				this->lock->unlock(this->lock);
+-				return status;
+-			case NOT_SUPPORTED:
++				return card_status;
+ 			case FAILED:
++				/* a card that rejected AUTN outweighs one that could not
++				 * run the AKA at all, whatever their order */
++				status = FAILED;
++				tried++;
++				continue;
++			case NOT_SUPPORTED:
+ 			default:
++				if (status != FAILED)
++				{
++					status = card_status;
++				}
+ 				tried++;
+ 				continue;
+ 		}

@@ -1,0 +1,155 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] eap-simaka-ofono: reject AUTN only when the USIM did
+
+The card returned FAILED for every failure, which eap-aka sends to the
+ePDG as AKA-Authentication-Reject: no USIM application in oFono yet (right
+after boot), oFono busy with another authentication, a D-Bus error or a
+timeout. Each of these looks to the network like the subscriber rejecting
+its authentication, and an ePDG may bar the subscriber after that.
+
+FAILED is now returned only when oFono answers
+org.ofono.Error.AuthenticationFailed: the USIM did not accept AUTN (MAC
+failure, TS 31.102 status '98 62'). Anything else that keeps the card from
+running the AKA is NOT_SUPPORTED, which eap-aka answers with a client
+error.
+
+oFono gives one request at a time to the card, and the IMS client
+authenticates on the same USIM. When oFono answers InProgress, wait half a
+second and try again, five times in all, before giving up.
+
+The AUTS copy on the stack is wiped after use, like the cached one.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ .../eap_simaka_ofono/eap_simaka_ofono_card.c       | 79 +++++++++++++++-------
+ 1 file changed, 56 insertions(+), 23 deletions(-)
+
+diff --git a/src/libcharon/plugins/eap_simaka_ofono/eap_simaka_ofono_card.c b/src/libcharon/plugins/eap_simaka_ofono/eap_simaka_ofono_card.c
+index cdc93a2..43356b4 100644
+--- a/src/libcharon/plugins/eap_simaka_ofono/eap_simaka_ofono_card.c
++++ b/src/libcharon/plugins/eap_simaka_ofono/eap_simaka_ofono_card.c
+@@ -14,6 +14,8 @@
+ 
+ #include "eap_simaka_ofono_card.h"
+ 
++#include <unistd.h>
++
+ #include <daemon.h>
+ #include <threading/mutex.h>
+ 
+@@ -22,6 +24,15 @@
+ #define OFONO_SERVICE "org.ofono"
+ #define OFONO_TIMEOUT_MS 30000
+ 
++/* the card did not accept AUTN: TS 31.102 status '98 62' */
++#define OFONO_ERROR_AUTH_FAILED "org.ofono.Error.AuthenticationFailed"
++/* another authentication is with the card */
++#define OFONO_ERROR_BUSY "org.ofono.Error.InProgress"
++
++/* tries, and the wait between them, while oFono says it is busy */
++#define OFONO_BUSY_TRIES 5
++#define OFONO_BUSY_WAIT_MS 500
++
+ typedef struct private_eap_simaka_ofono_card_t private_eap_simaka_ofono_card_t;
+ 
+ /**
+@@ -220,8 +231,10 @@ METHOD(simaka_card_t, get_quintuplet, status_t,
+ 	const uint8_t *r = (uint8_t*)rand, *a = (uint8_t*)autn;
+ 	char *modem = NULL, *usim = NULL;
+ 	char auts[AKA_AUTS_LEN];
+-	int len, got = 0, auts_len = 0;
+-	status_t status = FAILED;
++	int len, got = 0, auts_len = 0, tries = 0;
++	/* anything but the card's own verdict is a failure of ours, which
++	 * eap-aka reports as a client error rather than rejecting AUTN */
++	status_t status = NOT_SUPPORTED;
+ 
+ 	dbus_error_init(&err);
+ 	conn = dbus_bus_get_private(DBUS_BUS_SYSTEM, &err);
+@@ -229,7 +242,7 @@ METHOD(simaka_card_t, get_quintuplet, status_t,
+ 	{
+ 		DBG1(DBG_IKE, "connecting to the system bus failed: %s", err.message);
+ 		dbus_error_free(&err);
+-		return FAILED;
++		return NOT_SUPPORTED;
+ 	}
+ 	dbus_connection_set_exit_on_disconnect(conn, FALSE);
+ 
+@@ -245,29 +258,48 @@ METHOD(simaka_card_t, get_quintuplet, status_t,
+ 		goto out;
+ 	}
+ 
+-	msg = dbus_message_new_method_call(OFONO_SERVICE, usim,
+-							"org.ofono.USimApplication", "UmtsAuthenticate");
+-	if (!msg ||
+-		!dbus_message_append_args(msg,
+-						DBUS_TYPE_ARRAY, DBUS_TYPE_BYTE, &r, AKA_RAND_LEN,
+-						DBUS_TYPE_ARRAY, DBUS_TYPE_BYTE, &a, AKA_AUTN_LEN,
+-						DBUS_TYPE_INVALID))
++	while (!reply)
+ 	{
+-		if (msg)
++		msg = dbus_message_new_method_call(OFONO_SERVICE, usim,
++							"org.ofono.USimApplication", "UmtsAuthenticate");
++		if (!msg ||
++			!dbus_message_append_args(msg,
++							DBUS_TYPE_ARRAY, DBUS_TYPE_BYTE, &r, AKA_RAND_LEN,
++							DBUS_TYPE_ARRAY, DBUS_TYPE_BYTE, &a, AKA_AUTN_LEN,
++							DBUS_TYPE_INVALID))
+ 		{
+-			dbus_message_unref(msg);
++			if (msg)
++			{
++				dbus_message_unref(msg);
++			}
++			goto out;
++		}
++		DBG2(DBG_IKE, "running AKA on the USIM %s", usim);
++		reply = dbus_connection_send_with_reply_and_block(conn, msg,
++													OFONO_TIMEOUT_MS, &err);
++		dbus_message_unref(msg);
++		if (reply)
++		{
++			break;
++		}
++		if (dbus_error_has_name(&err, OFONO_ERROR_AUTH_FAILED))
++		{
++			DBG1(DBG_IKE, "USIM did not accept AUTN: %s", err.message);
++			dbus_error_free(&err);
++			status = FAILED;
++			goto out;
++		}
++		if (dbus_error_has_name(&err, OFONO_ERROR_BUSY) &&
++			++tries < OFONO_BUSY_TRIES)
++		{
++			/* another caller, the IMS client for one, has the card: an
++			 * oFono that does not queue callers, or whose queue is full,
++			 * says so instead of waiting */
++			DBG1(DBG_IKE, "USIM busy, trying again");
++			dbus_error_free(&err);
++			usleep(OFONO_BUSY_WAIT_MS * 1000);
++			continue;
+ 		}
+-		goto out;
+-	}
+-	DBG2(DBG_IKE, "running AKA on the USIM %s", usim);
+-	reply = dbus_connection_send_with_reply_and_block(conn, msg,
+-												OFONO_TIMEOUT_MS, &err);
+-	dbus_message_unref(msg);
+-	if (!reply)
+-	{
+-		/* oFono answers NotSupported when the card's response holds no
+-		 * RES/CK/IK or AUTS, e.g. on a MAC failure (a network the card
+-		 * does not trust) */
+ 		DBG1(DBG_IKE, "USIM AKA failed: %s", err.message);
+ 		dbus_error_free(&err);
+ 		goto out;
+@@ -334,6 +366,7 @@ out:
+ 	{
+ 		dbus_message_unref(reply);
+ 	}
++	memwipe(auts, sizeof(auts));
+ 	free(usim);
+ 	free(modem);
+ 	dbus_connection_close(conn);
