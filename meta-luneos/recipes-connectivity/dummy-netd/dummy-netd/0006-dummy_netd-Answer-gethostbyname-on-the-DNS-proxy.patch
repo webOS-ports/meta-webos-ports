@@ -1,0 +1,456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 13 Dec 2026 14:40:25 +0100
+Subject: [PATCH] dummy_netd: Answer gethostbyname on the DNS proxy
+
+bionic sends gethostbyname() and gethostbyname2() to dnsproxyd as
+"gethostbyname <netid> <name> <af>", and the proxy answered only
+getaddrinfo, so every such lookup of a vendor process failed. Qualcomm's
+xtra-daemon looks its servers up that way: on a Tissot (Xiaomi Mi A1)
+it logged "DNS resolution on xtrapath1.izatcloud.net failed" for all
+three servers while getaddrinfo through the same proxy resolved them,
+and the GPS never got XTRA data.
+
+Answer it with glibc's gethostbyname2_r() and send the struct hostent
+the way netd's DnsProxyListener does and bionic's
+android_read_hostent() reads it: the name, each alias and a zero
+length, the address type and length, each address and a zero length,
+numbers in network byte order and strings with their NUL. A request
+without a name, with a family other than AF_INET or AF_INET6, or for a
+name that does not resolve gets 401.
+
+unit/test_dns_proxy reads the answer as bionic does: IPv4 and IPv6
+literals, localhost from /etc/hosts, the malformed and unresolvable
+requests, and a command that still gets no answer.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ dns_proxy.c           | 110 ++++++++++++++++++-
+ unit/Makefile         |  21 ++--
+ unit/test_dns_proxy.c | 247 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 367 insertions(+), 11 deletions(-)
+ create mode 100644 unit/test_dns_proxy.c
+
+diff --git a/dns_proxy.c b/dns_proxy.c
+index df79e1b..07a1418 100644
+--- a/dns_proxy.c
++++ b/dns_proxy.c
+@@ -1,6 +1,7 @@
+ /*
+- * Bionic getaddrinfo talks to /dev/socket/dnsproxyd. Answer with glibc
+- * getaddrinfo so vendor processes use the host resolver.
++ * Bionic getaddrinfo and gethostbyname talk to /dev/socket/dnsproxyd.
++ * Answer with glibc getaddrinfo and gethostbyname2_r so vendor processes
++ * use the host resolver.
+  */
+ 
+ #include <glib.h>
+@@ -268,6 +269,109 @@ proxy_getaddrinfo(
+     freeaddrinfo(res);
+ }
+ 
++static
++gboolean
++send_len_data(
++    int fd,
++    const void* data,
++    guint32 len)
++{
++    return send_u32(fd, len) && (len == 0 || send_all(fd, data, len));
++}
++
++static
++gboolean
++send_string(
++    int fd,
++    const char* text)
++{
++    return text ?
++        send_len_data(fd, text, (guint32) strlen(text) + 1) :
++        send_u32(fd, 0);
++}
++
++/*
++ * The struct hostent as netd's DnsProxyListener sends it and bionic's
++ * android_read_hostent() reads it, each number in network byte order:
++ * the name, each alias and a zero length, the address type and length,
++ * each address and a zero length. Strings go with their NUL.
++ */
++static
++gboolean
++send_hostent(
++    int fd,
++    const struct hostent* hp)
++{
++    char* const* p;
++
++    if (!send_string(fd, hp->h_name))
++        return FALSE;
++    for (p = hp->h_aliases; p && *p; p++) {
++        if (!send_string(fd, *p))
++            return FALSE;
++    }
++    if (!send_u32(fd, 0) ||
++        !send_u32(fd, (guint32) hp->h_addrtype) ||
++        !send_u32(fd, (guint32) hp->h_length))
++        return FALSE;
++    for (p = hp->h_addr_list; p && *p; p++) {
++        if (!send_len_data(fd, *p, (guint32) hp->h_length))
++            return FALSE;
++    }
++    return send_u32(fd, 0);
++}
++
++/* Enough for a few dozen names and addresses; glibc says ERANGE if not */
++#define DNS_HOSTENT_BUF_MIN 1024
++#define DNS_HOSTENT_BUF_MAX 65536
++
++/*
++ * "gethostbyname <netid> <name> <af>", what bionic's gethostbyname() and
++ * gethostbyname2() send. Qualcomm's xtra-daemon looks its servers up
++ * with gethostbyname().
++ */
++static
++void
++proxy_gethostbyname(
++    int fd,
++    char** argv,
++    int argc)
++{
++    struct hostent host;
++    struct hostent* result = NULL;
++    const char* name;
++    char* buf = NULL;
++    size_t buflen;
++    int af;
++    int herr = 0;
++    int rc = ERANGE;
++
++    if (argc < 4 || !hint_field(argv[3], &af) ||
++        (af != AF_INET && af != AF_INET6)) {
++        send_code(fd, DNS_PROXY_OPERATION_FAILED);
++        return;
++    }
++    name = optional_name(argv[2]);
++    if (!name) {
++        send_code(fd, DNS_PROXY_OPERATION_FAILED);
++        return;
++    }
++
++    for (buflen = DNS_HOSTENT_BUF_MIN;
++         rc == ERANGE && buflen <= DNS_HOSTENT_BUF_MAX; buflen *= 2) {
++        g_free(buf);
++        buf = g_malloc(buflen);
++        rc = gethostbyname2_r(name, af, &host, buf, buflen, &result, &herr);
++    }
++
++    if (rc != 0 || !result) {
++        send_code(fd, DNS_PROXY_OPERATION_FAILED);
++    } else if (send_code(fd, DNS_PROXY_QUERY_RESULT)) {
++        send_hostent(fd, result);
++    }
++    g_free(buf);
++}
++
+ static
+ void
+ dispatch_command(
+@@ -279,6 +383,8 @@ dispatch_command(
+ 
+     if (argc > 0 && g_strcmp0(argv[0], "getaddrinfo") == 0)
+         proxy_getaddrinfo(fd, argv, argc);
++    else if (argc > 0 && g_strcmp0(argv[0], "gethostbyname") == 0)
++        proxy_gethostbyname(fd, argv, argc);
+     g_strfreev(argv);
+ }
+ 
+diff --git a/unit/Makefile b/unit/Makefile
+index e9d5774..e199f40 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -8,18 +8,21 @@ ifeq ($(SAN),1)
+ CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer \
+   -fno-sanitize-recover=all
+ endif
+-TEST = test_oem_network
++TESTS = test_oem_network test_dns_proxy
+ 
+-all: $(TEST)
++all: $(TESTS)
+ 
+-$(TEST): $(TEST).c ../oem_network.c ../oem_network.h gutil_log.h
+-	$(CC) $(CFLAGS) $(TEST).c ../oem_network.c -o $@ $(LIBS)
++test_oem_network: test_oem_network.c ../oem_network.c ../oem_network.h gutil_log.h
++	$(CC) $(CFLAGS) test_oem_network.c ../oem_network.c -o $@ $(LIBS)
+ 
+-run: $(TEST)
+-	./$(TEST)
++test_dns_proxy: test_dns_proxy.c ../dns_proxy.c ../dns_proxy.h gutil_log.h
++	$(CC) $(CFLAGS) test_dns_proxy.c -o $@ $(LIBS)
+ 
+-valgrind: $(TEST)
+-	valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite ./$(TEST)
++run: $(TESTS)
++	for t in $(TESTS); do ./$$t || exit 1; done
++
++valgrind: $(TESTS)
++	for t in $(TESTS); do valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite ./$$t || exit 1; done
+ 
+ clean:
+-	rm -f $(TEST)
++	rm -f $(TESTS)
+diff --git a/unit/test_dns_proxy.c b/unit/test_dns_proxy.c
+new file mode 100644
+index 0000000..4cbc851
+--- /dev/null
++++ b/unit/test_dns_proxy.c
+@@ -0,0 +1,247 @@
++/*
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * You may use this file under the terms of BSD license, see LICENSE.
++ */
++
++/* The handlers are static: test them from the same translation unit */
++#include "../dns_proxy.c"
++
++#include <sys/socket.h>
++
++typedef struct test_hostent {
++    int code;
++    char* name;
++    GPtrArray* aliases;     /* char* */
++    guint32 addrtype;
++    guint32 addrlen;
++    GPtrArray* addrs;       /* GBytes* */
++} TestHostent;
++
++static
++void
++test_hostent_free(
++    TestHostent* he)
++{
++    g_free(he->name);
++    g_ptr_array_unref(he->aliases);
++    g_ptr_array_unref(he->addrs);
++    g_free(he);
++}
++
++static
++gboolean
++read_exact(
++    int fd,
++    void* buf,
++    size_t len)
++{
++    char* p = buf;
++
++    while (len > 0) {
++        ssize_t got = read(fd, p, len);
++
++        if (got <= 0)
++            return FALSE;
++        p += got;
++        len -= (size_t) got;
++    }
++    return TRUE;
++}
++
++static
++gboolean
++read_u32(
++    int fd,
++    guint32* value)
++{
++    guint32 be;
++
++    if (!read_exact(fd, &be, sizeof(be)))
++        return FALSE;
++    *value = ntohl(be);
++    return TRUE;
++}
++
++/* What bionic's android_read_hostent() reads, in the same order */
++static
++TestHostent*
++run_command(
++    const char* command)
++{
++    TestHostent* he = g_new0(TestHostent, 1);
++    char* cmd = g_strdup(command);
++    char code[5] = { 0 };
++    guint32 size;
++    int sv[2];
++
++    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
++    dispatch_command(sv[0], cmd);
++    close(sv[0]);
++    g_free(cmd);
++
++    he->aliases = g_ptr_array_new_with_free_func(g_free);
++    he->addrs = g_ptr_array_new_with_free_func((GDestroyNotify) g_bytes_unref);
++    he->code = -1;
++    if (!read_exact(sv[1], code, 4)) {
++        close(sv[1]);
++        return he;
++    }
++    g_assert_cmpint(code[3], ==, ' ');
++    he->code = atoi(code);
++    if (he->code != DNS_PROXY_QUERY_RESULT) {
++        /* Nothing follows the code */
++        g_assert_false(read_exact(sv[1], &size, 1));
++        close(sv[1]);
++        return he;
++    }
++
++    g_assert_true(read_u32(sv[1], &size));
++    if (size) {
++        he->name = g_malloc(size);
++        g_assert_true(read_exact(sv[1], he->name, size));
++        g_assert_cmpint(he->name[size - 1], ==, '\0');
++    }
++    for (;;) {
++        char* alias;
++
++        g_assert_true(read_u32(sv[1], &size));
++        if (!size)
++            break;
++        alias = g_malloc(size);
++        g_assert_true(read_exact(sv[1], alias, size));
++        g_assert_cmpint(alias[size - 1], ==, '\0');
++        g_ptr_array_add(he->aliases, alias);
++    }
++    g_assert_true(read_u32(sv[1], &he->addrtype));
++    g_assert_true(read_u32(sv[1], &he->addrlen));
++    for (;;) {
++        guint8* addr;
++
++        g_assert_true(read_u32(sv[1], &size));
++        if (!size)
++            break;
++        g_assert_cmpuint(size, ==, he->addrlen);
++        addr = g_malloc(size);
++        g_assert_true(read_exact(sv[1], addr, size));
++        g_ptr_array_add(he->addrs, g_bytes_new_take(addr, size));
++    }
++    /* And nothing after the list's end */
++    g_assert_false(read_exact(sv[1], &size, 1));
++    close(sv[1]);
++    return he;
++}
++
++static
++void
++assert_one_addr(
++    const TestHostent* he,
++    int af,
++    const char* text)
++{
++    guint8 want[16];
++    gsize len = 0;
++    const guint8* got;
++
++    g_assert_cmpint(inet_pton(af, text, want), ==, 1);
++    g_assert_cmpuint(he->addrs->len, >=, 1);
++    got = g_bytes_get_data(he->addrs->pdata[0], &len);
++    g_assert_cmpuint(len, ==, (af == AF_INET) ? 4 : 16);
++    g_assert_cmpmem(got, len, want, len);
++}
++
++static
++void
++test_ipv4_literal(
++    void)
++{
++    TestHostent* he = run_command("gethostbyname 0 127.0.0.1 2");
++
++    g_assert_cmpint(he->code, ==, DNS_PROXY_QUERY_RESULT);
++    g_assert_cmpstr(he->name, ==, "127.0.0.1");
++    g_assert_cmpuint(he->addrtype, ==, AF_INET);
++    g_assert_cmpuint(he->addrlen, ==, 4);
++    g_assert_cmpuint(he->addrs->len, ==, 1);
++    assert_one_addr(he, AF_INET, "127.0.0.1");
++    test_hostent_free(he);
++}
++
++static
++void
++test_ipv6_literal(
++    void)
++{
++    TestHostent* he = run_command("gethostbyname 100 ::1 10");
++
++    g_assert_cmpint(he->code, ==, DNS_PROXY_QUERY_RESULT);
++    g_assert_cmpuint(he->addrtype, ==, AF_INET6);
++    g_assert_cmpuint(he->addrlen, ==, 16);
++    g_assert_cmpuint(he->addrs->len, ==, 1);
++    assert_one_addr(he, AF_INET6, "::1");
++    test_hostent_free(he);
++}
++
++/* From /etc/hosts, no DNS needed */
++static
++void
++test_localhost(
++    void)
++{
++    TestHostent* he = run_command("gethostbyname 0 localhost 2");
++
++    g_assert_cmpint(he->code, ==, DNS_PROXY_QUERY_RESULT);
++    g_assert_nonnull(he->name);
++    g_assert_cmpuint(he->addrtype, ==, AF_INET);
++    g_assert_cmpuint(he->addrlen, ==, 4);
++    g_assert_cmpuint(he->addrs->len, >=, 1);
++    test_hostent_free(he);
++}
++
++static
++void
++test_failures(
++    void)
++{
++    static const char* bad[] = {
++        "gethostbyname",
++        "gethostbyname 0",
++        "gethostbyname 0 localhost",
++        "gethostbyname 0 ^ 2",
++        "gethostbyname 0 localhost 7",
++        "gethostbyname 0 localhost -1",
++        "gethostbyname 0 localhost x",
++        "gethostbyname 0 localhost 99999999999",
++        "gethostbyname 0 no-such-host.invalid 2",
++    };
++    guint i;
++
++    for (i = 0; i < G_N_ELEMENTS(bad); i++) {
++        TestHostent* he = run_command(bad[i]);
++
++        g_assert_cmpint(he->code, ==, DNS_PROXY_OPERATION_FAILED);
++        test_hostent_free(he);
++    }
++}
++
++/* A command nobody handles gets no answer, as before */
++static
++void
++test_unknown_command(
++    void)
++{
++    TestHostent* he = run_command("gethostbyaddr 0 1.2.3.4");
++
++    g_assert_cmpint(he->code, ==, -1);
++    test_hostent_free(he);
++}
++
++int main(int argc, char* argv[])
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/dns/gethostbyname/ipv4_literal", test_ipv4_literal);
++    g_test_add_func("/dns/gethostbyname/ipv6_literal", test_ipv6_literal);
++    g_test_add_func("/dns/gethostbyname/localhost", test_localhost);
++    g_test_add_func("/dns/gethostbyname/failures", test_failures);
++    g_test_add_func("/dns/unknown_command", test_unknown_command);
++    return g_test_run();
++}
