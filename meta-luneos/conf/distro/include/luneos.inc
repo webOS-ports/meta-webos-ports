@@ -149,6 +149,17 @@ KERNEL_MODULE_PROBECONF:append:qemux86-64 = " vboxvideo"
 module_conf_vboxvideo:qemux86 = "blacklist vboxvideo"
 module_conf_vboxvideo:qemux86-64 = "blacklist vboxvideo"
 
+# The emulator boots through the mainline initramfs (initramfs-scripts-simple,
+# bundled into the kernel, which syslinux then loads), so that the rootfs can
+# be read-only with /var and /home on the luneos-data partition
+# (luneos-image.wks). The kernel has its disk and ext4 drivers built in.
+INITRAMFS_IMAGE:qemux86-64 = "initramfs-simple-image"
+INITRAMFS_IMAGE_BUNDLE:qemux86-64 = "1"
+# And that layout, which is LuneOS's own: oe-core's qemux86-64.conf sets
+# WKS_FILE ?= "qemux86-directdisk.wks", and as the machine is parsed before the
+# image, luneos-image.inc's own ?= never took effect.
+WKS_FILE:qemux86-64 = "luneos-image.wks"
+
 USER_CLASSES ?= ""
 
 # Configure Bluetooth service classes we want to support
@@ -327,6 +338,8 @@ WEBOS_LS2_CONF_VALIDATE_SKIP_GROUP = " \
 #   fingerprint.identify          webos-fingerprint-adapter (MACHINE_FEATURES
 #                                 fingerprint), once herrie/identify-group is in
 #   fingerprint.operation         webos-fingerprint-adapter, as above
+#   fmradio.operation             org.webosports.service.fmradio (MACHINE_FEATURES
+#                                 fm-radio): the Music app's FM radio
 #   killswitch.query              org.webosports.service.killswitch
 #                                 (MACHINE_FEATURES killswitch)
 #   office.operation              org.webosports.service.office (no image yet):
@@ -338,6 +351,7 @@ WEBOS_LS2_CONF_VALIDATE_SKIP_GROUP += " \
     filemanager-service.operation \
     fingerprint.identify \
     fingerprint.operation \
+    fmradio.operation \
     killswitch.query \
     office.operation \
 "

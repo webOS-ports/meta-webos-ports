@@ -20,7 +20,14 @@
 # Persisting means the rules are in force even on a boot where this service runs
 # late or not at all, and regenerating each boot keeps them correct if the
 # vendor partition is ever replaced.
-OUT=/etc/udev/rules.d/70-android.rules
+#
+# Persistent, but not on the rootfs: the file lives in /var, and the package
+# ships /etc/udev/rules.d/70-android.rules as a link to it. /var is bound from
+# the data partition by the initramfs, before udev starts, so the coldplug sees
+# the last boot's rules exactly as it did when this wrote into /etc - and a
+# read-only rootfs is never written.
+OUT=/var/lib/halium-udev-rules/70-android.rules
+LINK=/etc/udev/rules.d/70-android.rules
 
 # --container-ueventd: write only the container's ueventd rules (see the end of
 # this script), from the Android container's pre-start hook. That runs after
@@ -49,7 +56,7 @@ SRC="/system/etc/ueventd.rc /ueventd.rc
      /ueventd.*.rc /vendor/ueventd.*.rc
      /var/lib/lxc/android/rootfs/ueventd.rc /var/lib/lxc/android/rootfs/ueventd.*.rc"
 
-[ "$MODE" = udev ] && mkdir -p /etc/udev/rules.d
+[ "$MODE" = udev ] && mkdir -p "${OUT%/*}"
 
 # Wait for the Android tree, bounded.
 #
@@ -91,7 +98,7 @@ COVERED=$(mktemp 2>/dev/null || echo /tmp/.hur_covered)
 : > "$COVERED"
 for existing in /lib/udev/rules.d/*.rules /etc/udev/rules.d/*.rules; do
     [ -e "$existing" ] || continue
-    [ "$existing" = "$OUT" ] && continue
+    [ "$existing" = "$LINK" ] || [ "$existing" = "$OUT" ] && continue
     sed -n 's/.*KERNEL=="\([^"]*\)".*/\1/p' "$existing" >> "$COVERED" 2>/dev/null
 done
 sort -u "$COVERED" -o "$COVERED" 2>/dev/null
@@ -108,7 +115,7 @@ sort -u "$COVERED" -o "$COVERED" 2>/dev/null
 GLOBS=$(mktemp 2>/dev/null || echo /tmp/.hur_globs)
 for existing in /lib/udev/rules.d/*.rules /etc/udev/rules.d/*.rules; do
     [ -e "$existing" ] || continue
-    [ "$existing" = "$OUT" ] && continue
+    [ "$existing" = "$LINK" ] || [ "$existing" = "$OUT" ] && continue
     grep -E '(OWNER|GROUP|MODE)=' "$existing" 2>/dev/null \
       | sed -n 's/.*KERNEL=="\([^"]*\)".*/\1/p'
 done | tr '|' '\n' | grep '[][*?]' | grep -vx '\*' | sort -u > "$GLOBS"
@@ -267,6 +274,26 @@ INITPERMS=$(mktemp 2>/dev/null || echo /tmp/.hur_initperms)
 # partition's file is left alone.
 if [ "$MODE" = container ]; then
     ODMRC=/odm/etc/ueventd.rc
+
+    # Where the device has no ODM partition, /odm is a directory of our rootfs.
+    # Writing there wrote the rootfs at every container start, and a read-only
+    # rootfs refuses it. Give /odm a copy in memory instead and write into that:
+    # whatever the image keeps in /odm (bullhead and mako ship files there) is
+    # copied along, and the container's bind of /odm (lxc-config) then sees the
+    # copy, since mount-android.sh and this hook both run before LXC sets up its
+    # mounts. A real ODM partition is a mount point and keeps the old rule below:
+    # read-only, so left alone. The next container start finds the copy already
+    # mounted - a writable mount point - and just rewrites the file.
+    ODMRUN=/run/halium-odm
+    if [ -d /odm ] && ! mountpoint -q /odm 2>/dev/null; then
+        if mkdir -p "$ODMRUN" && cp -a /odm/. "$ODMRUN"/ &&
+           mount --bind "$ODMRUN" /odm; then
+            echo "halium-udev-rules: /odm is now a copy in $ODMRUN"
+        else
+            echo "halium-udev-rules: WARNING: could not move /odm to $ODMRUN" >&2
+        fi
+    fi
+
     if [ -d /odm ] && [ -w /odm ] && { [ ! -e "$ODMRC" ] || head -n 1 "$ODMRC" | grep -qxF "$ODMMARK"; }; then
         if [ -s "$INITPERMS" ]; then
             mkdir -p /odm/etc
@@ -366,7 +393,8 @@ rm -f "$COVERED" "$GLOBS" "$INITPERMS"
 
 COUNT=$(grep -c '^ACTION' "$OUT" 2>/dev/null)
 if [ "${COUNT:-0}" -eq 0 ]; then
-    rm -f "$OUT"
+    # Emptied, not removed: the link in /etc points here.
+    : > "$OUT"
     echo "halium-udev-rules: existing rules already cover every node, nothing added"
     exit 0
 fi

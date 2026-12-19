@@ -67,22 +67,35 @@ python verify_acg () {
         bb.note("LS2 hub config not found, ACG verification skipped")
 }
 
-# A hook function to support read-only-rootfs IMAGE_FEATURES
+# A hook function to support read-only-rootfs IMAGE_FEATURES.
+#
+# oe-core's read_only_rootfs_hook sets / to "ro" in fstab only on a line that
+# starts with /dev/root, as did the webOS original of this hook. Ours starts
+# with "rootfs" (base-files' fstab in meta-luneos), so the feature left /
+# at "defaults", and systemd-remount-fs mounted it read-write again right
+# after the initramfs had mounted it read-only (seen on q25, December 2026).
+# Like oe-core, this also sets the root's fsck pass to 0. The rcS part of the
+# original went: it is for sysvinit, which oe-core's hook covers.
 webos_read_only_rootfs_hook () {
-    set -x
-    # Tweak the mount option and fs_passno for rootfs in fstab
-    sed -i -e '/^[#[:space:]]*\/dev\/root/{s/rw/ro/;s/\([[:space:]]*[[:digit:]]\)\([[:space:]]*\)[[:digit:]]$/\1\20/}' ${IMAGE_ROOTFS}/etc/fstab
+    sed -i -e '/^rootfs[[:space:]]\+\/[[:space:]]/{s/defaults/ro/;s/\([[:space:]]*[[:digit:]]\)\([[:space:]]*\)[[:digit:]]$/\1\20/}' \
+        ${IMAGE_ROOTFS}${sysconfdir}/fstab
+    if ! grep -qE '^rootfs[[:space:]]+/[[:space:]]+[^[:space:]]+[[:space:]]+ro[[:space:]]+[0-9]+[[:space:]]+0$' \
+            ${IMAGE_ROOTFS}${sysconfdir}/fstab; then
+        bbfatal "read-only-rootfs: no read-only / in ${sysconfdir}/fstab"
+    fi
 
-    # Change the value of ROOTFS_READ_ONLY in /etc/default/rcS to yes
-    if [ -e ${IMAGE_ROOTFS}/etc/default/rcS ]; then
-         sed -i 's/ROOTFS_READ_ONLY=no/ROOTFS_READ_ONLY=yes/' ${IMAGE_ROOTFS}/etc/default/rcS
-         verifystring=`grep ROOTFS_READ_ONLY ${IMAGE_ROOTFS}/etc/default/rcS | sed -e 's:^[ \t]*::' | sed -e 's:[ \t].*$::' `
-         if [ "X$verifystring" != "XROOTFS_READ_ONLY=yes" ]; then
-             bbfatal "Failed to change ROOTFS_READ_ONLY settings in ${IMAGE_ROOTFS}/etc/default/rcS"
-         fi
+    # Without host keys in the image, oe-core's hook (which runs after this
+    # one) switches sshd to sshd_config_readonly and appends
+    # SYSCONFDIR=${SYSCONFDIR:-/var/run/ssh} to /etc/default/ssh. Set ours
+    # first, so it keeps the persistent directory the openssh bbappend puts
+    # the HostKey lines in (OPENSSH_HOST_KEY_DIR_READONLY_CONFIG), and not a
+    # tmpfs that would make new host keys at every boot.
+    if [ -d ${IMAGE_ROOTFS}${sysconfdir}/ssh ] && [ ! -e ${IMAGE_ROOTFS}${sysconfdir}/ssh/ssh_host_rsa_key ]; then
+        install -d ${IMAGE_ROOTFS}${sysconfdir}/default
+        echo "SYSCONFDIR=${localstatedir}/lib/ssh" >> ${IMAGE_ROOTFS}${sysconfdir}/default/ssh
     fi
 }
-ROOTFS_POSTPROCESS_COMMAND += '${@bb.utils.contains("IMAGE_FEATURES", "read-only-rootfs", "webos_read_only_rootfs_hook ; ", "", d)}'
+ROOTFS_POSTPROCESS_COMMAND += '${@bb.utils.contains("IMAGE_FEATURES", "read-only-rootfs", "webos_read_only_rootfs_hook ", "", d)}'
 
 # Luna-service2 services should be executable only by user and group,
 # otherwise it is possible to hijack them with LD_PRELOAD and
