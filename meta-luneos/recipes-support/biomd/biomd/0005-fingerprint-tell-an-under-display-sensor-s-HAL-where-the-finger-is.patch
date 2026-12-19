@@ -1,0 +1,801 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 19 Dec 2026 09:39:35 +0100
+Subject: [PATCH] fingerprint: tell an under-display sensor's HAL where the
+ finger is
+
+An under-display sensor does not look for a finger by itself: Android's
+SystemUI watches the touchscreen and calls ISession::onPointerDown when
+a finger lands on the sensor's circle, onUiReady once it is lit and
+onPointerUp when it leaves. biomd made none of these calls, so on a
+Pixel 6a (Goodix, UNDER_DISPLAY_OPTICAL, IFingerprint v3) enroll() was
+accepted and then nothing happened, however long a finger was held on
+the sensor: the HAL logged no touch and did not light the sensor. Its
+own touch handler (persist.vendor.udfps.fps_touch_handler_supported) is
+not enabled on that phone, although getSensorProps sets
+halHandlesDisplayTouches.
+
+For UNDER_DISPLAY_OPTICAL and _ULTRASONIC sensors biomd now reads every
+direct multitouch device, without grabbing it, while an enrollment or
+authentication runs. The first contact inside the circle getSensorProps
+gives is followed: onPointerDownWithContext (onPointerDown on version 1
+HALs), then onUiReady for an optical sensor; onPointerUpWithContext
+(onPointerUp) when it lifts or moves out. Watching stops when the
+operation ends: enrolment complete, authenticated, an error, lockout or
+cancel. The sensor's location is in display pixels and the touchscreen
+coordinates are taken to be the same, as they are on the Pixel 6a
+(0-1079 by 0-2399 on a 1080x2400 panel); the ranges are logged, with a
+warning when the sensor falls outside them.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile                      |   1 +
+ include/udfps_touch.h         |  56 +++++
+ src/fingerprint_binder_aidl.c | 181 ++++++++++++++-
+ src/udfps_touch.c             | 402 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 639 insertions(+), 1 deletion(-)
+ create mode 100644 include/udfps_touch.h
+ create mode 100644 src/udfps_touch.c
+
+diff --git a/Makefile b/Makefile
+index 1205c58..ce1434f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -38,6 +38,7 @@ SOURCES = src/biomd.c \
+           src/fingerprint_binder_hidl.c \
+           src/fingerprint_aidl_backend.c \
+           src/fingerprint_binder_aidl.c \
++          src/udfps_touch.c \
+           src/database.c \
+           src/fpd_compat.c \
+           src/face.c \
+diff --git a/include/udfps_touch.h b/include/udfps_touch.h
+new file mode 100644
+index 0000000..c24e98e
+--- /dev/null
++++ b/include/udfps_touch.h
+@@ -0,0 +1,56 @@
++/**
++ * SPDX-License-Identifier: GPL-2.0-only
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ */
++
++#ifndef UDFPS_TOUCH_H
++#define UDFPS_TOUCH_H
++
++#include <glib.h>
++
++/*
++ * Watches the touchscreens for a finger on an under-display fingerprint
++ * sensor, which is what Android's SystemUI does for the HAL: the HAL is told
++ * when a finger lands on the sensor's circle and when it leaves.
++ *
++ * Every direct multitouch device (INPUT_PROP_DIRECT with ABS_MT_POSITION_X/Y,
++ * slot protocol) is read, without grabbing it, so the compositor still gets
++ * every touch. The sensor's position comes from the HAL in display pixels;
++ * the touchscreen's coordinates are taken to be display pixels too, which
++ * they are on the phones this was written for (a Pixel 6a's runs 0-1079 by
++ * 0-2399 on a 1080x2400 panel). The ranges are logged when watching starts,
++ * so a panel where they differ shows up.
++ *
++ * Only one finger is followed at a time: the first contact that lands
++ * inside the circle, until it lifts or moves out of it.
++ */
++
++typedef struct UdfpsTouch UdfpsTouch;
++
++typedef struct {
++    /* a finger landed on the sensor; x, y in touchscreen coordinates,
++     * minor and major as the touchscreen reports them, 0 if it does not */
++    void (*down)(gpointer user_data, gint32 pointer_id, float x, float y,
++                 float minor, float major);
++    /* that finger lifted or left the sensor */
++    void (*up)(gpointer user_data, gint32 pointer_id, float x, float y,
++               float minor, float major);
++} UdfpsTouchCallbacks;
++
++/* the sensor's centre and radius, in display pixels */
++UdfpsTouch* udfps_touch_new(gint32 x, gint32 y, gint32 radius,
++                            const UdfpsTouchCallbacks* callbacks, gpointer user_data);
++
++/* starts reading the touchscreens; FALSE if there is none. Calling it while
++ * already watching does nothing and returns TRUE */
++gboolean udfps_touch_start(UdfpsTouch* self);
++
++/* stops reading them. A finger still down is forgotten without an up: this
++ * is for when the operation has ended, and the HAL no longer listens */
++void udfps_touch_stop(UdfpsTouch* self);
++
++gboolean udfps_touch_is_watching(const UdfpsTouch* self);
++
++void udfps_touch_free(UdfpsTouch* self);
++
++#endif /* UDFPS_TOUCH_H */
+diff --git a/src/fingerprint_binder_aidl.c b/src/fingerprint_binder_aidl.c
+index 06b107b..6f47556 100644
+--- a/src/fingerprint_binder_aidl.c
++++ b/src/fingerprint_binder_aidl.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "fingerprint_binder_aidl.h"
++#include "udfps_touch.h"
+ #include <sys/stat.h>
+ #include <string.h>
+ #include <stdio.h>
+@@ -56,8 +57,22 @@ enum SessionAidlFunctions {
+     SESSION_INVALIDATE_AUTHENTICATOR_ID,                    /* 9 */
+     SESSION_RESET_LOCKOUT,                                  /* 10 */
+     SESSION_CLOSE,                                          /* 11 */
++    SESSION_ON_POINTER_DOWN,                                /* 12 */
++    SESSION_ON_POINTER_UP,                                  /* 13 */
++    SESSION_ON_UI_READY,                                    /* 14 */
++    /* version 2 */
++    SESSION_AUTHENTICATE_WITH_CONTEXT,                      /* 15 */
++    SESSION_ENROLL_WITH_CONTEXT,                            /* 16 */
++    SESSION_DETECT_INTERACTION_WITH_CONTEXT,                /* 17 */
++    SESSION_ON_POINTER_DOWN_WITH_CONTEXT,                   /* 18 */
++    SESSION_ON_POINTER_UP_WITH_CONTEXT,                     /* 19 */
++    SESSION_ON_CONTEXT_CHANGED,                             /* 20 */
+ };
+ 
++/* android.hardware.biometrics.fingerprint.FingerprintSensorType */
++#define AIDL_SENSOR_UNDER_DISPLAY_ULTRASONIC    2
++#define AIDL_SENSOR_UNDER_DISPLAY_OPTICAL       3
++
+ /* android.hardware.biometrics.common.ICancellationSignal */
+ enum CancellationAidlFunctions {
+     CANCELLATION_CANCEL = GBINDER_FIRST_CALL_TRANSACTION,   /* 1 */
+@@ -199,6 +214,11 @@ struct _BiomFingerprintAidl {
+     gboolean hal_handles_display_touches;
+     gboolean hal_controls_illumination;
+ 
++    /* under-display sensors: the touches on the sensor, while an
++     * enrollment or authentication runs */
++    UdfpsTouch* udfps;
++    gint64 udfps_gesture_start_ms;
++
+     /* enrollment in progress, waiting for onChallengeGenerated */
+     gboolean enroll_pending;
+     gchar* enroll_password;
+@@ -816,6 +836,140 @@ fingerprint_aidl_gatekeeper_verify(BiomFingerprintAidl* self, guint32 uid, guint
+     return success;
+ }
+ 
++/*
++ * The finger on an under-display sensor, as Android's SystemUI reports it:
++ * onPointerDown when it lands on the sensor, onUiReady once the sensor is
++ * lit, onPointerUp when it leaves. Without these an optical HAL that does
++ * not read the touchscreen itself waits for a finger that never comes.
++ *
++ * Version 2 HALs get the *WithContext calls, which is what current Android
++ * sends; version 1 has only the plain ones.
++ *
++ * PointerContext { int pointerId; float x; float y; float minor;
++ *     float major; float orientation; boolean isAod; long time;
++ *     long gestureStart; }, times in milliseconds of uptime
++ */
++static void
++fingerprint_aidl_write_pointer_context(GBinderWriter* writer, gint32 pointer_id,
++                                       float x, float y, float minor, float major,
++                                       gint64 time_ms, gint64 gesture_start_ms)
++{
++    GBinderWriter ctx;
++
++    gbinder_writer_start_parcelable(writer, &ctx);
++    gbinder_writer_append_int32(&ctx, pointer_id);
++    gbinder_writer_append_float(&ctx, x);
++    gbinder_writer_append_float(&ctx, y);
++    gbinder_writer_append_float(&ctx, minor);
++    gbinder_writer_append_float(&ctx, major);
++    gbinder_writer_append_float(&ctx, 0.0f);    /* orientation */
++    gbinder_writer_append_int32(&ctx, 0);       /* isAod */
++    gbinder_writer_append_int64(&ctx, time_ms);
++    gbinder_writer_append_int64(&ctx, gesture_start_ms);
++    gbinder_writer_finish_parcelable(&ctx);
++}
++
++static void
++fingerprint_aidl_udfps_down(gpointer user_data, gint32 pointer_id, float x, float y,
++                            float minor, float major)
++{
++    BiomFingerprintAidl* self = (BiomFingerprintAidl*) user_data;
++    GBinderLocalRequest* req;
++    GBinderWriter writer;
++    gint64 now_ms = g_get_monotonic_time() / 1000;
++
++    if (!self->session_client)
++        return;
++
++    g_debug("udfps: finger down at %.0f,%.0f (pointer %d, major %.0f, minor %.0f)",
++            x, y, pointer_id, major, minor);
++    self->udfps_gesture_start_ms = now_ms;
++
++    if (self->hal_version >= 2) {
++        /* void onPointerDownWithContext(in PointerContext context); */
++        req = gbinder_client_new_request2(self->session_client,
++                                          SESSION_ON_POINTER_DOWN_WITH_CONTEXT);
++        gbinder_local_request_init_writer(req, &writer);
++        fingerprint_aidl_write_pointer_context(&writer, pointer_id, x, y, minor, major,
++                                               now_ms, now_ms);
++        fingerprint_aidl_call_void(self->session_client, SESSION_ON_POINTER_DOWN_WITH_CONTEXT,
++                                   req, "ISession::onPointerDownWithContext");
++    } else {
++        /* void onPointerDown(in int pointerId, in int x, in int y,
++         *                    in float minor, in float major); */
++        req = gbinder_client_new_request2(self->session_client, SESSION_ON_POINTER_DOWN);
++        gbinder_local_request_init_writer(req, &writer);
++        gbinder_writer_append_int32(&writer, pointer_id);
++        gbinder_writer_append_int32(&writer, (gint32) x);
++        gbinder_writer_append_int32(&writer, (gint32) y);
++        gbinder_writer_append_float(&writer, minor);
++        gbinder_writer_append_float(&writer, major);
++        fingerprint_aidl_call_void(self->session_client, SESSION_ON_POINTER_DOWN,
++                                   req, "ISession::onPointerDown");
++    }
++
++    /* an optical sensor needs the finger lit. Where the HAL lights it
++     * (halControlsIllumination) it is ready as soon as the finger is down;
++     * where the framework would have to, there is no one to do it on
++     * LuneOS yet, and the HAL is told it is ready all the same */
++    if (self->sensor_type == AIDL_SENSOR_UNDER_DISPLAY_OPTICAL) {
++        if (!self->hal_controls_illumination)
++            g_debug("udfps: the HAL does not light the sensor itself; nothing else does");
++        /* void onUiReady(); */
++        req = gbinder_client_new_request2(self->session_client, SESSION_ON_UI_READY);
++        fingerprint_aidl_call_void(self->session_client, SESSION_ON_UI_READY,
++                                   req, "ISession::onUiReady");
++    }
++}
++
++static void
++fingerprint_aidl_udfps_up(gpointer user_data, gint32 pointer_id, float x, float y,
++                          float minor, float major)
++{
++    BiomFingerprintAidl* self = (BiomFingerprintAidl*) user_data;
++    GBinderLocalRequest* req;
++    GBinderWriter writer;
++
++    if (!self->session_client)
++        return;
++
++    g_debug("udfps: finger up (pointer %d)", pointer_id);
++
++    if (self->hal_version >= 2) {
++        /* void onPointerUpWithContext(in PointerContext context); */
++        req = gbinder_client_new_request2(self->session_client,
++                                          SESSION_ON_POINTER_UP_WITH_CONTEXT);
++        gbinder_local_request_init_writer(req, &writer);
++        fingerprint_aidl_write_pointer_context(&writer, pointer_id, x, y, minor, major,
++                                               g_get_monotonic_time() / 1000,
++                                               self->udfps_gesture_start_ms);
++        fingerprint_aidl_call_void(self->session_client, SESSION_ON_POINTER_UP_WITH_CONTEXT,
++                                   req, "ISession::onPointerUpWithContext");
++    } else {
++        /* void onPointerUp(in int pointerId); */
++        req = gbinder_client_new_request2(self->session_client, SESSION_ON_POINTER_UP);
++        gbinder_local_request_init_writer(req, &writer);
++        gbinder_writer_append_int32(&writer, pointer_id);
++        fingerprint_aidl_call_void(self->session_client, SESSION_ON_POINTER_UP,
++                                   req, "ISession::onPointerUp");
++    }
++}
++
++/* an enrollment or authentication has started in the HAL */
++static void
++fingerprint_aidl_udfps_start(BiomFingerprintAidl* self)
++{
++    if (self->udfps && !udfps_touch_start(self->udfps))
++        g_warning("udfps: cannot watch the touchscreen; the sensor will not see a finger");
++}
++
++/* it has ended: finished, failed or cancelled */
++static void
++fingerprint_aidl_udfps_stop(BiomFingerprintAidl* self)
++{
++    udfps_touch_stop(self->udfps);
++}
++
+ static void
+ fingerprint_aidl_take_cancel_signal(BiomFingerprintAidl* self, GBinderReader* reader)
+ {
+@@ -853,6 +1007,7 @@ fingerprint_aidl_send_enroll(BiomFingerprintAidl* self, const AidlHardwareAuthTo
+ 
+     if (fingerprint_aidl_reply_ok(reply, status, &reader, "ISession::enroll")) {
+         fingerprint_aidl_take_cancel_signal(self, &reader);
++        fingerprint_aidl_udfps_start(self);
+         success = TRUE;
+     }
+ 
+@@ -1011,6 +1166,8 @@ fingerprint_aidl_handle_error(BiomFingerprintAidl* self, GBinderReader* reader)
+ 
+         g_debug("onError error: %d, vendor_code: %d", error, vendor_code);
+ 
++        /* every error ends the operation */
++        fingerprint_aidl_udfps_stop(self);
+         fingerprint_aidl_schedule_revoke(self);
+ 
+         if (self->callbacks.error)
+@@ -1037,8 +1194,10 @@ fingerprint_aidl_handle_enrollment_progress(BiomFingerprintAidl* self, GBinderRe
+         g_debug("onEnrollmentProgress enrollment_id: %d, remaining: %d",
+                 enrollment_id, remaining);
+ 
+-        if (remaining == 0)
++        if (remaining == 0) {
++            fingerprint_aidl_udfps_stop(self);
+             fingerprint_aidl_schedule_revoke(self);
++        }
+ 
+         if (self->callbacks.enroll_result)
+             self->callbacks.enroll_result(self->user_data, (guint32)enrollment_id,
+@@ -1059,6 +1218,7 @@ fingerprint_aidl_handle_authentication_succeeded(BiomFingerprintAidl* self, GBin
+     /* void onAuthenticationSucceeded(in int enrollmentId, in HardwareAuthToken hat); */
+     if (gbinder_reader_read_int32(reader, &enrollment_id)) {
+         g_debug("onAuthenticationSucceeded enrollment_id: %d", enrollment_id);
++        fingerprint_aidl_udfps_stop(self);
+ 
+         if (self->callbacks.authenticated)
+             self->callbacks.authenticated(self->user_data, (guint32)enrollment_id, 0);
+@@ -1167,6 +1327,7 @@ fingerprint_aidl_session_callback(GBinderLocalObject* obj, GBinderRemoteRequest*
+         case CB_ON_LOCKOUT_PERMANENT:
+             /* lockout is part of Error on HIDL */
+             g_debug("onLockout (code %u)", code);
++            fingerprint_aidl_udfps_stop(self);
+             if (self->callbacks.error)
+                 self->callbacks.error(self->user_data, FINGERPRINT_ERROR_LOCKOUT, 0);
+             *status = GBINDER_STATUS_OK;
+@@ -1502,6 +1663,20 @@ fingerprint_aidl_init(const FingerprintAidlCallbacks* callbacks, gpointer user_d
+ 
+     self->sensor_id = fingerprint_aidl_get_sensor_id(self);
+ 
++    if (self->sensor_type == AIDL_SENSOR_UNDER_DISPLAY_OPTICAL ||
++        self->sensor_type == AIDL_SENSOR_UNDER_DISPLAY_ULTRASONIC) {
++        static const UdfpsTouchCallbacks udfps_callbacks = {
++            fingerprint_aidl_udfps_down,
++            fingerprint_aidl_udfps_up,
++        };
++
++        self->udfps = udfps_touch_new(self->sensor_x, self->sensor_y, self->sensor_radius,
++                                      &udfps_callbacks, self);
++        if (!self->udfps)
++            g_warning("udfps: the HAL gave no usable sensor location; the sensor "
++                      "will not see a finger");
++    }
++
+     if (!fingerprint_aidl_create_session(self)) {
+         g_warning("Failed to open an AIDL fingerprint session");
+         fingerprint_aidl_cleanup(self);
+@@ -1626,6 +1801,7 @@ fingerprint_aidl_perform_authentication(BiomFingerprintAidl* self)
+ 
+     if (fingerprint_aidl_reply_ok(reply, status, &reader, "ISession::authenticate")) {
+         fingerprint_aidl_take_cancel_signal(self, &reader);
++        fingerprint_aidl_udfps_start(self);
+         success = TRUE;
+     }
+ 
+@@ -1659,6 +1835,8 @@ fingerprint_aidl_cancel_operation(BiomFingerprintAidl* self)
+         return TRUE;
+     }
+ 
++    fingerprint_aidl_udfps_stop(self);
++
+     if (!self->cancel_client) {
+         g_debug("No operation to cancel");
+         return FALSE;
+@@ -1709,6 +1887,7 @@ fingerprint_aidl_cleanup(BiomFingerprintAidl* self)
+     self->enroll_idle_id = self->revoke_idle_id = 0;
+     self->enroll_pending = FALSE;
+     fingerprint_aidl_forget_password(self);
++    g_clear_pointer(&self->udfps, udfps_touch_free);
+ 
+     if (self->session_client) {
+         /* void close(); */
+diff --git a/src/udfps_touch.c b/src/udfps_touch.c
+new file mode 100644
+index 0000000..2631757
+--- /dev/null
++++ b/src/udfps_touch.c
+@@ -0,0 +1,402 @@
++/**
++ * SPDX-License-Identifier: GPL-2.0-only
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ */
++
++#include "udfps_touch.h"
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <linux/input.h>
++
++#define INPUT_DIR       "/dev/input"
++#define MAX_SLOTS       32
++
++#define BITS_PER_LONG   (sizeof(unsigned long) * CHAR_BIT)
++#define NLONGS(n)       (((n) + BITS_PER_LONG - 1) / BITS_PER_LONG)
++#define TEST_BIT(b, a)  (((a)[(b) / BITS_PER_LONG] >> ((b) % BITS_PER_LONG)) & 1UL)
++
++typedef struct {
++    gint32 tracking_id;     /* -1: no contact in this slot */
++    gint32 x, y;
++    gint32 major, minor;
++} UdfpsSlot;
++
++typedef struct {
++    UdfpsTouch* owner;
++    int fd;
++    GIOChannel* channel;
++    guint watch_id;
++    gchar* path;
++    int nslots;
++    int slot;
++    gboolean dropped;       /* SYN_DROPPED: skip until the next SYN_REPORT */
++    UdfpsSlot slots[MAX_SLOTS];
++} UdfpsDevice;
++
++struct UdfpsTouch {
++    gint32 x, y, radius;
++    UdfpsTouchCallbacks callbacks;
++    gpointer user_data;
++
++    GPtrArray* devices;     /* UdfpsDevice*, while watching */
++
++    /* the finger being followed */
++    UdfpsDevice* down_dev;
++    int down_slot;
++};
++
++static gboolean
++udfps_touch_inside(const UdfpsTouch* self, gint32 x, gint32 y)
++{
++    gint64 dx = (gint64) x - self->x;
++    gint64 dy = (gint64) y - self->y;
++    gint64 r = self->radius;
++
++    return dx * dx + dy * dy <= r * r;
++}
++
++static void
++udfps_touch_report_up(UdfpsTouch* self)
++{
++    const UdfpsSlot* s = &self->down_dev->slots[self->down_slot];
++    int slot = self->down_slot;
++
++    self->down_dev = NULL;
++    self->down_slot = -1;
++
++    if (self->callbacks.up)
++        self->callbacks.up(self->user_data, slot, (float) s->x, (float) s->y,
++                           (float) s->minor, (float) s->major);
++}
++
++/* after a SYN_REPORT: the frame is complete, compare it with the circle */
++static void
++udfps_touch_frame(UdfpsTouch* self, UdfpsDevice* dev)
++{
++    int i;
++
++    if (self->down_dev == dev) {
++        const UdfpsSlot* s = &dev->slots[self->down_slot];
++
++        if (s->tracking_id < 0 || !udfps_touch_inside(self, s->x, s->y)) {
++            udfps_touch_report_up(self);
++            /* the callback may have stopped the watching, and freed dev */
++            if (!self->devices)
++                return;
++        }
++    }
++
++    if (self->down_dev)
++        return;
++
++    for (i = 0; i < dev->nslots; i++) {
++        const UdfpsSlot* s = &dev->slots[i];
++
++        if (s->tracking_id >= 0 && udfps_touch_inside(self, s->x, s->y)) {
++            self->down_dev = dev;
++            self->down_slot = i;
++            if (self->callbacks.down)
++                self->callbacks.down(self->user_data, i, (float) s->x, (float) s->y,
++                                     (float) s->minor, (float) s->major);
++            return;
++        }
++    }
++}
++
++static void
++udfps_touch_event(UdfpsTouch* self, UdfpsDevice* dev, const struct input_event* ev)
++{
++    UdfpsSlot* s;
++
++    if (ev->type == EV_SYN) {
++        if (ev->code == SYN_DROPPED) {
++            /* events were lost; what is down is no longer known */
++            int i;
++
++            dev->dropped = TRUE;
++            if (self->down_dev == dev) {
++                udfps_touch_report_up(self);
++                if (!self->devices)
++                    return;
++            }
++            for (i = 0; i < dev->nslots; i++)
++                dev->slots[i].tracking_id = -1;
++        } else if (ev->code == SYN_REPORT) {
++            if (dev->dropped)
++                dev->dropped = FALSE;
++            else
++                udfps_touch_frame(self, dev);
++        }
++        return;
++    }
++
++    if (ev->type != EV_ABS || dev->dropped)
++        return;
++
++    if (ev->code == ABS_MT_SLOT) {
++        dev->slot = ev->value;
++        return;
++    }
++
++    if (dev->slot < 0 || dev->slot >= dev->nslots)
++        return;
++    s = &dev->slots[dev->slot];
++
++    switch (ev->code) {
++    case ABS_MT_TRACKING_ID:
++        s->tracking_id = ev->value;
++        if (ev->value < 0)
++            s->major = s->minor = 0;
++        break;
++    case ABS_MT_POSITION_X:
++        s->x = ev->value;
++        break;
++    case ABS_MT_POSITION_Y:
++        s->y = ev->value;
++        break;
++    case ABS_MT_TOUCH_MAJOR:
++        s->major = ev->value;
++        break;
++    case ABS_MT_TOUCH_MINOR:
++        s->minor = ev->value;
++        break;
++    default:
++        break;
++    }
++}
++
++static void udfps_device_close(UdfpsDevice* dev);
++
++static gboolean
++udfps_touch_readable(GIOChannel* channel, GIOCondition cond, gpointer user_data)
++{
++    UdfpsDevice* dev = (UdfpsDevice*) user_data;
++    UdfpsTouch* self = dev->owner;
++    struct input_event ev[64];
++    ssize_t n;
++    size_t i;
++
++    (void) channel;
++
++    if (cond & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) {
++        g_message("udfps: %s went away", dev->path);
++        goto gone;
++    }
++
++    for (;;) {
++        n = read(dev->fd, ev, sizeof(ev));
++        if (n < 0) {
++            if (errno == EINTR)
++                continue;
++            if (errno == EAGAIN || errno == EWOULDBLOCK)
++                return G_SOURCE_CONTINUE;
++            g_message("udfps: reading %s: %s", dev->path, g_strerror(errno));
++            goto gone;
++        }
++        if (n == 0)
++            goto gone;
++
++        for (i = 0; i < (size_t) n / sizeof(ev[0]); i++) {
++            udfps_touch_event(self, dev, &ev[i]);
++            /* a callback may have stopped the watching, and freed dev */
++            if (!self->devices)
++                return G_SOURCE_REMOVE;
++        }
++    }
++
++gone:
++    dev->watch_id = 0;      /* removed by returning G_SOURCE_REMOVE */
++    if (self->down_dev == dev)
++        udfps_touch_report_up(self);
++    if (self->devices)
++        g_ptr_array_remove(self->devices, dev);
++    return G_SOURCE_REMOVE;
++}
++
++/* a multitouch screen with the slot protocol, or -1 */
++static int
++udfps_touch_open(const char* path, int* nslots, gint32 range[4])
++{
++    unsigned long props[NLONGS(INPUT_PROP_CNT)];
++    unsigned long abs[NLONGS(ABS_CNT)];
++    struct input_absinfo info;
++    int fd;
++
++    fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++    if (fd < 0)
++        return -1;
++
++    memset(props, 0, sizeof(props));
++    memset(abs, 0, sizeof(abs));
++    if (ioctl(fd, EVIOCGPROP(sizeof(props)), props) < 0 ||
++        ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs)), abs) < 0 ||
++        !TEST_BIT(INPUT_PROP_DIRECT, props) ||
++        !TEST_BIT(ABS_MT_POSITION_X, abs) || !TEST_BIT(ABS_MT_POSITION_Y, abs) ||
++        !TEST_BIT(ABS_MT_SLOT, abs))
++        goto no;
++
++    if (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &info) < 0 || info.maximum < 0)
++        goto no;
++    *nslots = MIN(info.maximum + 1, MAX_SLOTS);
++
++    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &info) < 0)
++        goto no;
++    range[0] = info.minimum;
++    range[1] = info.maximum;
++    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &info) < 0)
++        goto no;
++    range[2] = info.minimum;
++    range[3] = info.maximum;
++
++    return fd;
++
++no:
++    close(fd);
++    return -1;
++}
++
++static void
++udfps_device_close(UdfpsDevice* dev)
++{
++    if (dev->watch_id)
++        g_source_remove(dev->watch_id);
++    if (dev->channel)
++        g_io_channel_unref(dev->channel);
++    if (dev->fd >= 0)
++        close(dev->fd);
++    g_free(dev->path);
++    g_free(dev);
++}
++
++UdfpsTouch*
++udfps_touch_new(gint32 x, gint32 y, gint32 radius,
++                const UdfpsTouchCallbacks* callbacks, gpointer user_data)
++{
++    UdfpsTouch* self;
++
++    if (radius <= 0 || x < 0 || y < 0)
++        return NULL;
++
++    self = g_new0(UdfpsTouch, 1);
++    self->x = x;
++    self->y = y;
++    self->radius = radius;
++    if (callbacks)
++        self->callbacks = *callbacks;
++    self->user_data = user_data;
++    self->down_slot = -1;
++
++    return self;
++}
++
++gboolean
++udfps_touch_start(UdfpsTouch* self)
++{
++    DIR* dir;
++    const struct dirent* de;
++
++    if (!self)
++        return FALSE;
++    if (self->devices)
++        return TRUE;
++
++    dir = opendir(INPUT_DIR);
++    if (!dir) {
++        g_warning("udfps: cannot open %s: %s", INPUT_DIR, g_strerror(errno));
++        return FALSE;
++    }
++
++    self->devices = g_ptr_array_new_with_free_func((GDestroyNotify) udfps_device_close);
++
++    while ((de = readdir(dir)) != NULL) {
++        UdfpsDevice* dev;
++        gint32 range[4];
++        gchar* path;
++        int fd, nslots = 0, i;
++        struct input_absinfo slot_info;
++
++        if (strncmp(de->d_name, "event", 5) != 0)
++            continue;
++
++        path = g_build_filename(INPUT_DIR, de->d_name, NULL);
++        fd = udfps_touch_open(path, &nslots, range);
++        if (fd < 0) {
++            g_free(path);
++            continue;
++        }
++
++        dev = g_new0(UdfpsDevice, 1);
++        dev->owner = self;
++        dev->fd = fd;
++        dev->path = path;
++        dev->nslots = nslots;
++        dev->slot = 0;
++        if (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &slot_info) == 0)
++            dev->slot = slot_info.value;
++        for (i = 0; i < MAX_SLOTS; i++)
++            dev->slots[i].tracking_id = -1;
++
++        dev->channel = g_io_channel_unix_new(fd);
++        g_io_channel_set_encoding(dev->channel, NULL, NULL);
++        g_io_channel_set_buffered(dev->channel, FALSE);
++        dev->watch_id = g_io_add_watch(dev->channel,
++                                       G_IO_IN | G_IO_ERR | G_IO_HUP | G_IO_NVAL,
++                                       udfps_touch_readable, dev);
++        g_ptr_array_add(self->devices, dev);
++
++        g_message("udfps: watching %s (x %d-%d, y %d-%d, %d slots) for the sensor "
++                  "at %d,%d radius %d", path, range[0], range[1], range[2], range[3],
++                  nslots, self->x, self->y, self->radius);
++        if (self->x < range[0] || self->x > range[1] ||
++            self->y < range[2] || self->y > range[3])
++            g_warning("udfps: the sensor lies outside %s's range; its coordinates "
++                      "are not display pixels", path);
++    }
++    closedir(dir);
++
++    if (self->devices->len == 0) {
++        g_warning("udfps: no touchscreen found in %s", INPUT_DIR);
++        g_ptr_array_unref(self->devices);
++        self->devices = NULL;
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
++void
++udfps_touch_stop(UdfpsTouch* self)
++{
++    GPtrArray* devices;
++
++    if (!self || !self->devices)
++        return;
++
++    self->down_dev = NULL;
++    self->down_slot = -1;
++
++    devices = self->devices;
++    self->devices = NULL;
++    g_ptr_array_unref(devices);
++}
++
++gboolean
++udfps_touch_is_watching(const UdfpsTouch* self)
++{
++    return self && self->devices;
++}
++
++void
++udfps_touch_free(UdfpsTouch* self)
++{
++    if (!self)
++        return;
++    udfps_touch_stop(self);
++    g_free(self);
++}
