@@ -21,15 +21,19 @@ inherit pkgconfig systemd
 # nothing here builds or installs. 0003-0005 answer the OEM network calls
 # Qualcomm's netmgrd makes for Wi-Fi calling (iWLAN); their host tests in
 # unit/ are not built here either.
+# 0006 answers bionic's gethostbyname(), which Qualcomm's xtra-daemon
+# looks its XTRA servers up with.
 SRC_URI = "git://github.com/mer-hybris/dummy_netd.git;branch=master;protocol=https \
     file://0001-dummy_netd-Fix-DNS-proxy-error-handling.patch \
     file://0002-dummy_netd-Create-the-DNS-proxy-socket-with-its-mode.patch \
     file://0003-dummy_netd-Implement-the-OEM-network-calls-of-netd-1.patch \
     file://0004-dummy_netd-Log-a-line-at-a-time.patch \
     file://0005-dummy_netd-Drop-the-OEM-networks-of-a-client-that-ha.patch \
+    file://0006-dummy_netd-Answer-gethostbyname-on-the-DNS-proxy.patch \
 "
 
 PV = "1.0.4+git"
+PR = "r1"
 SRCREV = "ea3e678ccf03328a09580b111b97d611920a19e6"
 
 # The Makefile sets CC itself, so it has to come in on the command line.
