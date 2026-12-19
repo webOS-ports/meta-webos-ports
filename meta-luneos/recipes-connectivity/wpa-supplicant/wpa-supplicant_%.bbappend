@@ -33,6 +33,12 @@ do_configure:append() {
     #Enable WEP Security
     echo "CONFIG_WEP=y" >> ${B}/wpa_supplicant/.config
 
+    # WPA3-Enterprise 192-bit (Suite-B, GCMP-256), and the 128-bit Suite-B
+    # AKM: connman joins a network that offers only WPA-EAP-SUITE-B-192
+    # with it (connman 0032). SAE, OWE and EAP-PWD are in oe-core's defconfig.
+    echo "CONFIG_SUITEB=y" >> ${B}/wpa_supplicant/.config
+    echo "CONFIG_SUITEB192=y" >> ${B}/wpa_supplicant/.config
+
 }
 
 do_install:append() {

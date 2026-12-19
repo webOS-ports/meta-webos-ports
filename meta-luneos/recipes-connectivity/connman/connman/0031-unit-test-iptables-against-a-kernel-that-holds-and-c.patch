@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 05:39:38 +0100
+Subject: [PATCH] unit: test-iptables against a kernel that holds and checks
+ the table
+
+The socket stand-ins returned an empty table and took any table they
+were given, so nothing could see a table the kernel would refuse.
+
+With TEST_CONFIG_FAKE_KERNEL the IPv4 socket options now stand for a
+kernel with one table: the GET calls return the last table it took, and
+SET_REPLACE checks a new one first, as translate_table() does. A jump
+that does not land on the start of an entry is refused with ELOOP.
+
+The tests build the nat table a Q25 has, where POSTROUTING jumps to
+connman-POSTROUTING and then to the IMS daemon's chain behind it:
+
+- test_remove_chain_before_jumped_chain: connmand's start-up clean-up,
+  in one commit. Before "iptables: move jumps back when entries before
+  their targets go" the commit fails with -ELOOP, or the vendor jump
+  lands on the wrong entry.
+- test_flush_and_delete_chain_one_by_one: the same steps, each
+  committed on its own.
+- test_refused_commit_is_forgotten: a commit the kernel refuses with
+  EAGAIN, then another change. Before "iptables: forget the table when
+  the kernel refuses a commit" the refused rule went in with it.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ unit/test-iptables.c | 392 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 392 insertions(+)
+
+diff --git a/unit/test-iptables.c b/unit/test-iptables.c
+index 927ee83..1bb9c58 100644
+--- a/unit/test-iptables.c
++++ b/unit/test-iptables.c
+@@ -27,6 +27,8 @@
+ #include <string.h>
+ #include <getopt.h>
+ #include <sys/wait.h>
++#include <arpa/inet.h>
++#include <linux/netfilter_ipv4/ip_tables.h>
+ 
+ #include "src/connman.h"
+ 
+@@ -45,6 +47,7 @@ enum configtype {
+ 	TEST_CONFIG_OPTIONS_XFRM_FAIL =		0x0800,
+ 	TEST_CONFIG_MERGE_OPTIONS_FAIL =	0x1000,
+ 	TEST_CONFIG_MERGE_OPTIONS_FREES =	0x2000,
++	TEST_CONFIG_FAKE_KERNEL =		0x4000,
+ };
+ 
+ enum configtype test_config_type = TEST_CONFIG_PASS;
+@@ -371,6 +374,236 @@ struct option *xtables_merge_options(struct option *orig_opts,
+ 
+ /* socket dummies */
+ 
++/*
++ * With TEST_CONFIG_FAKE_KERNEL the IPv4 socket options stand for a kernel
++ * that holds one table: the GET calls return the last table that was
++ * accepted, and SET_REPLACE checks a new one as the kernel's
++ * translate_table() does before taking it. A jump that does not land on
++ * the start of an entry is refused with ELOOP, which is what
++ * mark_source_chains() makes of it.
++ */
++#define FAKE_HOOKS	((1 << NF_INET_PRE_ROUTING) | (1 << NF_INET_LOCAL_IN) | \
++			 (1 << NF_INET_LOCAL_OUT) | (1 << NF_INET_POST_ROUTING))
++
++static struct {
++	unsigned int hook_entry[NF_INET_NUMHOOKS];
++	unsigned int underflow[NF_INET_NUMHOOKS];
++	unsigned int num_entries;
++	unsigned int size;
++	unsigned char *entries;
++	int fail_next_replace;		/* errno for the next SET_REPLACE */
++	unsigned int replaced;		/* tables accepted */
++} fake;
++
++#define FAKE_POLICY_SIZE (XT_ALIGN(sizeof(struct ipt_entry)) + \
++			XT_ALIGN(sizeof(struct xt_standard_target)))
++#define FAKE_ERROR_SIZE (XT_ALIGN(sizeof(struct ipt_entry)) + \
++			XT_ALIGN(sizeof(struct xt_error_target)))
++
++/* A nat table as a kernel starts it: an ACCEPT policy per hook. */
++static void fake_kernel_reset(void)
++{
++	struct ipt_entry *e;
++	struct xt_standard_target *t;
++	struct xt_error_target *err;
++	unsigned int hook, offset = 0;
++
++	g_free(fake.entries);
++	memset(&fake, 0, sizeof(fake));
++
++	fake.size = 4 * FAKE_POLICY_SIZE + FAKE_ERROR_SIZE;
++	fake.entries = g_malloc0(fake.size);
++
++	for (hook = 0; hook < NF_INET_NUMHOOKS; hook++) {
++		if (!(FAKE_HOOKS & (1 << hook))) {
++			fake.hook_entry[hook] = fake.underflow[hook] = ~0U;
++			continue;
++		}
++
++		e = (struct ipt_entry *)(fake.entries + offset);
++		e->target_offset = XT_ALIGN(sizeof(struct ipt_entry));
++		e->next_offset = FAKE_POLICY_SIZE;
++		t = (struct xt_standard_target *)e->elems;
++		t->target.u.user.target_size =
++				XT_ALIGN(sizeof(struct xt_standard_target));
++		t->verdict = -NF_ACCEPT - 1;
++
++		fake.hook_entry[hook] = fake.underflow[hook] = offset;
++		offset += FAKE_POLICY_SIZE;
++		fake.num_entries++;
++	}
++
++	e = (struct ipt_entry *)(fake.entries + offset);
++	e->target_offset = XT_ALIGN(sizeof(struct ipt_entry));
++	e->next_offset = FAKE_ERROR_SIZE;
++	err = (struct xt_error_target *)e->elems;
++	err->target.u.user.target_size = XT_ALIGN(sizeof(*err));
++	g_stpcpy(err->target.u.user.name, XT_ERROR_TARGET);
++	g_stpcpy(err->errorname, XT_ERROR_TARGET);
++	fake.num_entries++;
++}
++
++static bool fake_is_entry_start(const unsigned char *entries,
++				unsigned int size, unsigned int offset)
++{
++	const struct ipt_entry *e;
++	unsigned int pos;
++
++	for (pos = 0; pos < size; pos += e->next_offset) {
++		e = (const struct ipt_entry *)(entries + pos);
++		if (pos == offset)
++			return true;
++		if (e->next_offset < sizeof(*e))
++			return false;
++	}
++
++	return false;
++}
++
++static const struct xt_standard_target *
++fake_standard_target(const struct ipt_entry *e)
++{
++	const struct xt_entry_target *t = (const void *)
++			((const unsigned char *)e + e->target_offset);
++
++	if (strcmp(t->u.user.name, XT_STANDARD_TARGET) != 0)
++		return NULL;
++
++	return (const struct xt_standard_target *)t;
++}
++
++/* errno the kernel would refuse the table with, 0 if it takes it */
++static int fake_check_table(const struct ipt_replace *r)
++{
++	const struct ipt_entry *e;
++	const struct xt_standard_target *t;
++	unsigned int pos, count = 0, hook;
++
++	if (r->valid_hooks != FAKE_HOOKS)
++		return EINVAL;
++
++	for (pos = 0; pos < r->size; pos += e->next_offset) {
++		e = (const struct ipt_entry *)((const unsigned char *)
++							r->entries + pos);
++		if (e->next_offset < sizeof(*e) ||
++				pos + e->next_offset > r->size)
++			return EINVAL;
++		count++;
++	}
++
++	if (pos != r->size || count != r->num_entries)
++		return EINVAL;
++
++	for (hook = 0; hook < NF_INET_NUMHOOKS; hook++) {
++		if (!(r->valid_hooks & (1 << hook)))
++			continue;
++		if (!fake_is_entry_start((const unsigned char *)r->entries,
++					r->size, r->hook_entry[hook]) ||
++				!fake_is_entry_start(
++					(const unsigned char *)r->entries,
++					r->size, r->underflow[hook]))
++			return EINVAL;
++	}
++
++	for (pos = 0; pos < r->size; pos += e->next_offset) {
++		e = (const struct ipt_entry *)((const unsigned char *)
++							r->entries + pos);
++		t = fake_standard_target(e);
++		if (!t || t->verdict < 0)
++			continue;
++		if (!fake_is_entry_start((const unsigned char *)r->entries,
++					r->size, t->verdict))
++			return ELOOP;
++	}
++
++	return 0;
++}
++
++static int fake_getsockopt(int optname, void *optval, socklen_t *optlen)
++{
++	struct ipt_getinfo *info;
++	struct ipt_get_entries *entries;
++
++	switch (optname) {
++	case IPT_SO_GET_INFO:
++		g_assert_cmpuint(*optlen, >=, sizeof(*info));
++		info = optval;
++		info->valid_hooks = FAKE_HOOKS;
++		memcpy(info->hook_entry, fake.hook_entry,
++					sizeof(fake.hook_entry));
++		memcpy(info->underflow, fake.underflow,
++					sizeof(fake.underflow));
++		info->num_entries = fake.num_entries;
++		info->size = fake.size;
++		return 0;
++	case IPT_SO_GET_ENTRIES:
++		entries = optval;
++		g_assert_cmpuint(entries->size, ==, fake.size);
++		g_assert_cmpuint(*optlen, >=, sizeof(*entries) + fake.size);
++		memcpy(entries->entrytable, fake.entries, fake.size);
++		return 0;
++	default:
++		break;
++	}
++
++	errno = EINVAL;
++	return -1;
++}
++
++static int fake_setsockopt(int optname, const void *optval, socklen_t optlen)
++{
++	const struct ipt_replace *r = optval;
++	int err;
++
++	switch (optname) {
++	case IPT_SO_SET_REPLACE:
++		g_assert_cmpuint(optlen, ==, sizeof(*r) + r->size);
++
++		err = fake.fail_next_replace;
++		fake.fail_next_replace = 0;
++		if (!err)
++			err = fake_check_table(r);
++		if (err) {
++			errno = err;
++			return -1;
++		}
++
++		g_free(fake.entries);
++		fake.entries = g_memdup2(r->entries, r->size);
++		fake.size = r->size;
++		fake.num_entries = r->num_entries;
++		memcpy(fake.hook_entry, r->hook_entry, sizeof(fake.hook_entry));
++		memcpy(fake.underflow, r->underflow, sizeof(fake.underflow));
++		fake.replaced++;
++		return 0;
++	case IPT_SO_SET_ADD_COUNTERS:
++		return 0;
++	default:
++		break;
++	}
++
++	errno = EINVAL;
++	return -1;
++}
++
++/* Whether the table the fake kernel holds has a rule from @src. */
++static bool fake_has_rule_from(const char *src_text)
++{
++	const struct ipt_entry *e;
++	struct in_addr src;
++	unsigned int pos;
++
++	g_assert_cmpint(inet_pton(AF_INET, src_text, &src), ==, 1);
++
++	for (pos = 0; pos < fake.size; pos += e->next_offset) {
++		e = (const struct ipt_entry *)(fake.entries + pos);
++		if (e->ip.src.s_addr == src.s_addr)
++			return true;
++	}
++
++	return false;
++}
++
+ int global_sockfd = 1000;
+ 
+ int socket(int domain, int type, int protocol)
+@@ -392,6 +625,10 @@ int getsockopt(int sockfd, int level, int optname, void *optval,
+ 
+ 	g_assert_cmpint(global_sockfd, ==, sockfd);
+ 
++	if ((test_config_type & TEST_CONFIG_FAKE_KERNEL) &&
++						level == IPPROTO_IP)
++		return fake_getsockopt(optname, optval, optlen);
++
+ 	switch (level) {
+ 	case IPPROTO_IP:
+ 		DBG("IPPROTO_IP");
+@@ -443,6 +680,10 @@ int setsockopt(int sockfd, int level, int optname, const void *optval,
+ 
+ 	g_assert_cmpint(global_sockfd, ==, sockfd);
+ 
++	if ((test_config_type & TEST_CONFIG_FAKE_KERNEL) &&
++						level == IPPROTO_IP)
++		return fake_setsockopt(optname, optval, optlen);
++
+ 	switch (level) {
+ 	case IPPROTO_IP:
+ 		DBG("IPPROTO_IP");
+@@ -744,6 +985,151 @@ static void iptables_test_merge_options_frees(void)
+ 	xt_target.extra_opts = NULL;
+ }
+ 
++/*
++ * The nat table of a MediaTek phone whose IMS daemon (epdg_wod) keeps a
++ * chain of its own: POSTROUTING jumps first to connman's chain and then to
++ * the vendor's one, which lies behind connman's in the table.
++ */
++#define VENDOR_CHAIN	"oem_epdg_nat_POSTROUTING"
++#define VENDOR_SRC	"10.66.77.120"
++#define CONNMAN_CHAIN	"connman-POSTROUTING"
++#define CONNMAN_SRC	"192.168.0.0"
++
++/*
++ * The table has @jumps jumps, and one of them still reaches the vendor
++ * chain's rule. (The fake kernel took the table, so all of them land on
++ * the start of an entry.)
++ */
++static void assert_vendor_chain_reached(int jumps)
++{
++	const struct ipt_entry *target;
++	const struct ipt_entry *e;
++	const struct xt_standard_target *t;
++	struct in_addr src;
++	unsigned int pos;
++	int found = 0, vendor = 0;
++
++	g_assert_cmpint(inet_pton(AF_INET, VENDOR_SRC, &src), ==, 1);
++
++	for (pos = 0; pos < fake.size; pos += e->next_offset) {
++		e = (const struct ipt_entry *)(fake.entries + pos);
++		t = fake_standard_target(e);
++		if (!t || t->verdict < 0)
++			continue;
++
++		target = (const struct ipt_entry *)(fake.entries + t->verdict);
++		if (target->ip.src.s_addr == src.s_addr)
++			vendor++;
++		found++;
++	}
++
++	g_assert_cmpint(found, ==, jumps);
++	g_assert_cmpint(vendor, ==, 1);
++}
++
++static void setup_vendor_nat(void)
++{
++	set_test_config(TEST_CONFIG_FAKE_KERNEL);
++	fake_kernel_reset();
++
++	__connman_iptables_init();
++
++	g_assert_cmpint(__connman_iptables_new_chain(AF_INET, "nat",
++						CONNMAN_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_new_chain(AF_INET, "nat",
++						VENDOR_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_append(AF_INET, "nat",
++				CONNMAN_CHAIN, "-s " CONNMAN_SRC "/24 -j ACCEPT"),
++				==, 0);
++	g_assert_cmpint(__connman_iptables_append(AF_INET, "nat",
++				VENDOR_CHAIN, "-s " VENDOR_SRC "/32 -j ACCEPT"),
++				==, 0);
++	g_assert_cmpint(__connman_iptables_append(AF_INET, "nat",
++				"POSTROUTING", "-j " CONNMAN_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_append(AF_INET, "nat",
++				"POSTROUTING", "-j " VENDOR_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_commit(AF_INET, "nat"), ==, 0);
++
++	g_assert_true(fake_has_rule_from(CONNMAN_SRC));
++	g_assert_cmpuint(fake.replaced, ==, 1);
++	assert_vendor_chain_reached(2);
++}
++
++/*
++ * connmand's start-up clean-up: take the jump out of POSTROUTING, empty the
++ * chain and remove it, in one commit. The vendor's jump then pointed into
++ * the middle of its own chain and the kernel refused the table (ELOOP), so
++ * neither the clean-up nor any later NAT rule for tethering got in.
++ */
++static void iptables_test_remove_chain_before_jumped_chain(void)
++{
++	setup_vendor_nat();
++
++	g_assert_cmpint(__connman_iptables_delete(AF_INET, "nat",
++				"POSTROUTING", "-j " CONNMAN_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_flush_chain(AF_INET, "nat",
++						CONNMAN_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_delete_chain(AF_INET, "nat",
++						CONNMAN_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_commit(AF_INET, "nat"), ==, 0);
++
++	g_assert_false(fake_has_rule_from(CONNMAN_SRC));
++	assert_vendor_chain_reached(1);
++
++	__connman_iptables_cleanup();
++}
++
++/* The same steps, each committed on its own. */
++static void iptables_test_flush_and_delete_chain_one_by_one(void)
++{
++	setup_vendor_nat();
++
++	g_assert_cmpint(__connman_iptables_flush_chain(AF_INET, "nat",
++						CONNMAN_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_commit(AF_INET, "nat"), ==, 0);
++	g_assert_false(fake_has_rule_from(CONNMAN_SRC));
++	assert_vendor_chain_reached(2);
++
++	g_assert_cmpint(__connman_iptables_delete(AF_INET, "nat",
++				"POSTROUTING", "-j " CONNMAN_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_commit(AF_INET, "nat"), ==, 0);
++
++	g_assert_cmpint(__connman_iptables_delete_chain(AF_INET, "nat",
++						CONNMAN_CHAIN), ==, 0);
++	g_assert_cmpint(__connman_iptables_commit(AF_INET, "nat"), ==, 0);
++
++	assert_vendor_chain_reached(1);
++
++	__connman_iptables_cleanup();
++}
++
++/*
++ * A commit the kernel refuses (here EAGAIN, as when another program
++ * replaced the table meanwhile) must not stay in connman's copy of the
++ * table: the next commit would send the refused change again, and the
++ * kernel would count entries connman never got in.
++ */
++static void iptables_test_refused_commit_is_forgotten(void)
++{
++	setup_vendor_nat();
++
++	fake.fail_next_replace = EAGAIN;
++	g_assert_cmpint(__connman_iptables_append(AF_INET, "nat",
++				CONNMAN_CHAIN, "-s 10.1.0.0/16 -j ACCEPT"), ==, 0);
++	g_assert_cmpint(__connman_iptables_commit(AF_INET, "nat"), ==,
++								-EAGAIN);
++	g_assert_cmpuint(fake.replaced, ==, 1);
++
++	g_assert_cmpint(__connman_iptables_append(AF_INET, "nat",
++				CONNMAN_CHAIN, "-s 10.2.0.0/16 -j ACCEPT"), ==, 0);
++	g_assert_cmpint(__connman_iptables_commit(AF_INET, "nat"), ==, 0);
++
++	g_assert_true(fake_has_rule_from("10.2.0.0"));
++	g_assert_false(fake_has_rule_from("10.1.0.0"));
++
++	__connman_iptables_cleanup();
++}
++
+ static gchar *option_debug = NULL;
+ 
+ static bool parse_debug(const char *key, const char *value,
+@@ -801,6 +1187,12 @@ int main (int argc, char *argv[])
+ 	g_test_add_func("/iptables/test_jmp_exit2", iptables_test_jmp_exit2);
+ 	g_test_add_func("/iptables/test_merge_options_frees",
+ 					iptables_test_merge_options_frees);
++	g_test_add_func("/iptables/test_remove_chain_before_jumped_chain",
++			iptables_test_remove_chain_before_jumped_chain);
++	g_test_add_func("/iptables/test_flush_and_delete_chain_one_by_one",
++			iptables_test_flush_and_delete_chain_one_by_one);
++	g_test_add_func("/iptables/test_refused_commit_is_forgotten",
++			iptables_test_refused_commit_is_forgotten);
+ 
+ 	return g_test_run();
+ }

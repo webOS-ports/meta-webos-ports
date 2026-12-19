@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 # oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r1"
+PR = "r13"
 
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
@@ -122,6 +122,90 @@ SRC_URI += "file://0025-technology-leaving-offline-mode-must-not-depend-on-e.pat
 # for the active context's interface and off again when it disconnects.
 # With its unit tests, in unit/test-ofono.
 SRC_URI += "file://0026-ofono-take-IPv6-default-routes-only-on-an-active-con.patch"
+
+# BluetoothRfkillAdaptersOnly: manage only the rfkill switches of Bluetooth
+# adapters (hciN). On Halium the Android HAL powers the chip through a switch
+# of its own (the Pixel 6a's nitrous_bluetooth); connman blocked it at boot
+# and took the HAL's unblock for "Bluetooth is on" while bluebinder's hci0
+# stayed blocked, so Bluetooth needed turning off and on after every boot.
+# Off by default; connman-conf turns it on for Halium. With its unit test,
+# unit/test-rfkill.
+SRC_URI += "file://0027-rfkill-BluetoothRfkillAdaptersOnly-for-chips-powered.patch"
+
+# A dual-stack context the network answers with IPv6 only (T-Mobile US on a
+# Pixel 6a): oFono reports a static IPv4 without an address, which the plugin
+# took for a failed connection. That is no IPv4; the IPv6 settings connect.
+# With its unit tests, in unit/test-ofono.
+SRC_URI += "file://0028-ofono-a-static-IPv4-without-an-address-is-no-IPv4.patch"
+
+# The hotspot failed with "Not supported" ("Cannot enable NAT -40/Too many
+# levels of symbolic links") once MediaTek's IMS daemon had put its own nat
+# chain behind connman's: flushing or deleting connman's chain left the
+# vendor's jump pointing between two entries, and the kernel refused the
+# table with ELOOP (0029). A refused commit also stayed in connman's copy of
+# the table, so its view and the kernel's drifted apart (0030). With their
+# unit tests, in unit/test-iptables (0031).
+SRC_URI += " \
+    file://0029-iptables-move-jumps-back-when-entries-before-their-t.patch \
+    file://0030-iptables-forget-the-table-when-the-kernel-refuses-a-.patch \
+    file://0031-unit-test-iptables-against-a-kernel-that-holds-and-c.patch \
+"
+
+# Wi-Fi security as other phones have it now. connman joined WPA3-Personal
+# only, called an Enhanced Open (OWE) network WEP, and could not join one
+# that offers only WPA3-Enterprise 192-bit: wpa_supplicant's newer AKMs were
+# not in its table. Now WPA2/WPA3 transition networks are joined with SAE
+# where the access point has it, 802.1X networks with PMF where it is on
+# offer, Suite-B-only ones with GCMP-256, OWE ones with OWE (0032).
+# 802.1X: EAP-PWD, OCSP, and PEAP/TTLS without a Phase2 (0033). The AKMs a
+# network offers as the service's KeyManagement, so Settings can say WPA3
+# (0034). TetheringSecurity, for a WPA2/WPA3 or WPA3 hotspot (0035). EAP-TLS
+# with an unencrypted key, a PEM with the key in it, or a PKCS#12 file
+# (0036). Why an 802.1X join failed, from wpa_supplicant's EAP signal: a
+# wrong password or identity as "auth-failed", a server certificate the CA,
+# domain or OCSP check refused as the new "certificate-failed", where both
+# were "connect-failed" (0037). With their unit tests, in
+# unit/test-gsupplicant-security. A forgotten network signals that its
+# error is gone and leaves the failure state, so Settings stops showing why
+# it could not be joined (0038). A network that refused its password or
+# certificate is not joined again on its own until the user connects,
+# its settings change or it is forgotten (0039).
+SRC_URI += " \
+    file://0032-gsupplicant-join-WPA3-Enterprise-192-bit-and-Enhance.patch \
+    file://0033-802.1X-EAP-PWD-OCSP-and-PEAP-TTLS-without-a-Phase2.patch \
+    file://0034-service-publish-the-key-management-a-WiFi-network-of.patch \
+    file://0035-technology-TetheringSecurity-to-offer-WPA3-on-the-ho.patch \
+    file://0036-gsupplicant-EAP-TLS-with-an-unencrypted-key-or-a-PKC.patch \
+    file://0037-wifi-say-why-an-802.1X-network-could-not-be-joined.patch \
+    file://0038-service-tell-clients-the-error-is-gone-when-a-networ.patch \
+    file://0039-service-do-not-join-a-Wi-Fi-network-on-its-own-that-.patch \
+"
+
+# An IPv6-only data connection came online only if connmand caught the
+# network's router advertisement, and on the raw-IP rmnet links of Qualcomm
+# modems it never does. Take the IPv6 address and gateway oFono reports as
+# fixed instead (0040). With its unit tests, in unit/test-ofono. Without an
+# IPv6 gateway the default route goes onto the interface, and the IPv6 route
+# ioctls for that were handed the IPv4 struct, and the destination address
+# of an IPv6 point-to-point link overran a 4-byte buffer (0041). Name
+# servers from the router advertisement arrived before the context was
+# connected and never answered; set them up again once IPv6 is (0042).
+SRC_URI += " \
+    file://0040-ofono-take-the-IPv6-address-oFono-reports-instead-of.patch \
+    file://0041-inet-give-the-IPv6-route-ioctls-an-in6_rtmsg-and-dst.patch \
+    file://0042-service-set-up-RDNSS-name-servers-again-once-IPv6-is.patch \
+"
+
+# Some WiFi drivers (bcmdhd on the Pixel 6a, synadhd on the Pixel Tablet)
+# give the interface a placeholder MAC address until the firmware loads at
+# the first up. connmand named the device, and so every saved network, after
+# the placeholder, and on such a boot joined nothing. Take the real address
+# as long as the device has had no network (0043); the MAC address check
+# reads the address only once the interface has been up (0044).
+SRC_URI += " \
+    file://0043-device-name-a-device-after-its-MAC-address-once-the-.patch \
+    file://0044-wifi-read-the-hardware-address-once-the-interface-ha.patch \
+"
 
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's
 # CapabilityBoundingSet on connman-vpn.service is missing CAP_SYS_ADMIN and
