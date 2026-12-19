@@ -1,0 +1,1318 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] unit: test the SIM phonebook
+
+src/phonebook.c, the generic driver and src/simfs.c as they are, on a
+card that a fake SIM driver keeps in memory: a USIM whose EF_PBR has two
+sets and files of each type, and a SIM. The fake finds files by path, so
+the phonebook is found only when simfs passes on its path.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am               |   12 +
+ unit/test-sim-phonebook.c | 1273 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 1285 insertions(+)
+ create mode 100644 unit/test-sim-phonebook.c
+
+diff --git a/Makefile.am b/Makefile.am
+index 0eb67cf..4fd82b9 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -1032,6 +1032,18 @@ unit_test_ims_LDADD = gdbus/libgdbus-internal.la @GLIB_LIBS@ \
+ 				@DBUS_LIBS@ $(ell_ldadd)
+ unit_objects += $(unit_test_ims_OBJECTS)
+ 
++unit_tests += unit/test-sim-phonebook
++
++unit_test_sim_phonebook_SOURCES = unit/test-sim-phonebook.c \
++				unit/test-dbus.c unit/test-dbus.h \
++				src/phonebook.c src/dbus.c src/simfs.c \
++				src/simutil.c src/util.c src/storage.c \
++				src/watch.c src/smsutil.c \
++				drivers/common/sim-phonebook.c
++unit_test_sim_phonebook_LDADD = gdbus/libgdbus-internal.la @GLIB_LIBS@ \
++				@DBUS_LIBS@ $(ell_ldadd)
++unit_objects += $(unit_test_sim_phonebook_OBJECTS)
++
+ unit_tests += unit/test-dbus-queue-atoms
+ 
+ unit_test_dbus_queue_atoms_SOURCES = unit/test-dbus-queue-atoms.c \
+diff --git a/unit/test-sim-phonebook.c b/unit/test-sim-phonebook.c
+new file mode 100644
+index 0000000..c1ff49a
+--- /dev/null
++++ b/unit/test-sim-phonebook.c
+@@ -0,0 +1,1273 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  Copyright (C) 2026  Herman van Hazendonk <github.com@herrie.org>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License version 2 as
++ *  published by the Free Software Foundation.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program; if not, write to the Free Software
++ *  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
++ *
++ */
++
++/*
++ * org.ofono.Phonebook over the "generic" driver: src/phonebook.c, the
++ * driver in drivers/common/sim-phonebook.c and src/simfs.c as they are,
++ * on a card that a fake SIM driver keeps in memory. The card's files are
++ * found by path, as a real card's are, so a file outside the EF database
++ * is there only when simfs passes on the path it was given.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdarg.h>
++
++#include <glib.h>
++#include <gdbus.h>
++
++#include "ofono.h"
++#include "simfs.h"
++#include "simutil.h"
++#include "util.h"
++#include "test-dbus.h"
++
++#define MODEM_PATH "/test_0"
++#define IFACE OFONO_PHONEBOOK_INTERFACE
++#define ERR "org.ofono.Error."
++
++/* ---- logging ------------------------------------------------------------ */
++
++static void vlog(const char *format, va_list ap)
++{
++	if (g_test_verbose()) {
++		vfprintf(stderr, format, ap);
++		fputc('\n', stderr);
++	}
++}
++
++void ofono_debug(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_info(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_warn(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++void ofono_error(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vlog(format, ap);
++	va_end(ap);
++}
++
++/* ---- the modem and atom layer ------------------------------------------- */
++
++struct ofono_modem {
++	struct ofono_atom *atom;
++};
++
++struct ofono_atom {
++	void (*destruct)(struct ofono_atom *atom);
++	void (*unregister)(struct ofono_atom *atom);
++	void *data;
++	struct ofono_modem *modem;
++};
++
++/* The SIM atom: only simfs looks into it, through the functions below */
++struct ofono_sim {
++	struct sim_fs *fs;
++};
++
++static struct ofono_sim sim;
++
++struct ofono_atom *__ofono_modem_add_atom(struct ofono_modem *modem,
++					enum ofono_atom_type type,
++					void (*destruct)(struct ofono_atom *),
++					void *data)
++{
++	struct ofono_atom *atom = g_new0(struct ofono_atom, 1);
++
++	g_assert_null(modem->atom);
++	atom->destruct = destruct;
++	atom->data = data;
++	atom->modem = modem;
++	modem->atom = atom;
++
++	return atom;
++}
++
++/* The SIM atom, which the driver finds */
++static struct ofono_atom sim_atom = { .data = &sim };
++
++struct ofono_atom *__ofono_modem_find_atom(struct ofono_modem *modem,
++						enum ofono_atom_type type)
++{
++	g_assert_cmpint(type, ==, OFONO_ATOM_TYPE_SIM);
++	return &sim_atom;
++}
++
++void *__ofono_atom_get_data(struct ofono_atom *atom)
++{
++	return atom->data;
++}
++
++const char *__ofono_atom_get_path(struct ofono_atom *atom)
++{
++	return MODEM_PATH;
++}
++
++struct ofono_modem *__ofono_atom_get_modem(struct ofono_atom *atom)
++{
++	return atom->modem;
++}
++
++void __ofono_atom_register(struct ofono_atom *atom,
++				void (*unregister)(struct ofono_atom *))
++{
++	atom->unregister = unregister;
++}
++
++void __ofono_atom_free(struct ofono_atom *atom)
++{
++	atom->modem->atom = NULL;
++
++	if (atom->unregister)
++		atom->unregister(atom);
++
++	if (atom->destruct)
++		atom->destruct(atom);
++
++	g_free(atom);
++}
++
++void ofono_modem_add_interface(struct ofono_modem *modem,
++				const char *interface)
++{
++}
++
++void ofono_modem_remove_interface(struct ofono_modem *modem,
++				const char *interface)
++{
++}
++
++const void *__ofono_driver_find(const char *type, const char *name,
++				const struct ofono_driver_desc *start,
++				const struct ofono_driver_desc *stop)
++{
++	const struct ofono_driver_desc *d;
++
++	for (d = start; d < stop; d++)
++		if (!strcmp(d->name, name))
++			return d->driver;
++
++	return NULL;
++}
++
++int __ofono_driver_register(const char *type, const char *name,
++				const void *driver)
++{
++	return 0;
++}
++
++void __ofono_driver_unregister(const char *type, const void *driver)
++{
++}
++
++/* ---- what simfs asks of the SIM atom ------------------------------------ */
++
++/* No IMSI: simfs keeps no cache, so every read reaches the card */
++const char *ofono_sim_get_imsi(struct ofono_sim *s)
++{
++	return NULL;
++}
++
++enum ofono_sim_phase ofono_sim_get_phase(struct ofono_sim *s)
++{
++	return OFONO_SIM_PHASE_3G;
++}
++
++unsigned int __ofono_sim_add_session_watch(
++				struct ofono_sim_aid_session *session,
++				ofono_sim_session_event_cb_t notify,
++				void *data, ofono_destroy_func destroy)
++{
++	g_assert_not_reached();
++	return 0;
++}
++
++void __ofono_sim_remove_session_watch(struct ofono_sim_aid_session *session,
++					unsigned int id)
++{
++}
++
++struct ofono_sim_aid_session *__ofono_sim_get_session_by_aid(
++				struct ofono_sim *s, unsigned char *aid)
++{
++	g_assert_not_reached();
++	return NULL;
++}
++
++struct ofono_sim_context *ofono_sim_context_create(struct ofono_sim *s)
++{
++	return sim_fs_context_new(s->fs);
++}
++
++void ofono_sim_context_free(struct ofono_sim_context *context)
++{
++	sim_fs_context_free(context);
++}
++
++/* ---- the card ----------------------------------------------------------- */
++
++struct card_file {
++	unsigned char path[6];
++	unsigned int path_len;
++	int id;
++	int record_length;
++	int records;
++	unsigned char *data;
++	int info_reads;
++};
++
++static GSList *card;
++static gboolean fail_writes;
++static gboolean hold_reads;	/* read_file_info never answers */
++static unsigned int writes;
++
++static const unsigned char DF_PHONEBOOK[] = { 0x3F, 0x00, 0x7F, 0x10,
++						0x5F, 0x3A };
++static const unsigned char DF_TELECOM[] = { 0x3F, 0x00, 0x7F, 0x10 };
++
++static struct card_file *card_add(const unsigned char *path,
++					unsigned int path_len, int id,
++					int record_length, int records)
++{
++	struct card_file *f = g_new0(struct card_file, 1);
++
++	memcpy(f->path, path, path_len);
++	f->path_len = path_len;
++	f->id = id;
++	f->record_length = record_length;
++	f->records = records;
++	f->data = g_malloc((gsize) record_length * records);
++	memset(f->data, 0xff, (size_t) record_length * records);
++	card = g_slist_append(card, f);
++
++	return f;
++}
++
++static unsigned char *card_record(struct card_file *f, int record)
++{
++	g_assert_cmpint(record, >=, 1);
++	g_assert_cmpint(record, <=, f->records);
++
++	return f->data + (size_t) (record - 1) * f->record_length;
++}
++
++static void card_set(struct card_file *f, int record,
++			const unsigned char *bytes, int len)
++{
++	g_assert_cmpint(len, <=, f->record_length);
++	memcpy(card_record(f, record), bytes, len);
++}
++
++static gboolean card_record_empty(struct card_file *f, int record)
++{
++	unsigned char *r = card_record(f, record);
++	int i;
++
++	for (i = 0; i < f->record_length; i++)
++		if (r[i] != 0xff)
++			return FALSE;
++
++	return TRUE;
++}
++
++static void card_free(gpointer data)
++{
++	struct card_file *f = data;
++
++	g_free(f->data);
++	g_free(f);
++}
++
++/* A file as a card finds it: by its path, or the EF database's */
++static struct card_file *card_find(int id, const unsigned char *path,
++					unsigned int path_len)
++{
++	unsigned char db_path[6];
++	GSList *l;
++
++	if (path_len == 0) {
++		path_len = sim_ef_db_get_path_2g(id, db_path);
++		path = db_path;
++	}
++
++	for (l = card; l; l = l->next) {
++		struct card_file *f = l->data;
++
++		if (f->id == id && f->path_len == path_len &&
++				!memcmp(f->path, path, path_len))
++			return f;
++	}
++
++	return NULL;
++}
++
++/* The fake modem answers from the main loop, as a real one does */
++struct answer {
++	void (*fn)(struct answer *a);
++	struct card_file *file;
++	int record;
++	gconstpointer cb;
++	void *data;
++};
++
++static gboolean answer_now(gpointer user_data)
++{
++	struct answer *a = user_data;
++
++	a->fn(a);
++	g_free(a);
++	return G_SOURCE_REMOVE;
++}
++
++static void answer_later(void (*fn)(struct answer *), struct card_file *f,
++				int record, gconstpointer cb, void *data)
++{
++	struct answer *a = g_new0(struct answer, 1);
++
++	a->fn = fn;
++	a->file = f;
++	a->record = record;
++	a->cb = cb;
++	a->data = data;
++	g_idle_add(answer_now, a);
++}
++
++static void info_answer(struct answer *a)
++{
++	ofono_sim_file_info_cb_t cb = a->cb;
++	unsigned char access[3] = { 0x01, 0xff, 0x44 };	/* PIN updates */
++	struct ofono_error error = { .type = OFONO_ERROR_TYPE_NO_ERROR };
++
++	if (a->file == NULL) {
++		error.type = OFONO_ERROR_TYPE_SIM;
++		cb(&error, 0, 0, 0, access, 0, a->data);
++		return;
++	}
++
++	cb(&error, a->file->record_length * a->file->records,
++		OFONO_SIM_FILE_STRUCTURE_FIXED, a->file->record_length,
++		access, 0, a->data);
++}
++
++static void fake_read_file_info(struct ofono_sim *s, int fileid,
++				const unsigned char *path,
++				unsigned int path_len,
++				ofono_sim_file_info_cb_t cb, void *data)
++{
++	struct card_file *f = card_find(fileid, path, path_len);
++
++	if (f)
++		f->info_reads++;
++
++	if (hold_reads)
++		return;
++
++	answer_later(info_answer, f, 0, cb, data);
++}
++
++static void record_answer(struct answer *a)
++{
++	ofono_sim_read_cb_t cb = a->cb;
++	struct ofono_error error = { .type = OFONO_ERROR_TYPE_NO_ERROR };
++
++	if (a->file == NULL) {
++		error.type = OFONO_ERROR_TYPE_SIM;
++		cb(&error, NULL, 0, a->data);
++		return;
++	}
++
++	cb(&error, card_record(a->file, a->record), a->file->record_length,
++		a->data);
++}
++
++static void fake_read_file_linear(struct ofono_sim *s, int fileid,
++					int record, int length,
++					const unsigned char *path,
++					unsigned int path_len,
++					ofono_sim_read_cb_t cb, void *data)
++{
++	struct card_file *f = card_find(fileid, path, path_len);
++
++	if (f)
++		g_assert_cmpint(length, ==, f->record_length);
++
++	answer_later(record_answer, f, record, cb, data);
++}
++
++static void write_answer(struct answer *a)
++{
++	ofono_sim_write_cb_t cb = a->cb;
++	struct ofono_error error = { .type = OFONO_ERROR_TYPE_NO_ERROR };
++
++	if (a->file == NULL || fail_writes)
++		error.type = OFONO_ERROR_TYPE_SIM;
++
++	cb(&error, a->data);
++}
++
++static void fake_write_file_linear(struct ofono_sim *s, int fileid,
++					int record, int length,
++					const unsigned char *value,
++					const unsigned char *path,
++					unsigned int path_len,
++					ofono_sim_write_cb_t cb, void *data)
++{
++	struct card_file *f = card_find(fileid, path, path_len);
++
++	writes++;
++
++	if (f && !fail_writes) {
++		g_assert_cmpint(length, ==, f->record_length);
++		card_set(f, record, value, length);
++	}
++
++	answer_later(write_answer, f, record, cb, data);
++}
++
++static const struct ofono_sim_driver fake_sim_driver = {
++	.read_file_info = fake_read_file_info,
++	.read_file_linear = fake_read_file_linear,
++	.write_file_linear = fake_write_file_linear,
++};
++
++/* ---- card content ------------------------------------------------------- */
++
++#define ADN_LEN 24	/* 10 bytes of name */
++
++/* An ADN record, its number in BCD as the card has it */
++static void adn(struct card_file *f, int record, const char *name,
++		unsigned char ton_npi, const unsigned char *bcd, int bcd_len,
++		unsigned char ext)
++{
++	unsigned char r[ADN_LEN];
++	size_t name_len = name ? strlen(name) : 0;
++
++	memset(r, 0xff, sizeof(r));
++
++	if (name_len)
++		memcpy(r, name, name_len);	/* ASCII letters are GSM's too */
++
++	if (bcd_len) {
++		r[ADN_LEN - 14] = bcd_len + 1;
++		r[ADN_LEN - 13] = ton_npi;
++		memcpy(r + ADN_LEN - 12, bcd, bcd_len);
++	}
++
++	r[ADN_LEN - 1] = ext;
++	card_set(f, record, r, sizeof(r));
++}
++
++static struct card_file *adn1, *adn2, *email, *sne, *iap, *anr, *ext1;
++
++/*
++ * A USIM: EF_PBR with two sets. The first has type 1 SNE, EMAIL and IAP,
++ * a type 2 ANR and an EXT1; the second an ADN alone.
++ *
++ *   1 Alice  +31612345678
++ *   2 Bob    123456789012345678901234 (the last 4 digits in EXT1)
++ *   3 (empty)
++ *   4 Carol  555, SNE Caz, EMAIL carol@x.org, ANR 0201
++ *   5        112
++ *   6 Dave   0123
++ *   7, 8 (empty)
++ */
++static void usim_card(void)
++{
++	static const unsigned char pbr1[] = {
++		0xA8, 0x14,
++			0xC0, 0x03, 0x4F, 0x3A, 0x01,
++			0xC3, 0x03, 0x4F, 0x19, 0x02,
++			0xCA, 0x03, 0x4F, 0x50, 0x03,
++			0xC1, 0x03, 0x4F, 0x25, 0x06,
++		0xA9, 0x05,
++			0xC4, 0x03, 0x4F, 0x11, 0x04,
++		0xAA, 0x05,
++			0xC2, 0x03, 0x4F, 0x4A, 0x05,
++	};
++	static const unsigned char pbr2[] = {
++		0xA8, 0x05,
++			0xC0, 0x03, 0x4F, 0x3B, 0x07,
++	};
++	static const unsigned char alice[] = { 0x13, 0x16, 0x32, 0x54, 0x76,
++						0xF8 };
++	static const unsigned char bob[] = { 0x21, 0x43, 0x65, 0x87, 0x09,
++						0x21, 0x43, 0x65, 0x87, 0x09 };
++	static const unsigned char bob_ext[] = { 0x02, 0x02, 0x21, 0x43, 0xff,
++						0xff, 0xff, 0xff, 0xff, 0xff,
++						0xff, 0xff, 0xff };
++	static const unsigned char carol[] = { 0x55, 0xF5 };
++	static const unsigned char emergency[] = { 0x11, 0xF2 };
++	static const unsigned char dave[] = { 0x10, 0x32 };
++	static const unsigned char caz[] = { 'C', 'a', 'z' };
++	static const unsigned char carol_mail[] = { 'c', 'a', 'r', 'o', 'l',
++						0x00, 'x', '.', 'o', 'r', 'g' };
++	static const unsigned char carol_iap[] = { 0x01 };
++	static const unsigned char carol_anr[] = { 0x01, 0x03, 0x81, 0x20,
++						0x10, 0xff, 0xff, 0xff, 0xff,
++						0xff, 0xff, 0xff, 0xff, 0xff,
++						0xff, 0x01, 0x04 };
++	struct card_file *pbr;
++
++	pbr = card_add(DF_PHONEBOOK, 6, 0x4F30, 40, 2);
++	card_set(pbr, 1, pbr1, sizeof(pbr1));
++	card_set(pbr, 2, pbr2, sizeof(pbr2));
++
++	adn1 = card_add(DF_PHONEBOOK, 6, 0x4F3A, ADN_LEN, 5);
++	adn(adn1, 1, "Alice", 0x91, alice, sizeof(alice), 0xff);
++	adn(adn1, 2, "Bob", 0x81, bob, sizeof(bob), 0x01);
++	adn(adn1, 4, "Carol", 0x81, carol, sizeof(carol), 0xff);
++	adn(adn1, 5, NULL, 0x81, emergency, sizeof(emergency), 0xff);
++
++	sne = card_add(DF_PHONEBOOK, 6, 0x4F19, 12, 5);
++	card_set(sne, 4, caz, sizeof(caz));
++
++	email = card_add(DF_PHONEBOOK, 6, 0x4F50, 20, 5);
++	card_set(email, 4, carol_mail, sizeof(carol_mail));
++
++	iap = card_add(DF_PHONEBOOK, 6, 0x4F25, 1, 5);
++	card_set(iap, 4, carol_iap, sizeof(carol_iap));
++
++	anr = card_add(DF_PHONEBOOK, 6, 0x4F11, 17, 3);
++	card_set(anr, 1, carol_anr, sizeof(carol_anr));
++
++	ext1 = card_add(DF_PHONEBOOK, 6, 0x4F4A, 13, 3);
++	card_set(ext1, 1, bob_ext, sizeof(bob_ext));
++
++	adn2 = card_add(DF_PHONEBOOK, 6, 0x4F3B, ADN_LEN, 3);
++	adn(adn2, 1, "Dave", 0x81, dave, sizeof(dave), 0xff);
++}
++
++/* A SIM: EF_ADN in DF_TELECOM, and no EF_PBR. "Erin" 42 at record 2 */
++static void sim_card(void)
++{
++	static const unsigned char erin[] = { 0x24 };
++
++	adn1 = card_add(DF_TELECOM, 4, SIM_EFADN_FILEID, ADN_LEN, 4);
++	adn(adn1, 2, "Erin", 0x81, erin, sizeof(erin), 0xff);
++}
++
++/* ---- the client end ----------------------------------------------------- */
++
++static struct test_dbus_context dbus;
++static struct ofono_modem modem;
++static struct ofono_phonebook *pb;
++static guint timeout_id;
++
++static gboolean test_timeout(gpointer data)
++{
++	g_assert_not_reached();
++	return G_SOURCE_REMOVE;
++}
++
++struct reply {
++	gboolean done;
++	DBusMessage *msg;
++};
++
++static void on_reply(DBusPendingCall *pending, void *data)
++{
++	struct reply *reply = data;
++
++	reply->msg = dbus_pending_call_steal_reply(pending);
++	reply->done = TRUE;
++	dbus_pending_call_unref(pending);
++}
++
++static DBusMessage *new_call(const char *method, int first_type, ...)
++{
++	DBusMessage *msg = test_dbus_new_call(&dbus, MODEM_PATH, IFACE,
++						method);
++	va_list ap;
++
++	va_start(ap, first_type);
++	g_assert(dbus_message_append_args_valist(msg, first_type, ap));
++	va_end(ap);
++
++	return msg;
++}
++
++static void send_call(DBusMessage *msg, struct reply *reply)
++{
++	reply->done = FALSE;
++	reply->msg = NULL;
++	test_dbus_send(&dbus, msg, on_reply, reply);
++}
++
++static DBusMessage *wait_reply(struct reply *reply)
++{
++	while (!reply->done)
++		g_main_context_iteration(NULL, TRUE);
++
++	return reply->msg;
++}
++
++static DBusMessage *call(DBusMessage *msg)
++{
++	struct reply reply;
++
++	send_call(msg, &reply);
++	return wait_reply(&reply);
++}
++
++static void check_error(DBusMessage *reply, const char *name)
++{
++	g_assert_cmpint(dbus_message_get_type(reply), ==,
++					DBUS_MESSAGE_TYPE_ERROR);
++	g_assert_cmpstr(dbus_message_get_error_name(reply), ==, name);
++	dbus_message_unref(reply);
++}
++
++static void check_ok(DBusMessage *reply)
++{
++	if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_ERROR)
++		g_error("%s", dbus_message_get_error_name(reply));
++
++	g_assert_cmpint(dbus_message_get_type(reply), ==,
++					DBUS_MESSAGE_TYPE_METHOD_RETURN);
++}
++
++/* A reply that must be a success, and nothing more */
++static void expect_ok(DBusMessage *reply)
++{
++	check_ok(reply);
++	dbus_message_unref(reply);
++}
++
++/* AddEntry -> the index, or 0 and the error name in *error */
++static unsigned int add(const char *name, const char *number,
++			const char **error)
++{
++	DBusMessage *reply = call(new_call("AddEntry",
++						DBUS_TYPE_STRING, &name,
++						DBUS_TYPE_STRING, &number,
++						DBUS_TYPE_INVALID));
++	dbus_uint32_t index = 0;
++	static char err[128];
++
++	if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_ERROR) {
++		g_strlcpy(err, dbus_message_get_error_name(reply), sizeof(err));
++		*error = err;
++	} else {
++		g_assert(dbus_message_get_args(reply, NULL, DBUS_TYPE_UINT32,
++						&index, DBUS_TYPE_INVALID));
++		*error = NULL;
++	}
++
++	dbus_message_unref(reply);
++	return index;
++}
++
++static unsigned int add_ok(const char *name, const char *number)
++{
++	const char *error;
++	unsigned int index = add(name, number, &error);
++
++	g_assert_cmpstr(error, ==, NULL);
++	return index;
++}
++
++static void check_add_error(const char *name, const char *number,
++				const char *expected)
++{
++	const char *error;
++
++	g_assert_cmpuint(add(name, number, &error), ==, 0);
++	g_assert_cmpstr(error, ==, expected);
++}
++
++static DBusMessage *update(dbus_uint32_t index, const char *name,
++				const char *number)
++{
++	return call(new_call("UpdateEntry", DBUS_TYPE_UINT32, &index,
++				DBUS_TYPE_STRING, &name,
++				DBUS_TYPE_STRING, &number, DBUS_TYPE_INVALID));
++}
++
++static DBusMessage *delete(dbus_uint32_t index)
++{
++	return call(new_call("DeleteEntry", DBUS_TYPE_UINT32, &index,
++				DBUS_TYPE_INVALID));
++}
++
++/*
++ * The entries as text: "index name number [k=v ...]" per entry, in order,
++ * joined with "|". Keys are a (AdditionalNumber), s (SecondName), e (Email).
++ */
++static char *entries_text(DBusMessage *reply)
++{
++	GString *out = g_string_new(NULL);
++	DBusMessageIter iter, array;
++
++	check_ok(reply);
++	g_assert(dbus_message_iter_init(reply, &iter));
++	g_assert_cmpstr(dbus_message_get_signature(reply), ==, "aa{sv}");
++	dbus_message_iter_recurse(&iter, &array);
++
++	while (dbus_message_iter_get_arg_type(&array) == DBUS_TYPE_ARRAY) {
++		DBusMessageIter dict;
++		GString *extra = g_string_new(NULL);
++		dbus_uint32_t index = 0;
++		const char *name = "?", *number = "?";
++
++		dbus_message_iter_recurse(&array, &dict);
++
++		while (dbus_message_iter_get_arg_type(&dict) ==
++						DBUS_TYPE_DICT_ENTRY) {
++			DBusMessageIter entry, var;
++			const char *key;
++			const char *s;
++
++			dbus_message_iter_recurse(&dict, &entry);
++			dbus_message_iter_get_basic(&entry, &key);
++			dbus_message_iter_next(&entry);
++			dbus_message_iter_recurse(&entry, &var);
++
++			if (!strcmp(key, "Index")) {
++				dbus_message_iter_get_basic(&var, &index);
++			} else {
++				g_assert_cmpint(
++					dbus_message_iter_get_arg_type(&var),
++					==, DBUS_TYPE_STRING);
++				dbus_message_iter_get_basic(&var, &s);
++
++				if (!strcmp(key, "Name"))
++					name = s;
++				else if (!strcmp(key, "Number"))
++					number = s;
++				else if (!strcmp(key, "AdditionalNumber"))
++					g_string_append_printf(extra, " a=%s",
++								s);
++				else if (!strcmp(key, "SecondName"))
++					g_string_append_printf(extra, " s=%s",
++								s);
++				else if (!strcmp(key, "Email"))
++					g_string_append_printf(extra, " e=%s",
++								s);
++				else
++					g_error("unexpected key %s", key);
++			}
++
++			dbus_message_iter_next(&dict);
++		}
++
++		g_string_append_printf(out, "%s%u %s %s%s",
++					out->len ? "|" : "", index, name,
++					number, extra->str);
++		g_string_free(extra, TRUE);
++		dbus_message_iter_next(&array);
++	}
++
++	dbus_message_unref(reply);
++	return g_string_free(out, FALSE);
++}
++
++static void check_entries(const char *expected)
++{
++	char *text = entries_text(call(new_call("GetEntries",
++						DBUS_TYPE_INVALID)));
++
++	g_assert_cmpstr(text, ==, expected);
++	g_free(text);
++}
++
++/* "Used=n Capacity=n NameLength=n NumberLength=n", those present */
++static void check_properties(const char *expected)
++{
++	DBusMessage *reply = call(new_call("GetProperties", DBUS_TYPE_INVALID));
++	DBusMessageIter iter, dict;
++	GString *out = g_string_new(NULL);
++
++	check_ok(reply);
++	g_assert(dbus_message_iter_init(reply, &iter));
++	dbus_message_iter_recurse(&iter, &dict);
++
++	while (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
++		DBusMessageIter entry, var;
++		const char *key;
++		dbus_uint32_t value;
++
++		dbus_message_iter_recurse(&dict, &entry);
++		dbus_message_iter_get_basic(&entry, &key);
++		dbus_message_iter_next(&entry);
++		dbus_message_iter_recurse(&entry, &var);
++		g_assert_cmpint(dbus_message_iter_get_arg_type(&var), ==,
++						DBUS_TYPE_UINT32);
++		dbus_message_iter_get_basic(&var, &value);
++		g_string_append_printf(out, "%s%s=%u", out->len ? " " : "",
++					key, value);
++		dbus_message_iter_next(&dict);
++	}
++
++	dbus_message_unref(reply);
++	g_assert_cmpstr(out->str, ==, expected);
++	g_string_free(out, TRUE);
++}
++
++static char *import(void)
++{
++	DBusMessage *reply = call(new_call("Import", DBUS_TYPE_INVALID));
++	const char *vcards;
++	char *out;
++
++	check_ok(reply);
++	g_assert(dbus_message_get_args(reply, NULL, DBUS_TYPE_STRING, &vcards,
++					DBUS_TYPE_INVALID));
++	out = g_strdup(vcards);
++	dbus_message_unref(reply);
++	return out;
++}
++
++static void test_start(void (*make_card)(void))
++{
++	memset(&modem, 0, sizeof(modem));
++	fail_writes = FALSE;
++	hold_reads = FALSE;
++	writes = 0;
++
++	timeout_id = g_timeout_add_seconds(10, test_timeout, NULL);
++
++	make_card();
++	sim.fs = sim_fs_new(&sim, &fake_sim_driver);
++
++	test_dbus_setup(&dbus);
++
++	pb = ofono_phonebook_create(&modem, 0, "generic", &modem);
++	g_assert_nonnull(pb);
++
++	/* The driver registers from an idle callback */
++	while (modem.atom->unregister == NULL)
++		g_main_context_iteration(NULL, TRUE);
++}
++
++static void test_end(void)
++{
++	if (pb)
++		ofono_phonebook_remove(pb);
++
++	pb = NULL;
++	g_assert_null(modem.atom);
++
++	sim_fs_free(sim.fs);
++	sim.fs = NULL;
++
++	/* What the fake modem still had to answer */
++	while (g_main_context_iteration(NULL, FALSE))
++		;
++
++	g_slist_free_full(card, card_free);
++	card = NULL;
++	adn1 = adn2 = email = sne = iap = anr = ext1 = NULL;
++
++	test_dbus_shutdown(&dbus);
++	g_source_remove(timeout_id);
++}
++
++#define USIM_ENTRIES \
++	"1 Alice +31612345678|" \
++	"2 Bob 123456789012345678901234|" \
++	"4 Carol 555 a=0201 s=Caz e=carol@x.org|" \
++	"5  112|" \
++	"6 Dave 0123"
++
++/* ---- tests -------------------------------------------------------------- */
++
++/* The USIM's sets, numbered across, with what extends each record */
++static void test_usim_read(void)
++{
++	char *vcards;
++
++	test_start(usim_card);
++
++	check_entries(USIM_ENTRIES);
++	check_properties("Used=5 Capacity=8 NameLength=10 NumberLength=20");
++
++	vcards = import();
++	g_assert_nonnull(strstr(vcards, "FN:Alice\r\n"));
++	g_assert_nonnull(strstr(vcards, "TEL;TYPE=VOICE:+31612345678\r\n"));
++	g_assert_nonnull(strstr(vcards, "EMAIL;TYPE=INTERNET:carol@x.org"));
++	g_free(vcards);
++
++	/* Read once: the answers after the first come from what was read */
++	g_assert_cmpint(adn1->info_reads, ==, 1);
++	check_entries(USIM_ENTRIES);
++	g_assert_cmpint(adn1->info_reads, ==, 1);
++
++	test_end();
++}
++
++/* Calls that come in while the card is read all wait for that one read */
++static void test_concurrent_reads(void)
++{
++	struct reply r1, r2, r3;
++	char *text;
++
++	test_start(usim_card);
++
++	send_call(new_call("GetEntries", DBUS_TYPE_INVALID), &r1);
++	send_call(new_call("GetProperties", DBUS_TYPE_INVALID), &r2);
++	send_call(new_call("Import", DBUS_TYPE_INVALID), &r3);
++
++	text = entries_text(wait_reply(&r1));
++	g_assert_cmpstr(text, ==, USIM_ENTRIES);
++	g_free(text);
++	check_ok(wait_reply(&r2));
++	dbus_message_unref(r2.msg);
++	check_ok(wait_reply(&r3));
++	dbus_message_unref(r3.msg);
++
++	g_assert_cmpint(adn1->info_reads, ==, 1);
++
++	test_end();
++}
++
++/* A SIM has its phonebook in DF_TELECOM */
++static void test_sim_read(void)
++{
++	static const unsigned char expected[ADN_LEN] = {
++		'F', 'r', 'a', 'n', 'k', 0xff, 0xff, 0xff, 0xff, 0xff,
++		0x03, 0x81, 0x10, 0x32, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++		0xff, 0xff, 0xff, 0xff
++	};
++
++	test_start(sim_card);
++
++	check_entries("2 Erin 42");
++	check_properties("Used=1 Capacity=4 NameLength=10 NumberLength=20");
++
++	g_assert_cmpuint(add_ok("Frank", "0123"), ==, 1);
++	g_assert(!memcmp(card_record(adn1, 1), expected, ADN_LEN));
++	check_entries("1 Frank 0123|2 Erin 42");
++
++	test_end();
++}
++
++/* AddEntry takes the lowest free record, of whichever set */
++static void test_add(void)
++{
++	static const unsigned char eve[ADN_LEN] = {
++		'E', 'v', 'e', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++		0x03, 0x91, 0x44, 0x21, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++		0xff, 0xff, 0xff, 0xff
++	};
++	static const unsigned char name_only[ADN_LEN] = {
++		'Z', 'o', 'e', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++		0x01, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++		0xff, 0xff, 0xff, 0xff
++	};
++	char *vcards;
++
++	test_start(usim_card);
++
++	/* Not read yet: AddEntry reads it first */
++	g_assert_cmpuint(add_ok("Eve", "+4412"), ==, 3);
++	g_assert(!memcmp(card_record(adn1, 3), eve, ADN_LEN));
++
++	g_assert_cmpuint(add_ok("Zoe", ""), ==, 7);
++	g_assert(!memcmp(card_record(adn2, 2), name_only, ADN_LEN));
++
++	g_assert_cmpuint(add_ok("", "*31#"), ==, 8);
++	check_add_error("Full", "1", ERR "NotAvailable");
++
++	check_entries("1 Alice +31612345678|"
++			"2 Bob 123456789012345678901234|"
++			"3 Eve +4412|"
++			"4 Carol 555 a=0201 s=Caz e=carol@x.org|"
++			"5  112|6 Dave 0123|7 Zoe |8  *31#");
++	check_properties("Used=8 Capacity=8 NameLength=10 NumberLength=20");
++
++	/* The vCards are read again, with what was written */
++	vcards = import();
++	g_assert_nonnull(strstr(vcards, "FN:Eve\r\n"));
++	g_assert_nonnull(strstr(vcards, "FN:Zoe\r\n"));
++	g_free(vcards);
++
++	test_end();
++}
++
++/* A new number frees the EXT1 records the old one used */
++static void test_update(void)
++{
++	test_start(usim_card);
++
++	expect_ok(update(2, "Bobby", "999"));
++	g_assert(card_record_empty(ext1, 1));
++	g_assert_cmpint(card_record(adn1, 2)[ADN_LEN - 1], ==, 0xff);
++
++	/* What extends the record stays */
++	expect_ok(update(4, "Caroline", "556"));
++	g_assert(!card_record_empty(email, 4));
++	g_assert(!card_record_empty(anr, 1));
++
++	check_entries("1 Alice +31612345678|2 Bobby 999|"
++			"4 Caroline 556 a=0201 s=Caz e=carol@x.org|"
++			"5  112|6 Dave 0123");
++
++	test_end();
++}
++
++/* Deleting empties the record and every record that extends it */
++static void test_delete(void)
++{
++	test_start(usim_card);
++
++	expect_ok(delete(4));
++	g_assert(card_record_empty(adn1, 4));
++	g_assert(card_record_empty(email, 4));
++	g_assert(card_record_empty(sne, 4));
++	g_assert(card_record_empty(iap, 4));
++	g_assert(card_record_empty(anr, 1));
++
++	expect_ok(delete(2));
++	g_assert(card_record_empty(adn1, 2));
++	g_assert(card_record_empty(ext1, 1));
++
++	expect_ok(delete(6));
++	g_assert(card_record_empty(adn2, 1));
++
++	check_entries("1 Alice +31612345678|5  112");
++	check_properties("Used=2 Capacity=8 NameLength=10 NumberLength=20");
++
++	/* A freed record is the next one added */
++	g_assert_cmpuint(add_ok("New", "1"), ==, 2);
++
++	test_end();
++}
++
++/* What does not fit, or is not there, changes nothing on the card */
++static void test_errors(void)
++{
++	DBusMessage *msg;
++
++	test_start(usim_card);
++
++	check_add_error("Abcdefghijk", "1", ERR "InvalidFormat");
++	check_add_error("A", "123456789012345678901", ERR "InvalidFormat");
++	check_add_error("A", "12a", ERR "InvalidFormat");
++	check_add_error("A", "+", ERR "InvalidFormat");
++	check_add_error("", "", ERR "InvalidArguments");
++
++	check_error(update(3, "Nobody", "1"), ERR "NotFound");
++	check_error(update(99, "Nobody", "1"), ERR "NotFound");
++	check_error(delete(3), ERR "NotFound");
++	check_error(delete(0), ERR "InvalidArguments");
++
++	/* gdbus refuses a call whose arguments do not match */
++	msg = test_dbus_new_call(&dbus, MODEM_PATH, IFACE, "DeleteEntry");
++	check_error(call(msg), DBUS_ERROR_UNKNOWN_METHOD);
++
++	/* A name of ten in the GSM alphabet fits */
++	expect_ok(update(1, "Abcdefghij", "1"));
++
++	g_assert_cmpuint(writes, ==, 1);
++	check_entries("1 Abcdefghij 1|"
++			"2 Bob 123456789012345678901234|"
++			"4 Carol 555 a=0201 s=Caz e=carol@x.org|"
++			"5  112|6 Dave 0123");
++
++	test_end();
++}
++
++/* A write the card refuses fails, and the records are as they were */
++static void test_write_fails(void)
++{
++	test_start(usim_card);
++
++	check_entries(USIM_ENTRIES);
++
++	fail_writes = TRUE;
++	check_error(update(2, "Robert", "1"), ERR "Failed");
++	check_error(delete(4), ERR "Failed");
++	check_add_error("Eve", "1", ERR "Failed");
++
++	/* Nothing more than the refused ADN writes was tried */
++	g_assert_cmpuint(writes, ==, 3);
++	fail_writes = FALSE;
++
++	check_entries(USIM_ENTRIES);
++	g_assert(!card_record_empty(ext1, 1));
++	g_assert(!card_record_empty(email, 4));
++
++	test_end();
++}
++
++/* A write while another is under way is refused */
++static void test_busy(void)
++{
++	const char *name = "A", *number = "1";
++	struct reply r1, r2;
++
++	test_start(usim_card);
++
++	check_entries(USIM_ENTRIES);
++
++	send_call(new_call("AddEntry", DBUS_TYPE_STRING, &name,
++				DBUS_TYPE_STRING, &number, DBUS_TYPE_INVALID),
++			&r1);
++	send_call(new_call("AddEntry", DBUS_TYPE_STRING, &name,
++				DBUS_TYPE_STRING, &number, DBUS_TYPE_INVALID),
++			&r2);
++
++	check_error(wait_reply(&r2), ERR "InProgress");
++	check_ok(wait_reply(&r1));
++	dbus_message_unref(r1.msg);
++
++	g_assert_cmpuint(add_ok("B", "2"), ==, 7);
++
++	test_end();
++}
++
++/* No phonebook on the card: GetEntries fails, Import has nothing */
++static void empty_card(void)
++{
++}
++
++static void test_no_phonebook(void)
++{
++	DBusMessage *reply;
++	char *vcards;
++
++	test_start(empty_card);
++
++	reply = call(new_call("GetEntries", DBUS_TYPE_INVALID));
++	check_error(reply, ERR "Failed");
++	check_error(call(new_call("GetProperties", DBUS_TYPE_INVALID)),
++			ERR "Failed");
++	check_add_error("A", "1", ERR "Failed");
++
++	vcards = import();
++	g_assert_cmpstr(vcards, ==, "");
++	g_free(vcards);
++
++	test_end();
++}
++
++/* The atom goes while a call waits: the call is answered */
++static void test_removed_while_reading(void)
++{
++	struct card_file *pbr;
++	struct reply r;
++
++	test_start(usim_card);
++
++	hold_reads = TRUE;
++	send_call(new_call("GetEntries", DBUS_TYPE_INVALID), &r);
++
++	/* Until the driver asked the card */
++	pbr = card_find(0x4F30, DF_PHONEBOOK, 6);
++	g_assert(pbr != NULL);
++
++	while (pbr->info_reads == 0)
++		g_main_context_iteration(NULL, TRUE);
++
++	ofono_phonebook_remove(pb);
++	pb = NULL;
++
++	check_error(wait_reply(&r), ERR "Canceled");
++
++	test_end();
++}
++
++/* The driver defers its work to ell's loop: run it inside GLib's */
++static gboolean ell_prepare(GSource *source, gint *timeout)
++{
++	*timeout = l_main_prepare();
++	return FALSE;
++}
++
++static gboolean ell_check(GSource *source)
++{
++	l_main_iterate(0);
++	return FALSE;
++}
++
++static GSourceFuncs ell_funcs = {
++	.prepare = ell_prepare,
++	.check = ell_check,
++};
++
++static void ell_attach(void)
++{
++	GSource *source = g_source_new(&ell_funcs, sizeof(GSource));
++	static GPollFD pollfd;
++
++	pollfd.fd = l_main_get_epoll_fd();
++	pollfd.events = G_IO_IN | G_IO_HUP | G_IO_ERR;
++	g_source_add_poll(source, &pollfd);
++	g_source_attach(source, NULL);
++	g_source_unref(source);
++}
++
++int main(int argc, char **argv)
++{
++	int ret;
++
++	g_test_init(&argc, &argv, NULL);
++	test_dbus_require_bus();
++	g_assert(l_main_init());
++	ell_attach();
++
++	g_test_add_func("/sim-phonebook/usim_read", test_usim_read);
++	g_test_add_func("/sim-phonebook/concurrent_reads",
++					test_concurrent_reads);
++	g_test_add_func("/sim-phonebook/sim_read", test_sim_read);
++	g_test_add_func("/sim-phonebook/add", test_add);
++	g_test_add_func("/sim-phonebook/update", test_update);
++	g_test_add_func("/sim-phonebook/delete", test_delete);
++	g_test_add_func("/sim-phonebook/errors", test_errors);
++	g_test_add_func("/sim-phonebook/write_fails", test_write_fails);
++	g_test_add_func("/sim-phonebook/busy", test_busy);
++	g_test_add_func("/sim-phonebook/no_phonebook", test_no_phonebook);
++	g_test_add_func("/sim-phonebook/removed_while_reading",
++					test_removed_while_reading);
++
++	ret = g_test_run();
++	l_main_exit();
++	return ret;
++}

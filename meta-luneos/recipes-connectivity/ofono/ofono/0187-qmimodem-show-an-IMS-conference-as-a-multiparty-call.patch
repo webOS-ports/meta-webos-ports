@@ -1,0 +1,1851 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qmimodem: show an IMS conference as a multiparty call
+
+Merging calls on an IMS network makes the modem dial the conference
+server. A Quectel EG25-G then lists a new call, whose number is
+"mmtel", and the network ends the merged calls. oFono showed the new
+call alone, not as multiparty, and the phone app took the merged calls
+ending as the call failing.
+
+The new call is now hidden and the merged calls are kept as its
+parties, in its state, with the multiparty hint. They end when it
+does, or when the conference information (RFC 4575, which the modem
+passes on once asked for conference events) says they left. When no
+one else is left, the conference call is ended.
+
+The conference information also gives each party's URI. Hanging up one
+party releases only that party from the conference through Manage IP
+Calls; hanging up the last one, or the active calls, ends the
+conference call.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am                     |  12 +
+ drivers/qmimodem/conf-info.c    | 293 ++++++++++++++
+ drivers/qmimodem/conf-info.h    |  53 +++
+ drivers/qmimodem/conference.c   | 240 ++++++++++++
+ drivers/qmimodem/conference.h   |  78 ++++
+ drivers/qmimodem/voice.h        |   8 +
+ drivers/qmimodem/voicecall.c    | 271 ++++++++++++-
+ unit/test-qmimodem-conference.c | 664 ++++++++++++++++++++++++++++++++
+ 8 files changed, 1618 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/qmimodem/conf-info.c
+ create mode 100644 drivers/qmimodem/conf-info.h
+ create mode 100644 drivers/qmimodem/conference.c
+ create mode 100644 drivers/qmimodem/conference.h
+ create mode 100644 unit/test-qmimodem-conference.c
+
+diff --git a/Makefile.am b/Makefile.am
+index beba82a..de885cb 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -383,6 +383,10 @@ builtin_sources += $(qmi_sources) \
+ 			drivers/qmimodem/voicecall.c \
+ 			drivers/qmimodem/call-list.h \
+ 			drivers/qmimodem/call-list.c \
++			drivers/qmimodem/conference.h \
++			drivers/qmimodem/conference.c \
++			drivers/qmimodem/conf-info.h \
++			drivers/qmimodem/conf-info.c \
+ 			drivers/qmimodem/network-registration.c \
+ 			drivers/qmimodem/sim-legacy.c \
+ 			drivers/qmimodem/sim.c \
+@@ -866,6 +870,7 @@ unit_tests = unit/test-common unit/test-util \
+ 				unit/test-qmimodem-uim-apps \
+ 				unit/test-qmimodem-voice-mode \
+ 				unit/test-qmimodem-call-list \
++				unit/test-qmimodem-conference \
+ 				unit/test-qmimodem-imsa \
+ 				unit/test-qmimodem-uim-apdu \
+ 				unit/test-rilmodem-cs \
+@@ -994,6 +999,13 @@ unit_test_qmimodem_call_list_SOURCES = unit/test-qmimodem-call-list.c \
+ unit_test_qmimodem_call_list_LDADD = @GLIB_LIBS@ $(ell_ldadd)
+ unit_objects += $(unit_test_qmimodem_call_list_OBJECTS)
+ 
++unit_test_qmimodem_conference_SOURCES = unit/test-qmimodem-conference.c \
++			drivers/qmimodem/conference.c \
++			drivers/qmimodem/conf-info.c \
++			drivers/qmimodem/call-list.c
++unit_test_qmimodem_conference_LDADD = @GLIB_LIBS@ $(ell_ldadd)
++unit_objects += $(unit_test_qmimodem_conference_OBJECTS)
++
+ unit_test_qmimodem_uim_apdu_SOURCES = unit/test-qmimodem-uim-apdu.c \
+ 			drivers/qmimodem/uim-apdu.c
+ unit_test_qmimodem_uim_apdu_LDADD = @GLIB_LIBS@ $(ell_ldadd)
+diff --git a/drivers/qmimodem/conf-info.c b/drivers/qmimodem/conf-info.c
+new file mode 100644
+index 0000000..122a2bf
+--- /dev/null
++++ b/drivers/qmimodem/conf-info.c
+@@ -0,0 +1,293 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <string.h>
++
++#include <glib.h>
++#include <ell/ell.h>
++
++#include "conf-info.h"
++
++/* Numbers are compared on their last digits: +31612345678 = 0612345678 */
++#define NUMBER_MATCH_DIGITS 9
++
++/* A conference of a handful of users takes a few KiB */
++#define CONF_INFO_MAX_LENGTH ((size_t) 64 * 1024)
++
++struct conf_info_parser {
++	struct l_queue *users;
++	struct qmi_conf_user *user;	/* the <user> being read */
++	bool in_endpoint;
++	bool in_status;
++	bool connected;		/* an endpoint of the user is connected */
++	bool disconnected;	/* an endpoint of the user is disconnected */
++	GString *text;
++};
++
++void qmi_conf_user_free(void *data)
++{
++	struct qmi_conf_user *user = data;
++
++	if (!user)
++		return;
++
++	l_free(user->entity);
++	l_free(user->number);
++	l_free(user);
++}
++
++/* Element names may carry a namespace prefix */
++static const char *local_name(const char *name)
++{
++	const char *colon = strrchr(name, ':');
++
++	return colon ? colon + 1 : name;
++}
++
++static const char *attr(const char **names, const char **values,
++							const char *name)
++{
++	for (; *names; names++, values++) {
++		if (!strcmp(local_name(*names), name))
++			return *values;
++	}
++
++	return NULL;
++}
++
++/* sip:+31612345678@host;user=phone or tel:+31612345678 => +31612345678 */
++static char *entity_number(const char *entity)
++{
++	struct l_string *number = l_string_new(32);
++	const char *p = strchr(entity, ':');
++	unsigned int len = 0;
++
++	for (p = p ? p + 1 : entity; *p && *p != '@' && *p != ';'; p++) {
++		if (l_ascii_isdigit(*p) || (*p == '+' && !len)) {
++			l_string_append_c(number, *p);
++			len++;
++		} else if (*p != '-' && *p != '.' && *p != ' ' &&
++				*p != '(' && *p != ')') {
++			/* Not a number, a user name */
++			l_string_free(number);
++			return l_strdup("");
++		}
++	}
++
++	return l_string_unwrap(number);
++}
++
++static void parse_start(GMarkupParseContext *context, const char *element,
++			const char **names, const char **values,
++			gpointer user_data, GError **error)
++{
++	struct conf_info_parser *parser = user_data;
++	const char *name = local_name(element);
++
++	if (!strcmp(name, "user") && !parser->user) {
++		const char *entity = attr(names, values, "entity");
++		const char *state = attr(names, values, "state");
++
++		parser->user = l_new(struct qmi_conf_user, 1);
++		parser->user->entity = l_strdup(entity ? entity : "");
++		parser->user->number = entity_number(parser->user->entity);
++		parser->connected = false;
++		parser->disconnected = state && !strcmp(state, "deleted");
++	} else if (!strcmp(name, "endpoint") && parser->user) {
++		const char *state = attr(names, values, "state");
++
++		parser->in_endpoint = true;
++
++		if (state && !strcmp(state, "deleted"))
++			parser->disconnected = true;
++	} else if (!strcmp(name, "status") && parser->in_endpoint) {
++		parser->in_status = true;
++		g_string_truncate(parser->text, 0);
++	}
++}
++
++static void parse_end(GMarkupParseContext *context, const char *element,
++				gpointer user_data, GError **error)
++{
++	struct conf_info_parser *parser = user_data;
++	const char *name = local_name(element);
++
++	if (!strcmp(name, "status") && parser->in_status) {
++		const char *status = g_strstrip(parser->text->str);
++
++		parser->in_status = false;
++
++		if (!strcmp(status, "connected"))
++			parser->connected = true;
++		else if (!strcmp(status, "disconnected"))
++			parser->disconnected = true;
++	} else if (!strcmp(name, "endpoint")) {
++		parser->in_endpoint = false;
++	} else if (!strcmp(name, "user") && parser->user) {
++		struct qmi_conf_user *user = parser->user;
++
++		/* A user that is connected anywhere is still in */
++		if (parser->connected)
++			user->status = QMI_CONF_USER_CONNECTED;
++		else if (parser->disconnected)
++			user->status = QMI_CONF_USER_DISCONNECTED;
++		else
++			user->status = QMI_CONF_USER_OTHER;
++
++		l_queue_push_tail(parser->users, user);
++		parser->user = NULL;
++	}
++}
++
++static void parse_text(GMarkupParseContext *context, const char *text,
++				gsize len, gpointer user_data, GError **error)
++{
++	struct conf_info_parser *parser = user_data;
++
++	if (parser->in_status)
++		g_string_append_len(parser->text, text, len);
++}
++
++struct l_queue *qmi_conf_info_parse(const char *xml, size_t len)
++{
++	static const GMarkupParser callbacks = {
++		.start_element = parse_start,
++		.end_element = parse_end,
++		.text = parse_text,
++	};
++	struct conf_info_parser parser = { 0 };
++	GMarkupParseContext *context;
++	bool ok;
++
++	if (!xml)
++		return NULL;
++
++	/* The document may come with a NUL terminator, nothing follows it */
++	len = strnlen(xml, len);
++	if (!len || len > CONF_INFO_MAX_LENGTH)
++		return NULL;
++
++	parser.users = l_queue_new();
++	parser.text = g_string_new(NULL);
++	context = g_markup_parse_context_new(&callbacks,
++				G_MARKUP_TREAT_CDATA_AS_TEXT, &parser, NULL);
++	ok = g_markup_parse_context_parse(context, xml, (gssize) len, NULL) &&
++		g_markup_parse_context_end_parse(context, NULL);
++	g_markup_parse_context_free(context);
++	g_string_free(parser.text, TRUE);
++
++	/* Cut off inside a <user> */
++	if (parser.user)
++		qmi_conf_user_free(parser.user);
++
++	if (!ok) {
++		l_queue_destroy(parser.users, qmi_conf_user_free);
++		return NULL;
++	}
++
++	return parser.users;
++}
++
++/* Copies the digits only */
++static size_t digits(const char *number, char *buf, size_t size)
++{
++	size_t n = 0;
++
++	for (; number && *number && n + 1 < size; number++) {
++		if (l_ascii_isdigit(*number))
++			buf[n++] = *number;
++	}
++
++	buf[n] = '\0';
++	return n;
++}
++
++bool qmi_conf_info_number_match(const char *a, const char *b)
++{
++	char da[64], db[64];
++	const size_t na = digits(a, da, sizeof(da));
++	const size_t nb = digits(b, db, sizeof(db));
++
++	if (!na || !nb)
++		return false;
++
++	if (na >= NUMBER_MATCH_DIGITS && nb >= NUMBER_MATCH_DIGITS)
++		return !strcmp(da + na - NUMBER_MATCH_DIGITS,
++				db + nb - NUMBER_MATCH_DIGITS);
++
++	return !strcmp(da, db);
++}
++
++struct qmi_conf_info_buffer {
++	char *data;
++	size_t len;
++	uint32_t total;
++	uint32_t next_seq;
++};
++
++struct qmi_conf_info_buffer *qmi_conf_info_buffer_new(void)
++{
++	return l_new(struct qmi_conf_info_buffer, 1);
++}
++
++static void buffer_reset(struct qmi_conf_info_buffer *buf)
++{
++	l_free(buf->data);
++	buf->data = NULL;
++	buf->len = 0;
++	buf->total = 0;
++	buf->next_seq = 0;
++}
++
++void qmi_conf_info_buffer_free(struct qmi_conf_info_buffer *buf)
++{
++	if (!buf)
++		return;
++
++	buffer_reset(buf);
++	l_free(buf);
++}
++
++struct l_queue *qmi_conf_info_buffer_add(struct qmi_conf_info_buffer *buf,
++						uint32_t seq, uint32_t total,
++						const void *piece, size_t len)
++{
++	struct l_queue *users;
++
++	/* A first piece starts a new document */
++	if (seq == 0) {
++		buffer_reset(buf);
++
++		if (!total || total > CONF_INFO_MAX_LENGTH)
++			return NULL;
++
++		buf->total = total;
++		buf->data = l_malloc(total);
++	}
++
++	/* Out of order, from a document we do not have, or too long */
++	if (!buf->data || seq != buf->next_seq ||
++			len > buf->total - buf->len) {
++		buffer_reset(buf);
++		return NULL;
++	}
++
++	memcpy(buf->data + buf->len, piece, len);
++	buf->len += len;
++	buf->next_seq++;
++
++	if (buf->len < buf->total)
++		return NULL;
++
++	users = qmi_conf_info_parse(buf->data, buf->len);
++	buffer_reset(buf);
++
++	return users;
++}
+diff --git a/drivers/qmimodem/conf-info.h b/drivers/qmimodem/conf-info.h
+new file mode 100644
+index 0000000..897e3c3
+--- /dev/null
++++ b/drivers/qmimodem/conf-info.h
+@@ -0,0 +1,53 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * The conference information (RFC 4575) the network sends for an IMS
++ * conference. A QMI modem passes the document on in one or more
++ * conference info indications, each with a piece of it.
++ */
++
++#include <stddef.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++struct l_queue;
++
++enum qmi_conf_user_status {
++	QMI_CONF_USER_OTHER,		/* pending, dialing, on hold, ... */
++	QMI_CONF_USER_CONNECTED,
++	QMI_CONF_USER_DISCONNECTED,	/* left, or deleted from the list */
++};
++
++struct qmi_conf_user {
++	char *entity;	/* the user's URI, e.g. sip:+3161234567@ims... */
++	char *number;	/* the number part of it, "" when there is none */
++	enum qmi_conf_user_status status;
++};
++
++void qmi_conf_user_free(void *data);
++
++/* l_queue of struct qmi_conf_user, NULL if the document is malformed */
++struct l_queue *qmi_conf_info_parse(const char *xml, size_t len);
++
++/* Whether a call's number and a conference user's number are the same */
++bool qmi_conf_info_number_match(const char *a, const char *b);
++
++/* Puts the document together from the pieces of the indications */
++struct qmi_conf_info_buffer;
++
++struct qmi_conf_info_buffer *qmi_conf_info_buffer_new(void);
++void qmi_conf_info_buffer_free(struct qmi_conf_info_buffer *buf);
++
++/*
++ * Adds piece seq (0 for the first) of a document. The first piece gives
++ * the document's length in total; the later ones do not, and their total
++ * is not looked at. Returns the users once the document is complete, NULL
++ * until then or if the pieces do not fit together.
++ */
++struct l_queue *qmi_conf_info_buffer_add(struct qmi_conf_info_buffer *buf,
++						uint32_t seq, uint32_t total,
++						const void *piece, size_t len);
+diff --git a/drivers/qmimodem/conference.c b/drivers/qmimodem/conference.c
+new file mode 100644
+index 0000000..3ee7fa9
+--- /dev/null
++++ b/drivers/qmimodem/conference.c
+@@ -0,0 +1,240 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <string.h>
++
++#include <ell/ell.h>
++
++#include <ofono/types.h>
++#include <src/common.h>
++
++#include "call-list.h"
++#include "conf-info.h"
++#include "conference.h"
++
++static uint32_t call_bit(unsigned int id)
++{
++	return id > 0 && id <= QMI_CONFERENCE_MAX_ID ? 1U << id : 0;
++}
++
++static bool match_id(const void *a, const void *b)
++{
++	const struct ofono_call *call = a;
++
++	return call->id == L_PTR_TO_UINT(b);
++}
++
++void qmi_conference_reset(struct qmi_conference *conf)
++{
++	l_queue_destroy(conf->users, qmi_conf_user_free);
++	memset(conf, 0, sizeof(*conf));
++}
++
++void qmi_conference_merging(struct qmi_conference *conf, uint64_t now)
++{
++	conf->merge_until = now + QMI_CONFERENCE_MERGE_USEC;
++}
++
++bool qmi_conference_is_party(const struct qmi_conference *conf,
++							unsigned int id)
++{
++	return (conf->parties & call_bit(id)) != 0;
++}
++
++unsigned int qmi_conference_num_parties(const struct qmi_conference *conf)
++{
++	return __builtin_popcount(conf->parties);
++}
++
++bool qmi_conference_drop_party(struct qmi_conference *conf, unsigned int id)
++{
++	if (!qmi_conference_is_party(conf, id))
++		return false;
++
++	conf->parties &= ~call_bit(id);
++	return true;
++}
++
++/* Whether a call in the modem's list is to be taken out of what oFono sees */
++static bool conference_takes(struct qmi_conference *conf,
++				struct l_queue *old_calls,
++				const struct ofono_call *call, bool merging)
++{
++	const uint32_t bit = call_bit(call->id);
++	const bool ended = call->status == CALL_STATUS_DISCONNECTED;
++	const struct ofono_call *shown;
++
++	if (conf->host && call->id == conf->host) {
++		if (ended) {
++			/* The parties end with it */
++			qmi_conference_reset(conf);
++		} else {
++			conf->host_status = call->status;
++		}
++
++		return true;
++	}
++
++	if (conf->parties & bit) {
++		/* A party's own call ends: it stays, as part of the conference */
++		if (ended)
++			return true;
++
++		/* The modem gave a party's id to a new call */
++		qmi_conference_drop_party(conf, call->id);
++		return false;
++	}
++
++	if (!merging)
++		return false;
++
++	shown = l_queue_find(old_calls, match_id, L_UINT_TO_PTR(call->id));
++
++	/* A merged call ends once it is in the conference: it joins it */
++	if (ended) {
++		if (!conf->host || !shown || !bit)
++			return false;
++
++		conf->parties |= bit;
++		return true;
++	}
++
++	/* The call the modem makes to the conference server */
++	if (!conf->host && !shown &&
++			call->direction == CALL_DIRECTION_MOBILE_ORIGINATED) {
++		conf->host = call->id;
++		conf->host_status = call->status;
++		return true;
++	}
++
++	return false;
++}
++
++void qmi_conference_apply(struct qmi_conference *conf,
++				struct l_queue *old_calls,
++				struct l_queue *new_calls, uint64_t now)
++{
++	const bool merging = now < conf->merge_until;
++	const struct l_queue_entry *entry;
++	unsigned int id;
++
++	entry = l_queue_get_entries(new_calls);
++
++	while (entry) {
++		struct ofono_call *call = entry->data;
++
++		entry = entry->next;
++
++		if (conference_takes(conf, old_calls, call, merging)) {
++			l_queue_remove(new_calls, call);
++			l_free(call);
++		}
++	}
++
++	for (id = 1; id <= QMI_CONFERENCE_MAX_ID; id++) {
++		const struct ofono_call *shown;
++		struct ofono_call *party;
++
++		if (!qmi_conference_is_party(conf, id))
++			continue;
++
++		shown = l_queue_find(old_calls, match_id, L_UINT_TO_PTR(id));
++		if (!shown) {
++			qmi_conference_drop_party(conf, id);
++			continue;
++		}
++
++		party = l_memdup(shown, sizeof(*shown));
++
++		/* A party is in the state of the conference, once it has one */
++		if (conf->host_status == CALL_STATUS_ACTIVE ||
++				conf->host_status == CALL_STATUS_HELD)
++			party->status = conf->host_status;
++
++		qmi_call_list_add(new_calls, party);
++	}
++}
++
++/* The party whose number is the user's, 0 if none */
++static unsigned int find_party(const struct qmi_conference *conf,
++				const struct l_queue *calls,
++				const struct qmi_conf_user *user)
++{
++	const struct l_queue_entry *entry;
++
++	if (!user->number[0])
++		return 0;
++
++	for (entry = l_queue_get_entries(calls); entry; entry = entry->next) {
++		const struct ofono_call *call = entry->data;
++
++		if (qmi_conference_is_party(conf, call->id) &&
++				qmi_conf_info_number_match(
++						call->phone_number.number,
++						user->number))
++			return call->id;
++	}
++
++	return 0;
++}
++
++const char *qmi_conference_uri(const struct qmi_conference *conf,
++				const struct l_queue *calls, unsigned int id)
++{
++	const struct l_queue_entry *entry;
++
++	if (!qmi_conference_is_party(conf, id))
++		return NULL;
++
++	for (entry = l_queue_get_entries(conf->users); entry;
++						entry = entry->next) {
++		const struct qmi_conf_user *user = entry->data;
++
++		if (user->status != QMI_CONF_USER_DISCONNECTED &&
++				user->entity[0] &&
++				find_party(conf, calls, user) == id)
++			return user->entity;
++	}
++
++	return NULL;
++}
++
++static bool match_entity(const void *a, const void *b)
++{
++	const struct qmi_conf_user *user = a;
++
++	return !strcmp(user->entity, b);
++}
++
++uint32_t qmi_conference_update(struct qmi_conference *conf,
++				const struct l_queue *calls,
++				struct l_queue *users)
++{
++	struct qmi_conf_user *user;
++	uint32_t left = 0;
++
++	if (!conf->users)
++		conf->users = l_queue_new();
++
++	while ((user = l_queue_pop_head(users))) {
++		unsigned int id = find_party(conf, calls, user);
++
++		if (id && user->status == QMI_CONF_USER_DISCONNECTED)
++			left |= call_bit(id);
++
++		qmi_conf_user_free(l_queue_remove_if(conf->users,
++						match_entity, user->entity));
++		l_queue_push_tail(conf->users, user);
++	}
++
++	l_queue_destroy(users, NULL);
++
++	return left;
++}
+diff --git a/drivers/qmimodem/conference.h b/drivers/qmimodem/conference.h
+new file mode 100644
+index 0000000..ad8cdeb
+--- /dev/null
++++ b/drivers/qmimodem/conference.h
+@@ -0,0 +1,78 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * An IMS conference on a QMI modem. Merging calls makes the modem dial the
++ * conference server: a new call (its number is "mmtel" on a Quectel EG25-G)
++ * appears, and the network then ends the merged calls. oFono shows a
++ * conference as calls with Multiparty set, so the new call is hidden and
++ * the merged calls are kept as its parties, in its state, until it ends or
++ * the conference information says they left.
++ *
++ * The conference information also gives each party's URI, which is what
++ * the modem needs to release one party from the conference. It can come
++ * before the merged calls end, so it is kept, and a party's URI is looked
++ * up when it is needed.
++ */
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct l_queue;
++
++/* How long after a merge request a new call is taken for the conference */
++#define QMI_CONFERENCE_MERGE_USEC	(10ULL * 1000 * 1000)
++
++#define QMI_CONFERENCE_MAX_ID		31
++
++struct qmi_conference {
++	unsigned int host;	/* the modem's conference call, hidden; 0: none */
++	int host_status;	/* its CALL_STATUS_* */
++	uint32_t parties;	/* bit n: call n is kept as a party */
++	uint64_t merge_until;	/* a merge is under way until then (usec) */
++	struct l_queue *users;	/* struct qmi_conf_user, from the information */
++};
++
++/* Forgets the conference, and frees what it holds */
++void qmi_conference_reset(struct qmi_conference *conf);
++
++/* A merge was requested at now (usec, monotonic) */
++void qmi_conference_merging(struct qmi_conference *conf, uint64_t now);
++
++/*
++ * Turns the calls the modem reports into those oFono shows: takes the
++ * conference call out of new_calls, and puts the parties in, copied from
++ * old_calls (what oFono showed so far). new_calls must be ordered by id.
++ */
++void qmi_conference_apply(struct qmi_conference *conf,
++				struct l_queue *old_calls,
++				struct l_queue *new_calls, uint64_t now);
++
++bool qmi_conference_is_party(const struct qmi_conference *conf,
++							unsigned int id);
++
++unsigned int qmi_conference_num_parties(const struct qmi_conference *conf);
++
++/*
++ * The URI of party id, from the conference information users still in;
++ * NULL if not known. calls is what oFono shows, with the party's number.
++ */
++const char *qmi_conference_uri(const struct qmi_conference *conf,
++				const struct l_queue *calls, unsigned int id);
++
++/* Stops keeping call id as a party; whether it was one */
++bool qmi_conference_drop_party(struct qmi_conference *conf, unsigned int id);
++
++/*
++ * Takes in a conference information document's users, an l_queue of
++ * struct qmi_conf_user, which it then owns: each replaces the user with
++ * the same URI, if one was known. Returns the parties (bit n: call n) that
++ * the document has as disconnected; calls is what oFono shows, to find the
++ * parties' numbers in.
++ */
++uint32_t qmi_conference_update(struct qmi_conference *conf,
++				const struct l_queue *calls,
++				struct l_queue *users);
+diff --git a/drivers/qmimodem/voice.h b/drivers/qmimodem/voice.h
+index 52b1304..d306afe 100644
+--- a/drivers/qmimodem/voice.h
++++ b/drivers/qmimodem/voice.h
+@@ -38,6 +38,7 @@ enum qmi_ussd_user_required {
+ 
+ /* QMI service voice. Using an enum to prevent doublicated entries */
+ enum voice_commands {
++	QMI_VOICE_INDICATION_REGISTER =		0x03,
+ 	QMI_VOICE_DIAL_CALL =			0x20,
+ 	QMI_VOICE_ALL_CALL_STATUS_IND =		0x2e,
+ 	QMI_VOICE_GET_ALL_CALL_INFO =		0x2f,
+@@ -47,6 +48,8 @@ enum voice_commands {
+ 	QMI_VOICE_STOP_CONTINUOUS_DTMF =        0x2A,
+ 	QMI_VOICE_MANAGE_CALLS =		0x31,
+ 	QMI_VOICE_SUPS_NOTIFICATION_IND =	0x32,
++	QMI_VOICE_CONFERENCE_INFO_IND =		0x55,
++	QMI_VOICE_MANAGE_IP_CALLS =		0x4e,
+ 	QMI_VOICE_SET_SUPS_SERVICE =		0x33,
+ 	QMI_VOICE_GET_CALL_WAITING =		0x34,
+ 	QMI_VOICE_GET_CALL_BARRING =		0x35,
+@@ -83,6 +86,11 @@ enum qmi_voice_sups_type {
+ 	QMI_VOICE_SUPS_TYPE_RELEASE_SPECIFIED_CALL =		0x09, /* CHLD=1x */
+ };
+ 
++/* QMI_VOICE_MANAGE_IP_CALLS service types */
++enum qmi_voice_voip_sups_type {
++	QMI_VOICE_VOIP_SUPS_TYPE_RELEASE_FROM_CONFERENCE =	0x09,
++};
++
+ enum qmi_voice_call_state {
+ 	QMI_VOICE_CALL_STATE_IDLE = 0x0,
+ 	QMI_VOICE_CALL_STATE_ORIG,
+diff --git a/drivers/qmimodem/voicecall.c b/drivers/qmimodem/voicecall.c
+index eaea288..1bedd5e 100644
+--- a/drivers/qmimodem/voicecall.c
++++ b/drivers/qmimodem/voicecall.c
+@@ -18,6 +18,8 @@
+ 
+ #include "voice.h"
+ #include "call-list.h"
++#include "conference.h"
++#include "conf-info.h"
+ 
+ #include "qmi.h"
+ 
+@@ -31,6 +33,9 @@ struct voicecall_data {
+ 	const char *next_dtmf;
+ 	ofono_voicecall_cb_t send_dtmf_cb;
+ 	struct cb_data *send_dtmf_data;
++	struct qmi_conference conf;
++	uint32_t mpty_ids;	/* the parties oFono was last told of */
++	struct qmi_conf_info_buffer *conf_info;
+ };
+ 
+ struct qmi_voice_call_information_instance {
+@@ -76,6 +81,13 @@ static bool ofono_call_match_by_status(const void *a, const void *b)
+ 	return status == call->status;
+ }
+ 
++static bool call_match_by_id(const void *a, const void *b)
++{
++	const struct ofono_call *call = a;
++
++	return call->id == L_PTR_TO_UINT(b);
++}
++
+ static void ofono_call_list_dial_callback(struct ofono_voicecall *vc,
+ 						int call_id)
+ {
+@@ -129,16 +141,36 @@ static const struct qmi_call_list_ops call_list_ops = {
+ 	.notify = call_list_notify,
+ };
+ 
++/* Tells oFono which calls are the conference's parties, when that changes */
++static void update_mpty(struct ofono_voicecall *vc)
++{
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++	uint32_t ids = vd->conf.parties;
++
++	/* oFono takes a multiparty call to have two parties or more */
++	if (__builtin_popcount(ids) < 2)
++		ids = 0;
++
++	if (ids == vd->mpty_ids)
++		return;
++
++	vd->mpty_ids = ids;
++	ofono_voicecall_mpty_hint(vc, ids);
++}
++
+ /* calls must be in id order, as qmi_call_list_add() builds it */
+ static void ofono_call_list_notify(struct ofono_voicecall *vc,
+ 					struct l_queue *calls)
+ {
+ 	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
+ 
++	qmi_conference_apply(&vd->conf, vd->call_list, calls, l_time_now());
+ 	qmi_call_list_merge(vd->call_list, calls, &call_list_ops, vc);
+ 
+ 	l_queue_destroy(vd->call_list, l_free);
+ 	vd->call_list = calls;
++
++	update_mpty(vc);
+ }
+ 
+ static const char *qmi_voice_call_state_name(enum qmi_voice_call_state value)
+@@ -413,6 +445,7 @@ static void dial(struct ofono_voicecall *vc,
+ 
+ 	cbd->user = vc;
+ 	memcpy(&vd->dialed, ph, sizeof(*ph));
++	vd->conf.merge_until = 0;
+ 
+ 	if (!qmi_param_append(param, PARAM_CALL_NUMBER,
+ 			strlen(calling_number), calling_number))
+@@ -509,6 +542,102 @@ static void end_call_cb(struct qmi_result *result, void *user_data)
+ 	CALLBACK_WITH_SUCCESS(cb, cbd->data);
+ }
+ 
++static void end_call(struct ofono_voicecall *vc, unsigned int id,
++			ofono_voicecall_cb_t cb, void *data)
++{
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++	struct cb_data *cbd = cb_data_new(cb, data);
++	struct qmi_param *param = qmi_param_new();
++
++	static const uint8_t PARAM_CALL_ID = 0x01;
++
++	if (!qmi_param_append_uint8(param, PARAM_CALL_ID, id))
++		goto error;
++
++	if (qmi_service_send(vd->voice, QMI_VOICE_END_CALL, param, end_call_cb,
++				cbd, l_free) > 0)
++		return;
++
++error:
++	CALLBACK_WITH_FAILURE(cb, data);
++	l_free(cbd);
++	l_free(param);
++}
++
++static void manage_ip_calls_cb(struct qmi_result *result, void *user_data)
++{
++	struct cb_data *cbd = user_data;
++	ofono_voicecall_cb_t cb = cbd->cb;
++	uint16_t error;
++	uint16_t cause;
++
++	static const uint8_t RESULT_FAILURE_CAUSE = 0x11;
++
++	if (qmi_result_set_error(result, &error)) {
++		if (qmi_result_get_uint16(result, RESULT_FAILURE_CAUSE,
++								&cause))
++			DBG("QMI Error %d, failure cause %d", error, cause);
++		else
++			DBG("QMI Error %d", error);
++
++		CALLBACK_WITH_FAILURE(cb, cbd->data);
++		return;
++	}
++
++	CALLBACK_WITH_SUCCESS(cb, cbd->data);
++}
++
++/*
++ * Hangs up one party of the conference. While others are left it is
++ * released from the conference by its URI; the network then sends
++ * conference information without it, and conference_info_ind() drops it.
++ * The last party is hung up with the conference call itself.
++ */
++static void release_party(struct ofono_voicecall *vc, unsigned int id,
++				ofono_voicecall_cb_t cb, void *data)
++{
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++	const char *uri = qmi_conference_uri(&vd->conf, vd->call_list, id);
++	struct cb_data *cbd;
++	struct qmi_param *param;
++
++	static const uint8_t PARAM_SUPS_TYPE = 0x01;
++	static const uint8_t PARAM_SIP_URI = 0x14;
++
++	if (qmi_conference_num_parties(&vd->conf) < 2) {
++		DBG("party %u is the last, ending conference %u", id,
++							vd->conf.host);
++		end_call(vc, vd->conf.host, cb, data);
++		return;
++	}
++
++	if (!uri) {
++		DBG("party %u: no URI to release it by", id);
++		CALLBACK_WITH_FAILURE(cb, data);
++		return;
++	}
++
++	DBG("party %u: releasing %s", id, uri);
++
++	cbd = cb_data_new(cb, data);
++	param = qmi_param_new();
++
++	if (!qmi_param_append_uint8(param, PARAM_SUPS_TYPE,
++			QMI_VOICE_VOIP_SUPS_TYPE_RELEASE_FROM_CONFERENCE) ||
++			!qmi_param_append(param, PARAM_SIP_URI,
++						strlen(uri), uri))
++		goto error;
++
++	if (qmi_service_send(vd->voice, QMI_VOICE_MANAGE_IP_CALLS, param,
++				manage_ip_calls_cb, cbd, l_free) > 0)
++		return;
++
++error:
++	CALLBACK_WITH_FAILURE(cb, data);
++	l_free(cbd);
++	l_free(param);
++}
++
+ static void release_specific(struct ofono_voicecall *vc, int id,
+ 			ofono_voicecall_cb_t cb, void *data)
+ {
+@@ -518,10 +647,17 @@ static void release_specific(struct ofono_voicecall *vc, int id,
+ 
+ 	static const uint8_t PARAM_CALL_ID = 0x01;
+ 
+-	DBG("");
++	DBG("id %d", id);
+ 
+ 	cbd->user = vc;
+ 
++	if (qmi_conference_is_party(&vd->conf, id)) {
++		l_free(cbd);
++		l_free(param);
++		release_party(vc, id, cb, data);
++		return;
++	}
++
+ 	if (!qmi_param_append_uint8(param, PARAM_CALL_ID, id))
+ 		goto error;
+ 
+@@ -563,6 +699,13 @@ static void hangup_active(struct ofono_voicecall *vc, ofono_voicecall_cb_t cb,
+ 		return;
+ 	}
+ 
++	/* The active calls are the whole conference */
++	if (qmi_conference_is_party(&vd->conf, call->id)) {
++		DBG("ending conference %u", vd->conf.host);
++		end_call(vc, vd->conf.host, cb, data);
++		return;
++	}
++
+ 	release_specific(vc, call->id, cb, data);
+ }
+ 
+@@ -782,14 +925,26 @@ static void release_all_active(struct ofono_voicecall *vc,
+ static void private_chat(struct ofono_voicecall *vc, int id,
+ 				ofono_voicecall_cb_t cb, void *data)
+ {
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++
+ 	DBG("");
++
++	/* The modem has no call of its own for a party */
++	if (qmi_conference_is_party(&vd->conf, id)) {
++		CALLBACK_WITH_FAILURE(cb, data);
++		return;
++	}
++
+ 	manage_calls(vc, QMI_VOICE_SUPS_TYPE_HOLD_ALL_EXCEPT, id, cb, data);
+ }
+ 
+ static void create_multiparty(struct ofono_voicecall *vc,
+ 				ofono_voicecall_cb_t cb, void *data)
+ {
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++
+ 	DBG("");
++	qmi_conference_merging(&vd->conf, l_time_now());
+ 	manage_calls(vc, QMI_VOICE_SUPS_TYPE_MAKE_CONFERENCE, 0, cb, data);
+ }
+ 
+@@ -801,11 +956,111 @@ static void transfer(struct ofono_voicecall *vc,
+ 			cb, data);
+ }
+ 
++static void end_conference(struct ofono_voicecall *vc)
++{
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++	struct qmi_param *param;
++
++	static const uint8_t PARAM_CALL_ID = 0x01;
++
++	if (!vd->conf.host)
++		return;
++
++	DBG("conference %u has no parties left, ending it", vd->conf.host);
++
++	param = qmi_param_new();
++	qmi_param_append_uint8(param, PARAM_CALL_ID, vd->conf.host);
++
++	if (!qmi_service_send(vd->voice, QMI_VOICE_END_CALL, param,
++				NULL, NULL, NULL))
++		l_free(param);
++}
++
++/* Drops the parties that the network says left the conference */
++static void conference_info_ind(struct qmi_result *result, void *user_data)
++{
++	struct ofono_voicecall *vc = user_data;
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++	const uint8_t *xml;
++	uint16_t len;
++	uint16_t piece_len;
++	uint32_t seq;
++	uint32_t total;
++	struct l_queue *users;
++	uint32_t left;
++	unsigned int id;
++
++	static const uint8_t RESULT_XML = 0x01;
++	static const uint8_t RESULT_SEQUENCE = 0x02;
++	static const uint8_t RESULT_TOTAL_LENGTH = 0x10;
++
++	xml = qmi_result_get(result, RESULT_XML, &len);
++
++	if (!xml || len < 2 ||
++			!qmi_result_get_uint32(result, RESULT_SEQUENCE, &seq)) {
++		DBG("Malformed conference information");
++		return;
++	}
++
++	/* The piece is a length and the bytes */
++	piece_len = l_get_le16(xml);
++
++	if (piece_len > len - 2) {
++		DBG("Conference information piece too short");
++		return;
++	}
++
++	/*
++	 * The first piece gives the document's length; if it does not, the
++	 * piece is all there is.
++	 */
++	if (!qmi_result_get_uint32(result, RESULT_TOTAL_LENGTH, &total))
++		total = seq ? 0 : piece_len;
++
++	users = qmi_conf_info_buffer_add(vd->conf_info, seq, total,
++						xml + 2, piece_len);
++	if (!users)
++		return;
++
++	DBG("conference users: %u", l_queue_length(users));
++
++	left = qmi_conference_update(&vd->conf, vd->call_list, users);
++
++	if (!left)
++		return;
++
++	for (id = 1; id <= QMI_CONFERENCE_MAX_ID; id++) {
++		struct ofono_call *call;
++
++		if (!(left & (1U << id)) ||
++				!qmi_conference_drop_party(&vd->conf, id))
++			continue;
++
++		DBG("conference party %u left", id);
++
++		call = l_queue_remove_if(vd->call_list, call_match_by_id,
++						L_UINT_TO_PTR(id));
++		l_free(call);
++
++		ofono_voicecall_disconnected(vc, id,
++				OFONO_DISCONNECT_REASON_REMOTE_HANGUP, NULL);
++	}
++
++	update_mpty(vc);
++
++	/* Nobody left to talk to */
++	if (!vd->conf.parties)
++		end_conference(vc);
++}
++
+ static int qmi_voicecall_probe(struct ofono_voicecall *vc,
+ 					unsigned int vendor, void *user_data)
+ {
+ 	struct qmi_service *voice = user_data;
+ 	struct voicecall_data *data;
++	struct qmi_param *param;
++
++	static const uint8_t PARAM_CONFERENCE_EVENTS = 0x1b;
+ 
+ 	DBG("");
+ 
+@@ -818,6 +1073,18 @@ static int qmi_voicecall_probe(struct ofono_voicecall *vc,
+ 
+ 	ofono_voicecall_set_data(vc, data);
+ 
++	data->conf_info = qmi_conf_info_buffer_new();
++	qmi_service_register(data->voice, QMI_VOICE_CONFERENCE_INFO_IND,
++				conference_info_ind, vc, NULL);
++
++	/* The conference information comes only when asked for */
++	param = qmi_param_new();
++	qmi_param_append_uint8(param, PARAM_CONFERENCE_EVENTS, 1);
++
++	if (!qmi_service_send(data->voice, QMI_VOICE_INDICATION_REGISTER,
++				param, NULL, NULL, NULL))
++		l_free(param);
++
+ 	return 0;
+ }
+ 
+@@ -830,6 +1097,8 @@ static void qmi_voicecall_remove(struct ofono_voicecall *vc)
+ 	ofono_voicecall_set_data(vc, NULL);
+ 
+ 	qmi_service_free(data->voice);
++	qmi_conf_info_buffer_free(data->conf_info);
++	qmi_conference_reset(&data->conf);
+ 	l_queue_destroy(data->call_list, l_free);
+ 	l_free(data->full_dtmf);
+ 	l_free(data);
+diff --git a/unit/test-qmimodem-conference.c b/unit/test-qmimodem-conference.c
+new file mode 100644
+index 0000000..405e8cf
+--- /dev/null
++++ b/unit/test-qmimodem-conference.c
+@@ -0,0 +1,664 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * An IMS conference on a QMI modem: the conference information parser, the
++ * reassembly of its pieces, and how the conference call and its parties are
++ * turned into the calls oFono shows. The sequences follow what a Quectel
++ * EG25-G sent on a PinePhone Pro when two calls were merged; the numbers
++ * are examples.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdio.h>
++#include <string.h>
++#include <glib.h>
++#include <ell/ell.h>
++
++#include <ofono/types.h>
++#include <src/common.h>
++
++#include "drivers/qmimodem/call-list.h"
++#include "drivers/qmimodem/conf-info.h"
++#include "drivers/qmimodem/conference.h"
++
++#define OWN	"+31600000009"
++#define ALICE	"+31600000001"
++#define BOB	"+31600000002"
++
++#define CONF_HEAD \
++	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>" \
++	"<conference-info version=\"3\" state=\"full\" " \
++	"entity=\"sip:conf@ims.example.net\" " \
++	"xmlns=\"urn:ietf:params:xml:ns:conference-info\">" \
++	"<conference-description><conf-uris><entry>" \
++	"<uri>sip:conf@ims.example.net</uri></entry></conf-uris>" \
++	"<maximum-user-count>6</maximum-user-count>" \
++	"</conference-description><users>"
++#define CONF_TAIL "</users></conference-info>"
++
++#define USER(entity, status) \
++	"<user entity=\"" entity "\" state=\"full\">" \
++	"<display-text>x</display-text>" \
++	"<endpoint entity=\"" entity "\"><status>" status "</status>" \
++	"<joining-method>dialed-in</joining-method></endpoint></user>"
++
++/* As the network sent it once both calls were in */
++static const char doc_all_in[] = CONF_HEAD
++	USER("tel:" OWN, "connected")
++	USER("sip:" ALICE "@ims.mnc016.mcc204.3gppnetwork.org", "connected")
++	USER("sip:" BOB "@ims.mnc016.mcc204.3gppnetwork.org", "connected")
++	CONF_TAIL;
++
++/* Bob hung up */
++static const char doc_bob_left[] = CONF_HEAD
++	USER("tel:" OWN, "connected")
++	USER("sip:" ALICE "@ims.mnc016.mcc204.3gppnetwork.org", "connected")
++	USER("sip:" BOB "@ims.mnc016.mcc204.3gppnetwork.org", "disconnected")
++	CONF_TAIL;
++
++static struct l_queue *parse(const char *doc)
++{
++	return qmi_conf_info_parse(doc, strlen(doc));
++}
++
++static const struct qmi_conf_user *user_at(const struct l_queue *users,
++							unsigned int n)
++{
++	const struct l_queue_entry *entry = l_queue_get_entries(users);
++
++	for (; entry; entry = entry->next) {
++		if (!n--)
++			return entry->data;
++	}
++
++	g_assert_not_reached();
++}
++
++static void test_parse(void)
++{
++	struct l_queue *users = parse(doc_bob_left);
++	const struct qmi_conf_user *user;
++
++	g_assert_nonnull(users);
++	g_assert_cmpuint(l_queue_length(users), ==, 3);
++
++	user = user_at(users, 0);
++	g_assert_cmpstr(user->entity, ==, "tel:" OWN);
++	g_assert_cmpstr(user->number, ==, OWN);
++	g_assert_cmpint(user->status, ==, QMI_CONF_USER_CONNECTED);
++
++	user = user_at(users, 2);
++	g_assert_cmpstr(user->entity, ==,
++			"sip:" BOB "@ims.mnc016.mcc204.3gppnetwork.org");
++	g_assert_cmpstr(user->number, ==, BOB);
++	g_assert_cmpint(user->status, ==, QMI_CONF_USER_DISCONNECTED);
++
++	l_queue_destroy(users, qmi_conf_user_free);
++}
++
++/* RFC 4575 partial updates, prefixes, and users with no number */
++static void test_parse_variants(void)
++{
++	static const char doc[] =
++		"<ci:conference-info xmlns:ci=\"urn:ietf:params:xml:ns:"
++		"conference-info\" state=\"partial\"><ci:users>"
++		"<ci:user entity=\"sip:" ALICE ";user=phone@x\" "
++		"state=\"deleted\"/>"
++		"<ci:user entity=\"sip:alice2@example.net\">"
++		"<ci:endpoint><ci:status> pending </ci:status></ci:endpoint>"
++		"</ci:user>"
++		"<ci:user entity=\"tel:+31-6-0000-0002\">"
++		"<ci:endpoint state=\"deleted\"/>"
++		"<ci:endpoint><ci:status>connected</ci:status></ci:endpoint>"
++		"</ci:user></ci:users></ci:conference-info>";
++	struct l_queue *users = parse(doc);
++
++	g_assert_nonnull(users);
++	g_assert_cmpuint(l_queue_length(users), ==, 3);
++
++	g_assert_cmpstr(user_at(users, 0)->number, ==, ALICE);
++	g_assert_cmpint(user_at(users, 0)->status, ==,
++						QMI_CONF_USER_DISCONNECTED);
++
++	g_assert_cmpstr(user_at(users, 1)->number, ==, "");
++	g_assert_cmpint(user_at(users, 1)->status, ==, QMI_CONF_USER_OTHER);
++
++	/* Connected on one endpoint is still in */
++	g_assert_cmpstr(user_at(users, 2)->number, ==, BOB);
++	g_assert_cmpint(user_at(users, 2)->status, ==,
++						QMI_CONF_USER_CONNECTED);
++
++	l_queue_destroy(users, qmi_conf_user_free);
++}
++
++static void test_parse_malformed(void)
++{
++	static const char cut[] = CONF_HEAD
++		"<user entity=\"tel:" ALICE "\"><endpoint><status>conn";
++
++	g_assert_null(parse(cut));
++	g_assert_null(parse("<users><user></users>"));
++	g_assert_null(parse(""));
++	g_assert_null(qmi_conf_info_parse(NULL, 10));
++
++	/* Nothing after a NUL is read */
++	g_assert_null(qmi_conf_info_parse("\0<users/>", 9));
++}
++
++static void test_number_match(void)
++{
++	g_assert_true(qmi_conf_info_number_match("31600000001", ALICE));
++	g_assert_true(qmi_conf_info_number_match("0600000001", ALICE));
++	g_assert_false(qmi_conf_info_number_match(ALICE, BOB));
++	g_assert_true(qmi_conf_info_number_match("112", "112"));
++	g_assert_false(qmi_conf_info_number_match("112", "1112"));
++	g_assert_false(qmi_conf_info_number_match("", ""));
++	g_assert_false(qmi_conf_info_number_match("mmtel", ALICE));
++}
++
++static void test_buffer_one_piece(void)
++{
++	struct qmi_conf_info_buffer *buf = qmi_conf_info_buffer_new();
++	struct l_queue *users;
++
++	users = qmi_conf_info_buffer_add(buf, 0, strlen(doc_all_in),
++					doc_all_in, strlen(doc_all_in));
++	g_assert_nonnull(users);
++	g_assert_cmpuint(l_queue_length(users), ==, 3);
++	l_queue_destroy(users, qmi_conf_user_free);
++
++	qmi_conf_info_buffer_free(buf);
++}
++
++/* Only the first piece gives the length */
++static void test_buffer_pieces(void)
++{
++	struct qmi_conf_info_buffer *buf = qmi_conf_info_buffer_new();
++	const size_t len = strlen(doc_all_in);
++	const size_t half = len / 2;
++	struct l_queue *users;
++
++	g_assert_null(qmi_conf_info_buffer_add(buf, 0, len, doc_all_in, half));
++	users = qmi_conf_info_buffer_add(buf, 1, 0, doc_all_in + half,
++								len - half);
++	g_assert_nonnull(users);
++	g_assert_cmpuint(l_queue_length(users), ==, 3);
++	l_queue_destroy(users, qmi_conf_user_free);
++
++	qmi_conf_info_buffer_free(buf);
++}
++
++static void test_buffer_bad_pieces(void)
++{
++	struct qmi_conf_info_buffer *buf = qmi_conf_info_buffer_new();
++	const size_t len = strlen(doc_all_in);
++	const size_t half = len / 2;
++	struct l_queue *users;
++
++	/* A later piece with no first one */
++	g_assert_null(qmi_conf_info_buffer_add(buf, 1, 0, doc_all_in, half));
++
++	/* A piece skipped: the document is dropped */
++	g_assert_null(qmi_conf_info_buffer_add(buf, 0, len, doc_all_in, 10));
++	g_assert_null(qmi_conf_info_buffer_add(buf, 2, 0, doc_all_in, 10));
++	g_assert_null(qmi_conf_info_buffer_add(buf, 1, 0, doc_all_in, 10));
++
++	/* Even when the pieces would make up the whole length */
++	g_assert_null(qmi_conf_info_buffer_add(buf, 0, len, doc_all_in, half));
++	g_assert_null(qmi_conf_info_buffer_add(buf, 2, 0, doc_all_in + half,
++								len - half));
++
++	/* More than the length given */
++	g_assert_null(qmi_conf_info_buffer_add(buf, 0, 10, doc_all_in, 11));
++
++	/* No length, or one far too long */
++	g_assert_null(qmi_conf_info_buffer_add(buf, 0, 0, doc_all_in, 0));
++	g_assert_null(qmi_conf_info_buffer_add(buf, 0, 1 << 20,
++							doc_all_in, half));
++
++	/* A new first piece starts over */
++	g_assert_null(qmi_conf_info_buffer_add(buf, 0, len, doc_all_in, half));
++	users = qmi_conf_info_buffer_add(buf, 0, len, doc_all_in, len);
++	g_assert_nonnull(users);
++	l_queue_destroy(users, qmi_conf_user_free);
++
++	/* Left with a piece in it */
++	g_assert_null(qmi_conf_info_buffer_add(buf, 0, len, doc_all_in, half));
++	qmi_conf_info_buffer_free(buf);
++	qmi_conf_info_buffer_free(NULL);
++}
++
++/* The calls oFono shows, and the driver steps that change them */
++
++struct events {
++	char log[256];
++};
++
++static void record(struct events *ev, char kind, unsigned int id)
++{
++	size_t len = strlen(ev->log);
++
++	g_assert_cmpuint(len + 8, <, sizeof(ev->log));
++	snprintf(ev->log + len, sizeof(ev->log) - len, "%s%c%u",
++						len ? " " : "", kind, id);
++}
++
++static void on_disconnected(unsigned int id, void *user_data)
++{
++	record(user_data, 'd', id);
++}
++
++static void on_notify(struct ofono_call *call, void *user_data)
++{
++	record(user_data, 'n', call->id);
++}
++
++static const struct qmi_call_list_ops ops = {
++	.disconnected = on_disconnected,
++	.notify = on_notify,
++};
++
++struct call_spec {
++	unsigned int id;
++	int status;
++	int direction;
++	const char *number;
++};
++
++#define MO CALL_DIRECTION_MOBILE_ORIGINATED
++#define MT CALL_DIRECTION_MOBILE_TERMINATED
++
++#define T0 1000000ULL	/* when the merge is asked for */
++
++struct fixture {
++	struct qmi_conference conf;
++	struct l_queue *shown;
++	struct events ev;
++};
++
++static void fixture_init(struct fixture *f)
++{
++	memset(f, 0, sizeof(*f));
++	f->shown = l_queue_new();
++}
++
++static void fixture_free(struct fixture *f)
++{
++	l_queue_destroy(f->shown, l_free);
++	qmi_conference_reset(&f->conf);
++}
++
++/* A call status indication with these calls, in the modem's order */
++static const char *step(struct fixture *f, const struct call_spec *specs,
++						size_t n, uint64_t now)
++{
++	struct l_queue *calls = l_queue_new();
++	size_t i;
++
++	for (i = 0; i < n; i++) {
++		struct ofono_call *call = l_new(struct ofono_call, 1);
++
++		call->id = specs[i].id;
++		call->status = specs[i].status;
++		call->direction = specs[i].direction;
++		call->ims = TRUE;
++		l_strlcpy(call->phone_number.number, specs[i].number,
++					sizeof(call->phone_number.number));
++		qmi_call_list_add(calls, call);
++	}
++
++	memset(&f->ev, 0, sizeof(f->ev));
++	qmi_conference_apply(&f->conf, f->shown, calls, now);
++	qmi_call_list_merge(f->shown, calls, &ops, &f->ev);
++
++	l_queue_destroy(f->shown, l_free);
++	f->shown = calls;
++
++	return f->ev.log;
++}
++
++#define STEP(f, now, ...) ({ \
++	const struct call_spec s_[] = { __VA_ARGS__ }; \
++	step(f, s_, L_ARRAY_SIZE(s_), now); \
++})
++
++static const char *shown_calls(struct fixture *f)
++{
++	static char out[128];
++	const struct l_queue_entry *entry;
++
++	out[0] = '\0';
++
++	for (entry = l_queue_get_entries(f->shown); entry;
++						entry = entry->next) {
++		const struct ofono_call *call = entry->data;
++		size_t len = strlen(out);
++		char status = '?';
++
++		switch (call->status) {
++		case CALL_STATUS_ACTIVE:
++			status = 'a';
++			break;
++		case CALL_STATUS_HELD:
++			status = 'h';
++			break;
++		case CALL_STATUS_DIALING:
++			status = 'd';
++			break;
++		}
++
++		snprintf(out + len, sizeof(out) - len, "%s%u%c",
++					len ? " " : "", call->id, status);
++	}
++
++	return out;
++}
++
++static bool match_id(const void *a, const void *b)
++{
++	const struct ofono_call *call = a;
++
++	return call->id == L_PTR_TO_UINT(b);
++}
++
++/* Alice held, Bob active, and the merge is asked for */
++static void two_calls(struct fixture *f)
++{
++	fixture_init(f);
++	STEP(f, 0, { 2, CALL_STATUS_ACTIVE, MO, BOB },
++			{ 1, CALL_STATUS_HELD, MO, ALICE });
++	g_assert_cmpstr(shown_calls(f), ==, "1h 2a");
++
++	qmi_conference_merging(&f->conf, T0);
++}
++
++/* The modem dials the conference, and the network ends the merged calls */
++static void merged(struct fixture *f)
++{
++	two_calls(f);
++
++	g_assert_cmpstr(STEP(f, T0 + 1,
++			{ 3, CALL_STATUS_DIALING, MO, "mmtel" },
++			{ 2, CALL_STATUS_ACTIVE, MO, BOB },
++			{ 1, CALL_STATUS_HELD, MO, ALICE }), ==, "");
++	g_assert_cmpuint(f->conf.host, ==, 3);
++
++	g_assert_cmpstr(STEP(f, T0 + 2,
++			{ 3, CALL_STATUS_ACTIVE, MO, "mmtel" },
++			{ 2, CALL_STATUS_DISCONNECTED, MO, BOB },
++			{ 1, CALL_STATUS_DISCONNECTED, MO, ALICE }), ==, "n1");
++	g_assert_cmpstr(shown_calls(f), ==, "1a 2a");
++	g_assert_true(qmi_conference_is_party(&f->conf, 1));
++	g_assert_true(qmi_conference_is_party(&f->conf, 2));
++	g_assert_cmpuint(qmi_conference_num_parties(&f->conf), ==, 2);
++}
++
++static void test_merge(void)
++{
++	struct fixture f;
++
++	merged(&f);
++
++	/* Then only the conference call is listed */
++	g_assert_cmpstr(STEP(&f, T0 + 3,
++			{ 3, CALL_STATUS_ACTIVE, MO, "mmtel" }), ==, "");
++	g_assert_cmpstr(shown_calls(&f), ==, "1a 2a");
++
++	/* Long after the merge, too */
++	g_assert_cmpstr(STEP(&f, T0 + 60000000,
++			{ 3, CALL_STATUS_ACTIVE, MO, "mmtel" }), ==, "");
++	g_assert_cmpstr(shown_calls(&f), ==, "1a 2a");
++
++	fixture_free(&f);
++}
++
++static void test_conference_held(void)
++{
++	struct fixture f;
++
++	merged(&f);
++
++	g_assert_cmpstr(STEP(&f, T0 + 3,
++			{ 3, CALL_STATUS_HELD, MO, "mmtel" }), ==, "n1 n2");
++	g_assert_cmpstr(shown_calls(&f), ==, "1h 2h");
++
++	g_assert_cmpstr(STEP(&f, T0 + 4,
++			{ 3, CALL_STATUS_ACTIVE, MO, "mmtel" }), ==, "n1 n2");
++	g_assert_cmpstr(shown_calls(&f), ==, "1a 2a");
++
++	fixture_free(&f);
++}
++
++static void test_conference_ends(void)
++{
++	struct fixture f;
++
++	merged(&f);
++
++	g_assert_cmpstr(STEP(&f, T0 + 60000000,
++			{ 3, CALL_STATUS_DISCONNECTED, MO, "mmtel" }), ==,
++								"d1 d2");
++	g_assert_cmpstr(shown_calls(&f), ==, "");
++	g_assert_cmpuint(f.conf.host, ==, 0);
++	g_assert_cmpuint(f.conf.parties, ==, 0);
++
++	/* A new call afterwards is just a call */
++	g_assert_cmpstr(STEP(&f, T0 + 61000000,
++			{ 1, CALL_STATUS_DIALING, MO, ALICE }), ==, "n1");
++
++	fixture_free(&f);
++}
++
++/* Bob hangs up: Alice stays, and so does the conference */
++static void test_party_leaves(void)
++{
++	struct fixture f;
++	struct l_queue *users;
++
++	merged(&f);
++
++	users = parse(doc_all_in);
++	g_assert_cmpuint(qmi_conference_update(&f.conf, f.shown, users),
++								==, 0);
++
++	g_assert_cmpstr(qmi_conference_uri(&f.conf, f.shown, 1), ==,
++			"sip:" ALICE "@ims.mnc016.mcc204.3gppnetwork.org");
++	g_assert_cmpstr(qmi_conference_uri(&f.conf, f.shown, 2), ==,
++			"sip:" BOB "@ims.mnc016.mcc204.3gppnetwork.org");
++	g_assert_null(qmi_conference_uri(&f.conf, f.shown, 3));
++
++	users = parse(doc_bob_left);
++	g_assert_cmpuint(qmi_conference_update(&f.conf, f.shown, users),
++								==, 1 << 2);
++
++	/* What the driver does with it */
++	g_assert_true(qmi_conference_drop_party(&f.conf, 2));
++	g_assert_false(qmi_conference_drop_party(&f.conf, 2));
++	l_free(l_queue_remove_if(f.shown, match_id, L_UINT_TO_PTR(2)));
++	g_assert_cmpuint(f.conf.host, ==, 3);
++	g_assert_cmpuint(qmi_conference_num_parties(&f.conf), ==, 1);
++	g_assert_null(qmi_conference_uri(&f.conf, f.shown, 2));
++	g_assert_nonnull(qmi_conference_uri(&f.conf, f.shown, 1));
++
++	g_assert_cmpstr(STEP(&f, T0 + 60000000,
++			{ 3, CALL_STATUS_ACTIVE, MO, "mmtel" }), ==, "");
++	g_assert_cmpstr(shown_calls(&f), ==, "1a");
++
++	fixture_free(&f);
++}
++
++/*
++ * As the EG25-G does it: the conference information comes while the
++ * conference call is being set up, before the merged calls end.
++ */
++static void test_info_before_parties(void)
++{
++	struct fixture f;
++
++	two_calls(&f);
++
++	g_assert_cmpstr(STEP(&f, T0 + 1,
++			{ 3, CALL_STATUS_DIALING, MO, "mmtel" },
++			{ 2, CALL_STATUS_ACTIVE, MO, BOB },
++			{ 1, CALL_STATUS_HELD, MO, ALICE }), ==, "");
++
++	g_assert_cmpuint(qmi_conference_update(&f.conf, f.shown,
++						parse(doc_all_in)), ==, 0);
++
++	/* No parties yet, so no URIs */
++	g_assert_null(qmi_conference_uri(&f.conf, f.shown, 1));
++
++	g_assert_cmpstr(STEP(&f, T0 + 2,
++			{ 3, CALL_STATUS_ACTIVE, MO, "mmtel" },
++			{ 2, CALL_STATUS_DISCONNECTED, MO, BOB },
++			{ 1, CALL_STATUS_DISCONNECTED, MO, ALICE }), ==, "n1");
++
++	g_assert_cmpstr(qmi_conference_uri(&f.conf, f.shown, 1), ==,
++			"sip:" ALICE "@ims.mnc016.mcc204.3gppnetwork.org");
++	g_assert_cmpstr(qmi_conference_uri(&f.conf, f.shown, 2), ==,
++			"sip:" BOB "@ims.mnc016.mcc204.3gppnetwork.org");
++
++	/* A later document replaces what was known of its users */
++	g_assert_cmpuint(qmi_conference_update(&f.conf, f.shown,
++					parse(doc_bob_left)), ==, 1 << 2);
++	g_assert_null(qmi_conference_uri(&f.conf, f.shown, 2));
++	g_assert_cmpuint(l_queue_length(f.conf.users), ==, 3);
++
++	fixture_free(&f);
++}
++
++/* The modem's list without a merge: nothing is taken */
++static void test_no_merge(void)
++{
++	struct fixture f;
++
++	fixture_init(&f);
++
++	g_assert_cmpstr(STEP(&f, T0,
++			{ 1, CALL_STATUS_ACTIVE, MO, ALICE }), ==, "n1");
++	g_assert_cmpstr(STEP(&f, T0 + 1,
++			{ 2, CALL_STATUS_DIALING, MO, BOB },
++			{ 1, CALL_STATUS_HELD, MO, ALICE }), ==, "n1 n2");
++	g_assert_cmpstr(STEP(&f, T0 + 2,
++			{ 2, CALL_STATUS_DISCONNECTED, MO, BOB },
++			{ 1, CALL_STATUS_HELD, MO, ALICE }), ==, "d2");
++	g_assert_cmpuint(f.conf.host, ==, 0);
++
++	fixture_free(&f);
++}
++
++/* The merge fails: the calls stay as they were, or end as usual */
++static void test_merge_fails(void)
++{
++	struct fixture f;
++
++	two_calls(&f);
++
++	/* An incoming call is not the conference */
++	g_assert_cmpstr(STEP(&f, T0 + 1,
++			{ 3, CALL_STATUS_INCOMING, MT, OWN },
++			{ 2, CALL_STATUS_ACTIVE, MO, BOB },
++			{ 1, CALL_STATUS_HELD, MO, ALICE }), ==, "n3");
++	g_assert_cmpuint(f.conf.host, ==, 0);
++
++	/* With no conference, a call that ends is gone */
++	g_assert_cmpstr(STEP(&f, T0 + 2,
++			{ 3, CALL_STATUS_INCOMING, MT, OWN },
++			{ 1, CALL_STATUS_DISCONNECTED, MO, ALICE }), ==, "d1 d2");
++	g_assert_cmpuint(f.conf.parties, ==, 0);
++
++	/* Once the merge is over, a call dialled is just a call */
++	g_assert_cmpstr(STEP(&f, T0 + QMI_CONFERENCE_MERGE_USEC,
++			{ 4, CALL_STATUS_DIALING, MO, BOB },
++			{ 3, CALL_STATUS_INCOMING, MT, OWN }), ==, "n4");
++	g_assert_cmpuint(f.conf.host, ==, 0);
++
++	fixture_free(&f);
++}
++
++/* The modem gives an ended party's id to a new call */
++static void test_party_id_reused(void)
++{
++	struct fixture f;
++
++	merged(&f);
++
++	g_assert_cmpstr(STEP(&f, T0 + 60000000,
++			{ 3, CALL_STATUS_ACTIVE, MO, "mmtel" },
++			{ 1, CALL_STATUS_INCOMING, MT, OWN }), ==, "n1");
++	g_assert_false(qmi_conference_is_party(&f.conf, 1));
++	g_assert_true(qmi_conference_is_party(&f.conf, 2));
++	g_assert_cmpstr(shown_calls(&f), ==, "1? 2a");
++
++	fixture_free(&f);
++}
++
++/* Users that are not parties, or have no number, are left alone */
++static void test_update_others(void)
++{
++	static const char doc[] = CONF_HEAD
++		USER("tel:" OWN, "disconnected")
++		USER("sip:carol@example.net", "disconnected")
++		USER("sip:" ALICE "@x", "dialing-out")
++		CONF_TAIL;
++	struct fixture f;
++	struct l_queue *users;
++
++	merged(&f);
++
++	users = parse(doc);
++	g_assert_nonnull(users);
++	g_assert_cmpuint(qmi_conference_update(&f.conf, f.shown, users),
++								==, 0);
++
++	/* A user that is on its way in has its URI already */
++	g_assert_cmpstr(qmi_conference_uri(&f.conf, f.shown, 1), ==, "sip:" ALICE "@x");
++	g_assert_null(qmi_conference_uri(&f.conf, f.shown, 2));
++	g_assert_cmpuint(qmi_conference_num_parties(&f.conf), ==, 2);
++
++	fixture_free(&f);
++}
++
++int main(int argc, char **argv)
++{
++	g_test_init(&argc, &argv, NULL);
++
++	g_test_add_func("/qmimodem-conference/parse", test_parse);
++	g_test_add_func("/qmimodem-conference/parse variants",
++						test_parse_variants);
++	g_test_add_func("/qmimodem-conference/parse malformed",
++						test_parse_malformed);
++	g_test_add_func("/qmimodem-conference/number match",
++						test_number_match);
++	g_test_add_func("/qmimodem-conference/buffer one piece",
++						test_buffer_one_piece);
++	g_test_add_func("/qmimodem-conference/buffer pieces",
++						test_buffer_pieces);
++	g_test_add_func("/qmimodem-conference/buffer bad pieces",
++						test_buffer_bad_pieces);
++	g_test_add_func("/qmimodem-conference/merge", test_merge);
++	g_test_add_func("/qmimodem-conference/conference held",
++						test_conference_held);
++	g_test_add_func("/qmimodem-conference/conference ends",
++						test_conference_ends);
++	g_test_add_func("/qmimodem-conference/party leaves",
++						test_party_leaves);
++	g_test_add_func("/qmimodem-conference/info before parties",
++						test_info_before_parties);
++	g_test_add_func("/qmimodem-conference/no merge", test_no_merge);
++	g_test_add_func("/qmimodem-conference/merge fails",
++						test_merge_fails);
++	g_test_add_func("/qmimodem-conference/party id reused",
++						test_party_id_reused);
++	g_test_add_func("/qmimodem-conference/update others",
++						test_update_others);
++
++	return g_test_run();
++}

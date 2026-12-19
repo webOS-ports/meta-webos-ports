@@ -1,0 +1,90 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qmimodem: route SMS status reports to ofono_sms_status_notify
+
+The qmimodem SMS driver handed every received message to
+ofono_sms_deliver_notify(), both for stored messages (raw_read_cb) and for
+transferred ones (event_notify). That core entry point rejects anything that
+is not an SMS-DELIVER ("Expecting a DELIVER pdu"), so an incoming
+SMS-STATUS-REPORT was decoded and then dropped.
+
+The driver already asks the modem to transfer status reports -
+QMI_WMS_SET_ROUTES sets QMI_WMS_PARAM_STATUS_REPORT to 1 - and the core
+tracks every message submitted with delivery reports enabled in its
+status-report assembly (sms.c sets OFONO_SMS_SUBMIT_FLAG_REQUEST_SR from
+use_delivery_reports, marks the TPDU and keeps the message pending in
+tx_finished()). The only missing link was the driver never calling
+ofono_sms_status_notify(), so a report never reached the assembly and the
+pending delivery report never completed. On a Quectel EG25-G this left
+org.ofono.Message going pending -> sent -> removed with no delivery ever
+surfaced, even with UseDeliveryReports=true.
+
+A received message carries either an SMS-DELIVER or an SMS-STATUS-REPORT, told
+apart only by the TP-MTI bits of the first TPDU octet, so add a small
+dispatcher that inspects TP-MTI and routes status reports to
+ofono_sms_status_notify() and everything else to ofono_sms_deliver_notify(),
+and use it from both receive paths.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ drivers/qmimodem/sms.c | 33 +++++++++++++++++++++++++++++++--
+ 1 file changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/qmimodem/sms.c b/drivers/qmimodem/sms.c
+index 39a4bb3..678038e 100644
+--- a/drivers/qmimodem/sms.c
++++ b/drivers/qmimodem/sms.c
+@@ -376,6 +376,35 @@ static void delete_msg(struct ofono_sms *sms, uint8_t tag)
+ 	data->msg_list_chk = false;
+ }
+ 
++/*
++ * A received message can be an SMS-DELIVER or an SMS-STATUS-REPORT: both reach
++ * us through the same WMS paths and are told apart only by the TP-MTI bits of
++ * the first TPDU octet. They must go to different core entry points -
++ * ofono_sms_deliver_notify() rejects anything that is not a DELIVER, so a
++ * status report handed to it is dropped and the pending delivery report (the
++ * message core is keeping in its status-report assembly) never completes.
++ */
++#define TP_MTI_MASK			0x03
++#define TP_MTI_SMS_STATUS_REPORT	0x02
++
++static void dispatch_received_pdu(struct ofono_sms *sms,
++					const unsigned char *pdu,
++					uint16_t pdu_len, uint16_t tpdu_len)
++{
++	const unsigned char *tpdu;
++
++	if (tpdu_len == 0 || tpdu_len > pdu_len)
++		return;
++
++	/* The TPDU follows the leading service-centre address, if any */
++	tpdu = pdu + (pdu_len - tpdu_len);
++
++	if ((tpdu[0] & TP_MTI_MASK) == TP_MTI_SMS_STATUS_REPORT)
++		ofono_sms_status_notify(sms, pdu, pdu_len, tpdu_len);
++	else
++		ofono_sms_deliver_notify(sms, pdu, pdu_len, tpdu_len);
++}
++
+ static void raw_read_cb(struct qmi_result *result, void *user_data)
+ {
+ 	struct ofono_sms *sms = user_data;
+@@ -400,7 +429,7 @@ static void raw_read_cb(struct qmi_result *result, void *user_data)
+ 		plen = L_LE16_TO_CPU(msg->msg_length);
+ 		tpdu_len = plen - msg->msg_data[0] - 1;
+ 
+-		ofono_sms_deliver_notify(sms, msg->msg_data, plen, tpdu_len);
++		dispatch_received_pdu(sms, msg->msg_data, plen, tpdu_len);
+ 	} else
+ 		DBG("Err: no data in type %d ndx %d", data->rd_msg_id.type,
+ 			data->rd_msg_id.ndx);
+@@ -659,7 +688,7 @@ static void event_notify(struct qmi_result *result, void *user_data)
+ 			if (message->ack_required == QMI_WMS_ACK_REQUIRED)
+ 				send_ack(data, message);
+ 
+-			ofono_sms_deliver_notify(sms, message->msg_data,
++			dispatch_received_pdu(sms, message->msg_data,
+ 							plen, plen);
+ 		}
+ 	}

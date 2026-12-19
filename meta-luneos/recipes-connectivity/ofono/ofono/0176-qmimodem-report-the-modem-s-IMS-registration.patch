@@ -1,0 +1,602 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Mon, 7 Dec 2026 08:39:27 +0100
+Subject: [PATCH] qmimodem: report the modem's IMS registration
+
+A QMI modem that registers with IMS by itself, such as the PinePhone
+Pro's EG25 for VoLTE, had no IpMultimediaSystem interface, so nothing
+could tell that it was registered: the status bar never showed VoLTE
+while idle, though the modem was registered and its calls went over
+LTE.
+
+Add an IMS atom driver on the modem's IMS application service (IMSA,
+service 0x21): Registered from the registration status (a limited,
+emergency-only registration is not one), VoiceCapable and SmsCapable
+from the services status (available only), RegistrationTechnology from
+the registration's bearer (WWAN cellular, WLAN iwlan). The driver asks
+for both status indications and reads the status again on each. The
+modem registers by itself, so Register and Unregister are not offered.
+
+gobi creates the atom when online on a modem that has IMSA.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am               |   7 ++
+ drivers/qmimodem/ims.c    | 230 ++++++++++++++++++++++++++++++++++++++
+ drivers/qmimodem/imsa.h   | 101 +++++++++++++++++
+ drivers/qmimodem/qmi.c    |   2 +
+ drivers/qmimodem/qmi.h    |   1 +
+ plugins/gobi.c            |  15 +++
+ unit/test-qmimodem-imsa.c |  93 +++++++++++++++
+ 7 files changed, 449 insertions(+)
+ create mode 100644 drivers/qmimodem/ims.c
+ create mode 100644 drivers/qmimodem/imsa.h
+ create mode 100644 unit/test-qmimodem-imsa.c
+
+diff --git a/Makefile.am b/Makefile.am
+index 3378cd4..6407bb7 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -393,6 +393,8 @@ builtin_sources += $(qmi_sources) \
+ 			drivers/qmimodem/gprs.c \
+ 			drivers/qmimodem/gprs-context.c \
+ 			drivers/qmimodem/lte.c \
++			drivers/qmimodem/imsa.h \
++			drivers/qmimodem/ims.c \
+ 			drivers/qmimodem/radio-settings.c \
+ 			drivers/qmimodem/location-reporting.c \
+ 			drivers/qmimodem/netmon.c \
+@@ -861,6 +863,7 @@ unit_tests = unit/test-common unit/test-util \
+ 				unit/test-qmimodem-qmi \
+ 				unit/test-qmimodem-uim-apps \
+ 				unit/test-qmimodem-voice-mode \
++				unit/test-qmimodem-imsa \
+ 				unit/test-qmimodem-uim-apdu \
+ 				unit/test-rilmodem-cs \
+ 				unit/test-rilmodem-sms \
+@@ -975,6 +978,10 @@ unit_test_qmimodem_uim_apps_SOURCES = unit/test-qmimodem-uim-apps.c \
+ unit_test_qmimodem_uim_apps_LDADD = @GLIB_LIBS@
+ unit_objects += $(unit_test_qmimodem_uim_apps_OBJECTS)
+ 
++unit_test_qmimodem_imsa_SOURCES = unit/test-qmimodem-imsa.c
++unit_test_qmimodem_imsa_LDADD = @GLIB_LIBS@
++unit_objects += $(unit_test_qmimodem_imsa_OBJECTS)
++
+ unit_test_qmimodem_voice_mode_SOURCES = unit/test-qmimodem-voice-mode.c
+ unit_test_qmimodem_voice_mode_LDADD = @GLIB_LIBS@
+ unit_objects += $(unit_test_qmimodem_voice_mode_OBJECTS)
+diff --git a/drivers/qmimodem/ims.c b/drivers/qmimodem/ims.c
+new file mode 100644
+index 0000000..1579c4a
+--- /dev/null
++++ b/drivers/qmimodem/ims.c
+@@ -0,0 +1,230 @@
++/*
++ * oFono - Open Source Telephony
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * The modem's own IMS registration, from its IMS application service
++ * (IMSA): whether it is registered, over which bearer, and whether the
++ * registration carries voice and SMS. The modem registers by itself; the
++ * atom only reports it.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <errno.h>
++
++#include <ell/ell.h>
++
++#include <ofono/log.h>
++#include <ofono/modem.h>
++#include <ofono/ims.h>
++
++#include "qmi.h"
++#include "imsa.h"
++#include "util.h"
++
++struct ims_data {
++	struct qmi_service *imsa;
++};
++
++/* One read of the registration, then of its services */
++struct status_query {
++	int ref;
++	struct ofono_ims *ims;
++	ofono_ims_status_cb_t cb;
++	void *data;
++	int reg_info;
++	bool have_tech;
++	uint32_t tech;
++};
++
++static struct status_query *status_query_ref(struct status_query *q)
++{
++	q->ref++;
++	return q;
++}
++
++static void status_query_unref(void *user_data)
++{
++	struct status_query *q = user_data;
++
++	if (--q->ref)
++		return;
++
++	l_free(q);
++}
++
++static void status_query_done(struct status_query *q, int ext_info)
++{
++	enum ofono_ims_registration_technology tech;
++
++	tech = qmi_imsa_technology(q->reg_info, q->have_tech, q->tech);
++
++	DBG("registered %d ext_info %d technology %d",
++					q->reg_info, ext_info, tech);
++
++	CALLBACK_WITH_SUCCESS(q->cb, q->reg_info, ext_info, q->data);
++
++	/* After the status: oFono clears the bearer of an unregistration */
++	ofono_ims_registration_technology_notify(q->ims, tech);
++}
++
++static void get_services_status_cb(struct qmi_result *result, void *user_data)
++{
++	struct status_query *q = user_data;
++	uint32_t voice = 0;
++	uint32_t sms = 0;
++	bool have_voice = false;
++	bool have_sms = false;
++
++	if (!qmi_result_set_error(result, NULL)) {
++		have_voice = qmi_result_get_uint32(result,
++					QMI_IMSA_RESULT_VOICE_STATUS, &voice);
++		have_sms = qmi_result_get_uint32(result,
++					QMI_IMSA_RESULT_SMS_STATUS, &sms);
++	} else
++		DBG("no services status: %s", qmi_result_get_error(result));
++
++	status_query_done(q, qmi_imsa_ext_info(have_voice, voice,
++							have_sms, sms));
++}
++
++static void get_registration_status_cb(struct qmi_result *result,
++							void *user_data)
++{
++	struct status_query *q = user_data;
++	struct ims_data *data = ofono_ims_get_data(q->ims);
++	uint32_t status;
++
++	if (qmi_result_set_error(result, NULL) ||
++			!qmi_result_get_uint32(result,
++				QMI_IMSA_RESULT_REGISTRATION_STATUS, &status)) {
++		CALLBACK_WITH_FAILURE(q->cb, -1, -1, q->data);
++		return;
++	}
++
++	q->reg_info = qmi_imsa_reg_info(status);
++	q->have_tech = qmi_result_get_uint32(result,
++				QMI_IMSA_RESULT_REGISTRATION_TECH, &q->tech);
++
++	DBG("registration status %u", status);
++
++	if (qmi_service_send(data->imsa, QMI_IMSA_GET_SERVICES_STATUS, NULL,
++				get_services_status_cb, status_query_ref(q),
++				status_query_unref) > 0)
++		return;
++
++	status_query_done(q, -1);
++	status_query_unref(q);
++}
++
++static void qmi_ims_registration_status(struct ofono_ims *ims,
++				ofono_ims_status_cb_t cb, void *user_data)
++{
++	struct ims_data *data = ofono_ims_get_data(ims);
++	struct status_query *q = l_new(struct status_query, 1);
++
++	q->ref = 1;
++	q->ims = ims;
++	q->cb = cb;
++	q->data = user_data;
++
++	if (qmi_service_send(data->imsa, QMI_IMSA_GET_REGISTRATION_STATUS,
++				NULL, get_registration_status_cb, q,
++				status_query_unref) > 0)
++		return;
++
++	l_free(q);
++	CALLBACK_WITH_FAILURE(cb, -1, -1, user_data);
++}
++
++static void status_changed_cb(const struct ofono_error *error,
++				int reg_info, int ext_info, void *user_data)
++{
++	struct ofono_ims *ims = user_data;
++
++	if (error->type != OFONO_ERROR_TYPE_NO_ERROR)
++		return;
++
++	ofono_ims_status_notify(ims, reg_info, ext_info);
++}
++
++/* Either indication: read both again, the replies are what is parsed */
++static void status_changed(struct qmi_result *result, void *user_data)
++{
++	struct ofono_ims *ims = user_data;
++
++	DBG("");
++
++	qmi_ims_registration_status(ims, status_changed_cb, ims);
++}
++
++static void register_indications_cb(struct qmi_result *result,
++							void *user_data)
++{
++	struct ofono_ims *ims = user_data;
++
++	if (qmi_result_set_error(result, NULL))
++		ofono_warn("IMSA indications not available: %s; "
++				"the IMS status will not follow changes",
++				qmi_result_get_error(result));
++
++	ofono_ims_register(ims);
++}
++
++static int qmi_ims_probe(struct ofono_ims *ims, unsigned int vendor,
++							void *user_data)
++{
++	struct qmi_service *imsa = user_data;
++	struct qmi_param *param;
++	struct ims_data *data;
++
++	DBG("");
++
++	param = qmi_param_new();
++	qmi_param_append_uint8(param, QMI_IMSA_PARAM_REGISTRATION_STATUS_IND,
++									1);
++	qmi_param_append_uint8(param, QMI_IMSA_PARAM_SERVICES_STATUS_IND, 1);
++
++	if (!qmi_service_send(imsa, QMI_IMSA_REGISTER_INDICATIONS, param,
++					register_indications_cb, ims, NULL)) {
++		qmi_param_free(param);
++		qmi_service_free(imsa);
++		return -EIO;
++	}
++
++	qmi_service_register(imsa, QMI_IMSA_REGISTRATION_STATUS_CHANGED,
++						status_changed, ims, NULL);
++	qmi_service_register(imsa, QMI_IMSA_SERVICES_STATUS_CHANGED,
++						status_changed, ims, NULL);
++
++	data = l_new(struct ims_data, 1);
++	data->imsa = imsa;
++	ofono_ims_set_data(ims, data);
++
++	return 0;
++}
++
++static void qmi_ims_remove(struct ofono_ims *ims)
++{
++	struct ims_data *data = ofono_ims_get_data(ims);
++
++	DBG("");
++
++	ofono_ims_set_data(ims, NULL);
++
++	qmi_service_free(data->imsa);
++	l_free(data);
++}
++
++static const struct ofono_ims_driver driver = {
++	.probe			= qmi_ims_probe,
++	.remove			= qmi_ims_remove,
++	.registration_status	= qmi_ims_registration_status,
++};
++
++OFONO_ATOM_DRIVER_BUILTIN(ims, qmimodem, &driver)
+diff --git a/drivers/qmimodem/imsa.h b/drivers/qmimodem/imsa.h
+new file mode 100644
+index 0000000..67aa12d
+--- /dev/null
++++ b/drivers/qmimodem/imsa.h
+@@ -0,0 +1,101 @@
++/*
++ * oFono - Open Source Telephony
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifndef __OFONO_QMIMODEM_IMSA_H
++#define __OFONO_QMIMODEM_IMSA_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include <ofono/ims.h>
++
++/* IMS application service (IMSA) messages */
++#define QMI_IMSA_GET_REGISTRATION_STATUS	0x0020
++#define QMI_IMSA_GET_SERVICES_STATUS		0x0021
++#define QMI_IMSA_REGISTER_INDICATIONS		0x0022
++#define QMI_IMSA_REGISTRATION_STATUS_CHANGED	0x0023	/* indication */
++#define QMI_IMSA_SERVICES_STATUS_CHANGED	0x0024	/* indication */
++
++/* Get Registration Status response */
++#define QMI_IMSA_RESULT_REGISTRATION_STATUS	0x12	/* uint32 */
++#define QMI_IMSA_RESULT_REGISTRATION_TECH	0x14	/* uint32 */
++
++/* Get Services Status response */
++#define QMI_IMSA_RESULT_SMS_STATUS		0x10	/* uint32 */
++#define QMI_IMSA_RESULT_VOICE_STATUS		0x11	/* uint32 */
++
++/* Register Indications request */
++#define QMI_IMSA_PARAM_REGISTRATION_STATUS_IND	0x10	/* uint8 */
++#define QMI_IMSA_PARAM_SERVICES_STATUS_IND	0x11	/* uint8 */
++
++enum qmi_imsa_registration_status {
++	QMI_IMSA_NOT_REGISTERED = 0x00,
++	QMI_IMSA_REGISTERING = 0x01,
++	QMI_IMSA_REGISTERED = 0x02,
++	QMI_IMSA_LIMITED_REGISTERED = 0x03,
++};
++
++enum qmi_imsa_service_status {
++	QMI_IMSA_SERVICE_UNAVAILABLE = 0x00,
++	QMI_IMSA_SERVICE_LIMITED = 0x01,
++	QMI_IMSA_SERVICE_AVAILABLE = 0x02,
++};
++
++enum qmi_imsa_registration_tech {
++	QMI_IMSA_TECH_WLAN = 0x00,
++	QMI_IMSA_TECH_WWAN = 0x01,
++	QMI_IMSA_TECH_INTERWORKING_WLAN = 0x02,
++};
++
++/*
++ * oFono's reg_info: registered or not. A limited registration only
++ * carries emergency calls, so it is not one.
++ */
++static inline int qmi_imsa_reg_info(uint32_t status)
++{
++	return status == QMI_IMSA_REGISTERED ? 1 : 0;
++}
++
++/*
++ * oFono's ext_info: which services the registration carries, or -1 when
++ * the modem gave neither. A limited service is emergency only.
++ */
++static inline int qmi_imsa_ext_info(bool have_voice, uint32_t voice,
++					bool have_sms, uint32_t sms)
++{
++	int ext_info = 0;
++
++	if (!have_voice && !have_sms)
++		return -1;
++
++	if (have_voice && voice == QMI_IMSA_SERVICE_AVAILABLE)
++		ext_info |= OFONO_IMS_VOICE_CAPABLE;
++
++	if (have_sms && sms == QMI_IMSA_SERVICE_AVAILABLE)
++		ext_info |= OFONO_IMS_SMS_CAPABLE;
++
++	return ext_info;
++}
++
++/* The bearer of a registration: the mobile network, or Wi-Fi */
++static inline enum ofono_ims_registration_technology
++qmi_imsa_technology(int reg_info, bool have_tech, uint32_t tech)
++{
++	if (!reg_info || !have_tech)
++		return OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
++
++	switch (tech) {
++	case QMI_IMSA_TECH_WWAN:
++		return OFONO_IMS_REGISTRATION_TECHNOLOGY_CELLULAR;
++	case QMI_IMSA_TECH_WLAN:
++	case QMI_IMSA_TECH_INTERWORKING_WLAN:
++		return OFONO_IMS_REGISTRATION_TECHNOLOGY_IWLAN;
++	}
++
++	return OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
++}
++
++#endif /* __OFONO_QMIMODEM_IMSA_H */
+diff --git a/drivers/qmimodem/qmi.c b/drivers/qmimodem/qmi.c
+index 4468761..6c0946b 100644
+--- a/drivers/qmimodem/qmi.c
++++ b/drivers/qmimodem/qmi.c
+@@ -376,6 +376,8 @@ static const char *__service_type_to_string(uint8_t type)
+ 		return "WDA";
+ 	case QMI_SERVICE_CSVT:
+ 		return "CSVT";
++	case QMI_SERVICE_IMSA:
++		return "IMSA";
+ 	case QMI_SERVICE_COEX:
+ 		return "COEX";
+ 	case QMI_SERVICE_PDC:
+diff --git a/drivers/qmimodem/qmi.h b/drivers/qmimodem/qmi.h
+index 09b551d..719c473 100644
+--- a/drivers/qmimodem/qmi.h
++++ b/drivers/qmimodem/qmi.h
+@@ -34,6 +34,7 @@
+ #define QMI_SERVICE_TMD		24	/* Thermal mitigation device service */
+ #define QMI_SERVICE_WDA		26	/* Wireless data administrative service */
+ #define QMI_SERVICE_CSVT	29
++#define QMI_SERVICE_IMSA	33	/* IMS application service */
+ #define QMI_SERVICE_COEX	34
+ #define QMI_SERVICE_PDC		36	/* Persistent device configuration service */
+ #define QMI_SERVICE_RFRPE	41
+diff --git a/plugins/gobi.c b/plugins/gobi.c
+index 437cea0..dfc9527 100644
+--- a/plugins/gobi.c
++++ b/plugins/gobi.c
+@@ -33,6 +33,7 @@
+ #include <ofono/stk.h>
+ #include <ofono/sms.h>
+ #include <ofono/ussd.h>
++#include <ofono/ims.h>
+ #include <ofono/gprs.h>
+ #include <ofono/gprs-context.h>
+ #include <ofono/lte.h>
+@@ -59,6 +60,7 @@
+ #define GOBI_VOICE	(1 << 6)
+ #define GOBI_WDA	(1 << 7)
+ #define GOBI_LTE	(1 << 8)
++#define GOBI_IMSA	(1 << 9)
+ 
+ #define MAX_CONTEXTS 4
+ #define DEFAULT_MTU 1400
+@@ -90,6 +92,7 @@ struct gobi_data {
+ 	struct qmi_service *voice;
+ 	struct qmi_service *pds;
+ 	struct qmi_service *uim;
++	struct qmi_service *imsa;
+ 	struct {
+ 		struct qmi_service *wds_ipv4;
+ 		struct qmi_service *wds_ipv6;
+@@ -329,6 +332,9 @@ static void cleanup_services(struct gobi_data *data)
+ 	qmi_service_free(data->uim);
+ 	data->uim = NULL;
+ 
++	qmi_service_free(data->imsa);
++	data->imsa = NULL;
++
+ 	for (i = 0; i < MAX_CONTEXTS; i++) {
+ 		qmi_service_free(data->context_services[i].wds_ipv4);
+ 		qmi_service_free(data->context_services[i].wds_ipv6);
+@@ -816,6 +822,8 @@ static void discover_cb(void *user_data)
+ 		data->features |= GOBI_UIM;
+ 	if (qmi_qmux_device_has_service(data->device, QMI_SERVICE_VOICE))
+ 		data->features |= GOBI_VOICE;
++	if (qmi_qmux_device_has_service(data->device, QMI_SERVICE_IMSA))
++		data->features |= GOBI_IMSA;
+ 
+ 	if (qmi_qmux_device_get_service_version(data->device, QMI_SERVICE_WMS,
+ 						&major, &minor)) {
+@@ -849,6 +857,8 @@ static void discover_cb(void *user_data)
+ 		add_service_request(data, &data->pds, QMI_SERVICE_PDS);
+ 	if (data->features & GOBI_UIM)
+ 		add_service_request(data, &data->uim, QMI_SERVICE_UIM);
++	if (data->features & GOBI_IMSA)
++		add_service_request(data, &data->imsa, QMI_SERVICE_IMSA);
+ 
+ 	/*
+ 	 * The data format negotiation below drives qmi_wwan and names a USB
+@@ -1263,6 +1273,11 @@ static void gobi_post_online(struct ofono_modem *modem)
+ 		ofono_call_forwarding_create(modem, 0, "qmimodem",
+ 						qmi_service_clone(data->voice));
+ 	}
++
++	/* The modem's own IMS registration, such as for VoLTE */
++	if (data->features & GOBI_IMSA)
++		ofono_ims_create(modem, 0, "qmimodem",
++						qmi_service_clone(data->imsa));
+ }
+ 
+ static struct ofono_modem_driver gobi_driver = {
+diff --git a/unit/test-qmimodem-imsa.c b/unit/test-qmimodem-imsa.c
+new file mode 100644
+index 0000000..b27ac58
+--- /dev/null
++++ b/unit/test-qmimodem-imsa.c
+@@ -0,0 +1,93 @@
++/*
++ *  oFono - Open Source Telephony
++ *
++ *  SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * How the QMI IMS driver turns the modem's IMSA status into oFono's: a
++ * registration counts only when full, a service only when available, and
++ * the bearer is known only while registered.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <glib.h>
++
++#include "drivers/qmimodem/imsa.h"
++
++static void test_reg_info(void)
++{
++	unsigned int status;
++
++	g_assert_cmpint(qmi_imsa_reg_info(QMI_IMSA_REGISTERED), ==, 1);
++
++	g_assert_cmpint(qmi_imsa_reg_info(QMI_IMSA_NOT_REGISTERED), ==, 0);
++	g_assert_cmpint(qmi_imsa_reg_info(QMI_IMSA_REGISTERING), ==, 0);
++	/* Emergency calls only */
++	g_assert_cmpint(qmi_imsa_reg_info(QMI_IMSA_LIMITED_REGISTERED), ==, 0);
++
++	for (status = QMI_IMSA_LIMITED_REGISTERED + 1; status < 0x100; status++)
++		g_assert_cmpint(qmi_imsa_reg_info(status), ==, 0);
++
++	g_assert_cmpint(qmi_imsa_reg_info(0xffffffff), ==, 0);
++}
++
++static void test_ext_info(void)
++{
++	const uint32_t avail = QMI_IMSA_SERVICE_AVAILABLE;
++	const uint32_t limited = QMI_IMSA_SERVICE_LIMITED;
++	const uint32_t unavail = QMI_IMSA_SERVICE_UNAVAILABLE;
++
++	/* Nothing known: oFono leaves the capabilities alone */
++	g_assert_cmpint(qmi_imsa_ext_info(false, avail, false, avail), ==, -1);
++
++	g_assert_cmpint(qmi_imsa_ext_info(true, avail, true, avail), ==,
++			OFONO_IMS_VOICE_CAPABLE | OFONO_IMS_SMS_CAPABLE);
++	g_assert_cmpint(qmi_imsa_ext_info(true, avail, true, unavail), ==,
++			OFONO_IMS_VOICE_CAPABLE);
++	g_assert_cmpint(qmi_imsa_ext_info(true, unavail, true, avail), ==,
++			OFONO_IMS_SMS_CAPABLE);
++	g_assert_cmpint(qmi_imsa_ext_info(true, unavail, true, unavail), ==, 0);
++
++	/* Limited is emergency only */
++	g_assert_cmpint(qmi_imsa_ext_info(true, limited, true, limited), ==, 0);
++
++	/* A service the modem left out is not capable */
++	g_assert_cmpint(qmi_imsa_ext_info(true, avail, false, avail), ==,
++			OFONO_IMS_VOICE_CAPABLE);
++	g_assert_cmpint(qmi_imsa_ext_info(false, avail, true, avail), ==,
++			OFONO_IMS_SMS_CAPABLE);
++}
++
++static void test_technology(void)
++{
++	g_assert_cmpint(qmi_imsa_technology(1, true, QMI_IMSA_TECH_WWAN), ==,
++			OFONO_IMS_REGISTRATION_TECHNOLOGY_CELLULAR);
++	g_assert_cmpint(qmi_imsa_technology(1, true, QMI_IMSA_TECH_WLAN), ==,
++			OFONO_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
++	g_assert_cmpint(qmi_imsa_technology(1, true,
++					QMI_IMSA_TECH_INTERWORKING_WLAN), ==,
++			OFONO_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
++	g_assert_cmpint(qmi_imsa_technology(1, true, 0x7), ==,
++			OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN);
++
++	/* Not registered, or not said: no bearer */
++	g_assert_cmpint(qmi_imsa_technology(0, true, QMI_IMSA_TECH_WWAN), ==,
++			OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN);
++	g_assert_cmpint(qmi_imsa_technology(1, false, QMI_IMSA_TECH_WWAN), ==,
++			OFONO_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN);
++}
++
++int main(int argc, char **argv)
++{
++	g_test_init(&argc, &argv, NULL);
++
++	g_test_add_func("/qmimodem imsa/registration", test_reg_info);
++	g_test_add_func("/qmimodem imsa/services", test_ext_info);
++	g_test_add_func("/qmimodem imsa/technology", test_technology);
++
++	return g_test_run();
++}

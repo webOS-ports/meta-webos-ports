@@ -1,0 +1,353 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qmimodem: fetch a T=0 card's answer with GET RESPONSE
+
+The modem passes on a T=0 card's answer to an APDU sent with
+QMI_UIM_SEND_APDU as it is: a command that returns data is answered
+with only 61 xx, and the data has to be fetched with GET RESPONSE
+(TS 102 221 7.3.1.1.4). On a PinePhone Pro (Quectel EG25-G) with an
+Odido USIM a SELECT with the FCP asked for was answered 61 1E, and
+GET RESPONSE then gave the 30 bytes of FCP and 90 00.
+
+logical_access handed the bare 61 xx up, so every AUTHENTICATE with a
+real challenge from the network failed: sim-auth found no RES, CK and
+IK in it and answered NotSupported, and EAP-AKA towards the VoWiFi
+ePDG was rejected. Only an AUTHENTICATE that the card refuses, with no
+data, got through as it should.
+
+Now 61 xx is answered with GET RESPONSE on the same channel, with Le
+xx and the class of the command made inter-industry, as many times as
+the card asks for more, up to 16. The data of each round is kept, and
+the caller gets it with the status word of the last answer, as from a
+modem that does this itself.
+
+The APDU length is also checked against what the uint16 length prefix
+can hold, which len + 2 could exceed before.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile.am                 |   2 +
+ drivers/qmimodem/sim.c      | 142 ++++++++++++++++++++++++++----------
+ drivers/qmimodem/uim-apdu.c |  60 +++++++++++++++
+ drivers/qmimodem/uim-apdu.h |  43 +++++++++++
+ 4 files changed, 208 insertions(+), 39 deletions(-)
+ create mode 100644 drivers/qmimodem/uim-apdu.c
+ create mode 100644 drivers/qmimodem/uim-apdu.h
+
+diff --git a/Makefile.am b/Makefile.am
+index 0945e7e..6e22bc6 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -386,6 +386,8 @@ builtin_sources += $(qmi_sources) \
+ 			drivers/qmimodem/sim.c \
+ 			drivers/qmimodem/uim-apps.h \
+ 			drivers/qmimodem/uim-apps.c \
++			drivers/qmimodem/uim-apdu.h \
++			drivers/qmimodem/uim-apdu.c \
+ 			drivers/qmimodem/sms.c \
+ 			drivers/qmimodem/ussd.c \
+ 			drivers/qmimodem/gprs.c \
+diff --git a/drivers/qmimodem/sim.c b/drivers/qmimodem/sim.c
+index 5854186..b90a629 100644
+--- a/drivers/qmimodem/sim.c
++++ b/drivers/qmimodem/sim.c
+@@ -21,6 +21,7 @@
+ #include "dms.h"
+ #include "uim.h"
+ #include "uim-apps.h"
++#include "uim-apdu.h"
+ #include "util.h"
+ #include "simutil.h"
+ 
+@@ -1250,33 +1251,108 @@ static void qmi_close_channel(struct ofono_sim *sim, int session_id,
+ 	l_free(cbd);
+ }
+ 
++struct logical_access_data {
++	int ref;
++	struct qmi_service *uim;
++	ofono_sim_logical_access_cb_t cb;
++	void *user_data;
++	uint8_t session_id;
++	uint8_t cla;
++	struct qmi_uim_apdu_reply reply;
++};
++
++static void logical_access_unref(void *user_data)
++{
++	struct logical_access_data *lad = user_data;
++
++	if (--lad->ref)
++		return;
++
++	qmi_uim_apdu_reply_clear(&lad->reply);
++	l_free(lad);
++}
++
++static void qmi_logical_access_cb(struct qmi_result *result, void *user_data);
++
++static bool send_apdu(struct logical_access_data *lad,
++				const unsigned char *pdu, unsigned int len)
++{
++	struct qmi_param *param;
++	unsigned char *apdu_data;
++
++	/* uint16 length prefix followed by the APDU */
++	apdu_data = l_malloc(len + 2);
++	apdu_data[0] = len & 0xff;
++	apdu_data[1] = (len >> 8) & 0xff;
++	memcpy(apdu_data + 2, pdu, len);
++
++	param = qmi_param_new();
++
++	qmi_param_append_uint8(param, QMI_UIM_PARAM_SEND_APDU_SLOT,
++					QMI_UIM_SLOT_1);
++	qmi_param_append(param, QMI_UIM_PARAM_SEND_APDU_APDU, len + 2,
++					apdu_data);
++	qmi_param_append_uint8(param, QMI_UIM_PARAM_SEND_APDU_CHANNEL_ID,
++					lad->session_id);
++	l_free(apdu_data);
++
++	lad->ref += 1;
++
++	if (qmi_service_send(lad->uim, QMI_UIM_SEND_APDU, param,
++				qmi_logical_access_cb, lad,
++				logical_access_unref) > 0)
++		return true;
++
++	lad->ref -= 1;
++	qmi_param_free(param);
++	return false;
++}
++
+ static void qmi_logical_access_cb(struct qmi_result *result, void *user_data)
+ {
+-	struct cb_data *cbd = user_data;
+-	ofono_sim_logical_access_cb_t cb = cbd->cb;
++	struct logical_access_data *lad = user_data;
+ 	const unsigned char *response;
+ 	uint16_t len;
++	uint8_t le;
+ 
+ 	DBG("");
+ 
+-	if (qmi_result_set_error(result, NULL)) {
+-		CALLBACK_WITH_FAILURE(cb, NULL, 0, cbd->data);
+-		return;
+-	}
++	if (qmi_result_set_error(result, NULL))
++		goto error;
+ 
+ 	response = qmi_result_get(result, QMI_UIM_RESULT_SEND_APDU_RESPONSE,
+ 					&len);
+-	if (!response || len < 2) {
+-		CALLBACK_WITH_FAILURE(cb, NULL, 0, cbd->data);
+-		return;
+-	}
++	if (!response || len < 2)
++		goto error;
+ 
+ 	/*
+ 	 * Skip the uint16 length prefix. What is left is the response with its
+ 	 * status word still attached, which is what callers expect - the AT
+ 	 * driver hands back the +CGLA payload the same way.
++	 *
++	 * The modem passes on a T=0 card's 61 xx as it is, as the answer to
++	 * any command that returns data - AUTHENTICATE among them - so fetch
++	 * the data with GET RESPONSE on the same channel first.
+ 	 */
+-	CALLBACK_WITH_SUCCESS(cb, response + 2, len - 2, cbd->data);
++	if (qmi_uim_apdu_reply_add(&lad->reply, response + 2, len - 2, &le)) {
++		const unsigned char get_response[5] = {
++			lad->cla, 0xc0, 0x00, 0x00, le,
++		};
++
++		DBG("61 %02x: GET RESPONSE", le);
++
++		if (send_apdu(lad, get_response, sizeof(get_response)))
++			return;
++
++		goto error;
++	}
++
++	CALLBACK_WITH_SUCCESS(lad->cb, lad->reply.buf, lad->reply.len,
++				lad->user_data);
++	return;
++
++error:
++	CALLBACK_WITH_FAILURE(lad->cb, NULL, 0, lad->user_data);
+ }
+ 
+ static void qmi_logical_access(struct ofono_sim *sim, int session_id,
+@@ -1285,40 +1361,28 @@ static void qmi_logical_access(struct ofono_sim *sim, int session_id,
+ 				void *user_data)
+ {
+ 	struct sim_data *data = ofono_sim_get_data(sim);
+-	struct cb_data *cbd = cb_data_new(cb, user_data);
+-	struct qmi_param *param;
+-	unsigned char *apdu_data;
++	struct logical_access_data *lad;
+ 
+ 	DBG("session %d len %u", session_id, len);
+ 
+-	if (len > UINT16_MAX)
+-		goto error;
+-
+-	/* uint16 length prefix followed by the APDU */
+-	apdu_data = l_malloc(len + 2);
+-	apdu_data[0] = len & 0xff;
+-	apdu_data[1] = (len >> 8) & 0xff;
+-	memcpy(apdu_data + 2, pdu, len);
+-
+-	param = qmi_param_new();
+-
+-	qmi_param_append_uint8(param, QMI_UIM_PARAM_SEND_APDU_SLOT,
+-					QMI_UIM_SLOT_1);
+-	qmi_param_append(param, QMI_UIM_PARAM_SEND_APDU_APDU, len + 2,
+-					apdu_data);
+-	qmi_param_append_uint8(param, QMI_UIM_PARAM_SEND_APDU_CHANNEL_ID,
+-					session_id);
+-	l_free(apdu_data);
+-
+-	if (qmi_service_send(data->uim, QMI_UIM_SEND_APDU, param,
+-				qmi_logical_access_cb, cbd, l_free) > 0)
++	if (len < 4 || len > UINT16_MAX - 2 || session_id < 0 ||
++			session_id > UINT8_MAX) {
++		CALLBACK_WITH_FAILURE(cb, NULL, 0, user_data);
+ 		return;
++	}
+ 
+-	qmi_param_free(param);
++	lad = l_new(struct logical_access_data, 1);
++	lad->ref = 1;
++	lad->uim = data->uim;
++	lad->cb = cb;
++	lad->user_data = user_data;
++	lad->session_id = session_id;
++	lad->cla = qmi_uim_get_response_cla(pdu[0]);
+ 
+-error:
+-	CALLBACK_WITH_FAILURE(cb, NULL, 0, user_data);
+-	l_free(cbd);
++	if (!send_apdu(lad, pdu, len))
++		CALLBACK_WITH_FAILURE(cb, NULL, 0, user_data);
++
++	logical_access_unref(lad);
+ }
+ 
+ static const struct ofono_sim_driver driver = {
+diff --git a/drivers/qmimodem/uim-apdu.c b/drivers/qmimodem/uim-apdu.c
+new file mode 100644
+index 0000000..3cd2575
+--- /dev/null
++++ b/drivers/qmimodem/uim-apdu.c
+@@ -0,0 +1,60 @@
++/*
++ * oFono - Open Source Telephony
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <string.h>
++
++#include <ell/ell.h>
++
++#include "uim-apdu.h"
++
++/* Far more than any answer to AUTHENTICATE or a file read needs */
++#define MAX_ROUNDS	16
++
++static void append(struct qmi_uim_apdu_reply *reply,
++				const unsigned char *data, size_t len)
++{
++	if (!len)
++		return;
++
++	reply->buf = l_realloc(reply->buf, reply->len + len);
++	memcpy(reply->buf + reply->len, data, len);
++	reply->len += len;
++}
++
++bool qmi_uim_apdu_reply_add(struct qmi_uim_apdu_reply *reply,
++				const unsigned char *resp, size_t len,
++				uint8_t *le)
++{
++	if (len >= 2 && resp[len - 2] == 0x61 && reply->rounds < MAX_ROUNDS) {
++		append(reply, resp, len - 2);
++		reply->rounds += 1;
++		*le = resp[len - 1];
++		return true;
++	}
++
++	append(reply, resp, len);
++	return false;
++}
++
++void qmi_uim_apdu_reply_clear(struct qmi_uim_apdu_reply *reply)
++{
++	l_free(reply->buf);
++	reply->buf = NULL;
++	reply->len = 0;
++	reply->rounds = 0;
++}
++
++uint8_t qmi_uim_get_response_cla(uint8_t cla)
++{
++	if (cla == 0xa0)
++		return cla;
++
++	return cla & 0x7f;
++}
+diff --git a/drivers/qmimodem/uim-apdu.h b/drivers/qmimodem/uim-apdu.h
+new file mode 100644
+index 0000000..70fddd2
+--- /dev/null
++++ b/drivers/qmimodem/uim-apdu.h
+@@ -0,0 +1,43 @@
++/*
++ * oFono - Open Source Telephony
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/*
++ * The answer to an APDU sent with QMI_UIM_SEND_APDU, collected over the
++ * GET RESPONSE commands a T=0 card needs: a command that returns data is
++ * answered with only 61 xx ("xx bytes ready"), and the data has to be
++ * fetched with GET RESPONSE (TS 102 221 7.3.1.1.4), which may in turn end
++ * in 61 yy for more.
++ */
++struct qmi_uim_apdu_reply {
++	unsigned char *buf;
++	size_t len;
++	unsigned int rounds;
++};
++
++/*
++ * Add one answer (data followed by its status word). Returns true when a
++ * GET RESPONSE with *le is to be sent next; then only the data was kept.
++ * Otherwise the whole answer, status word included, was kept and the reply
++ * is complete - also after too many rounds, with the 61 xx left in, which
++ * no caller takes for success.
++ */
++bool qmi_uim_apdu_reply_add(struct qmi_uim_apdu_reply *reply,
++				const unsigned char *resp, size_t len,
++				uint8_t *le);
++
++void qmi_uim_apdu_reply_clear(struct qmi_uim_apdu_reply *reply);
++
++/*
++ * The class byte of the GET RESPONSE for a command sent with class cla:
++ * the same logical channel, but inter-industry (TS 102 221 10.1.1), as a
++ * proprietary class 8x or Cx command's data is fetched with 0x or 4x. The
++ * GSM class A0 (TS 51.011) stays A0.
++ */
++uint8_t qmi_uim_get_response_cla(uint8_t cla);

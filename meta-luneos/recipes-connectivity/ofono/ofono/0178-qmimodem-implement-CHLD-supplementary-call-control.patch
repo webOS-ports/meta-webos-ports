@@ -1,0 +1,210 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] qmimodem: implement CHLD supplementary call control
+
+The qmimodem voicecall driver wired up only dial, answer, hangup, release of
+a specific call and DTMF. It never set the call-hold / multiparty operations
+of ofono_voicecall_driver, so the core had no way to hold, retrieve, swap or
+conference calls through a QMI modem: VoiceCallManager.SwapCalls returned
+org.ofono.Error.NotImplemented, the VoiceCall objects offered no Hold, and
+HoldAndAnswer, ReleaseAndAnswer and CreateMultiparty failed. On a Quectel
+EG25-G this left call waiting and multiparty unusable even though the modem
+supports them.
+
+QMI expresses these 3GPP TS 22.030 (CHLD) actions through a single request,
+QMI_VOICE_MANAGE_CALLS, with the action selected by a Service Type TLV (and a
+call id for the per-call variants); the modem then reports the resulting
+active/held transitions through QMI_VOICE_ALL_CALL_STATUS_IND, which the
+driver already turns into the core call-list update. So add the request id and
+the service-type values to voice.h, add a small manage_calls() helper, and
+implement hold_all_active, swap_without_accept, release_all_held, set_udub,
+release_all_active, private_chat, create_multiparty and transfer on top of it,
+wiring them into the driver. No local state is flipped by hand - the existing
+all_call_status_ind() path reports the new call states.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ drivers/qmimodem/voice.h     |  20 +++++++
+ drivers/qmimodem/voicecall.c | 123 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 143 insertions(+)
+
+diff --git a/drivers/qmimodem/voice.h b/drivers/qmimodem/voice.h
+index dfdd2dc..52b1304 100644
+--- a/drivers/qmimodem/voice.h
++++ b/drivers/qmimodem/voice.h
+@@ -45,6 +45,7 @@ enum voice_commands {
+ 	QMI_VOICE_ANSWER_CALL =			0x22,
+ 	QMI_VOICE_START_CONTINUOUS_DTMF =       0x29,
+ 	QMI_VOICE_STOP_CONTINUOUS_DTMF =        0x2A,
++	QMI_VOICE_MANAGE_CALLS =		0x31,
+ 	QMI_VOICE_SUPS_NOTIFICATION_IND =	0x32,
+ 	QMI_VOICE_SET_SUPS_SERVICE =		0x33,
+ 	QMI_VOICE_GET_CALL_WAITING =		0x34,
+@@ -63,6 +64,25 @@ enum voice_commands {
+ 	QMI_VOICE_GET_CNAP =			0x4d
+ };
+ 
++/*
++ * Supplementary call-control service types for QMI_VOICE_MANAGE_CALLS (sent in
++ * the Service Type TLV 0x01). These are the QMI Voice service's encoding of the
++ * 3GPP TS 22.030 call-hold / multiparty (CHLD) actions; the CHLD mapping is
++ * noted against each. HOLD_ALL_EXCEPT and RELEASE_SPECIFIED additionally take a
++ * call id in TLV 0x10.
++ */
++enum qmi_voice_sups_type {
++	QMI_VOICE_SUPS_TYPE_RELEASE_HELD_OR_WAITING =		0x01, /* CHLD=0 */
++	QMI_VOICE_SUPS_TYPE_RELEASE_ACTIVE_ACCEPT_HELD =	0x02, /* CHLD=1 */
++	QMI_VOICE_SUPS_TYPE_HOLD_ACTIVE_ACCEPT_WAITING =	0x03, /* CHLD=2 */
++	QMI_VOICE_SUPS_TYPE_HOLD_ALL_EXCEPT =			0x04, /* CHLD=2x */
++	QMI_VOICE_SUPS_TYPE_MAKE_CONFERENCE =			0x05, /* CHLD=3 */
++	QMI_VOICE_SUPS_TYPE_EXPLICIT_CALL_TRANSFER =		0x06, /* CHLD=4 */
++	QMI_VOICE_SUPS_TYPE_CCBS_ACTIVATION =			0x07,
++	QMI_VOICE_SUPS_TYPE_END_ALL_CALLS =			0x08,
++	QMI_VOICE_SUPS_TYPE_RELEASE_SPECIFIED_CALL =		0x09, /* CHLD=1x */
++};
++
+ enum qmi_voice_call_state {
+ 	QMI_VOICE_CALL_STATE_IDLE = 0x0,
+ 	QMI_VOICE_CALL_STATE_ORIG,
+diff --git a/drivers/qmimodem/voicecall.c b/drivers/qmimodem/voicecall.c
+index 03f5685..c0e44e9 100644
+--- a/drivers/qmimodem/voicecall.c
++++ b/drivers/qmimodem/voicecall.c
+@@ -712,6 +712,121 @@ static void send_dtmf(struct ofono_voicecall *vc, const char *dtmf,
+ 	send_one_dtmf(vc, *dtmf, send_one_dtmf_cb, vd);
+ }
+ 
++static void manage_calls_cb(struct qmi_result *result, void *user_data)
++{
++	struct cb_data *cbd = user_data;
++	ofono_voicecall_cb_t cb = cbd->cb;
++	uint16_t error;
++
++	DBG("");
++
++	if (qmi_result_set_error(result, &error)) {
++		DBG("QMI Error %d", error);
++		CALLBACK_WITH_FAILURE(cb, cbd->data);
++		return;
++	}
++
++	CALLBACK_WITH_SUCCESS(cb, cbd->data);
++}
++
++/*
++ * The CHLD supplementary call-control family (hold/retrieve, swap, release,
++ * multiparty, explicit transfer). QMI_VOICE_MANAGE_CALLS carries the action in
++ * the Service Type TLV; HOLD_ALL_EXCEPT (private chat) also takes a call id.
++ * The resulting active/held transitions are reported back asynchronously
++ * through QMI_VOICE_ALL_CALL_STATUS_IND, which all_call_status_ind() already
++ * turns into the core call-list update, so nothing is done here beyond issuing
++ * the request.
++ */
++static void manage_calls(struct ofono_voicecall *vc, uint8_t sups_type,
++				uint8_t call_id, ofono_voicecall_cb_t cb,
++				void *data)
++{
++	struct voicecall_data *vd = ofono_voicecall_get_data(vc);
++	struct cb_data *cbd = cb_data_new(cb, data);
++	struct qmi_param *param = qmi_param_new();
++
++	static const uint8_t PARAM_SUPS_TYPE = 0x01;
++	static const uint8_t PARAM_CALL_ID = 0x10;
++
++	if (!qmi_param_append_uint8(param, PARAM_SUPS_TYPE, sups_type))
++		goto error;
++
++	if (call_id != 0)
++		qmi_param_append_uint8(param, PARAM_CALL_ID, call_id);
++
++	if (qmi_service_send(vd->voice, QMI_VOICE_MANAGE_CALLS, param,
++				manage_calls_cb, cbd, l_free) > 0)
++		return;
++
++error:
++	CALLBACK_WITH_FAILURE(cb, data);
++	l_free(cbd);
++	l_free(param);
++}
++
++static void hold_all_active(struct ofono_voicecall *vc,
++				ofono_voicecall_cb_t cb, void *data)
++{
++	DBG("");
++	manage_calls(vc, QMI_VOICE_SUPS_TYPE_HOLD_ACTIVE_ACCEPT_WAITING, 0,
++			cb, data);
++}
++
++static void swap_without_accept(struct ofono_voicecall *vc,
++				ofono_voicecall_cb_t cb, void *data)
++{
++	DBG("");
++	manage_calls(vc, QMI_VOICE_SUPS_TYPE_HOLD_ACTIVE_ACCEPT_WAITING, 0,
++			cb, data);
++}
++
++static void release_all_held(struct ofono_voicecall *vc,
++				ofono_voicecall_cb_t cb, void *data)
++{
++	DBG("");
++	manage_calls(vc, QMI_VOICE_SUPS_TYPE_RELEASE_HELD_OR_WAITING, 0,
++			cb, data);
++}
++
++static void set_udub(struct ofono_voicecall *vc,
++				ofono_voicecall_cb_t cb, void *data)
++{
++	DBG("");
++	manage_calls(vc, QMI_VOICE_SUPS_TYPE_RELEASE_HELD_OR_WAITING, 0,
++			cb, data);
++}
++
++static void release_all_active(struct ofono_voicecall *vc,
++				ofono_voicecall_cb_t cb, void *data)
++{
++	DBG("");
++	manage_calls(vc, QMI_VOICE_SUPS_TYPE_RELEASE_ACTIVE_ACCEPT_HELD, 0,
++			cb, data);
++}
++
++static void private_chat(struct ofono_voicecall *vc, int id,
++				ofono_voicecall_cb_t cb, void *data)
++{
++	DBG("");
++	manage_calls(vc, QMI_VOICE_SUPS_TYPE_HOLD_ALL_EXCEPT, id, cb, data);
++}
++
++static void create_multiparty(struct ofono_voicecall *vc,
++				ofono_voicecall_cb_t cb, void *data)
++{
++	DBG("");
++	manage_calls(vc, QMI_VOICE_SUPS_TYPE_MAKE_CONFERENCE, 0, cb, data);
++}
++
++static void transfer(struct ofono_voicecall *vc,
++				ofono_voicecall_cb_t cb, void *data)
++{
++	DBG("");
++	manage_calls(vc, QMI_VOICE_SUPS_TYPE_EXPLICIT_CALL_TRANSFER, 0,
++			cb, data);
++}
++
+ static int qmi_voicecall_probe(struct ofono_voicecall *vc,
+ 					unsigned int vendor, void *user_data)
+ {
+@@ -753,7 +868,15 @@ static const struct ofono_voicecall_driver driver = {
+ 	.dial		= dial,
+ 	.answer		= answer,
+ 	.hangup_active  = hangup_active,
++	.hold_all_active = hold_all_active,
++	.release_all_held = release_all_held,
++	.set_udub	= set_udub,
++	.release_all_active = release_all_active,
+ 	.release_specific  = release_specific,
++	.private_chat	= private_chat,
++	.create_multiparty = create_multiparty,
++	.transfer	= transfer,
++	.swap_without_accept = swap_without_accept,
+ 	.send_tones     = send_dtmf,
+ };
+ 
