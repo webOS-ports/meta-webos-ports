@@ -10,13 +10,13 @@ SECTION = "webos/support"
 # Upstream, not a fork. The LuneOS additions - the install target, the launcher
 # entry and the webOS application generation - are the patches below, so they
 # are reviewable here rather than carried in a personal branch.
-SRCREV = "5b7e2e71be3f6bfaaaab3b461251dacaf1ce4991"
+SRCREV = "c75abd082a028ab58d0cba1d450ebe919dde8dc0"
 SPV = "1.6.3"
 PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r28"
+PR = "r47"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -79,6 +79,14 @@ RDEPENDS:${PN} += "${WAYDROID_IMAGE_RDEPENDS} lxc python3-gbinder python3-pygobj
 # dashboard app (org.webosports.app.progress), launched with the state file.
 RDEPENDS:${PN} += "luna-service2 python3-json python3-compression python3-shell \
     util-linux-flock org.webosports.app.progress"
+# debugfs reads files out of system.img without mounting it: the jar the
+# NetworkStats fix is matched against, and Android's Generic key maps that
+# waydroid-luneos-keymap builds the phone keyboard's map from.
+RDEPENDS:${PN} += "e2fsprogs"
+# The LuneOS media folders shared with Android (waydroid-luneos-shares).
+RDEPENDS:${PN} += "bindfs"
+# waydroid-luneos-microg downloads microG and checks its sha256.
+RDEPENDS:${PN} += "python3-netclient python3-crypt"
 # downloadmgr does the transfer when it is there; without it Waydroid falls
 # back to fetching the images itself, as upstream does, with no progress shown.
 RRECOMMENDS:${PN} += "luna-downloadmgr"
@@ -139,12 +147,10 @@ RRECOMMENDS:${PN} += " \
 
 SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0001-lxc-copy-host-permissions-on-non-Treble-hosts-too.patch \
-    file://0002-lxc-do-not-resolve-the-container-Wayland-socket-path.patch \
     file://0003-Makefile-add-a-LuneOS-install-target.patch \
     file://0004-data-add-the-LuneOS-application-files.patch \
     file://0005-user_manager-give-every-Android-app-a-webOS-app.patch \
     file://0006-notification_manager-post-to-com.webos.notification.patch \
-    file://0007-initializer-do-not-abort-when-a-preinstalled-image-d.patch \
     file://0008-lxc-do-not-claim-NFC-the-container-cannot-reach.patch \
     file://0009-appinfo-request-the-ACGs-Waydroid-actually-uses.patch \
     file://0010-container_manager-leave-the-host-s-nfcd-alone.patch \
@@ -157,12 +163,42 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0017-images-bind-the-host-s-EGL-and-ODM-only-for-HALIUM-v.patch \
     file://0019-container_manager-stop-every-waydroid-sensord-not-on.patch \
     file://0020-images-let-a-padded-gralloc.waydroid-take-over-from-.patch \
+    file://0021-user_manager-copy-an-app-s-icon-once-Android-has-wri.patch \
+    file://0022-data-do-not-let-a-missing-CHECKSUM-target-stop-waydr.patch \
+    file://0023-interfaces-build-the-service-manager-again-while-wai.patch \
+    file://0024-notification_manager-import-what-the-icon-writer-use.patch \
+    file://0025-config-take-images-the-user-put-in-var-lib-waydroid-.patch \
+    file://0026-http-give-up-on-a-fetch-that-stalls.patch \
+    file://0027-notification_manager-no-empty-buttons-and-a-title-al.patch \
+    file://0029-http-resume-a-luna-download-a-server-timeout-interru.patch \
+    file://0030-lxc-Mount-writable-tmpfs-at-metadata-for-aconfig-sto.patch \
+    file://0031-lxc-Declare-host-HALs-via-a-generated-VINTF-fragment.patch \
+    file://0032-lxc-Mount-the-host-binder-node-for-AIDL-passthrough.patch \
+    file://0033-lxc-Factor-out-the-host-VINTF-scan.patch \
+    file://0034-lxc-Declare-the-host-AIDL-camera-provider.patch \
+    file://0035-lxc-Declare-the-host-AIDL-Codec2-stores.patch \
+    file://0028-lxc-images-take-the-host-s-vendor-from-a-prepared-vi.patch \
+    file://0036-lxc-tell-binder-when-the-container-is-frozen.patch \
+    file://service-connectivity-netstats-fix.jar;unpack=0 \
+    file://org.lineageos.platform-notification-fix.jar;unpack=0 \
+    file://services-flagsecure-fix.jar;unpack=0 \
     file://waydroid-luneos-prepare.sh \
+    file://waydroid-luneos-nfc-handoff \
+    file://waydroid-container-nfc-handoff.conf \
+    file://luneos-waydroid-enabled.conf \
     file://waydroid-luneos-prepare.service \
     file://waydroid-luneos-session.sh \
     file://waydroid-luneos-session-env.sh \
     file://waydroid-luneos-app.sh \
     file://waydroid-luneos-download.sh \
+    file://waydroid-luneos-manage.sh \
+    file://waydroid-luneos-shares.sh \
+    file://waydroid-luneos-keymap.py \
+    file://waydroid-luneos-hostgpu.py \
+    file://waydroid-luneos-microg.sh \
+    file://waydroid-luneos-gapps.sh \
+    file://waydroid-register/appinfo.json \
+    file://waydroid-register/index.html \
     file://waydroid-luneos-init.service \
     file://waydroid-luneos-launchd \
     file://waydroid-luneos-launchd.service \
@@ -170,6 +206,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-thaw.service \
     file://waydroid-luneos-session.service \
     file://waydroid-luneos.conf.mindphone \
+    file://waydroid-luneos.conf.brax3-iode \
 "
 
 # Needs quite new kernel (probably >= 3.18) and from LuneOS supported machines
@@ -218,9 +255,10 @@ CLEANBROKEN = "1"
 
 # No USE_NFTABLES: it only patches LXC_USE_NFT=true into waydroid-net.sh, and
 # the script still gates on finding an nft binary that answers "list ruleset".
-# None of our machines ship nft and none of the kernels have NF_TABLES, so every
-# device falls through to the iptables path regardless - verified on tissot,
-# mindphone and sargo, all of which NAT the container correctly. Setting a flag
+# None of our machines ship nft (the emulator and Pine64 kernels build NF_TABLES,
+# the others do not), so every device falls through to the iptables path
+# regardless - verified on tissot, mindphone and sargo, all of which NAT the
+# container correctly. Setting a flag
 # that nothing can honour only invites someone to believe it.
 EXTRA_OEMAKE = "SYSD_DIR=${systemd_system_unitdir} WAYDROID_VERSION=${SPV}"
 
@@ -232,12 +270,67 @@ do_install() {
 
     install -d ${D}${libexecdir}
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-prepare.sh ${D}${libexecdir}/waydroid-luneos-prepare
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-nfc-handoff ${D}${libexecdir}/waydroid-luneos-nfc-handoff
+    # Drop-in so the NFC handoff wires onto the upstream waydroid-container.service
+    # that install_luneos ships, without shadowing the unit itself.
+    install -d ${D}${systemd_system_unitdir}/waydroid-container.service.d
+    install -m 0644 ${UNPACKDIR}/waydroid-container-nfc-handoff.conf ${D}${systemd_system_unitdir}/waydroid-container.service.d/nfc-handoff.conf
+    # Skip every Waydroid unit on a device whose deviceinfo turns Waydroid off
+    # (luneos-device-config's generators/39-waydroid).
+    for unit in waydroid-container waydroid-luneos-prepare waydroid-luneos-init \
+                waydroid-luneos-session waydroid-luneos-launchd waydroid-luneos-thaw; do
+        install -d ${D}${systemd_system_unitdir}/$unit.service.d
+        install -m 0644 ${UNPACKDIR}/luneos-waydroid-enabled.conf \
+            ${D}${systemd_system_unitdir}/$unit.service.d/50-luneos-waydroid-enabled.conf
+    done
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-session.sh ${D}${libexecdir}/waydroid-luneos-session
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-session-env.sh ${D}${libexecdir}/waydroid-luneos-session-env
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-app.sh ${D}${libexecdir}/waydroid-luneos-app
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-download.sh ${D}${libexecdir}/waydroid-luneos-download
+    install -m 0644 ${UNPACKDIR}/waydroid-luneos-manage.sh ${D}${libexecdir}/waydroid-luneos-manage
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-shares.sh ${D}${libexecdir}/waydroid-luneos-shares
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-keymap.py ${D}${libexecdir}/waydroid-luneos-keymap
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-hostgpu.py ${D}${libexecdir}/waydroid-luneos-hostgpu
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-microg.sh ${D}${libexecdir}/waydroid-luneos-microg
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-gapps.sh ${D}${libexecdir}/waydroid-luneos-gapps
+
+    # Google's registration page in a WAM window, for waydroid-luneos-gapps:
+    # Google refuses sign-in in the browser but takes it there.
+    install -d ${D}${webos_applicationsdir}/org.webosports.app.waydroid-register
+    install -m 0644 ${UNPACKDIR}/waydroid-register/appinfo.json ${UNPACKDIR}/waydroid-register/index.html \
+        ${D}${webos_applicationsdir}/org.webosports.app.waydroid-register/
+    ln -sf ../Waydroid/icon.png ${D}${webos_applicationsdir}/org.webosports.app.waydroid-register/icon.png
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-launchd ${D}${libexecdir}/waydroid-luneos-launchd
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-thaw ${D}${libexecdir}/waydroid-luneos-thaw
+
+    # Prebuilt framework jar for the NetworkStats bpf-null fix, applied into the
+    # Waydroid system overlay by waydroid-luneos-prepare. Named after the
+    # sha256 of the service-connectivity.jar it replaces, which is what the
+    # script matches the image against. That original is the same in all six
+    # lineage-20 images of 26-27 Sep 2026 (VANILLA and GAPPS, arm, arm64 and
+    # x86_64), so this one jar covers every choice the launcher offers.
+    install -d ${D}${datadir}/waydroid-luneos/netstats-fix
+    install -m 0644 ${UNPACKDIR}/service-connectivity-netstats-fix.jar \
+        ${D}${datadir}/waydroid-luneos/netstats-fix/4cdd8de6c8508672ee6c3940e08ee136706b657956ba40a47f8c141b8214f09f.jar
+
+    # The same for the notification text fix: org.lineageos.platform.jar with
+    # WayDroidService reading notification text as CharSequence and skipping
+    # group summaries. Filed under the sha256 of the jar in the arm64 GAPPS
+    # image built 26 Sep 2026 (UTC), the only one it was checked against; an image
+    # with any other jar runs without it.
+    install -d ${D}${datadir}/waydroid-luneos/notification-fix
+    install -m 0644 ${UNPACKDIR}/org.lineageos.platform-notification-fix.jar \
+        ${D}${datadir}/waydroid-luneos/notification-fix/a45e4836805df5d11530f1f424565a86a0540a88989d00a8c3ab327b7ec21af2.jar
+
+    # The FLAG_SECURE fix (opt-in, WAYDROID_HCE): services.jar with
+    # WindowState.isSecureLocked() patched to always return false, so banking,
+    # payment and DRM windows render in Waydroid instead of a black screen that
+    # aborts the compositor. Filed under the sha256 of services.jar in the arm64
+    # GAPPS image built 26-27 Sep 2026, the only one it was built against; an
+    # image with any other services.jar runs without it.
+    install -d ${D}${datadir}/waydroid-luneos/flagsecure-fix
+    install -m 0644 ${UNPACKDIR}/services-flagsecure-fix.jar \
+        ${D}${datadir}/waydroid-luneos/flagsecure-fix/2634ae4c9f2d8fcb9e3cf269606bd8f0e99ae8b53dd04beaa409dde7842a72cb.jar
 
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-prepare.service ${D}${systemd_system_unitdir}
@@ -256,13 +349,23 @@ do_install:append:mindphone() {
     install -m 0644 ${UNPACKDIR}/waydroid-luneos.conf.mindphone ${D}${sysconfdir}/default/waydroid-luneos
 }
 
+# The HALIUM_13 vendor image on the host's Mali driver, through the host
+# vendor view waydroid-luneos-hostgpu prepares. Tested with iodeOS's Android
+# 16 vendor only; BaseOS's has not been tried.
+do_install:append:brax3-iode() {
+    install -d ${D}${sysconfdir}/default
+    install -m 0644 ${UNPACKDIR}/waydroid-luneos.conf.brax3-iode ${D}${sysconfdir}/default/waydroid-luneos
+}
+
 FILES:${PN} += " \
     ${sysconfdir} \
     ${libdir} \
     ${datadir}/dbus-1 \
     ${datadir}/polkit-1 \
+    ${datadir}/waydroid-luneos \
     ${prefix}/libexec \
     ${webos_applicationsdir}/Waydroid \
+    ${webos_applicationsdir}/org.webosports.app.waydroid-register \
 "
 
 # Usage

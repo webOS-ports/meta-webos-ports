@@ -13,6 +13,8 @@ CONF=/etc/default/waydroid-luneos
 
 WAYDROID_IMAGES_DIR="${WAYDROID_IMAGES_DIR:-}"
 WAYDROID_HOST_HAL_LIBS="${WAYDROID_HOST_HAL_LIBS:-}"
+WAYDROID_HOST_GPU="${WAYDROID_HOST_GPU:-}"
+WAYDROID_VENDOR_TYPE="${WAYDROID_VENDOR_TYPE:-}"
 
 log() { echo "waydroid-prepare: $*"; }
 
@@ -181,6 +183,184 @@ copy_host_hal_libs() {
     done
 }
 
+# ---------------------------------------------------- NetworkStats bpf fix
+#
+# LuneOS hardening sets kernel.unprivileged_bpf_disabled=1, and this LineageOS
+# image's system_server and netd use unprivileged BPF (no CAP_BPF - adding bpf
+# to the container's lxc.cap.keep does not help, the image never asks for the
+# capability), so every bpf() on the network stats maps returns EPERM and the
+# IBpfMap handles come back null. That is only a logged am_wtf until an app is
+# uninstalled: NetworkStatsService.deleteKernelTagData then calls forEach on a
+# null map, the NPE is uncaught, and system_server restarts - taking every
+# running Android app down with it, and often leaving waydroidplatform
+# unregistered so the next launch wedges. Relaxing the sysctl would be a
+# host-wide security downgrade, so instead we shadow one framework jar through
+# Waydroid's system overlay with a build whose deleteKernelTagData returns early
+# when the map is null. The com.android.tethering APEX is flattened and
+# unverified on this image, so the jar is swapped with no repack or resign.
+#
+# Gated on the jar the image itself carries, not on which image it is. The
+# shipped jar is that build's own dex with one method changed, and shadowing a
+# different build could stop system_server booting. So every patched jar is
+# filed under the sha256 of the original it replaces, and the original is read
+# straight out of system.img with debugfs, without mounting anything.
+#
+# One jar can cover several images: the GAPPS image of the same day carries a
+# service-connectivity.jar identical to the VANILLA one (both 4cdd8de6... on
+# arm64, 20260927), so the microG and Google choices get the fix as well. An
+# image whose jar matches none of them - a newer OTA, or images the user brought
+# - runs unpatched, and a shadow left over from the previous image is removed,
+# since it would no longer match what is under it.
+#
+# The same is done for org.lineageos.platform.jar, whose WayDroidService
+# forwards Android's notifications to the host. It read their title and text
+# with Bundle.getString(), which gives "" for styled text, as many apps send,
+# so those notifications arrived with no text; and it forwarded group
+# summaries, which repeat their children and arrived as the bare app name.
+# Its fix reads both as CharSequence, falls back to the big text, and skips
+# group summaries.
+
+# shadow_jar <fix dir> <jar in system.img> <what the fix does> <what goes
+# wrong without it>
+#
+# The Android 17 images are built from a source that has these fixes (the
+# base-patches-37 set of android_vendor_waydroid), so nothing is shadowed in an
+# image of SDK 37 or newer; a shadow left from an older image is taken away.
+image_sdk() {
+    cfg=/var/lib/waydroid/waydroid.cfg
+    [ -f "$cfg" ] || return 0
+    img=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$cfg")/system.img
+    [ -e "$img" ] || return 0
+    debugfs -R "cat /system/build.prop" "$img" 2>/dev/null |
+        sed -n 's/^ro\.build\.version\.sdk=//p' | head -n 1
+}
+
+image_has_fixes() {
+    _sdk=$(image_sdk)
+    case $_sdk in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_sdk" -ge 37 ]
+}
+
+# Only a shadow this script put there is taken away.
+drop_shadow() {
+    _dir=$1 _jar=$2 _what=$3
+    target=/var/lib/waydroid/overlay$_jar
+    [ -f "$target" ] || return 0
+    cur=$(sha256sum "$target" | cut -d' ' -f1)
+    for f in "$_dir"/*.jar; do
+        [ -f "$f" ] || continue
+        if [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$cur" ]; then
+            rm -f "$target"
+            log "removed $_what: it does not match this image"
+            break
+        fi
+    done
+}
+
+shadow_jar() {
+    _dir=$1 _jar=$2 _what=$3 _without=$4
+    [ -d "$_dir" ] || return 0
+    cfg=/var/lib/waydroid/waydroid.cfg
+    [ -f "$cfg" ] || return 0
+    img=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$cfg")/system.img
+    target=/var/lib/waydroid/overlay$_jar
+
+    if image_has_fixes; then
+        drop_shadow "$_dir" "$_jar" "$_what"
+        return 0
+    fi
+
+    orig=""
+    [ -e "$img" ] &&
+        orig=$(debugfs -R "cat $_jar" "$img" 2>/dev/null | sha256sum | cut -d' ' -f1)
+    fix="$_dir/$orig.jar"
+    if [ -z "$orig" ] || [ ! -f "$fix" ]; then
+        drop_shadow "$_dir" "$_jar" "$_what"
+        log "$_what does not fit this image's ${_jar##*/} (${orig:-unreadable}); $_without"
+        return 0
+    fi
+    if [ -f "$target" ] && cmp -s "$fix" "$target"; then
+        return 0
+    fi
+    mkdir -p "${target%/*}" || return 1
+    cp "$fix" "$target" || return 1
+    chmod 0644 "$target"
+    log "shadowed ${_jar##*/} with $_what"
+}
+
+apply_netstats_fix() {
+    shadow_jar /usr/share/waydroid-luneos/netstats-fix \
+        /system/apex/com.android.tethering/javalib/service-connectivity.jar \
+        "the NetworkStats bpf-null fix" "uninstalling an app will restart Android"
+}
+
+apply_notification_fix() {
+    shadow_jar /usr/share/waydroid-luneos/notification-fix \
+        /system/framework/org.lineageos.platform.jar \
+        "the notification text fix" "styled notification text arrives empty"
+}
+
+# Opt-in with WAYDROID_HCE, because it is a security trade-off, not a pure bug
+# fix like the two above. Banking and payment apps (and DRM video) set
+# FLAG_SECURE on their windows; Waydroid's compositor cannot back the protected
+# buffer that forces, so the surface collapses to 0x0 (blank) and the next
+# transition over the null buffer aborts hwcomposer, restarting the whole
+# session. The fix is one method in services.jar: WindowState.isSecureLocked()
+# patched to always return false, so no window is treated as secure and every
+# surface gets an ordinary buffer. Trade-off: secure screens become
+# screenshot-able in the container - acceptable because they cannot be shown at
+# all otherwise. Keyed, like the jars above, on the sha256 of the image's own
+# services.jar, since the shipped jar is that build's dex with the one change.
+#
+# Android 17 has a switch for this (the "disable screen share protections"
+# developer option), which the images' WindowManagerService also takes from
+# ro.waydroid.disable_secure_windows; set_no_secure_windows sets that.
+apply_flagsecure_fix() {
+    [ "${WAYDROID_HCE:-0}" = 1 ] || return 0
+    shadow_jar /usr/share/waydroid-luneos/flagsecure-fix \
+        /system/framework/services.jar \
+        "the FLAG_SECURE fix (WAYDROID_HCE)" \
+        "banking and DRM apps show a black screen and restart Android"
+}
+
+# ------------------------------------------------ physical keyboard layout
+#
+# The characters printed on a phone keyboard's keys reach LuneOS apps through
+# the input method, which reads a profile per keyboard; Android never sees it
+# and types through its Generic key map, so Alt does nothing in Android apps
+# (reported on the Titan Pocket). waydroid-luneos-keymap writes Android a map
+# for its Wayland keyboard from the same profile and Android's own Generic
+# files. The Wayland keyboard is "wayland_keyboard" to Android, and a map of
+# that name takes precedence over Generic.kcm. Without a matching profile,
+# a map an earlier run wrote is taken away again.
+KEYMAP_OUT=/var/lib/waydroid/overlay/system/usr/keychars/wayland_keyboard.kcm
+apply_keyboard_layout() {
+    cfg=/var/lib/waydroid/waydroid.cfg
+    [ -f "$cfg" ] || return 0
+    img=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$cfg")/system.img
+    [ -e "$img" ] || return 0
+    tmp=$(mktemp -d) || return 1
+    _rc=0
+    if debugfs -R "dump /system/usr/keylayout/Generic.kl $tmp/Generic.kl" "$img" >/dev/null 2>&1 &&
+       debugfs -R "dump /system/usr/keychars/Generic.kcm $tmp/Generic.kcm" "$img" >/dev/null 2>&1 &&
+       [ -s "$tmp/Generic.kl" ] && [ -s "$tmp/Generic.kcm" ]; then
+        mkdir -p "${KEYMAP_OUT%/*}"
+        name=$(python3 -I /usr/libexec/waydroid-luneos-keymap \
+            --generic-kl "$tmp/Generic.kl" --generic-kcm "$tmp/Generic.kcm" \
+            --out "$KEYMAP_OUT")
+        case $? in
+            0) log "keyboard: the $name layout for Android" ;;
+            3) [ -f "$KEYMAP_OUT" ] && rm -f "$KEYMAP_OUT" &&
+                   log "keyboard: no profile for this keyboard any more, Generic again" ;;
+            *) log "keyboard: could not write Android's key map"; _rc=1 ;;
+        esac
+    else
+        log "keyboard: could not read Android's Generic key maps from $img"
+    fi
+    rm -rf "$tmp"
+    return $_rc
+}
+
 # ----------------------------------------------------------------- no RIL
 #
 # On a Halium host the modem belongs to the host - ofono owns it - so the
@@ -207,6 +387,37 @@ set_no_ril() {
     [ -f "$base" ] || return 0
     grep -q "^ro.radio.noril" "$base" && return 0
     echo "ro.radio.noril=1" >> "$base" && log "disabled container telephony (ro.radio.noril=1)"
+}
+
+# Read once by WindowManagerService when it starts. See apply_flagsecure_fix.
+set_no_secure_windows() {
+    [ "${WAYDROID_HCE:-0}" = 1 ] || return 0
+    image_has_fixes || return 0
+    base=/var/lib/waydroid/waydroid_base.prop
+    [ -f "$base" ] || return 0
+    grep -q "^ro.waydroid.disable_secure_windows" "$base" && return 0
+    echo "ro.waydroid.disable_secure_windows=true" >> "$base" \
+        && log "secure windows are shown as ordinary ones (WAYDROID_HCE)"
+}
+
+# ------------------------------------------------- no GL preload in zygote
+#
+# Android reserves the register x18 since Android 10; hardened code keeps its
+# shadow call stack there. A GPU driver of an older vendor still uses x18 as a
+# scratch register. Zygote loads the driver before it forks, so every app
+# started with a clobbered x18, and the first hardened function then wrote
+# into the driver's code: com.android.bluetooth crashed in a loop on tissot
+# (Android 9 vendor, Adreno 506), every 45 s, each with a core dump on the
+# host. Without the preload only the threads that draw call the driver.
+set_no_gl_preload() {
+    base=/var/lib/waydroid/waydroid_base.prop
+    [ -f "$base" ] || return 0
+    sdk=$(sed -n 's/^ro\.vendor\.build\.version\.sdk=//p' /vendor/build.prop 2>/dev/null | head -n 1)
+    case $sdk in ''|*[!0-9]*) return 0 ;; esac
+    [ "$sdk" -lt 29 ] || return 0
+    grep -q "^ro.zygote.disable_gl_preload" "$base" && return 0
+    echo "ro.zygote.disable_gl_preload=true" >> "$base" \
+        && log "zygote does not preload the GL driver (vendor SDK $sdk keeps x18 for itself)"
 }
 
 # --------------------------------------------------- no background subsurface
@@ -431,6 +642,37 @@ EOF
     log "set SurfaceFlinger sysprops (no configstore fallback)"
 }
 
+# Pin the container's resolution to the host panel. The webOS card hands
+# Waydroid a window whose height changes - status bar, soft keyboard, card
+# animations - and on each change Waydroid's hwcomposer re-sends a wp_viewport
+# source rectangle that briefly exceeds the just-resized buffer. The host
+# compositor answers with a viewport out_of_buffer protocol error and
+# hwcomposer aborts, taking the whole session down (seen on the first tap into
+# a banking app). Pinning the buffer to a fixed size - the panel's own, read
+# from surface-manager's display list - keeps the viewport source always within
+# it. Opt-in with WAYDROID_HCE, which it ships beside: it is what makes banking
+# and payment apps usable at all. Appended after refresh_container_config, like
+# the prop setters above, because that regenerates waydroid_base.prop.
+pin_resolution() {
+    [ "${WAYDROID_HCE:-0}" = 1 ] || return 0
+    base=/var/lib/waydroid/waydroid_base.prop
+    [ -f "$base" ] || return 0
+    grep -q "^persist.waydroid.width=" "$base" && return 0
+    # surface-manager's display list, e.g. "/dev/dri/card0 DSI1 720x720+0+0r0s1"
+    lst=""
+    for d in "${XDG_RUNTIME_DIR:-}" /tmp/xdg /run/xdg; do
+        [ -n "$d" ] && [ -f "$d/surface-manager.display.lst" ] &&
+            { lst="$d/surface-manager.display.lst"; break; }
+    done
+    [ -n "$lst" ] || { log "no host display list; resolution not pinned"; return 0; }
+    geom=$(awk 'NR==1{print $3; exit}' "$lst")   # 720x720+0+0r0s1
+    geom=${geom%%+*}                              # 720x720
+    w=${geom%x*}; h=${geom#*x}
+    case "$w$h" in *[!0-9]*|"") log "unreadable panel size '$geom'; not pinned"; return 0;; esac
+    printf 'persist.waydroid.width=%s\npersist.waydroid.height=%s\n' "$w" "$h" >> "$base"
+    log "pinned container resolution to ${w}x${h} (stops the viewport resize crash)"
+}
+
 # ------------------------------------------------------------ GL on VMware SVGA
 #
 # Under VirtualBox (VMSVGA) and VMware the render node belongs to vmwgfx, and
@@ -530,6 +772,36 @@ refresh_container_config() {
         log "refreshed the container configuration"
 }
 
+# -------------------------------------------------------------- the host GPU
+#
+# A HALIUM vendor image draws with the host's own graphics blobs. On a host
+# whose vendor is newer than Waydroid's Android (the BraX3: an Android 16
+# vendor under Android 13) that only works through a prepared view of the
+# host's /vendor, which waydroid-luneos-hostgpu builds from the host's files
+# and mounts; Waydroid takes vendor_extra and the EGL binds from it. Machines
+# where this is tested set WAYDROID_HOST_GPU=1, with the vendor type it needs
+# in WAYDROID_VENDOR_TYPE, which "waydroid init" reads.
+#
+# Before refresh_container_config, which writes the LXC config from the view,
+# and only with the container down: a running one still uses the old view.
+setup_host_gpu() {
+    cfg=/var/lib/waydroid/waydroid.cfg
+    state=$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -sH 2>/dev/null)
+    [ "${state:-STOPPED}" = "STOPPED" ] || return 0
+    if [ "$WAYDROID_HOST_GPU" != 1 ]; then
+        # A view an earlier configuration left would still be used.
+        [ -e /var/lib/waydroid/host-vendor.json ] || return 0
+        python3 -I /usr/libexec/waydroid-luneos-hostgpu teardown
+        return
+    fi
+    [ -f "$cfg" ] || return 0
+    have=$(sed -n 's/^vendor_type[[:space:]]*=[[:space:]]*//p' "$cfg")
+    if [ -n "$WAYDROID_VENDOR_TYPE" ] && [ "$have" != "$WAYDROID_VENDOR_TYPE" ]; then
+        log "GPU: Android has the $have vendor image; reinstalling Android from the Waydroid app gets the $WAYDROID_VENDOR_TYPE one, which draws with the GPU"
+    fi
+    python3 -I /usr/libexec/waydroid-luneos-hostgpu setup
+}
+
 # ------------------------------------------------ namespaces the kernel lacks
 #
 # LXC clones a fresh namespace of every type unless told to keep the host's.
@@ -573,12 +845,77 @@ keep_missing_namespaces() {
     log "container keeps the host's$keep namespace(s), as the kernel lacks some"
 }
 
+# ------------------------------------------------------------------- NFC / HCE
+#
+# Opt-in (WAYDROID_HCE=1 in /etc/default/waydroid-luneos). Default off: patches
+# 0008/0010 keep NFC on the host, because the controller is single-owner and a
+# declared-but-unreachable NFC HAL makes com.android.nfc abort-loop. This
+# reverses just enough of that, and only when asked, to let an app in the
+# container do host card emulation - transit, access, loyalty, the user's own
+# cards. NOT payments: Google Wallet and bank tap-to-pay gate on Play Integrity,
+# which this device cannot pass (orange boot, no attestation keybox).
+#
+# Only the declarations are written here. The other half - making the host's
+# nfcd release the controller while the container runs - is
+# waydroid-luneos-nfc-handoff, wired to the container service (it is upstream
+# PR #711's logic, which 0010 reverted, re-enabled under the same flag).
+#
+# The HAL needs no bridge: hosthals.xml already lists android.hardware.nfc, so
+# the container's hwservicemanager forwards INfc to the host ST HAL over
+# host_hwbinder. We only have to (a) declare the features and (b) give the
+# container a libnfc-nci.conf, which is empty in the image - without one
+# NfcService polls/listens on every RF tech and the ST21NFC rejects the Q25's
+# default RF_DISCOVER (the host adaptation is Poll-A/Poll-B only; see
+# /etc/libncicore.conf). Both go through the vendor/system overlay Waydroid
+# already mounts.
+enable_hce() {
+    [ "${WAYDROID_HCE:-0}" = 1 ] || return 0
+    if [ ! -e /dev/st21nfc ] && [ ! -e /dev/nq-nci ]; then
+        log "HCE asked but no NFC controller node on host; skipping"
+        return 0
+    fi
+
+    # Declare NFC and host card emulation using the device's own feature XMLs,
+    # not hand-written ones. Skip .hcef (FeliCa - ST21NFC rejects NFC-F here)
+    # and .uicc (no GSMA/SE routing on this device).
+    permdir=/var/lib/waydroid/overlay/system/etc/permissions
+    mkdir -p "$permdir" || return 1
+    wrote=0
+    for x in android.hardware.nfc.xml android.hardware.nfc.hce.xml; do
+        for src in "/vendor/etc/permissions/$x" "/odm/etc/permissions/$x" \
+                   "/system/etc/permissions/$x"; do
+            [ -f "$src" ] || continue
+            cp "$src" "$permdir/$x" && { log "declared ${x%.xml} in the overlay"; wrote=1; }
+            break
+        done
+    done
+    [ "$wrote" = 1 ] || { log "no NFC feature XMLs found on host; HCE not enabled"; return 0; }
+
+    # Constrain poll and listen to NFC-A|B (0x03). HCE is NFC-A/B, so card
+    # emulation loses nothing; this only keeps the ST21NFC from rejecting
+    # RF_DISCOVER the way an all-tech mask does.
+    cfg=/var/lib/waydroid/overlay/system/etc/libnfc-nci.conf
+    tmp=$cfg.new
+    mkdir -p "$(dirname "$cfg")" || return 1
+    {
+        echo "POLLING_TECH_MASK=0x03"
+        echo "LISTEN_TECH_MASK=0x03"
+        echo "HOST_LISTEN_TECH_MASK=0x03"
+    } > "$tmp" && mv "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
+    log "HCE enabled: RF tech constrained to NFC-A/B in the container"
+}
+
 rc=0
 alloc_binder_nodes  || rc=1
 bind_images         || rc=1
 copy_host_hal_libs  || rc=1
+apply_netstats_fix  || rc=1
+apply_notification_fix || rc=1
+apply_keyboard_layout || rc=1
 disable_external_camera || rc=1
 disable_camera_provider || rc=1
+enable_hce          || rc=1
+apply_flagsecure_fix || rc=1
 
 # refresh_container_config runs "waydroid upgrade -o", which regenerates
 # waydroid_base.prop from scratch. Every append below therefore has to happen
@@ -587,11 +924,15 @@ disable_camera_provider || rc=1
 # then discarded about a second later in the same pass, so on sargo neither had
 # ever actually reached the container - grep of the generated base prop came
 # back empty on a fully booted device.
+setup_host_gpu || rc=1
 refresh_container_config || rc=1
 keep_missing_namespaces || rc=1
 
 set_no_ril          || rc=1
 set_no_background_subsurface || rc=1
+set_no_secure_windows || rc=1
+set_no_gl_preload   || rc=1
 set_surfaceflinger_props || rc=1
+pin_resolution || rc=1
 pick_gl_for_vmwgfx  || rc=1
 exit $rc

@@ -19,8 +19,14 @@
 # The launcher (waydroid-luneos-launchd) takes the same lock around its own
 # unfreeze, so an app launch never lands between our thaw and refreeze.
 
+# The cgroup v1 freezer, or the container's cgroup on a cgroup v2 only host
+# (the Pixel 6a's Android 12 kernel), which says the same in two files:
+# cgroup.freeze what was asked for, cgroup.events whether it is done.
 FREEZER=/sys/fs/cgroup/freezer/lxc.payload.waydroid/freezer.state
+CGROUP_V2=/sys/fs/cgroup/lxc.payload.waydroid
 LOCK=/run/waydroid-luneos-freezer.lock
+# How long Android may take to start before it is frozen anyway, in seconds.
+BOOT_WAIT=${WAYDROID_THAW_BOOT_WAIT:-120}
 # How often to look while the host is awake. A suspended host runs nothing,
 # so this costs nothing asleep.
 INTERVAL=${WAYDROID_THAW_INTERVAL:-5}
@@ -28,7 +34,77 @@ INTERVAL=${WAYDROID_THAW_INTERVAL:-5}
 # held this long belongs to a process that cannot run.
 HOLD_MS=${WAYDROID_THAW_HOLD_MS:-2000}
 
+# Binder's side of the freeze (waydroid's tools/helpers/binder_freezer.py):
+# while the container is frozen, a host process that calls into it - the camera
+# HAL telling the container's cameraserver that the torch is taken, on every
+# open and close of the host's camera - fails at once instead of waiting for a
+# thaw. Waydroid sets it when it freezes the container; this script thaws and
+# refreezes behind its back, so it has to do the same.
+BINDER_FREEZER=/usr/lib/waydroid/tools/helpers/binder_freezer.py
+
 log() { echo "waydroid-thaw: $*"; }
+
+# freeze or thaw. Only while the cgroup is frozen: a process of the container
+# that runs while marked frozen fails the calls of its own neighbours too.
+# False when a freeze left out a process because a call into it is under way:
+# binder refuses those, and whoever made the call goes on waiting.
+binder() {
+    [ -r "$BINDER_FREEZER" ] || return 0
+    _out=$(python3 -I "$BINDER_FREEZER" "$1" 2> /dev/null) || return 0
+    case $_out in
+        *", 0 busy") return 0 ;;
+        *" busy") return 1 ;;
+    esac
+    return 0
+}
+
+# True if a process named $1 runs in the container.
+in_container() {
+    for _p in $(pidof "$1"); do
+        grep -q 'lxc\.payload\.waydroid' "/proc/$_p/cgroup" 2> /dev/null && return 0
+    done
+    return 1
+}
+
+# True while Android is starting: no system_server yet, or its boot animation
+# still up. Frozen like that it stays like that, because nothing in it holds a
+# [timerfd] wakeup source to thaw it for, and a host process that calls into it
+# waits for good: on the Q25 (20 Dec 2026) the Watchdog killed system_server
+# during a thaw, the refreeze caught zygote starting over, and three hours
+# later the host's camera HAL gave up on a call into the container's
+# cameraserver and aborted, leaving the camera app black.
+booting() {
+    in_container system_server || return 0
+    in_container bootanimation
+}
+
+# Freeze the container, for the cgroup and then for binder. A process with a
+# call under way cannot be marked, so let it finish and try again.
+refreeze() {
+    _n=0
+    while :; do
+        set_state FROZEN
+        if ! wait_state 50 FROZEN; then
+            log "container still $(state) 5 s after refreezing"
+            return
+        fi
+        if binder freeze; then
+            busy_said=
+            return
+        fi
+        _n=$((_n + 1))
+        if [ "$_n" -ge 3 ]; then
+            # Usual while Android is busy with itself; say it once.
+            [ -n "$busy_said" ] || log "a process of the container is still in a call after $_n freezes; calls into it wait for the next thaw"
+            busy_said=1
+            return
+        fi
+        binder thaw
+        set_state THAWED
+        wait_state 20 THAWED || true
+        sleep 0.2
+    done
+}
 
 # True if some [timerfd] wakeup source has been active for more than $1 ms.
 # active_time_ms is the time since activation for an active source, 0 for an
@@ -43,7 +119,45 @@ timerfd_held() {
     return 1
 }
 
-state() { cat "$FREEZER" 2>/dev/null; }
+# True if no thread of process $1 is running, waiting to run or in disk
+# sleep. The thread name in stat may hold spaces, so cut after its ") ".
+idle() {
+    for t in /proc/"$1"/task/*/stat; do
+        read -r l < "$t" 2>/dev/null || continue
+        l=${l##*) }
+        case ${l%% *} in R|D) return 1 ;; esac
+    done
+    return 0
+}
+
+# FROZEN, FREEZING or THAWED, as the v1 freezer puts it; nothing when there
+# is no container.
+state() {
+    if [ -e "$FREEZER" ]; then
+        cat "$FREEZER" 2>/dev/null
+        return
+    fi
+    [ -e "$CGROUP_V2/cgroup.freeze" ] || return 0
+    read -r _want < "$CGROUP_V2/cgroup.freeze" || return 0
+    if [ "$_want" = 0 ]; then
+        echo THAWED
+    elif grep -qx 'frozen 1' "$CGROUP_V2/cgroup.events" 2>/dev/null; then
+        echo FROZEN
+    else
+        echo FREEZING
+    fi
+}
+
+# Ask for FROZEN or THAWED.
+set_state() {
+    if [ -e "$FREEZER" ]; then
+        echo "$1" > "$FREEZER"
+    elif [ "$1" = FROZEN ]; then
+        echo 1 > "$CGROUP_V2/cgroup.freeze"
+    else
+        echo 0 > "$CGROUP_V2/cgroup.freeze"
+    fi
+}
 
 # Wait up to $1 tenths of a second for the freezer to report $2.
 wait_state() {
@@ -58,6 +172,7 @@ wait_state() {
 
 exec 9> "$LOCK"
 backoff=0
+busy_said=
 while :; do
     sleep "$INTERVAL"
     if [ "$backoff" -gt 0 ]; then
@@ -65,7 +180,7 @@ while :; do
         continue
     fi
     [ "$(state)" = FROZEN ] || continue
-    timerfd_held "$HOLD_MS" || continue
+    timerfd_held "$HOLD_MS" || booting || continue
 
     flock 9
     # The launcher may have thawed it while we waited for the lock.
@@ -73,7 +188,8 @@ while :; do
         flock -u 9
         continue
     fi
-    echo THAWED > "$FREEZER"
+    binder thaw
+    set_state THAWED
     wait_state 20 THAWED || log "container still $(state) 2 s after thawing"
     # Give system_server up to 2 s to collect its timers.
     i=0
@@ -81,9 +197,38 @@ while :; do
         sleep 0.05
         i=$((i + 1))
     done
-    echo FROZEN > "$FREEZER"
-    wait_state 50 FROZEN || log "container still $(state) 5 s after refreezing"
+    # Then let system_server finish what the wakeup started, for up to 3 s.
+    # Its Watchdog posts checks to the main threads each time it runs and
+    # times them by CLOCK_MONOTONIC, which goes on while frozen: a check
+    # still queued at the refreeze is a minute late at the next thaw, and
+    # the Watchdog kills system_server, so Android starts over. On the BraX3
+    # (14 Dec 2026) that was four restarts in three hours, one of them
+    # finishing just as an app was launched.
+    # An Android that is starting gets the time to finish first.
+    k=0
+    while [ $k -lt "$BOOT_WAIT" ] && booting; do
+        sleep 1
+        k=$((k + 1))
+    done
+    j=0
+    ss=$(pidof system_server)
+    if [ -n "$ss" ]; then
+        calm=0
+        while [ $j -lt 60 ] && [ $calm -lt 3 ]; do
+            if idle "$ss"; then calm=$((calm + 1)); else calm=0; fi
+            sleep 0.05
+            j=$((j + 1))
+        done
+    fi
+    refreeze
     flock -u 9
+
+    if [ $k -ge "$BOOT_WAIT" ]; then
+        log "Android did not finish starting in $BOOT_WAIT s; froze it as it is, backing off 300 s"
+        backoff=300
+        continue
+    fi
+    [ $k -gt 0 ] && log "kept the container thawed for $k s while Android started"
 
     if timerfd_held 0; then
         # Not the container's, or it took a new one at once: do not thaw it
@@ -91,6 +236,6 @@ while :; do
         log "a [timerfd] wakeup source is still held after a thaw; not the container's? backing off 60 s"
         backoff=60
     else
-        log "thawed the container for about $((i * 50)) ms to release its [timerfd] wakeup sources"
+        log "thawed the container for about $(((i + j) * 50)) ms to release its [timerfd] wakeup sources"
     fi
 done

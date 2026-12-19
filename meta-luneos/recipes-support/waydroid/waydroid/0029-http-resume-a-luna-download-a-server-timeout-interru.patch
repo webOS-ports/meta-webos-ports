@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Tue, 15 Dec 2026 07:46:59 +0100
+Subject: [PATCH] http: resume a luna download a server timeout interrupted
+
+luna-downloadmgr marks a transfer interrupted when curl times out
+(error 28: under 10 bytes a second for 10 seconds), not only when the
+network goes, and resumes interrupted transfers by itself only on a
+network change. A slow or stalling mirror, which SourceForge's often
+are, therefore left the download waiting for a change that never came,
+until LUNA_STALL_TIMEOUT failed the whole of "waydroid init". It did so
+twice in a row on a Zinwa Q25 on a working Wi-Fi network.
+
+Ask downloadmgr to resume the ticket LUNA_RESUME_DELAY seconds after
+each interruption, until bytes arrive again or the stall timeout is
+reached. The resumed transfer appends to the partial file with a range
+request, its updates still arrive on the original subscription, and it
+completes with HTTP 206, which is now taken as success as well.
+
+Tested on the Q25 against a server that stops sending half way: the
+transfer is resumed from the right offset and the file's sha256 is
+intact; without this the same download fails after the stall timeout.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [LuneOS specific: luna-downloadmgr]
+---
+ tools/helpers/http.py | 29 ++++++++++++++++++++++-------
+ 1 file changed, 22 insertions(+), 7 deletions(-)
+
+diff --git a/tools/helpers/http.py b/tools/helpers/http.py
+index 9df5126..23f2aa9 100644
+--- a/tools/helpers/http.py
++++ b/tools/helpers/http.py
+@@ -29,6 +29,8 @@ LUNA_DOWNLOAD_DIR = "/media/internal/downloads/waydroid"
+ # It covers a lost network too: downloadmgr pauses then, and resumes on its own
+ # if the network is back in time.
+ LUNA_STALL_TIMEOUT = 600
++# How long an interrupted transfer waits before it is asked to resume.
++LUNA_RESUME_DELAY = 30
+ 
+ 
+ def use_downloadmgr():
+@@ -114,8 +116,14 @@ def _luna_download(url, path, on_progress):
+         unread = b""
+         received = -1
+         last_byte_at = time.monotonic()
++        resume_at = None
+         while True:
+-            idle = time.monotonic() - last_byte_at
++            now = time.monotonic()
++            if resume_at is not None and now >= resume_at:
++                resume_at = None
++                tools.helpers.luna.call(DOWNLOADMGR + "resumeDownload",
++                                        {"ticket": ticket})
++            idle = now - last_byte_at
+             if idle >= LUNA_STALL_TIMEOUT:
+                 raise RuntimeError("Download stalled: nothing arrived for {}"
+                                    " minutes".format(LUNA_STALL_TIMEOUT // 60))
+@@ -125,7 +133,10 @@ def _luna_download(url, path, on_progress):
+             # on it with a reply in hand would wait for good.
+             line, newline, rest = unread.partition(b"\n")
+             if not newline:
+-                if not sel.select(LUNA_STALL_TIMEOUT - idle):
++                wait = LUNA_STALL_TIMEOUT - idle
++                if resume_at is not None:
++                    wait = min(wait, max(resume_at - now, 0))
++                if not sel.select(wait):
+                     continue
+                 chunk = os.read(fd, 65536)
+                 if not chunk:
+@@ -147,14 +158,17 @@ def _luna_download(url, path, on_progress):
+ 
+             if "completed" in reply:
+                 code = reply.get("completionStatusCode")
+-                if reply.get("completed") and code == 200:
++                # 206 when the transfer finished after a resume.
++                if reply.get("completed") and code in (200, 206):
+                     finished = True
+                     return reply.get("target") or path
+                 if reply.get("interrupted"):
+-                    # Paused, usually because the network went. With
+-                    # autoResume set the same ticket carries on when it is
+-                    # back, and its updates still arrive here.
+-                    logging.info("Download paused; waiting for the network")
++                    # downloadmgr resumes by itself only on a network
++                    # change, which a server timing out never brings.
++                    # The resumed ticket's updates still arrive here.
++                    logging.info("Download interrupted; trying again")
++                    if ticket is not None:
++                        resume_at = time.monotonic() + LUNA_RESUME_DELAY
+                     continue
+                 if reply.get("aborted"):
+                     raise RuntimeError("Download cancelled")
+@@ -170,6 +184,7 @@ def _luna_download(url, path, on_progress):
+                     continue
+                 if n != received:
+                     last_byte_at = time.monotonic()
++                    resume_at = None
+                 received = n
+                 if on_progress:
+                     on_progress(n)
