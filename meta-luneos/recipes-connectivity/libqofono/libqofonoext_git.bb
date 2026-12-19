@@ -12,6 +12,8 @@ SRCREV = "4049edd4d4b11f14d047b6a7b2a7c16b8b0c3476"
 SRC_URI = "git://github.com/sailfishos/libqofonoext.git;protocol=https;branch=master"
 
 PV = "1.2.0"
+# 1: the 1.029+git builds of 2025 sort above 1.2.0
+PE = "1"
 
 # As for libqofono, upstream is CMake-only now (abf67a6/b43e54a). Both the Qt major
 # version and the project version are cache variables (defaulting to Qt5 and a version
