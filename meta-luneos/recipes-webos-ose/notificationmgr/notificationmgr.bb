@@ -16,7 +16,7 @@ SRCREV = "bae339f64c2e60dcfdd325caa3b544622b1cfade"
 
 PV = "1.0.0-29"
 
-PR = "r18"
+PR = "r19"
 
 inherit webos_component
 inherit webos_cmake

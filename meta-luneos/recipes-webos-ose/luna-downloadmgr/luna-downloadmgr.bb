@@ -18,7 +18,7 @@ RDEPENDS:${PN} = "applicationinstallerutility"
 # Plain SRCREV: submission tags are a webosose convention, absent on this branch.
 PE = "1"
 PV = "4.0.0-15+git"
-SRCREV = "4ab58db737a7b636d8e2dc2c75f6e1c87c749206"
+SRCREV = "00848ddbbd28c890c2bfa0bfb6635f9931813b15"
 PR = "r15"
 
 inherit webos_component
