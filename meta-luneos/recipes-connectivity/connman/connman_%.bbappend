@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 # oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r12"
+PR = "r13"
 
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
@@ -194,6 +194,17 @@ SRC_URI += " \
     file://0040-ofono-take-the-IPv6-address-oFono-reports-instead-of.patch \
     file://0041-inet-give-the-IPv6-route-ioctls-an-in6_rtmsg-and-dst.patch \
     file://0042-service-set-up-RDNSS-name-servers-again-once-IPv6-is.patch \
+"
+
+# Some WiFi drivers (bcmdhd on the Pixel 6a, synadhd on the Pixel Tablet)
+# give the interface a placeholder MAC address until the firmware loads at
+# the first up. connmand named the device, and so every saved network, after
+# the placeholder, and on such a boot joined nothing. Take the real address
+# as long as the device has had no network (0043); the MAC address check
+# reads the address only once the interface has been up (0044).
+SRC_URI += " \
+    file://0043-device-name-a-device-after-its-MAC-address-once-the-.patch \
+    file://0044-wifi-read-the-hardware-address-once-the-interface-ha.patch \
 "
 
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's
