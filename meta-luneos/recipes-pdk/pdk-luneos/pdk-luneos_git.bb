@@ -13,12 +13,14 @@ PV = "1.0.0+git"
 
 # Pin this to a release commit before shipping. AUTOREV is only appropriate while
 # the shims are still moving.
-SRCREV = "65bce25b1b41dcc197e8bfa745f9679bc0daed63"
+SRCREV = "c970e335a060bcabd5b499f8b963d967e7f3a3cf"
 
 # Plain git fetch rather than meta-luneos's webos_ports_repo class, so this layer
 # parses standalone without meta-webos-ports present.
 PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
-SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=main"
+# herrie/classic (pull request 6) until it is merged, as classic-installer is;
+# main after that.
+SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=herrie/classic"
 # These are the Palm-named replacements, so they must be built with the same ABI
 # as the applications that load them. That is what the pdk-armel multiconfig is
 # for - building this recipe in the main LuneOS build produces hard-float

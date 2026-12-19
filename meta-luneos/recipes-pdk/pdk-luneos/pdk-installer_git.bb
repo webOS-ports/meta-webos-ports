@@ -14,8 +14,10 @@ LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
 PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
-SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=main"
-SRCREV = "65bce25b1b41dcc197e8bfa745f9679bc0daed63"
+# herrie/classic (pull request 6) until it is merged, as classic-installer is;
+# main after that.
+SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=herrie/classic"
+SRCREV = "c970e335a060bcabd5b499f8b963d967e7f3a3cf"
 PV = "1.0.0+git"
 
 # Where the two downloads that are not Debian's come from, written to
