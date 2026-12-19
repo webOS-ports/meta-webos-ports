@@ -39,16 +39,26 @@ never followed for reading or writing.
 wpa_supplicant gives up on an association silently when the driver
 refuses the address, which would leave the connection hanging. Many
 vendor drivers do refuse. So before wpa_supplicant takes the interface,
-connmand tries the same down/SIOCSIFHWADDR/up sequence once with a
-throw-away address and puts the hardware address back. If it fails, it
-logs once and joins every network with the hardware address; nothing is
-sent to wpa_supplicant in that case, nor when its interface uses a
-driver other than nl80211, the only one that can set the address. The
-answer and the hardware address are kept in STATEDIR for the rest of the
-boot. That record also lets a restarted connmand put the hardware address
-back before rtnl creates the device: the device ident, and with it every
-saved WiFi service, is named after the address the interface has when
-connmand starts.
+connmand tries the same down/SIOCSIFHWADDR/up sequence with a
+throw-away address and puts the hardware address back. An interface
+that is down is brought up for this first and left down again after:
+bcmdhd (Pixel 6a) only queues a change made before its interface has
+ever been up and reports success, but once it has been up, taking it
+down powers the firmware off and every change fails with ENODEV, which
+is all wpa_supplicant gets to see. The answer only counts if the
+interface is still down once the address has been set: on Halium,
+Android's Wi-Fi services start alongside connmand and can bring it back
+up in between, and the driver accepts the change then. The check is
+tried three times and taken as a no if it never gets a clean answer.
+If the address cannot be changed, connmand logs once and joins every
+network with the hardware address; nothing is sent to wpa_supplicant
+in that case, nor when its interface uses a driver other than nl80211,
+the only one that can set the address. The answer and the hardware
+address are kept in STATEDIR for the rest of the boot. That record also
+lets a restarted connmand put the hardware address back before rtnl
+creates the device: the device ident, and with it every saved WiFi
+service, is named after the address the interface has when connmand
+starts.
 
 The record, STATEDIR/wifi-hwaddr-<ifname>, is also how other programs
 can show the hardware address while the interface carries a network's
@@ -71,17 +81,17 @@ Upstream-Status: Pending
  doc/connman.conf.5.in     |   9 +
  doc/service-api.txt       |  23 ++
  gsupplicant/gsupplicant.h |  22 ++
- gsupplicant/supplicant.c  | 149 +++++++++
- plugins/wifi.c            | 175 ++++++++++
+ gsupplicant/supplicant.c  | 149 ++++++++
+ plugins/wifi.c            | 175 +++++++++
  src/connman.h             |   3 +-
  src/ipconfig.c            |  14 +-
  src/main.c                |  21 ++
  src/main.conf             |  10 +
  src/network.c             |   6 +
- src/service.c             |  98 +++++-
- src/wifi-mac.c            | 688 ++++++++++++++++++++++++++++++++++++++
- src/wifi-mac.h            | 125 +++++++
- 14 files changed, 1338 insertions(+), 7 deletions(-)
+ src/service.c             |  98 ++++-
+ src/wifi-mac.c            | 750 ++++++++++++++++++++++++++++++++++++++
+ src/wifi-mac.h            | 127 +++++++
+ 14 files changed, 1402 insertions(+), 7 deletions(-)
  create mode 100644 src/wifi-mac.c
  create mode 100644 src/wifi-mac.h
 
@@ -959,10 +969,10 @@ index 9ae4a68..03d6336 100644
  	case CONNMAN_NETWORK_TYPE_GADGET:
 diff --git a/src/wifi-mac.c b/src/wifi-mac.c
 new file mode 100644
-index 0000000..dce9c5a
+index 0000000..9e91f6a
 --- /dev/null
 +++ b/src/wifi-mac.c
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,750 @@
 +/*
 + *
 + *  Connection Manager
@@ -1386,11 +1396,52 @@ index 0000000..dce9c5a
 +	return err;
 +}
 +
++/*
++ * One try of __connman_wifi_mac_probe(): take the interface down, set
++ * test, put orig back. -EAGAIN when the interface was not down by the
++ * time the address had been set, so the answer is not the one asked for.
++ */
++static int probe_down_change(int sk, const char *ifname,
++				const unsigned char *orig,
++				const unsigned char *test, short flags)
++{
++	short now;
++	int err;
++
++	err = set_flags(sk, ifname, (short) (flags & ~IFF_UP));
++	if (err < 0)
++		return err;
++
++	err = set_hwaddr(sk, ifname, test);
++	if (err == 0) {
++		int restore_err = set_hwaddr(sk, ifname, orig);
++
++		if (restore_err < 0) {
++			connman_error("Cannot put the address of %s back: %s",
++					ifname, g_strerror(-restore_err));
++			return restore_err;
++		}
++	}
++
++	/*
++	 * Another program can bring the interface up between our down and
++	 * the change - on Halium, Android's Wi-Fi services start alongside
++	 * connmand and do - and a driver that refuses the change while down
++	 * may well accept it while up, so the answer would be wrong.
++	 */
++	if (get_flags(sk, ifname, &now) < 0 || (now & IFF_UP))
++		return -EAGAIN;
++
++	return err;
++}
++
++#define PROBE_TRIES 3
++
 +int __connman_wifi_mac_probe(const char *ifname)
 +{
 +	unsigned char orig[WIFI_MAC_ADDR_LEN], test[WIFI_MAC_ADDR_LEN];
 +	short flags;
-+	int sk, err, restore_err, up_err = 0;
++	int sk, err, up_err, i;
 +
 +	sk = open_ioctl_socket();
 +	if (sk < 0)
@@ -1412,27 +1463,48 @@ index 0000000..dce9c5a
 +	if (err < 0)
 +		goto out;
 +
-+	if (flags & IFF_UP) {
-+		err = set_flags(sk, ifname, (short) (flags & ~IFF_UP));
++	/*
++	 * Ask the driver in the state wpa_supplicant will find it in: an
++	 * interface that has been up and is taken down for the change.
++	 * Before its first up a driver may only note the address and
++	 * report success, then refuse the same change once it has been
++	 * up. bcmdhd does that: until the interface first comes up there
++	 * is no wireless_dev and the change is queued, after that it goes
++	 * straight to the firmware, which is powered off while the
++	 * interface is down, and fails with -ENODEV. connmand runs this
++	 * at its start, often before anything has brought the interface
++	 * up, and believed it could change the address; every join then
++	 * hung while wpa_supplicant failed to set it.
++	 */
++	if (!(flags & IFF_UP)) {
++		err = set_flags(sk, ifname, (short) (flags | IFF_UP));
 +		if (err < 0)
 +			goto out;
 +	}
 +
-+	err = set_hwaddr(sk, ifname, test);
-+	if (err == 0) {
-+		restore_err = set_hwaddr(sk, ifname, orig);
-+		if (restore_err < 0) {
-+			connman_error("Cannot put the address of %s back: %s",
-+					ifname, g_strerror(-restore_err));
-+			err = restore_err;
-+		}
++	for (i = 0; i < PROBE_TRIES; i++) {
++		err = probe_down_change(sk, ifname, orig, test, flags);
++		if (err != -EAGAIN)
++			break;
 +	}
 +
-+	if (flags & IFF_UP)
-+		up_err = set_flags(sk, ifname, flags);
++	/*
++	 * Never got an answer with the interface down: say no. Joining with
++	 * the hardware address always works, a dedicated one the driver
++	 * then refuses makes every join hang.
++	 */
++	if (err == -EAGAIN) {
++		connman_warn("%s kept coming back up while its address was "
++				"being checked", ifname);
++		err = -EBUSY;
++	}
++
++	/* Up or down, as it was: this also takes down one brought up above. */
++	up_err = set_flags(sk, ifname, flags);
 +	if (up_err < 0)
-+		connman_warn("Cannot bring %s back up: %s", ifname,
-+						g_strerror(-up_err));
++		connman_warn("Cannot put %s back %s: %s", ifname,
++				(flags & IFF_UP) ? "up" : "down",
++				g_strerror(-up_err));
 +
 +out:
 +	close(sk);
@@ -1653,10 +1725,10 @@ index 0000000..dce9c5a
 +}
 diff --git a/src/wifi-mac.h b/src/wifi-mac.h
 new file mode 100644
-index 0000000..eaf167c
+index 0000000..5a1e2d7
 --- /dev/null
 +++ b/src/wifi-mac.h
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,127 @@
 +/*
 + *
 + *  Connection Manager
@@ -1725,7 +1797,9 @@ index 0000000..eaf167c
 +/*
 + * Check whether the driver lets us change the address of ifname, the
 + * way wpa_supplicant does it (interface down, SIOCSIFHWADDR, up), by
-+ * setting a throw-away address and putting the old one back.
++ * setting a throw-away address and putting the old one back. An
++ * interface that is down is brought up first, so the driver is asked
++ * in the state wpa_supplicant meets, and is left down again after.
 + * Returns 0 when it can, a negative errno otherwise.
 + */
 +int __connman_wifi_mac_probe(const char *ifname);

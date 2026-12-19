@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 12 Dec 2026 07:03:31 +0100
+Subject: [PATCH] service: do not join a Wi-Fi network on its own that refused
+ its settings
+
+A saved or provisioned Wi-Fi network whose join failed for its settings
+- a wrong password (invalid-key), a wrong password or identity for
+802.1X (auth-failed) or a server certificate that did not pass
+(certificate-failed) - was joined again on its own every time it came
+back: after Wi-Fi off and on, or when it reappeared in a scan. Each try
+costs seconds of association, drops the network in use, and on an
+802.1X network repeated failed sign-ins can lock the account.
+
+Remember such networks by identifier, and leave them out of auto-join
+until the user connects to one, it connects, or it is forgotten or
+provisioned again with new settings. The mark is kept in memory only: a
+service has no storage until it has once connected, and a restart giving
+each network one more try is acceptable.
+
+auto_retry already left these errors alone; this covers auto-join.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/service.c | 66 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/src/service.c b/src/service.c
+index d83097e..5323a54 100644
+--- a/src/service.c
++++ b/src/service.c
+@@ -68,6 +68,18 @@ static DBusConnection *connection = NULL;
+ static GList *service_list = NULL;
+ static GHashTable *service_hash = NULL;
+ static GHashTable *passphrase_requested = NULL;
++
++/*
++ * Wi-Fi networks that refused the settings they were last joined with: a
++ * wrong password or identity, or a server certificate that did not pass.
++ * They are not joined again on their own - which would only be refused
++ * again, and can lock the account on an 802.1X network - until the user
++ * connects, the settings change or they are forgotten. By identifier, so
++ * the mark outlives the service while Wi-Fi is off or the network is out
++ * of range; not on disk, so a restart gives each one more try.
++ */
++static GHashTable *refused_services;
++
+ static GSList *counter_list = NULL;
+ static unsigned int autoconnect_id = 0;
+ static unsigned int vpn_autoconnect_id = 0;
+@@ -7077,6 +7089,41 @@ static bool is_ipconfig_usable(struct connman_service *service)
+ 	return true;
+ }
+ 
++static bool refuses_credentials(enum connman_service_error error)
++{
++	switch (error) {
++	case CONNMAN_SERVICE_ERROR_INVALID_KEY:
++	case CONNMAN_SERVICE_ERROR_AUTH_FAILED:
++	case CONNMAN_SERVICE_ERROR_CERTIFICATE_FAILED:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static void set_refused(struct connman_service *service, bool refused)
++{
++	if (!refused_services || !service->identifier)
++		return;
++
++	if (refused) {
++		DBG("service %p (%s) refused its settings: not joined on its own",
++			service, service->identifier);
++		g_hash_table_add(refused_services,
++					g_strdup(service->identifier));
++	} else if (g_hash_table_remove(refused_services,
++					service->identifier)) {
++		DBG("service %p (%s) may be joined on its own again",
++			service, service->identifier);
++	}
++}
++
++static bool is_refused(const struct connman_service *service)
++{
++	return refused_services && service->identifier &&
++		g_hash_table_contains(refused_services, service->identifier);
++}
++
+ static bool is_ignore(struct connman_service *service)
+ {
+ 	if (!service->autoconnect)
+@@ -7092,6 +7139,9 @@ static bool is_ignore(struct connman_service *service)
+ 	if (service->state == CONNMAN_SERVICE_STATE_FAILURE)
+ 		return true;
+ 
++	if (is_refused(service))
++		return true;
++
+ 	if (!is_ipconfig_usable(service))
+ 		return true;
+ 
+@@ -7705,6 +7755,7 @@ bool __connman_service_remove(struct connman_service *service)
+ 	 */
+ 	clear_error(service);
+ 	__connman_service_clear_error(service);
++	set_refused(service, false);
+ 
+ 	__connman_service_set_favorite(service, false);
+ 
+@@ -9590,6 +9641,7 @@ static int service_indicate_state(struct connman_service *service)
+ 	case CONNMAN_SERVICE_STATE_READY:
+ 		clear_error(service);
+ 		auto_retry_cancel(service);
++		set_refused(service, false);
+ 
+ 		if (service->new_service &&
+ 				__connman_stats_service_register(service) == 0) {
+@@ -9734,6 +9786,10 @@ int __connman_service_indicate_error(struct connman_service *service,
+ 
+ 	set_error(service, error);
+ 
++	if (service->type == CONNMAN_SERVICE_TYPE_WIFI &&
++			refuses_credentials(error))
++		set_refused(service, true);
++
+ 	__connman_service_ipconfig_indicate_state(service,
+ 						CONNMAN_SERVICE_STATE_FAILURE,
+ 						CONNMAN_IPCONFIG_TYPE_IPV4);
+@@ -10220,6 +10276,10 @@ int __connman_service_connect(struct connman_service *service,
+ 	if (is_connecting(service->state))
+ 		return -EALREADY;
+ 
++	/* The user tries again: maybe the other end was fixed. */
++	if (reason == CONNMAN_SERVICE_CONNECT_REASON_USER)
++		set_refused(service, false);
++
+ 	switch (service->type) {
+ 	case CONNMAN_SERVICE_TYPE_UNKNOWN:
+ 	case CONNMAN_SERVICE_TYPE_SYSTEM:
+@@ -11429,6 +11489,9 @@ int __connman_service_init(void)
+ 
+ 	passphrase_requested = g_hash_table_new(g_direct_hash, g_direct_equal);
+ 
++	refused_services = g_hash_table_new_full(g_str_hash, g_str_equal,
++							g_free, NULL);
++
+ 	services_notify = g_new0(struct _services_notify, 1);
+ 	services_notify->remove = g_hash_table_new_full(g_str_hash,
+ 			g_str_equal, g_free, NULL);
+@@ -11479,6 +11542,9 @@ void __connman_service_cleanup(void)
+ 	g_hash_table_destroy(passphrase_requested);
+ 	passphrase_requested = NULL;
+ 
++	g_hash_table_destroy(refused_services);
++	refused_services = NULL;
++
+ 	g_slist_free(counter_list);
+ 	counter_list = NULL;
+ 
+-- 
+2.53.0
+

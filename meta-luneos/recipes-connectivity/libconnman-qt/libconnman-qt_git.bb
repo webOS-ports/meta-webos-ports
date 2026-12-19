@@ -17,10 +17,15 @@ SRC_URI = "git://github.com/sailfishos/libconnman-qt.git;protocol=https;branch=m
 # NetworkService.useDeviceMACAddress for connman's per-network MAC address
 # opt-out (connman 0008). It stays here: their connman has no per-network MAC
 # address for it to control. 0002 answers connman's RequestBrowser, which
-# otherwise holds up the agent's other requests.
+# otherwise holds up the agent's other requests. 0003 and 0004 expose what
+# our connman adds for the Wi-Fi settings (connman 0034, 0035): the key
+# management a network offers, to tell WPA3 and Enhanced Open apart, and the
+# hotspot's security, to offer WPA3 on it.
 SRC_URI += " \
     file://0001-libconnman-qt-Add-NetworkService.useDeviceMACAddress.patch \
     file://0002-libconnman-qt-Answer-RequestBrowser.patch \
+    file://0003-libconnman-qt-Add-NetworkService.keyManagement.patch \
+    file://0004-libconnman-qt-Add-NetworkTechnology.tetheringSecurity.patch \
 "
 
 inherit pkgconfig
