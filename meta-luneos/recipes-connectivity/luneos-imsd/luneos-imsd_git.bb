@@ -11,13 +11,13 @@ DEPENDS = "glib-2.0 libosip2 gstreamer1.0 luna-service2 ofono libofonobinderplug
 HOMEPAGE = "https://github.com/webOS-ports/luneos-imsd"
 
 PV = "0.1.0+git"
-SRCREV = "df18bf8e7d9968ceeb028a259b3b5da8b38af0f9"
+SRCREV = "28fb58c94f573b319182c5861841ce90784d1b6b"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 inherit webos_ports_repo
 inherit meson pkgconfig systemd
 
-PR = "r4"
+PR = "r6"
 
 RDEPENDS:${PN} = "luneos-vowifi \
     gstreamer1.0-plugins-base-audioconvert gstreamer1.0-plugins-base-audioresample \
@@ -35,6 +35,10 @@ FILES:${PN} += "${systemd_system_unitdir}/luneos-imsd.service ${datadir}/dbus-1/
 # The ofono-binder-plugin extension ("extPlugin = imsd" in binder.conf) that
 # shows luneos-imsd's calls to oFono as the modem's IMS calls
 EXTRA_OEMESON += "-Dofono_plugin=enabled -Daec=enabled"
-PACKAGES =+ "${PN}-ofono-plugin"
+PACKAGES =+ "${PN}-ofono-plugin ${PN}-ofono-voicecall"
 FILES:${PN}-ofono-plugin = "${libdir}/ofono/plugins/imsd.so"
+# imsd's calls in the voicecall atom of any other modem (qmimodem): a machine
+# whose voice is VoLTE through luneos-imsd adds it to its rdepends.
+FILES:${PN}-ofono-voicecall = "${libdir}/ofono/plugins/imsdvoicecall.so"
+RDEPENDS:${PN}-ofono-voicecall = "${PN} ofono"
 RDEPENDS:${PN}-ofono-plugin = "${PN} ofono-binder-plugin"
