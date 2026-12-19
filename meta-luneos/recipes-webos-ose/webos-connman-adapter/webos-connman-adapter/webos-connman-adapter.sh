@@ -24,5 +24,13 @@ fi
 
 if ! grep -qs qemu /etc/hostname ; then
     sleep 5
-    /sbin/modprobe cdc_ether
+    # This runs as the service's ExecStartPost, so a non-zero exit here makes
+    # systemd kill webos-connman-adapter and restart it, every 5 s, for ever.
+    # On GKI devices the module is loaded from the vendor's set and the rootfs
+    # has no /lib/modules/<kver>, so modprobe fails with "not found" for a
+    # module that is already in (panther, 8 Dec 2026). A missing cdc_ether
+    # only costs USB Ethernet adapters, never the connection manager.
+    [ -d /sys/module/cdc_ether ] && exit 0
+    /sbin/modprobe cdc_ether || echo "cdc_ether not available, USB Ethernet adapters will not work" >&2
 fi
+exit 0
