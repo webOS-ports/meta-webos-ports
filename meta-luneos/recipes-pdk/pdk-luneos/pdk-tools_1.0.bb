@@ -6,11 +6,7 @@ HOMEPAGE = "https://github.com/webOS-ports/pdk-luneos"
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
-# Plain git fetch rather than meta-luneos's webos_ports_repo class, so this layer
-# parses standalone without meta-webos-ports present.
-PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
-SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=main"
-SRCREV = "37682a67a408c6f4913138e5e8105b3443ad5f8a"
+require pdk-luneos-source.inc
 PV = "1.0.0+git"
 
 # Shell scripts only. Without these, the default tasks run against the repository
@@ -39,13 +35,24 @@ do_install() {
     # soft-float code natively; only the calling convention differs, not the
     # instruction set. pdk-run notices the absence of /opt/pdk/qemu-arm and execs
     # the binary directly.
+    # The interpreter the games name, /lib/ld-linux.so.3, so pdk-run can exec a
+    # title itself and /proc/self/exe is the game, not the loader (engines find
+    # their data from it). A hard-float or 64-bit LuneOS has nothing at this
+    # soft-float path. nonarch_base_libdir, as /lib may be a link to /usr/lib.
+    install -d ${D}${nonarch_base_libdir}
+    ln -sf ${PDK_PREFIX}/sysroot/lib/ld-linux.so.3 ${D}${nonarch_base_libdir}/ld-linux.so.3
+
     install -d ${D}${sysconfdir}/profile.d
     cat > ${D}${sysconfdir}/profile.d/pdk.sh <<EOF
 export PATH="\$PATH:${PDK_PREFIX}"
 EOF
 }
 
-FILES:${PN} = "${PDK_PREFIX} ${sysconfdir}/profile.d/pdk.sh"
+FILES:${PN} = "${PDK_PREFIX} ${sysconfdir}/profile.d/pdk.sh ${nonarch_base_libdir}/ld-linux.so.3"
+
+# ld-linux.so.3 points into the armel sysroot; it is not this package's own
+# loader and must not be checked as one.
+INSANE_SKIP:${PN} += "libdir"
 
 RDEPENDS:${PN} = "pdk-sysroot"
 
