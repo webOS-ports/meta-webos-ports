@@ -20,7 +20,12 @@ LICENSE = "CLOSED"
 # Versioned by the webOS release the payload comes from, now that the
 # package spans two frameworks (Mojo 1 submission 506, Mojo 2 submission 205).
 PV = "3.0.5+git"
-SRCREV = "6465fc92537e6197d0df88ac9eb80f67299018e1"
+# The pin moved to 9b4d2a2, which sorts below the previous 6465fc9 in
+# git0+<hash> (version-going-backwards); the epoch keeps package feeds moving
+# forward.
+PE = "1"
+require recipes-webos-owo/frameworks/mojo-framework-srcrev.inc
+SRCREV = "${MOJO_FRAMEWORK_SRCREV}"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths
@@ -32,6 +37,14 @@ SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 # reached through mojoloader. Mojo 2's builtin blob additionally requires the
 # underscore and foundations loadable frameworks at initialisation.
 RDEPENDS:${PN} += "mojoloader underscore foundation-frameworks"
+# mojo-compat.js loads WebSQL (openDatabase) from websql-framework, for
+# Mojo.Depot and the apps that call it directly.
+RDEPENDS:${PN} += "websql-framework"
+
+# mojo-compat.js loads the webOS media extensions (Media, AudioTag, an
+# element's .palm) from legacy-media-framework, which also carries the
+# mediaextension library MojoLoader gives apps.
+RDEPENDS:${PN} += "legacy-media-framework"
 
 do_install() {
     install -d ${D}${webos_frameworksdir}
