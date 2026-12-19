@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 7 Nov 2026 10:47:12 +0100
+Subject: [PATCH] Keep channels muted while their server is muted
+
+A channel override in user_guild_settings replaced the channel's mute
+with its own "muted". Discord writes an override for a channel whose
+notification level was changed too, with "muted": false, so such a
+channel counted as unmuted inside a muted server, where Discord's own
+clients keep it muted.
+
+A mute for a while (mute_config.end_time) also stayed in force after
+it ran out, as Discord sends nothing when it does, and a channel
+created after the settings arrived started out unmuted in a muted
+server.
+
+Keep the server's mute and the channel's own apart, and count a
+channel as muted when either is in force. Toggling a channel's mute
+changes its own and leaves the server's.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ libdiscord.c      |  47 ++++++++++++++---
+ tests/Makefile    |  11 +++-
+ tests/test_mute.c | 125 ++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 174 insertions(+), 9 deletions(-)
+ create mode 100644 tests/test_mute.c
+
+diff --git a/libdiscord.c b/libdiscord.c
+index d1af2b4..b7e0362 100644
+--- a/libdiscord.c
++++ b/libdiscord.c
+@@ -328,7 +328,8 @@ typedef struct {
+ 	GHashTable *permission_user_overrides;
+ 	GHashTable *permission_role_overrides;
+ 	gboolean suppress_everyone;
+-	gboolean muted;
++	gboolean muted;      /* in effect: muted itself, or its server is */
++	gboolean self_muted; /* the channel's own override */
+ 	DiscordNotificationLevel notification_level;
+ 
+ 	/* For guild channels */
+@@ -362,6 +363,7 @@ typedef struct {
+ 
+ 	GHashTable *emojis;
+ 	guint64 system_channel_id; // the primary/general channel
++	gboolean muted;
+ } DiscordGuild;
+ 
+ typedef struct {
+@@ -886,6 +888,8 @@ discord_add_channel(DiscordAccount *da, DiscordGuild *guild, JsonObject *json, g
+ {
+ 	DiscordChannel *channel = discord_new_channel(json);
+ 	channel->guild_id = guild_id;
++	/* A channel created after the settings arrived is muted with its server */
++	channel->muted = guild->muted;
+ 	g_hash_table_replace_int64(guild->channels, channel->id, channel);
+ 	return channel;
+ }
+@@ -7009,6 +7013,28 @@ discord_got_read_states(DiscordAccount *da, JsonNode *node, gpointer user_data)
+ 	}
+ }
+ 
++/* BEGIN mute in effect (tests/test_mute.c takes the lines up to END mute in effect) */
++/* Whether a guild's or a channel's settings mute it now: "muted" is set, and a mute for a while
++ * (mute_config.end_time) has not run out yet. Discord sends nothing when one runs out. */
++static gboolean
++discord_mute_in_effect(JsonObject *settings)
++{
++	if (!json_object_get_boolean_member(settings, "muted")) {
++		return FALSE;
++	}
++
++	JsonObject *config = json_object_has_member(settings, "mute_config") ?
++		json_object_get_object_member(settings, "mute_config") : NULL;
++	const gchar *end_time = config ? json_object_get_string_member(config, "end_time") : NULL;
++
++	if (end_time == NULL || *end_time == '\0') {
++		return TRUE;
++	}
++
++	return discord_str_to_time(end_time) > time(NULL);
++}
++/* END mute in effect */
++
+ static void
+ discord_got_guild_setting(DiscordAccount *da, JsonObject *settings)
+ {
+@@ -7020,7 +7046,8 @@ discord_got_guild_setting(DiscordAccount *da, JsonObject *settings)
+ 		return;
+ 
+ 	/* Grab global settings */
+-	gboolean all_mute = json_object_get_boolean_member(settings, "muted");
++	gboolean all_mute = discord_mute_in_effect(settings);
++	guild->muted = all_mute;
+ 	gboolean all_suppressed = json_object_get_boolean_member(settings, "suppress_everyone");
+ 	DiscordNotificationLevel all_notification = json_object_get_int_member(settings, "message_notifications");
+ 
+@@ -7033,6 +7060,7 @@ discord_got_guild_setting(DiscordAccount *da, JsonObject *settings)
+ 
+ 	while (g_hash_table_iter_next(&iter, &key, &value)) {
+ 		DiscordChannel *channel = value;
++		channel->self_muted = FALSE;
+ 		channel->muted = all_mute;
+ 		channel->suppress_everyone = all_suppressed;
+ 		channel->notification_level = all_notification;
+@@ -7052,8 +7080,10 @@ discord_got_guild_setting(DiscordAccount *da, JsonObject *settings)
+ 		if (!channel)
+ 			continue;
+ 
+-		/* Apply overrides */
+-		channel->muted = json_object_get_boolean_member(override, "muted");
++		/* Apply overrides. A muted server keeps all of its channels muted, as in Discord's own
++		 * clients: an override that only sets the notification level says "muted": false. */
++		channel->self_muted = discord_mute_in_effect(override);
++		channel->muted = all_mute || channel->self_muted;
+ 		purple_debug_info("discord", "%s: %smute\n", channel->name, channel->muted ? "" : "un");
+ 		DiscordNotificationLevel level = json_object_get_int_member(override, "message_notifications");
+ 
+@@ -11561,13 +11591,14 @@ discord_toggle_mute(PurpleBlistNode *node, gpointer userdata)
+ 		return;
+ 	}
+ 
+-	/* Toggle the mute */
+-	channel->muted = !channel->muted;
++	/* Toggle the channel's own mute; its server's mute, if any, still applies */
++	channel->self_muted = !channel->self_muted;
+ 
+ 	/* PATCH /users/@me/guilds/[guild id]/settings
+ 	 * {"channel_overrides": {"channel_id": {"muted": true}}} */
+ 
+ 	DiscordGuild *guild = discord_get_guild(da, channel->guild_id);
++	channel->muted = channel->self_muted || (guild != NULL && guild->muted);
+ 
+ 	if (guild != NULL) {
+ 		gchar *channel_id = from_int(channel->id);
+@@ -11576,7 +11607,7 @@ discord_toggle_mute(PurpleBlistNode *node, gpointer userdata)
+ 		JsonObject *override = json_object_new();
+ 		JsonObject *setting = json_object_new();
+ 
+-		json_object_set_boolean_member(setting, "muted", channel->muted);
++		json_object_set_boolean_member(setting, "muted", channel->self_muted);
+ 		json_object_set_object_member(override, channel_id, setting);
+ 		json_object_set_object_member(data, "channel_overrides", override);
+ 
+@@ -11616,7 +11647,7 @@ discord_blist_node_menu(PurpleBlistNode *node)
+ 
+ 	if (channel != NULL) {
+ 		/* Make a menu */
+-		const char *mute_toggle = channel->muted ? _("Unmute") : _("Mute");
++		const char *mute_toggle = channel->self_muted ? _("Unmute") : _("Mute");
+ 		PurpleMenuAction *act = purple_menu_action_new(mute_toggle, PURPLE_CALLBACK(discord_toggle_mute), da, NULL);
+ 		m = g_list_append(m, act);
+ 
+diff --git a/tests/Makefile b/tests/Makefile
+index 2ae89a6..a537cb8 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -48,14 +48,23 @@ viewed_channels.inc: ../libdiscord.c
+ test_viewed_channels: test_viewed_channels.c viewed_channels.inc ../json_compat.h
+ 	$(CC) $(CFLAGS) -I. -I.. $(JSON_CFLAGS) -o $@ test_viewed_channels.c $(LDFLAGS) $(JSON_LIBS)
+ 
+-check: test_webos_helpers test_group_rename test_user_flags test_viewed_channels
++# Whether a server's or a channel's settings mute it now, between libdiscord.c's BEGIN and END mute in effect lines
++mute.inc: ../libdiscord.c
++	sed -n '/^\/\* BEGIN mute in effect/,/^\/\* END mute in effect/p' ../libdiscord.c > $@
++
++test_mute: test_mute.c mute.inc ../json_compat.h
++	$(CC) $(CFLAGS) -I. -I.. $(JSON_CFLAGS) -o $@ test_mute.c $(LDFLAGS) $(JSON_LIBS)
++
++check: test_webos_helpers test_group_rename test_user_flags test_viewed_channels test_mute
+ 	./test_webos_helpers
+ 	./test_group_rename
+ 	./test_user_flags
+ 	./test_viewed_channels
++	./test_mute
+ 
+ clean:
+ 	rm -f test_webos_helpers test_group_rename test_user_flags test_viewed_channels viewed_channels.inc \
++		test_mute mute.inc \
+ 		group_rename.inc group_remove.inc group_add.inc chat_open.inc \
+ 		group_event_lines.inc user_flags.inc
+ 
+diff --git a/tests/test_mute.c b/tests/test_mute.c
+new file mode 100644
+index 0000000..8989100
+--- /dev/null
++++ b/tests/test_mute.c
+@@ -0,0 +1,125 @@
++/*
++ *   Unit tests for whether a server's or a channel's settings mute it now (discord_mute_in_effect):
++ *   the part of libdiscord.c between its BEGIN and END mute in effect lines, which the Makefile
++ *   copies into mute.inc. This file stands in for the rest of the plug-in around it.
++ *
++ *   This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ */
++
++#include <stdio.h>
++#include <time.h>
++
++#include <glib.h>
++
++#include "json_compat.h"
++
++static int failures;
++static const char *current_test = "";
++
++#define CHECK(cond) do { \
++	if (!(cond)) { \
++		fprintf(stderr, "%s:%d: %s: CHECK failed: %s\n", __FILE__, __LINE__, current_test, #cond); \
++		failures++; \
++	} \
++} while (0)
++
++/* ---- what the part needs from the rest of the plug-in ---- */
++
++/* An ISO 8601 time as Discord sends it, 0 for none; libdiscord.c's goes through libpurple */
++static time_t
++discord_str_to_time(const gchar *str)
++{
++	if (str == NULL || *str == '\0') {
++		return 0;
++	}
++
++	GDateTime *when = g_date_time_new_from_iso8601(str, NULL);
++	if (when == NULL) {
++		return 0;
++	}
++
++	time_t t = (time_t) g_date_time_to_unix(when);
++	g_date_time_unref(when);
++	return t;
++}
++
++#include "mute.inc"
++
++/* ---- helpers ---- */
++
++static JsonObject *
++parse(const char *json)
++{
++	JsonParser *parser = json_parser_new();
++	JsonObject *obj = NULL;
++
++	if (json_parser_load_from_data(parser, json, -1, NULL)) {
++		obj = json_object_ref(json_node_get_object(json_parser_get_root(parser)));
++	}
++	g_object_unref(parser);
++	return obj;
++}
++
++static gboolean
++in_effect(const char *name, const char *json)
++{
++	current_test = name;
++	JsonObject *obj = parse(json);
++	CHECK(obj != NULL);
++	if (obj == NULL) {
++		return FALSE;
++	}
++	gboolean muted = discord_mute_in_effect(obj);
++	json_object_unref(obj);
++	return muted;
++}
++
++/* settings muted until seconds from now */
++static gboolean
++in_effect_until(const char *name, gint64 seconds)
++{
++	GDateTime *now = g_date_time_new_now_utc();
++	GDateTime *end = g_date_time_add_seconds(now, (gdouble) seconds);
++	gchar *end_time = g_date_time_format(end, "%Y-%m-%dT%H:%M:%S+00:00");
++	gchar *json = g_strdup_printf(
++		"{\"muted\":true,\"mute_config\":{\"selected_time_window\":3600,\"end_time\":\"%s\"}}", end_time);
++	gboolean muted = in_effect(name, json);
++
++	g_free(json);
++	g_free(end_time);
++	g_date_time_unref(end);
++	g_date_time_unref(now);
++	return muted;
++}
++
++int
++main(void)
++{
++	CHECK(!in_effect("not muted", "{\"muted\":false}"));
++	CHECK(!in_effect("no muted member", "{\"message_notifications\":1}"));
++	CHECK(in_effect("muted, no mute_config", "{\"muted\":true}"));
++	/* what Discord sends for "until I turn it back on" */
++	CHECK(in_effect("muted, null mute_config", "{\"muted\":true,\"mute_config\":null}"));
++	CHECK(in_effect("muted, null end_time",
++		"{\"muted\":true,\"mute_config\":{\"selected_time_window\":-1,\"end_time\":null}}"));
++	CHECK(in_effect("muted, empty end_time", "{\"muted\":true,\"mute_config\":{\"end_time\":\"\"}}"));
++
++	CHECK(in_effect_until("muted for another hour", 3600));
++	CHECK(!in_effect_until("mute ran out an hour ago", -3600));
++	CHECK(!in_effect("mute ran out years ago",
++		"{\"muted\":true,\"mute_config\":{\"selected_time_window\":900,\"end_time\":\"2021-03-04T05:06:07.123000+00:00\"}}"));
++
++	/* an override that only sets the notification level, with an end time left from an old mute */
++	CHECK(!in_effect("not muted, end_time in the future",
++		"{\"muted\":false,\"mute_config\":{\"end_time\":\"2999-01-01T00:00:00+00:00\"}}"));
++
++	if (failures) {
++		fprintf(stderr, "%d check(s) failed\n", failures);
++		return 1;
++	}
++	printf("test_mute: all checks passed\n");
++	return 0;
++}

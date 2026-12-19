@@ -30,9 +30,18 @@ require purple-presage-git-deps.inc
 # stored contact would need, is not enabled: it pulls in BoringSSL. 0012 passes how the phone is
 # held (the Phone app's deviceOrientation) on to signal-call-media, for the orientation it sends.
 #
+# 0014 is generic too: it links the device anew only when the server refuses it (401/403). Any
+# other failure to confirm the log-in, such as no network, used to link anew as well, which first
+# clears the registration from the store and so lost a working link.
+#
 # presage/0001 is for presage itself (the git-deps checkout, hence its patchdir): presage since
 # #471 uses an `if let` match guard, which the Rust 1.94 of oe-core wrynose rejects as
 # experimental. Drop it once the Rust here accepts them.
+#
+# presage/0002 keeps a stored contact whole: the first message of a contact synced from the phone
+# replaced it with one made from its profile alone, without phone number or address-book name, and
+# a contacts sync took the profile key and profile name of a contact known from its messages. The
+# buddy then changed from "+<number>" to its UUID at the next start, and showed as a UUID.
 SRC_URI += " \
     git://github.com/hoehermann/purple-presage.git;branch=master;protocol=https;name=upstream;destsuffix=purple-presage \
     file://0001-Move-to-presage-4b81740.patch \
@@ -48,7 +57,9 @@ SRC_URI += " \
     file://0011-webOS-send-voice-notes-mentions-and-contact-cards-as.patch \
     file://0012-webOS-Pass-how-the-phone-is-held-on-to-the-call-engi.patch \
     file://0013-Connect-the-account-removed-hook-once-libpurple-has-.patch \
+    file://0014-Link-anew-only-when-the-server-refuses-this-device.patch \
     file://presage/0001-store-build-without-if-let-guards-for-Rust-1.94.patch;patchdir=${UNPACKDIR}/git-deps/presage \
+    file://presage/0002-contacts-keep-what-a-message-or-a-sync-does-not-carr.patch;patchdir=${UNPACKDIR}/git-deps/presage \
 "
 SRCREV_upstream = "235edc846d4f28f306ddfe40dc187ef42face79f"
 

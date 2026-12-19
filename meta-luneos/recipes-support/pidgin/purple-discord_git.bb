@@ -11,8 +11,8 @@ PE = "6"
 
 # One feature per patch. 0001 is LuneOS-only: it lets the plugin id be set at build time, which
 # upstream declined (EionRobb/purple-discord#498). The rest adapt the plug-in to
-# imlibpurpletransport and the webOS Messaging app. The Ogg Opus voice messages are upstream
-# now (#504).
+# imlibpurpletransport and the webOS Messaging app, but for 0014, a fix that can go upstream. The
+# Ogg Opus voice messages are upstream now (#504).
 SRC_URI += " \
     git://github.com/EionRobb/purple-discord.git;branch=master;protocol=https;name=upstream;destsuffix=purple-discord \
     file://0001-Allow-the-plugin-id-to-be-set-at-build-time.patch \
@@ -27,6 +27,9 @@ SRC_URI += " \
     file://0010-webOS-rename-group-DMs-and-take-people-out-of-them-a.patch \
     file://0011-webOS-Say-who-pinned-a-message-not-the-message-again.patch \
     file://0012-webOS-Ask-the-gateway-for-fewer-events-nobody-shows.patch \
+    file://0013-webOS-Keep-every-opened-channel-live-after-a-reconne.patch \
+    file://0014-Keep-channels-muted-while-their-server-is-muted.patch \
+    file://0015-webOS-Let-the-Messaging-app-mute-servers-and-channel.patch \
 "
 SRCREV_upstream = "2b85bbfad5e915f60f2c4ca30c1e7d720762c148"
 
