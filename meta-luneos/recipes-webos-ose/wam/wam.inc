@@ -18,11 +18,11 @@ RDEPENDS:${PN} += "util-linux"
 VIRTUAL-RUNTIME_cpushareholder ?= "cpushareholder-stub"
 RDEPENDS:${PN} += "${VIRTUAL-RUNTIME_cpushareholder}"
 
-SRCREV = "fb1908c8db4444fd5cdfab07b2d291e5fe2a6278"
+SRCREV = "46452711f9f9cd69bf45078be42afba63fb7153f"
 
 PV = "1.0.2-100"
 
-INC_PR = "r101"
+INC_PR = "r102"
 
 WAM_BUILD_SYSTEM ?= "webos_cmake"
 WAM_BUILD_DEFAULT_PLUGIN ?= "1"
@@ -53,6 +53,9 @@ SRC_URI += "file://devices/mindset.conf"
 SRC_URI += "file://devices/n2awifi.conf"
 # Pixel 3a: run WAM on ANGLE so WebGL works; see the file.
 SRC_URI += "file://devices/sargo.conf"
+# Brax3 and qemux86-64 (VirtualBox): WAM and the browser on ANGLE so WebGL works; see the files.
+SRC_URI += "file://devices/brax3.conf"
+SRC_URI += "file://devices/qemux86-64.conf"
 
 WEBOS_SYSTEM_BUS_SKIP_DO_TASKS = "1"
 
