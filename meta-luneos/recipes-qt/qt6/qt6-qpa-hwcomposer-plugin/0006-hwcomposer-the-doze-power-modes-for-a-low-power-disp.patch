@@ -1,0 +1,360 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 13 Dec 2026 14:28:59 +0100
+Subject: [PATCH] hwcomposer: the doze power modes, for a low-power display
+
+QPlatformScreen's power states had two meanings in the plugin: on, or the
+display asleep. A panel with a low-power mode (the always-on display of an
+OLED phone) has two more, HWC2's DOZE and DOZE_SUSPEND. They are now what
+PowerStateStandby and PowerStateSuspend ask for:
+
+- Standby is DOZE: the panel shows frames at low power.
+- Suspend is DOZE_SUSPEND: the panel holds its last frame and may not take
+  new ones. A frame asked for in it wakes the panel to DOZE for that frame,
+  and it goes back to DOZE_SUSPEND once 500 ms have passed without one.
+- Frames are dropped only while the display is really off.
+
+Only the v20 backend has these modes. Elsewhere, and where hwc2 refuses
+one, setPowerState() leaves the screen as it was and powerState() still
+says so; that is how a caller learns the device has no low-power mode.
+m_powerState is now initialised, as the warning for that case prints it.
+
+The compositor asks for these through luna-surfacemanager's
+setDisplayState ("doze", "dozeSuspend"); the display manager uses doze for
+its "glance" with the display off.
+
+A hwcomposer that accepts DOZE does not mean the panel has a low-power
+mode: the Galaxy A3 2015's (a video-mode panel) takes it and keeps the
+panel fully on. Which devices have one is the machine configuration's to
+say, not this plugin's.
+
+On a Pixel 3a (sargo, s6e3fa7 command-mode OLED) the kernel switches the
+panel to its low-power modes for DOZE (LP1) and DOZE_SUSPEND (LP2), and
+the panel shows the compositor's frames dimmed in DOZE. Its LP1 command
+starts with display-off, and display-on comes only with a change of
+brightness bin, so a step from DOZE_SUSPEND back to DOZE leaves that panel
+dark: on sargo only DOZE is usable until its kernel re-sends display-on.
+On a Galaxy A3 2015 (armv7) all four modes are accepted. The new code
+builds without warnings for armv7 and aarch64 with GCC, Clang finds no
+warning in it either, and the analysers report nothing in it.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ hwcomposer_backend.h       | 20 ++++++++
+ hwcomposer_backend_v20.cpp | 99 ++++++++++++++++++++++++++++++++++++++
+ hwcomposer_backend_v20.h   |  9 ++++
+ hwcomposer_context.cpp     | 19 ++++++++
+ hwcomposer_context.h       |  3 ++
+ qeglfsscreen.cpp           |  8 ++-
+ qeglfsscreen.h             |  2 +-
+ 7 files changed, 158 insertions(+), 2 deletions(-)
+
+diff --git a/hwcomposer_backend.h b/hwcomposer_backend.h
+index 7c3ded7..35792c6 100644
+--- a/hwcomposer_backend.h
++++ b/hwcomposer_backend.h
+@@ -100,6 +100,16 @@ inline static uint32_t interpreted_version(hw_device_t *hwc_device)
+ 
+ class HwComposerBackend {
+ public:
++    // Display power modes, as HWC2 has them. Doze is a low-power mode that still shows
++    // what is rendered (always-on display); in DozeSuspend the panel holds the last frame
++    // and the system may suspend under it.
++    enum PowerMode {
++        PowerModeOff,
++        PowerModeOn,
++        PowerModeDoze,
++        PowerModeDozeSuspend
++    };
++
+     // Factory method to get the right hwcomposer backend version
+     static HwComposerBackend *create();
+     static void destroy(HwComposerBackend *backend);
+@@ -110,6 +120,16 @@ public:
+     virtual void destroyWindow(EGLNativeWindowType window) = 0;
+     virtual void swap(EGLNativeDisplayType display, EGLSurface surface) = 0;
+     virtual void sleepDisplay(bool sleep) = 0;
++
++    // Sets the display power mode. Returns false, leaving the display as it was, when the
++    // hwcomposer has no such mode. Backends without doze support only have on and off.
++    virtual bool setPowerMode(PowerMode mode)
++    {
++        if (mode != PowerModeOff && mode != PowerModeOn)
++            return false;
++        sleepDisplay(mode == PowerModeOff);
++        return true;
++    }
+     virtual float refreshRate() = 0;
+ 
+     virtual bool getScreenSizes(int *width, int *height, float *physical_width, float *physical_height) = 0;
+diff --git a/hwcomposer_backend_v20.cpp b/hwcomposer_backend_v20.cpp
+index a64b1ee..94ca517 100644
+--- a/hwcomposer_backend_v20.cpp
++++ b/hwcomposer_backend_v20.cpp
+@@ -561,12 +561,20 @@ void HWC2Window::present(HWComposerNativeWindowBuffer *buffer)
+ 
+ int HwComposerBackend_v20::composerSequenceId = 0;
+ 
++// Posted from the render thread after a frame was swapped in doze-suspend.
++static const QEvent::Type DozeFrameEvent = QEvent::Type(QEvent::User + 1);
++
++// How long the display stays in doze after the last frame before it goes back to doze-suspend.
++static const int DozeSuspendDelayMs = 500;
++
+ HwComposerBackend_v20::HwComposerBackend_v20(hw_module_t *hwc_module, void *libminisf)
+     : HwComposerBackend(hwc_module, libminisf)
+     , hwc2_device(NULL)
+     , hwc2_primary_display(NULL)
+     , hwc2_primary_layer(NULL)
+     , m_displayOff(true)
++    , m_powerMode(PowerModeOff)
++    , m_dozeWoken(false)
+ {
+     procs = new HwcProcs_v20();
+     procs->on_vsync_received = hwc2_callback_vsync;
+@@ -662,6 +670,10 @@ HwComposerBackend_v20::swap(EGLNativeDisplayType display, EGLSurface surface)
+ 
+     eglSwapBuffers(display, surface);
+ 
++    // Keep the display in doze a little longer for the frames that follow.
++    if (m_powerMode.loadAcquire() == PowerModeDozeSuspend)
++        QCoreApplication::postEvent(this, new QEvent(DozeFrameEvent));
++
+ #ifdef QPA_HWC_TIMING
+     qDebug("HWComposerBackend::swap(), present=%.3f, sync=%.3f, prepare=%.3f, set=%.3f, total=%.3f",
+            presentTime / 1000000.0,
+@@ -675,6 +687,9 @@ HwComposerBackend_v20::swap(EGLNativeDisplayType display, EGLSurface surface)
+ void
+ HwComposerBackend_v20::sleepDisplay(bool sleep)
+ {
++    m_dozeSuspendTimeout.stop();
++    m_dozeWoken = false;
++    m_powerMode.storeRelease(sleep ? PowerModeOff : PowerModeOn);
+     m_displayOff = sleep;
+     if (sleep) {
+         // Stop the timer so we don't end up calling into eventControl after the
+@@ -695,6 +710,67 @@ HwComposerBackend_v20::sleepDisplay(bool sleep)
+     }
+ }
+ 
++// Doze and doze-suspend (HWC2_POWER_MODE_DOZE, DOZE_SUSPEND): the panel's low-power mode,
++// where it has one, for an always-on display. The hwcomposer answers UNSUPPORTED for a display
++// without it; the display then stays in the mode it was in.
++//
++// In doze-suspend the display holds its last frame and need not take new ones. A window that
++// asks for an update brings it to doze for the frame, and it goes back to doze-suspend once no
++// frame has come for DozeSuspendDelayMs, as SurfaceFlinger does for the ambient display.
++bool
++HwComposerBackend_v20::setPowerMode(PowerMode mode)
++{
++    if (mode == PowerModeOff || mode == PowerModeOn) {
++        sleepDisplay(mode == PowerModeOff);
++        return true;
++    }
++
++    const int hwcMode = (mode == PowerModeDoze) ? HWC2_POWER_MODE_DOZE : HWC2_POWER_MODE_DOZE_SUSPEND;
++    hwc2_error_t error = hwc2_compat_display_set_power_mode(hwc2_primary_display, hwcMode);
++    if (error != HWC2_ERROR_NONE) {
++        qWarning("hwcomposer refused power mode %s (error %d)",
++                 mode == PowerModeDoze ? "doze" : "doze-suspend", int(error));
++        return false;
++    }
++
++    m_dozeSuspendTimeout.stop();
++    m_dozeWoken = false;
++    m_powerMode.storeRelease(mode);
++    m_displayOff = false;
++
++    if (mode == PowerModeDoze) {
++        if (m_pendingUpdate.size()) {
++            hwc2_compat_display_set_vsync_enabled(hwc2_primary_display, HWC2_VSYNC_ENABLE);
++            m_vsyncTimeout.start(50, this);
++        }
++    } else {
++        if (m_pendingUpdate.size()) {
++            // Updates asked for while the display was off: show them first.
++            wakeFromDozeSuspend();
++            hwc2_compat_display_set_vsync_enabled(hwc2_primary_display, HWC2_VSYNC_ENABLE);
++            m_vsyncTimeout.start(50, this);
++        } else {
++            m_vsyncTimeout.stop();
++            hwc2_compat_display_set_vsync_enabled(hwc2_primary_display, HWC2_VSYNC_DISABLE);
++        }
++    }
++    return true;
++}
++
++// In doze-suspend: to doze, for a frame. Back to doze-suspend from timerEvent.
++void
++HwComposerBackend_v20::wakeFromDozeSuspend()
++{
++    if (!m_dozeWoken) {
++        hwc2_error_t error = hwc2_compat_display_set_power_mode(hwc2_primary_display, HWC2_POWER_MODE_DOZE);
++        if (error != HWC2_ERROR_NONE)
++            qWarning("hwcomposer refused doze for a frame in doze-suspend (error %d)", int(error));
++        m_dozeWoken = true;
++    }
++    // Back to doze-suspend even if no frame comes.
++    m_dozeSuspendTimeout.start(DozeSuspendDelayMs, this);
++}
++
+ float
+ HwComposerBackend_v20::refreshRate()
+ {
+@@ -744,6 +820,21 @@ void HwComposerBackend_v20::timerEvent(QTimerEvent *e)
+     } else if (e->timerId() == m_deliverUpdateTimeout.timerId()) {
+         m_deliverUpdateTimeout.stop();
+         handleVSyncEvent();
++    } else if (e->timerId() == m_dozeSuspendTimeout.timerId()) {
++        m_dozeSuspendTimeout.stop();
++        if (m_powerMode.loadAcquire() != PowerModeDozeSuspend || !m_dozeWoken)
++            return;
++        if (!m_pendingUpdate.isEmpty()) {
++            // A frame is still on its way.
++            m_dozeSuspendTimeout.start(DozeSuspendDelayMs, this);
++            return;
++        }
++        m_vsyncTimeout.stop();
++        hwc2_compat_display_set_vsync_enabled(hwc2_primary_display, HWC2_VSYNC_DISABLE);
++        hwc2_error_t error = hwc2_compat_display_set_power_mode(hwc2_primary_display, HWC2_POWER_MODE_DOZE_SUSPEND);
++        if (error != HWC2_ERROR_NONE)
++            qWarning("hwcomposer refused to return to doze-suspend (error %d)", int(error));
++        m_dozeWoken = false;
+     }
+ }
+ 
+@@ -755,6 +846,11 @@ bool HwComposerBackend_v20::event(QEvent *e)
+             m_deliverUpdateTimeout.start(idleTime, this);
+         return true;
+     }
++    if (e->type() == DozeFrameEvent) {
++        if (m_powerMode.loadAcquire() == PowerModeDozeSuspend && m_dozeWoken)
++            m_dozeSuspendTimeout.start(DozeSuspendDelayMs, this);
++        return true;
++    }
+     return QObject::event(e);
+ }
+ 
+@@ -787,6 +883,9 @@ bool HwComposerBackend_v20::requestUpdate(QEglFSWindow *window)
+         return true;
+     }
+ 
++    if (m_powerMode.loadAcquire() == PowerModeDozeSuspend)
++        wakeFromDozeSuspend();
++
+     if (m_vsyncTimeout.isActive()) {
+         m_vsyncTimeout.stop();
+     } else {
+diff --git a/hwcomposer_backend_v20.h b/hwcomposer_backend_v20.h
+index 9d15595..7b8f068 100644
+--- a/hwcomposer_backend_v20.h
++++ b/hwcomposer_backend_v20.h
+@@ -52,6 +52,7 @@
+ 
+ #include <QObject>
+ #include <QBasicTimer>
++#include <QAtomicInt>
+ 
+ class HwcProcs_v20;
+ class QWindow;
+@@ -66,6 +67,7 @@ public:
+     virtual void destroyWindow(EGLNativeWindowType window);
+     virtual void swap(EGLNativeDisplayType display, EGLSurface surface);
+     virtual void sleepDisplay(bool sleep);
++    virtual bool setPowerMode(PowerMode mode) Q_DECL_OVERRIDE;
+     virtual float refreshRate();
+     virtual bool getScreenSizes(int *width, int *height, float *physical_width, float *physical_height);
+ 
+@@ -86,7 +88,14 @@ private:
+     hwc2_compat_display_t* hwc2_primary_display;
+     hwc2_compat_layer_t* hwc2_primary_layer;
+ 
++    void wakeFromDozeSuspend();
++
+     bool m_displayOff;
++    // The PowerMode asked for. Read by the render thread in swap().
++    QAtomicInt m_powerMode;
++    // In doze-suspend, whether the display was brought to doze for a frame.
++    bool m_dozeWoken;
++    QBasicTimer m_dozeSuspendTimeout;
+     QBasicTimer m_deliverUpdateTimeout;
+     QBasicTimer m_vsyncTimeout;
+     QSet<QWindow *> m_pendingUpdate;
+diff --git a/hwcomposer_context.cpp b/hwcomposer_context.cpp
+index 14cfd7d..6cbdb95 100644
+--- a/hwcomposer_context.cpp
++++ b/hwcomposer_context.cpp
+@@ -175,6 +175,25 @@ void HwComposerContext::sleepDisplay(bool sleep)
+     backend->sleepDisplay(sleep);
+ }
+ 
++bool HwComposerContext::setPowerState(QPlatformScreen::PowerState state)
++{
++    HwComposerBackend::PowerMode mode;
++    switch (state) {
++    case QPlatformScreen::PowerStateOn:      mode = HwComposerBackend::PowerModeOn; break;
++    case QPlatformScreen::PowerStateStandby: mode = HwComposerBackend::PowerModeDoze; break;
++    case QPlatformScreen::PowerStateSuspend: mode = HwComposerBackend::PowerModeDozeSuspend; break;
++    default:                                 mode = HwComposerBackend::PowerModeOff; break;
++    }
++
++    if (!backend->setPowerMode(mode))
++        return false;
++
++    // Frames are dropped only while the display is really off: in the doze modes they are
++    // what the panel shows.
++    display_off = (mode == HwComposerBackend::PowerModeOff);
++    return true;
++}
++
+ qreal HwComposerContext::refreshRate() const
+ {
+     return fps;
+diff --git a/hwcomposer_context.h b/hwcomposer_context.h
+index 92ef80f..ffe0a38 100644
+--- a/hwcomposer_context.h
++++ b/hwcomposer_context.h
+@@ -89,6 +89,9 @@ public:
+     void swapToWindow(QEglFSContext *context, QPlatformSurface *surface);
+ 
+     void sleepDisplay(bool sleep);
++    // Off, On, Standby (doze) or Suspend (doze-suspend). False, with the display left as it
++    // was, if the hwcomposer does not have that mode.
++    bool setPowerState(QPlatformScreen::PowerState state);
+     void *videoPlaneGeometryFunc();
+     qreal refreshRate() const;
+ 
+diff --git a/qeglfsscreen.cpp b/qeglfsscreen.cpp
+index 029ddda..eaa7390 100644
+--- a/qeglfsscreen.cpp
++++ b/qeglfsscreen.cpp
+@@ -173,9 +173,15 @@ QPlatformScreen::PowerState QEglFSScreen::powerState() const
+     return m_powerState;
+ }
+ 
++// Standby and Suspend are the hwcomposer's doze and doze-suspend modes. Where the hwcomposer
++// has neither, the display stays as it was and powerState() says so, which is how a caller
++// learns that the device has no low-power display mode.
+ void QEglFSScreen::setPowerState(QPlatformScreen::PowerState state)
+ {
+-    m_hwc->sleepDisplay(state != PowerStateOn);
++    if (!m_hwc->setPowerState(state)) {
++        qWarning("Display power state %d not supported, staying in %d", int(state), int(m_powerState));
++        return;
++    }
+     m_powerState = state;
+ }
+ 
+diff --git a/qeglfsscreen.h b/qeglfsscreen.h
+index 7d20311..3ee0c8a 100644
+--- a/qeglfsscreen.h
++++ b/qeglfsscreen.h
+@@ -96,7 +96,7 @@ private:
+     HwComposerContext *m_hwc;
+     QEglFSPageFlipper *m_pageFlipper;
+     EGLDisplay m_dpy;
+-    PowerState m_powerState;
++    PowerState m_powerState = PowerStateOff;
+ #ifdef WITH_SENSORS
+     Qt::ScreenOrientation m_screenOrientation;
+     QOrientationSensor *m_orientationSensor;
