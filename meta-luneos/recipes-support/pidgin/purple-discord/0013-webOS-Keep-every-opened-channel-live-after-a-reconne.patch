@@ -1,0 +1,420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 06:05:22 +0100
+Subject: [PATCH] webOS: Keep every opened channel live after a reconnect
+
+On user accounts Discord sends a large server's new messages only for
+the channels the client says it views, in an op 14 request. The plug-in
+named one member-list channel per server after login, and a channel
+when it was opened. A new gateway session starts with none, so after
+any full reconnect (a network change, a missed heartbeat) the channels
+the user follows went quiet until they were opened again. Confirmed on
+a Q25: a message in the subscribed channel arrived live, one in another
+channel of the same server never did.
+
+Every op 14 for a server now names all the channels the user has opened
+there ("chan-backfilled-<id>"), whether the request comes from login,
+the member list's next page or opening a channel. Naming them all in
+each request also keeps them if a request replaces the previous one.
+
+A live message in such a channel was still dropped while the channel
+had no conversation in this session, as for any channel of a large
+server, until the user opened it again. Open the conversation for it
+in the background, as small servers already do, so it is stored at
+once, with any gap before it.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [webOS: relies on the chan-backfilled markers of the webOS channel backfill]
+---
+ libdiscord.c                 |  83 +++++++++++---
+ tests/Makefile               |  12 ++-
+ tests/test_viewed_channels.c | 204 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 283 insertions(+), 16 deletions(-)
+ create mode 100644 tests/test_viewed_channels.c
+
+diff --git a/libdiscord.c b/libdiscord.c
+index 14d5ba6..d1af2b4 100644
+--- a/libdiscord.c
++++ b/libdiscord.c
+@@ -565,6 +565,7 @@ static void discord_free_channel(gpointer data);
+ static gboolean discord_permission_is_role(JsonObject *json);
+ 
+ static gboolean discord_join_chat_by_id(DiscordAccount *da, guint64 id, gboolean present);
++static gboolean discord_channel_was_opened(DiscordAccount *da, guint64 channel_id);
+ 
+ /* creating */
+ 
+@@ -4086,12 +4087,16 @@ discord_process_message(DiscordAccount *da, JsonObject *data, unsigned special_t
+ 			return msg_id;
+ 		}
+ 
+-		/* Open the buffer if it's not already */
++		/* Open the buffer if it's not already. webOS: also for a channel of a large server that the
++		 * user has opened before: it is subscribed again after a reconnect (see
++		 * discord_add_viewed_channels), and without a conversation its live messages were dropped
++		 * until the user opened it once more. */
+ 		gboolean mentioned = flags & PURPLE_MESSAGE_NICK;
+ 
+ 		if (
+ 			(mentioned && purple_account_get_bool(da->account, "open-chat-on-mention", TRUE)) ||
+-			discord_treat_room_as_small(da, channel_id, guild)
++			discord_treat_room_as_small(da, channel_id, guild) ||
++			(thread == NULL && discord_channel_was_opened(da, channel_id))
+ 		) {
+ 			// Save the latest msg_id to the channel to help with history download
+ 			if (channel != NULL && msg_id > channel->last_message_id && !thread) {
+@@ -6626,6 +6631,64 @@ discord_member_list_size(DiscordAccount *da)
+ 	return MAX(100, (guint) (max + 99) / 100 * 100);
+ }
+ 
++/* BEGIN viewed channels */
++/* On user accounts Discord sends MESSAGE_CREATE for a large server only for the channels the client
++ * says it views, in an op 14 request. Each request may replace the last one for that server, and a
++ * new gateway session starts with none, so every op 14 names all the channels the user has opened
++ * on the phone: discord_join_chat sets "chan-backfilled-<id>" for those. Without this, after a
++ * reconnect or the member list's next op 14, only the channel opened last stayed live. */
++static void
++discord_add_viewed_channel(JsonObject *channels, guint64 channel_id)
++{
++	gchar *channel_id_s = from_int(channel_id);
++
++	if (!json_object_has_member(channels, channel_id_s)) {
++		/* one member range (0-99) is enough to register the channel as "viewed" */
++		JsonArray *ranges = json_array_new();
++		JsonArray *range = json_array_new();
++
++		json_array_add_int_element(range, 0);
++		json_array_add_int_element(range, 99);
++		json_array_add_array_element(ranges, range);
++		json_object_set_array_member(channels, channel_id_s, ranges);
++	}
++	g_free(channel_id_s);
++}
++
++/* Whether the user has opened this channel on the phone (discord_join_chat marks it) */
++static gboolean
++discord_channel_was_opened(DiscordAccount *da, guint64 channel_id)
++{
++	gchar *marker = g_strdup_printf("chan-backfilled-%" G_GUINT64_FORMAT, channel_id);
++	gboolean opened = purple_account_get_bool(da->account, marker, FALSE);
++
++	g_free(marker);
++	return opened;
++}
++
++static void
++discord_add_viewed_channels(DiscordAccount *da, DiscordGuild *guild, JsonObject *channels, guint64 opening_id)
++{
++	GHashTableIter iter;
++	gpointer key, value;
++
++	if (opening_id != 0) {
++		discord_add_viewed_channel(channels, opening_id);
++	}
++	if (guild->channels == NULL) {
++		return;
++	}
++	g_hash_table_iter_init(&iter, guild->channels);
++	while (g_hash_table_iter_next(&iter, &key, &value)) {
++		DiscordChannel *channel = value;
++
++		if (discord_channel_was_opened(da, channel->id)) {
++			discord_add_viewed_channel(channels, channel->id);
++		}
++	}
++}
++/* END viewed channels */
++
+ static void
+ discord_send_lazy_guild_request(DiscordAccount *da, DiscordGuild *guild)
+ {
+@@ -6695,6 +6758,7 @@ discord_send_lazy_guild_request(DiscordAccount *da, DiscordGuild *guild)
+ 		g_free(channel_id);
+ 	}
+ 
++	discord_add_viewed_channels(da, guild, channels, 0);
+ 	json_object_set_object_member(d, "channels", channels);
+ 
+ 	obj = json_object_new();
+@@ -6710,9 +6774,8 @@ discord_send_lazy_guild_request(DiscordAccount *da, DiscordGuild *guild)
+ 	g_free(guild_id);
+ }
+ 
+-/* On user accounts Discord pushes MESSAGE_CREATE only for channels the client views.
+- * discord_send_lazy_guild_request subscribes one member-list channel per guild; this op 14 request
+- * puts the given channel in "channels", which marks it as viewed. */
++/* Subscribe a channel the user is opening, along with the others they have opened in its server
++ * (see discord_add_viewed_channels). */
+ static void
+ discord_subscribe_channel(DiscordAccount *da, DiscordGuild *guild, guint64 channel_id)
+ {
+@@ -6722,7 +6785,6 @@ discord_subscribe_channel(DiscordAccount *da, DiscordGuild *guild, guint64 chann
+ 
+ 	JsonObject *d = json_object_new();
+ 	gchar *guild_id_s = from_int(guild->id);
+-	gchar *channel_id_s = from_int(channel_id);
+ 
+ 	json_object_set_string_member(d, "guild_id", guild_id_s);
+ 	json_object_set_boolean_member(d, "typing", FALSE);
+@@ -6730,14 +6792,8 @@ discord_subscribe_channel(DiscordAccount *da, DiscordGuild *guild, guint64 chann
+ 	json_object_set_boolean_member(d, "activities", FALSE);
+ 	json_object_set_array_member(d, "members", json_array_new());
+ 
+-	/* one member range (0-99) is enough to register the channel as "viewed" */
+ 	JsonObject *channels = json_object_new();
+-	JsonArray *ranges = json_array_new();
+-	JsonArray *range = json_array_new();
+-	json_array_add_int_element(range, 0);
+-	json_array_add_int_element(range, 99);
+-	json_array_add_array_element(ranges, range);
+-	json_object_set_array_member(channels, channel_id_s, ranges);
++	discord_add_viewed_channels(da, guild, channels, channel_id);
+ 	json_object_set_object_member(d, "channels", channels);
+ 
+ 	JsonObject *obj = json_object_new();
+@@ -6748,7 +6804,6 @@ discord_subscribe_channel(DiscordAccount *da, DiscordGuild *guild, guint64 chann
+ 
+ 	json_object_unref(obj);
+ 	g_free(guild_id_s);
+-	g_free(channel_id_s);
+ }
+ 
+ static void
+diff --git a/tests/Makefile b/tests/Makefile
+index 3e1dbce..2ae89a6 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -41,13 +41,21 @@ user_flags.inc: ../libdiscord.c
+ test_user_flags: test_user_flags.c user_flags.inc
+ 	$(CC) $(CFLAGS) -I. $(GLIB_CFLAGS) -o $@ test_user_flags.c $(LDFLAGS) $(GLIB_LIBS)
+ 
+-check: test_webos_helpers test_group_rename test_user_flags
++# The channels put in a server's op 14 request, between libdiscord.c's BEGIN and END viewed channels lines
++viewed_channels.inc: ../libdiscord.c
++	sed -n '/^\/\* BEGIN viewed channels/,/^\/\* END viewed channels/p' ../libdiscord.c > $@
++
++test_viewed_channels: test_viewed_channels.c viewed_channels.inc ../json_compat.h
++	$(CC) $(CFLAGS) -I. -I.. $(JSON_CFLAGS) -o $@ test_viewed_channels.c $(LDFLAGS) $(JSON_LIBS)
++
++check: test_webos_helpers test_group_rename test_user_flags test_viewed_channels
+ 	./test_webos_helpers
+ 	./test_group_rename
+ 	./test_user_flags
++	./test_viewed_channels
+ 
+ clean:
+-	rm -f test_webos_helpers test_group_rename test_user_flags \
++	rm -f test_webos_helpers test_group_rename test_user_flags test_viewed_channels viewed_channels.inc \
+ 		group_rename.inc group_remove.inc group_add.inc chat_open.inc \
+ 		group_event_lines.inc user_flags.inc
+ 
+diff --git a/tests/test_viewed_channels.c b/tests/test_viewed_channels.c
+new file mode 100644
+index 0000000..61b9180
+--- /dev/null
++++ b/tests/test_viewed_channels.c
+@@ -0,0 +1,204 @@
++/*
++ *   Unit tests for the channels put in a server's op 14 request ("viewed channels"): the part of
++ *   libdiscord.c between its BEGIN and END viewed channels lines, which the Makefile copies into
++ *   viewed_channels.inc. This file stands in for libpurple and the rest of the plug-in around it.
++ *
++ *   This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ */
++
++#include <stdio.h>
++#include <string.h>
++
++#include <glib.h>
++
++#include "json_compat.h"
++
++static int failures;
++static const char *current_test = "";
++
++#define CHECK(cond) do { \
++	if (!(cond)) { \
++		fprintf(stderr, "%s:%d: %s: CHECK failed: %s\n", __FILE__, __LINE__, current_test, #cond); \
++		failures++; \
++	} \
++} while (0)
++
++/* ---- what the viewed channels part needs from libpurple and the rest of the plug-in ---- */
++
++typedef struct { GHashTable *bools; } PurpleAccount;	/* setting name -> "1" */
++typedef struct { guint64 id; } DiscordChannel;
++typedef struct { GHashTable *channels; } DiscordGuild;	/* guint64 * -> DiscordChannel */
++typedef struct { PurpleAccount *account; } DiscordAccount;
++
++static gboolean
++purple_account_get_bool(PurpleAccount *account, const char *name, gboolean default_value)
++{
++	return g_hash_table_contains(account->bools, name) ? TRUE : default_value;
++}
++
++static gchar *
++from_int(guint64 id)
++{
++	return g_strdup_printf("%" G_GUINT64_FORMAT, id);
++}
++
++#include "viewed_channels.inc"
++
++/* ---- helpers ---- */
++
++static PurpleAccount account;
++static DiscordAccount da = { &account };
++static DiscordGuild guild;
++
++static void
++setup(const char *name)
++{
++	current_test = name;
++	account.bools = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
++	guild.channels = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
++}
++
++static void
++teardown(void)
++{
++	g_hash_table_destroy(account.bools);
++	g_hash_table_destroy(guild.channels);
++}
++
++static void
++add_channel(guint64 id, gboolean opened)
++{
++	DiscordChannel *channel = g_new0(DiscordChannel, 1);
++
++	channel->id = id;
++	g_hash_table_insert(guild.channels, &channel->id, channel);
++	if (opened) {
++		g_hash_table_add(account.bools, g_strdup_printf("chan-backfilled-%" G_GUINT64_FORMAT, id));
++	}
++}
++
++/* each value must be [[0,99]] */
++static gboolean
++is_viewed(JsonObject *channels, const char *id)
++{
++	if (!json_object_has_member(channels, id)) {
++		return FALSE;
++	}
++	JsonArray *ranges = json_object_get_array_member(channels, id);
++	if (json_array_get_length(ranges) != 1) {
++		return FALSE;
++	}
++	JsonArray *range = json_array_get_array_element(ranges, 0);
++	return json_array_get_length(range) == 2 &&
++		json_array_get_int_element(range, 0) == 0 &&
++		json_array_get_int_element(range, 1) == 99;
++}
++
++/* ---- tests ---- */
++
++static void
++test_opened_channels_are_viewed(void)
++{
++	setup("opened channels are viewed");
++	add_channel(933359492119269436ULL, TRUE);
++	add_channel(1463929116444065822ULL, TRUE);
++	add_channel(1000ULL, FALSE);
++
++	JsonObject *channels = json_object_new();
++	discord_add_viewed_channels(&da, &guild, channels, 0);
++
++	CHECK(json_object_get_size(channels) == 2);
++	CHECK(is_viewed(channels, "933359492119269436"));
++	CHECK(is_viewed(channels, "1463929116444065822"));
++	CHECK(!json_object_has_member(channels, "1000"));
++	json_object_unref(channels);
++	teardown();
++}
++
++static void
++test_channel_being_opened_is_viewed(void)
++{
++	setup("the channel being opened is viewed before its marker is set");
++	add_channel(1000ULL, FALSE);
++	add_channel(2000ULL, TRUE);
++
++	JsonObject *channels = json_object_new();
++	discord_add_viewed_channels(&da, &guild, channels, 1000ULL);
++
++	CHECK(json_object_get_size(channels) == 2);
++	CHECK(is_viewed(channels, "1000"));
++	CHECK(is_viewed(channels, "2000"));
++	json_object_unref(channels);
++	teardown();
++}
++
++static void
++test_member_list_ranges_kept(void)
++{
++	setup("the member list channel keeps its own ranges");
++	add_channel(3000ULL, TRUE);
++
++	JsonObject *channels = json_object_new();
++	JsonArray *ranges = json_array_new();
++	JsonArray *range = json_array_new();
++	json_array_add_int_element(range, 100);
++	json_array_add_int_element(range, 199);
++	json_array_add_array_element(ranges, range);
++	json_object_set_array_member(channels, "3000", ranges);
++
++	discord_add_viewed_channels(&da, &guild, channels, 0);
++
++	CHECK(json_object_get_size(channels) == 1);
++	JsonArray *kept = json_object_get_array_member(channels, "3000");
++	CHECK(json_array_get_int_element(json_array_get_array_element(kept, 0), 0) == 100);
++	json_object_unref(channels);
++	teardown();
++}
++
++static void
++test_nothing_opened(void)
++{
++	setup("nothing opened, no channel table");
++	GHashTable *table = guild.channels;
++	guild.channels = NULL;
++
++	JsonObject *channels = json_object_new();
++	discord_add_viewed_channels(&da, &guild, channels, 0);
++	CHECK(json_object_get_size(channels) == 0);
++	json_object_unref(channels);
++	guild.channels = table;
++	teardown();
++}
++
++static void
++test_channel_was_opened(void)
++{
++	setup("a channel counts as opened only with its marker");
++	add_channel(4000ULL, TRUE);
++	add_channel(5000ULL, FALSE);
++
++	CHECK(discord_channel_was_opened(&da, 4000ULL));
++	CHECK(!discord_channel_was_opened(&da, 5000ULL));
++	CHECK(!discord_channel_was_opened(&da, 6000ULL));
++	teardown();
++}
++
++int
++main(void)
++{
++	test_opened_channels_are_viewed();
++	test_channel_being_opened_is_viewed();
++	test_member_list_ranges_kept();
++	test_nothing_opened();
++	test_channel_was_opened();
++
++	if (failures) {
++		fprintf(stderr, "%d check(s) failed\n", failures);
++		return 1;
++	}
++	printf("test_viewed_channels: all passed\n");
++	return 0;
++}

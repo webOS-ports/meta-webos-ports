@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 10 Dec 2026 04:45:53 +0100
+Subject: [PATCH] Link anew only when the server refuses this device
+
+login() linked the device anew whenever whoami() failed. Linking starts
+by clearing the registration from the store, so a log-in made while the
+network was down or flapping threw away a working link: the link attempt
+then failed as well, the account was left with nothing to log in with,
+and the main device had to link it again.
+
+Link anew only when the server refused the device's credentials (401 or
+403, as when the main device has removed this linked device). Report any
+other whoami() failure as a network error and keep the store, so the
+next log-in uses it again.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/rust/src/core.rs | 36 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/src/rust/src/core.rs b/src/rust/src/core.rs
+index 561a1a1..fd8fe46 100755
+--- a/src/rust/src/core.rs
++++ b/src/rust/src/core.rs
+@@ -524,6 +524,27 @@ pub async fn command_loop<C: presage::store::Store + 'static>(
+     }
+ }
+ 
++/*
++ * Whether the server refused this device's credentials, which happens when the main device has
++ * removed this linked device. Only then may the device be linked anew.
++ */
++fn server_refused_this_device<E: std::error::Error>(err: &presage::Error<E>) -> bool {
++    use presage::libsignal_service::push_service::ServiceError;
++    match err {
++        presage::Error::ServiceError(ServiceError::Unauthorized) => true,
++        presage::Error::ServiceError(ServiceError::UnhandledResponseCode { status, .. }) => {
++            *status == reqwest::StatusCode::UNAUTHORIZED || *status == reqwest::StatusCode::FORBIDDEN
++        }
++        // The websocket error type comes from reqwest-websocket, which this crate does not depend
++        // on, so the refused handshake is recognised by its debug form.
++        presage::Error::ServiceError(ServiceError::WsError(ws)) => {
++            let ws = format!("{ws:?}");
++            ws.contains("UnexpectedStatusCode(401)") || ws.contains("UnexpectedStatusCode(403)")
++        }
++        _ => false,
++    }
++}
++
+ pub async fn login(
+     config_store: presage_store_sqlite::SqliteStore,
+     account: *mut crate::bridge_structs::PurpleAccount,
+@@ -537,12 +558,23 @@ pub async fn login(
+                     crate::bridge::purple_debug(account, crate::bridge_structs::PURPLE_DEBUG_INFO, format!("Linked to account: {whoami:?}.\n"));
+                     return Some(manager);
+                 }
+-                Err(err) => {
+-                    // so far, err usually is ServiceError(WsError(Handshake(UnexpectedStatusCode(403))))
++                Err(err) if server_refused_this_device(&err) => {
++                    // usually ServiceError(WsError(Handshake(UnexpectedStatusCode(403))))
+                     // happens when main device removed our linked device
+                     crate::bridge::purple_debug(account, crate::bridge_structs::PURPLE_DEBUG_INFO, format!("Unable to confirm log-in due to {err:?}.\n"));
+                     return link(config_store, account).await;
+                 }
++                Err(err) => {
++                    // Anything else (no network, a timeout, a dropped websocket) says nothing about
++                    // the link. Linking anew would clear the registration from the store, so report a
++                    // network error and keep it: the next log-in can use it again.
++                    crate::bridge::purple_error(
++                        account,
++                        crate::bridge_structs::PURPLE_CONNECTION_ERROR_NETWORK_ERROR,
++                        format!("Unable to confirm log-in due to {err:?}"),
++                    );
++                    return None;
++                }
+             }
+         }
+         Err(presage::Error::NotYetRegisteredError) => {

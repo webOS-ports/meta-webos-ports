@@ -25,7 +25,11 @@ PE = "5"
 #                       mode 0755 instead of 0x755 (submitted upstream as #315). 0020 adds
 #                       prpl-gometa (Facebook Messenger on mautrix-meta's messagix) as offered to
 #                       purple-gowhatsapp (issue #211), built with -tags gometa; 0021 is what the
-#                       Messaging app needs of it on top.
+#                       Messaging app needs of it on top. 0022 keeps the Facebook session when
+#                       Facebook cannot be reached, and connects again instead of reporting bad
+#                       credentials; it is meant for the same pull request. 0023 moves
+#                       mautrix-meta to main 0896a57, which registers encrypted chats without the
+#                       ICDC fetch Facebook now answers with 404; back to a release once one has it.
 #   meowcaller          WhatsApp calling, which go.mod replaces with ./third_party/meowcaller.
 #                       main imports whatsmeow as github.com/polymorfa/hypermeow, a renamed copy;
 #                       meowcaller/0001 points it back at go.mau.fi/whatsmeow, the module
@@ -61,6 +65,8 @@ SRC_URI += " \
     file://0019-Create-the-profile-picture-directory-with-octal-mode.patch \
     file://0020-Add-an-optional-Facebook-Messenger-protocol-prpl-gometa.patch \
     file://0021-webOS-Facebook-integration.patch \
+    file://0022-gometa-keep-the-Facebook-session-when-Facebook-cann.patch \
+    file://0023-gometa-move-mautrix-meta-to-0896a57-for-encrypted-chat.patch \
     file://meowcaller/0001-Build-against-upstream-whatsmeow.patch;patchdir=third_party/meowcaller \
     file://meowcaller/0002-mlow-speed-up-the-encoder-for-32-bit-ARM.patch;patchdir=third_party/meowcaller \
     file://meowcaller/0003-Fix-the-video-call-media-path-against-live-WhatsApp-.patch;patchdir=third_party/meowcaller \

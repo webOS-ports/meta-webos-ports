@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 7 Nov 2026 10:54:48 +0100
+Subject: [PATCH] webOS: Let the Messaging app mute servers and channels and
+ pick which deliver
+
+A message in a server channel that was not open was dropped unless it
+mentioned the user, or the server had fewer than 20 members. The
+Messaging app could not change that, nor mute anything: the plug-in's
+mute and its small/large channel switches are in Pidgin's buddy list
+menu, which imlibpurpletransport does not show.
+
+Make background delivery a choice per server and per channel, off by
+default for every server: "large-channel-count" defaults to 0. The
+transport sets it with a new "webos-im-channel-setting" signal, as it
+does reactions, by a channel id, a scope ("channel", or "server" for
+that channel's server), a setting ("muted" or "background") and "1" or
+"0". A server's choice uses the existing <guild>-size account setting
+and clears its channels' own ones; a channel's sets small_channel or
+large_channel, so one can be left out of a server that delivers.
+Muting PATCHes the user's guild settings, as the buddy list menu does
+for a channel, and for a whole server too.
+
+Each channel's blist chat carries the state for the transport to show:
+"muted", "webos-background", "webos-server-muted" and
+"webos-server-background", and "webos-im-channels-changed" says when
+any of them changed, here or from another client. "muted" is the flag
+the transport already reads to store a message with no notification,
+so a muted channel the user asked to receive is now stored silently
+instead of dropped.
+
+No channel is subscribed for it beyond what the plug-in already sends.
+An op 14 naming several channels makes Discord close the gateway with
+4002, and the plug-in then reconnects in a loop.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [webOS specific]
+---
+ libdiscord.c | 235 ++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 232 insertions(+), 3 deletions(-)
+
+diff --git a/libdiscord.c b/libdiscord.c
+index b7e0362..7b52218 100644
+--- a/libdiscord.c
++++ b/libdiscord.c
+@@ -3071,14 +3071,34 @@ discord_treat_room_as_small(DiscordAccount *da, guint64 room_id, DiscordGuild *g
+ 	} else if (sizepref == DISCORD_GUILD_SIZE_SMALL) {
+ 		return TRUE;
+ 	}
++	/* webOS: a server's channels deliver in the background only when the user asks for it, per
++	 * server or per channel, so a busy server does not fill the phone with messages unasked. The
++	 * member-count rule is still there for an account that sets the option. */
+ 	gint member_count = g_hash_table_size(guild->members);
+-	if (member_count < purple_account_get_int(da->account, "large-channel-count", 20))
++	if (member_count < purple_account_get_int(da->account, "large-channel-count", 0))
+ 	{
+ 		return TRUE;
+ 	}
+ 	return FALSE;
+ }
+ 
++static gboolean discord_webos_write_flags(DiscordAccount *da, DiscordGuild *guild, DiscordChannel *channel);
++
++/* webOS: whether a guild channel's messages arrive while it is not open (see
++ * discord_treat_room_as_small). No channel is subscribed for it beyond the guild subscription sent at
++ * READY: an op 14 naming several channels makes Discord close the gateway with 4002. */
++static gboolean
++discord_webos_in_background(DiscordAccount *da, DiscordGuild *guild, const DiscordChannel *channel)
++{
++	if (guild == NULL || channel == NULL) {
++		return FALSE;
++	}
++	if (channel->type != CHANNEL_GUILD_TEXT && channel->type != CHANNEL_GUILD_NEWS) {
++		return FALSE;
++	}
++	return discord_treat_room_as_small(da, channel->id, guild);
++}
++
+ static gchar *
+ discord_get_sticker_url(const gchar *sticker_id, gint64 format_type)
+ {
+@@ -3597,7 +3617,9 @@ discord_process_message(DiscordAccount *da, JsonObject *data, unsigned special_t
+ 		muted = thread->muted;
+ 	}
+ 
+-	if (muted) {
++	/* webOS: unless the user asked for this channel's messages: they are stored, and its "muted"
++	 * blist flag keeps them from raising a notification. */
++	if (muted && !discord_treat_room_as_small(da, channel_id, guild)) {
+ 		if (purple_conversations_find_chat(da->pc, discord_chat_hash(channel_id)) == NULL) {
+ 			g_free(escaped_content);
+ 			g_free(channel_id_s);
+@@ -4675,6 +4697,11 @@ discord_add_channel_to_blist(DiscordAccount *da, DiscordChannel *channel, Purple
+ 	if (discord_find_chat_in_group(da->account, id, group) == NULL) {
+ 		PurpleChat *chat = purple_chat_new(da->account, NULL, components);
+ 		purple_blist_add_chat(chat, group, NULL);
++		/* webOS: settings applied before the chat existed reach it now */
++		DiscordGuild *guild = discord_get_guild(da, channel->guild_id);
++		if (guild != NULL) {
++			discord_webos_write_flags(da, guild, channel);
++		}
+ 	} else {
+ 		g_hash_table_unref(components);
+ 	}
+@@ -7013,6 +7040,8 @@ discord_got_read_states(DiscordAccount *da, JsonNode *node, gpointer user_data)
+ 	}
+ }
+ 
++static void discord_webos_publish_flags(DiscordAccount *da, DiscordGuild *guild);
++
+ /* BEGIN mute in effect (tests/test_mute.c takes the lines up to END mute in effect) */
+ /* Whether a guild's or a channel's settings mute it now: "muted" is set, and a mute for a while
+  * (mute_config.end_time) has not run out yet. Discord sends nothing when one runs out. */
+@@ -7090,6 +7119,8 @@ discord_got_guild_setting(DiscordAccount *da, JsonObject *settings)
+ 		if (level != NOTIFICATIONS_INHERIT)
+ 			channel->notification_level = level;
+ 	}
++
++	discord_webos_publish_flags(da, guild);
+ }
+ 
+ static void
+@@ -7105,6 +7136,203 @@ discord_got_guild_settings(DiscordAccount *da, JsonNode *node)
+ 	}
+ }
+ 
++
++/* webOS: per-server and per-channel choices the Messaging app shows and changes.
++ *
++ * Each guild channel's blist chat carries, for imlibpurpletransport to copy into the Servers tab:
++ *   "muted"                    the channel is muted, by itself or with its server. The transport
++ *                              stores its messages with no notification.
++ *   "webos-background"         its messages arrive while it is not open (discord_treat_room_as_small)
++ *   "webos-server-muted"       its server is muted
++ *   "webos-server-background"  its server is set to deliver every channel in the background
++ * and "webos-im-channels-changed" (account) tells the transport when any of them changed.
++ *
++ * The transport changes them with "webos-im-channel-setting" (account, channel id, scope, setting,
++ * value): scope "channel" or "server" (the channel's server), setting "muted" or "background",
++ * value "1" or "0". */
++
++static gboolean
++discord_webos_set_flag(PurpleBlistNode *node, const gchar *name, gboolean value)
++{
++	if (purple_blist_node_get_bool(node, name) == value) {
++		return FALSE;
++	}
++	purple_blist_node_set_bool(node, name, value);
++	return TRUE;
++}
++
++static gboolean
++discord_webos_server_background(const DiscordAccount *da, const DiscordGuild *guild)
++{
++	gchar *sizepref_id = g_strdup_printf("%" G_GUINT64_FORMAT "-size", guild->id);
++	gint sizepref = purple_account_get_int(da->account, sizepref_id, DISCORD_GUILD_SIZE_DEFAULT);
++	g_free(sizepref_id);
++	return sizepref == DISCORD_GUILD_SIZE_SMALL;
++}
++
++/* Write a channel's flags to its blist chat; TRUE when one changed. */
++static gboolean
++discord_webos_write_flags(DiscordAccount *da, DiscordGuild *guild, DiscordChannel *channel)
++{
++	gchar *id = from_int(channel->id);
++	PurpleBlistNode *node = PURPLE_BLIST_NODE(purple_blist_find_chat(da->account, id));
++	g_free(id);
++	if (node == NULL) {
++		return FALSE;
++	}
++
++	gboolean changed = FALSE;
++	changed |= discord_webos_set_flag(node, "muted", channel->muted);
++	changed |= discord_webos_set_flag(node, "webos-background", discord_webos_in_background(da, guild, channel));
++	changed |= discord_webos_set_flag(node, "webos-server-muted", guild->muted);
++	changed |= discord_webos_set_flag(node, "webos-server-background", discord_webos_server_background(da, guild));
++	return changed;
++}
++
++static void
++discord_webos_publish_flags(DiscordAccount *da, DiscordGuild *guild)
++{
++	if (guild == NULL) {
++		return;
++	}
++
++	gboolean changed = FALSE;
++	GHashTableIter iter;
++	gpointer key, value;
++	g_hash_table_iter_init(&iter, guild->channels);
++	while (g_hash_table_iter_next(&iter, &key, &value)) {
++		changed |= discord_webos_write_flags(da, guild, value);
++	}
++
++	if (changed) {
++		purple_signal_emit(purple_conversations_get_handle(), "webos-im-channels-changed", da->account);
++	}
++}
++
++/* PATCH the user's settings for a guild: its own mute, or one channel's (channel != NULL). */
++static void
++discord_webos_patch_mute(DiscordAccount *da, const DiscordGuild *guild, const DiscordChannel *channel, gboolean muted)
++{
++	JsonObject *data = json_object_new();
++	JsonObject *setting = channel ? json_object_new() : data;
++
++	json_object_set_boolean_member(setting, "muted", muted);
++	if (muted) {
++		/* "until I turn it back on", as Discord's clients send it; without it an earlier timed
++		 * mute's end_time would still apply */
++		JsonObject *config = json_object_new();
++		json_object_set_int_member(config, "selected_time_window", -1);
++		json_object_set_null_member(config, "end_time");
++		json_object_set_object_member(setting, "mute_config", config);
++	}
++
++	if (channel) {
++		JsonObject *overrides = json_object_new();
++		gchar *channel_id = from_int(channel->id);
++		json_object_set_object_member(overrides, channel_id, setting);
++		json_object_set_object_member(data, "channel_overrides", overrides);
++		g_free(channel_id);
++	}
++
++	gchar *postdata = json_object_to_string(data);
++	gchar *url = g_strdup_printf("https://" DISCORD_API_SERVER "/api/" DISCORD_API_VERSION "/users/@me/guilds/%" G_GUINT64_FORMAT "/settings", guild->id);
++	discord_fetch_url_with_method(da, "PATCH", url, postdata, NULL, NULL);
++	g_free(url);
++	g_free(postdata);
++	json_object_unref(data);
++}
++
++static void
++discord_webos_channel_setting_cb(PurpleAccount *account, const char *channel_id, const char *scope,
++		const char *setting, const char *value, void *data)
++{
++	(void) data;
++	if (account == NULL || channel_id == NULL || scope == NULL || setting == NULL || value == NULL)
++		return;
++	if (!purple_strequal(purple_account_get_protocol_id(account), DISCORD_PLUGIN_ID))
++		return;
++
++	PurpleConnection *pc = purple_account_get_connection(account);
++	DiscordAccount *da = pc ? purple_connection_get_protocol_data(pc) : NULL;
++	if (da == NULL)
++		return;
++
++	DiscordGuild *guild = NULL;
++	DiscordChannel *channel = discord_get_channel_global_int_guild(da, to_int(channel_id), &guild);
++	if (channel == NULL || guild == NULL) {
++		purple_debug_warning("discord", "channel-setting: %s is not a server channel\n", channel_id);
++		return;
++	}
++
++	gboolean on = purple_strequal(value, "1");
++	gboolean server = purple_strequal(scope, "server");
++	if (!server && !purple_strequal(scope, "channel"))
++		return;
++
++	if (purple_strequal(setting, "muted")) {
++		GHashTableIter iter;
++		gpointer key, val;
++
++		if (server) {
++			guild->muted = on;
++		} else {
++			channel->self_muted = on;
++		}
++		g_hash_table_iter_init(&iter, guild->channels);
++		while (g_hash_table_iter_next(&iter, &key, &val)) {
++			DiscordChannel *c = val;
++			c->muted = guild->muted || c->self_muted;
++		}
++		/* Discord answers with USER_GUILD_SETTINGS_UPDATE, which sets the same again */
++		discord_webos_patch_mute(da, guild, server ? NULL : channel, on);
++
++	} else if (purple_strequal(setting, "background")) {
++		if (server) {
++			/* The whole server, so the channels' own choices go: it does what it says */
++			gchar *sizepref_id = g_strdup_printf("%" G_GUINT64_FORMAT "-size", guild->id);
++			purple_account_set_int(da->account, sizepref_id, on ? DISCORD_GUILD_SIZE_SMALL : DISCORD_GUILD_SIZE_DEFAULT);
++			g_free(sizepref_id);
++
++			GHashTableIter iter;
++			gpointer key, val;
++			g_hash_table_iter_init(&iter, guild->channels);
++			while (g_hash_table_iter_next(&iter, &key, &val)) {
++				gchar *id = from_int(((DiscordChannel *) val)->id);
++				PurpleBlistNode *node = PURPLE_BLIST_NODE(purple_blist_find_chat(da->account, id));
++				g_free(id);
++				if (node != NULL) {
++					purple_blist_node_set_bool(node, "small_channel", FALSE);
++					purple_blist_node_set_bool(node, "large_channel", FALSE);
++				}
++			}
++		} else {
++			PurpleBlistNode *node = PURPLE_BLIST_NODE(purple_blist_find_chat(da->account, channel_id));
++			if (node == NULL)
++				return;
++			/* Set explicitly either way, so a channel can be left out of a server that delivers */
++			purple_blist_node_set_bool(node, "small_channel", on);
++			purple_blist_node_set_bool(node, "large_channel", !on);
++		}
++
++	} else {
++		return;
++	}
++
++	discord_webos_publish_flags(da, guild);
++}
++
++/* Tell the gateway which channels of each server to push live, for those the user asked for. */
++static void
++discord_connect_channel_setting_once(void)
++{
++	static gboolean s_connected = FALSE;
++	if (s_connected)
++		return;
++	s_connected = TRUE;
++	purple_signal_connect(purple_conversations_get_handle(), "webos-im-channel-setting",
++			purple_get_core(), PURPLE_CALLBACK(discord_webos_channel_setting_cb), NULL);
++}
++
+ static void discord_login_response(DiscordAccount *da, JsonNode *node, gpointer user_data);
+ 
+ static void
+@@ -8142,6 +8370,7 @@ discord_login(PurpleAccount *account)
+ 	PurpleConnectionFlags pc_flags;
+ 
+ 	discord_connect_send_reaction_once();
++	discord_connect_channel_setting_once();
+ 
+ 	/* webOS: the '@' check used to live here, and it rejected every QR sign-in.
+ 	 *
+@@ -11819,7 +12048,7 @@ discord_add_account_options(GList *account_options)
+ 	option = purple_account_option_bool_new(_("Auto-create rooms on buddy list"), "populate-blist", TRUE);
+ 	account_options = g_list_append(account_options, option);
+ 
+-	option = purple_account_option_int_new(_("Number of users in a large channel"), "large-channel-count", 20);
++	option = purple_account_option_int_new(_("Number of users in a large channel"), "large-channel-count", 0);
+ 	account_options = g_list_append(account_options, option);
+ 
+ 	option = purple_account_option_bool_new(_("Display images in conversations"), "display-images", FALSE);
