@@ -14,10 +14,11 @@ COMPATIBLE_MACHINE = "^halium$"
 
 SRC_URI = "git://github.com/mer-hybris/nfcd-binder-plugin.git;protocol=https;branch=master \
     file://0001-adapter-let-the-HAL-finish-coreInitialized-before-discovery-starts.patch \
+    file://0002-hidl-give-coreInitialized-the-CORE_INIT_RSP-it-takes.patch \
 "
 
 PV = "1.2.1"
-PR = "r1"
+PR = "r2"
 SRCREV = "25a67ba973dc118d14625c2d66f75ca0afaa1bfc"
 
 # The plugin picks the HAL flavour at runtime: the HIDL backend speaks
