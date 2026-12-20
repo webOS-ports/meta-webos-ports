@@ -19,11 +19,13 @@ RDEPENDS:${PN} = "pulseaudio-server"
 
 PV = "15.0+git"
 PE = "1"
+PR = "r1"
 SRCREV = "6dd04ce19eb356da006bfdeaf85a09c4665619d4"
 
 SRC_URI = "git://github.com/webOS-ports/pulseaudio-webos.git;branch=webOS-ports/webOS-OSE;protocol=https \
     file://Makefile \
     file://0001-module-palm-policy-take-audiod-s-new-connection-instead-of-spinning.patch \
+    file://0002-module-palm-policy-skip-streams-that-are-being-moved.patch \
 "
 
 inherit pkgconfig
