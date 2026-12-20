@@ -7,8 +7,8 @@ DEPENDS = "luna-service2 json-c glib-2.0 luna-prefs glib-2.0-native python3-pack
 RRECOMMENDS:${PN} += "${VIRTUAL-RUNTIME_ofono} mmsd-tng"
 
 PV = "0.1.0-1+git"
-SRCREV = "b154683facb0f8117c268d0ec45fb5522cad1577"
-PR = "r2"
+SRCREV = "e23366f95b1ca59c6e26d201d6c0d5a6fd5ffa0d"
+PR = "r3"
 
 inherit webos_ports_ose_repo
 inherit webos_filesystem_paths
