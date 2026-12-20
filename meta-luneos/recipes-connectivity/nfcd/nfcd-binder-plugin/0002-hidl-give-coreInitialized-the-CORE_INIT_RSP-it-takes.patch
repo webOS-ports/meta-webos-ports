@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sun, 20 Dec 2026 22:39:59 +0100
+Subject: [PATCH] hidl: give coreInitialized() the CORE_INIT_RSP it takes
+
+The HIDL INfc@1.0 method is coreInitialized(vec<uint8_t> data)
+generates (NfcStatus status), and Android's NfcAdaptation passes it the
+CORE_INIT_RSP. It was called with no arguments at all, which a HAL
+cannot read: the ST HAL of a Pixel 6a's Android 12 vendor
+(android.hardware.nfc@1.2-service.st, ST54J) failed it, so it never ran
+its post-init and never switched the controller's clock on. Discovery
+then started on a controller without a clock, which faulted every half
+second (CORE_GENERIC_ERROR_NTF 0xE6) and read no tag. The AIDL method
+takes nothing and is called as before.
+
+Where coreInitialized() fails all the same, an NCI 2.0 controller now
+still gets CORE_SET_POWER_SUB_STATE_CMD (screen on) before the held
+CORE_INIT_RSP goes on, as it does after POST_INIT_CPLT: the ST HAL
+switches the clock on when it sees that go by, too.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_nfc_adapter.c  |  7 ++++---
+ src/binder_nfc_api.c      |  8 +++++---
+ src/binder_nfc_api.h      |  2 ++
+ src/binder_nfc_api_aidl.c |  5 +++++
+ src/binder_nfc_api_hidl.c | 17 ++++++++++++++++-
+ src/binder_nfc_api_impl.h |  9 ++++++++-
+ 6 files changed, 40 insertions(+), 8 deletions(-)
+
+diff --git a/src/binder_nfc_adapter.c b/src/binder_nfc_adapter.c
+index 2309462..fc32454 100644
+--- a/src/binder_nfc_adapter.c
++++ b/src/binder_nfc_adapter.c
+@@ -308,8 +308,9 @@ binder_nfc_adapter_core_init_done(
+     GDEBUG("CORE_INITIALIZED %s", ok ? "ok" : "failed (that's ok)");
+     self->pending_tx = 0;
+     if (!ok) {
+-        /* No POST_INIT_CPLT is coming */
+-        binder_nfc_adapter_release_held_rx(self);
++        /* No POST_INIT_CPLT is coming. An NCI 2.0 controller still gets
++         * the screen state before what is held goes on */
++        binder_nfc_adapter_post_init_done(self);
+     }
+     binder_nfc_adapter_state_check(self);
+ }
+@@ -415,7 +416,7 @@ binder_nfc_adapter_handle_data(
+         binder_nfc_adapter_is_core_init_rsp_ok(data, size)) {
+         self->core_initialized = TRUE;
+         self->pending_tx = binder_nfc_api_core_initialized(self->api,
+-            binder_nfc_adapter_core_init_done, NULL, self);
++            data, size, binder_nfc_adapter_core_init_done, NULL, self);
+         if (self->pending_tx) {
+             GDEBUG("Holding CORE_INIT_RSP until the HAL is initialized");
+             self->held_rx = g_queue_new();
+diff --git a/src/binder_nfc_api.c b/src/binder_nfc_api.c
+index 93b6857..0556bd2 100644
+--- a/src/binder_nfc_api.c
++++ b/src/binder_nfc_api.c
+@@ -174,13 +174,15 @@ binder_nfc_api_close(
+ gulong
+ binder_nfc_api_core_initialized(
+     BinderNfcApi* self,
++    const void* data,
++    gsize len,
+     BinderNfcApiCompleteFunc complete,
+     GDestroyNotify destroy,
+     gpointer user_data)
+ {
+     if (G_LIKELY(self)) {
+-        gulong id = GET_THIS_CLASS(self)->core_initialized(self, complete,
+-            destroy, user_data);
++        gulong id = GET_THIS_CLASS(self)->core_initialized(self, data, len,
++            complete, destroy, user_data);
+ 
+         if (id) {
+             return id;
+@@ -341,7 +343,7 @@ binder_nfc_api_class_init(
+ 
+     klass->open = binder_nfc_api_not_implemented;
+     klass->close = binder_nfc_api_not_implemented;
+-    klass->core_initialized = binder_nfc_api_not_implemented;
++    klass->core_initialized = binder_nfc_api_write_not_implemented;
+     klass->prediscover = binder_nfc_api_not_implemented;
+     klass->write = binder_nfc_api_write_not_implemented;
+     G_OBJECT_CLASS(klass)->finalize = binder_nfc_api_finalize;
+diff --git a/src/binder_nfc_api.h b/src/binder_nfc_api.h
+index 2d299ee..306c69b 100644
+--- a/src/binder_nfc_api.h
++++ b/src/binder_nfc_api.h
+@@ -99,6 +99,8 @@ binder_nfc_api_close(
+ gulong
+ binder_nfc_api_core_initialized(
+     BinderNfcApi* api,
++    const void* data, /* the CORE_INIT_RSP packet */
++    gsize len,
+     BinderNfcApiCompleteFunc complete,
+     GDestroyNotify destroy,
+     gpointer user_data)
+diff --git a/src/binder_nfc_api_aidl.c b/src/binder_nfc_api_aidl.c
+index 8072f8c..1780f84 100644
+--- a/src/binder_nfc_api_aidl.c
++++ b/src/binder_nfc_api_aidl.c
+@@ -335,10 +335,15 @@ static
+ gulong
+ binder_nfc_api_aidl_core_initialized(
+     BinderNfcApi* api,
++    const void* data,
++    gsize len,
+     BinderNfcApiCompleteFunc complete,
+     GDestroyNotify destroy,
+     gpointer user_data)
+ {
++    /* void coreInitialized() takes no CORE_INIT_RSP, unlike the HIDL one */
++    (void)data;
++    (void)len;
+     return binder_nfc_api_aidl_call(api,
+         BINDER_NFC_AIDL_REQ_CORE_INITIALIZED, NULL,
+         complete, destroy, user_data);
+diff --git a/src/binder_nfc_api_hidl.c b/src/binder_nfc_api_hidl.c
+index f2f960c..7306b65 100644
+--- a/src/binder_nfc_api_hidl.c
++++ b/src/binder_nfc_api_hidl.c
+@@ -316,12 +316,27 @@ static
+ gulong
+ binder_nfc_api_hidl_core_initialized(
+     BinderNfcApi* api,
++    const void* data,
++    gsize len,
+     BinderNfcApiCompleteFunc complete,
+     GDestroyNotify destroy,
+     gpointer user_data)
+ {
++    /*
++     * coreInitialized(vec<uint8_t> data) generates (NfcStatus status):
++     * the CORE_INIT_RSP, as Android's NfcAdaptation passes it. Without the
++     * vector the HAL cannot read the call and fails it (the ST HAL on a
++     * Pixel 6a's Android 12 vendor), and never does its post-init.
++     */
++    GBinderLocalRequest* req = gbinder_client_new_request(api->client);
++    GBinderWriter writer;
++
++    gbinder_local_request_init_writer(req, &writer);
++    gbinder_writer_append_hidl_vec(&writer, data, len, 1);
++
++    /* binder_nfc_api_hidl_call unrefs the request */
+     return binder_nfc_api_hidl_call(api,
+-        BINDER_NFC_HIDL_REQ_CORE_INITIALIZED, NULL,
++        BINDER_NFC_HIDL_REQ_CORE_INITIALIZED, req,
+         complete, destroy, user_data);
+ }
+ 
+diff --git a/src/binder_nfc_api_impl.h b/src/binder_nfc_api_impl.h
+index 14e9be5..60b8f62 100644
+--- a/src/binder_nfc_api_impl.h
++++ b/src/binder_nfc_api_impl.h
+@@ -53,7 +53,14 @@ typedef struct binder_nfc_api_class {
+     GObjectClass parent;
+     BinderNfcApiApiFunc open;
+     BinderNfcApiApiFunc close;
+-    BinderNfcApiApiFunc core_initialized;
++    /* data is the CORE_INIT_RSP packet, which a HIDL HAL is given */
++    gulong (*core_initialized)(
++        BinderNfcApi* api,
++        const void* data,
++        gsize len,
++        BinderNfcApiCompleteFunc complete,
++        GDestroyNotify destroy,
++        gpointer user_data);
+     BinderNfcApiApiFunc prediscover;
+     gulong (*write)(
+         BinderNfcApi* api,
+-- 
+2.53.0
+
