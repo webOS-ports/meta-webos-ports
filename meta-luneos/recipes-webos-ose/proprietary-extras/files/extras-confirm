@@ -1,0 +1,135 @@
+#!/bin/sh
+# extras-confirm - one download prompt for every proprietary extra the owner
+# opted into at First Use (streaming DRM, the Mojo frameworks, the PDK games
+# runtime, Classic). Without this, each installer (widevine-install,
+# mojo-framework-install, pdk-install, classic-install) asked on its own, so a
+# device could face four prompts in a row.
+#
+# Each installer package drops a small descriptor in CONF_DIR naming its two
+# preferences and a size hint; this gathers the ones that are opted in but not
+# yet confirmed and, in one place:
+#   - on Wi-Fi: confirms them without asking, so there is no extra tap, and
+#   - on mobile data: shows ONE alert. "Download" confirms them all at once;
+#     "Not now" turns them all back off.
+# The installers download only once their <x>DownloadConfirmed preference is
+# set, which is exactly what this sets - so they wait until the owner (or Wi-Fi)
+# has said yes here. Offline, nothing is asked: the next online trigger does it.
+#
+# Re-run by extras-confirm.path whenever the preference store changes, and at
+# each online boot by extras-confirm.service. A descriptor is:
+#   TITLE='Streaming DRM (Widevine)'   # shown in the prompt
+#   ENABLE_PREF='enableWidevineCdm'    # the First Use opt-in
+#   CONFIRM_PREF='widevineDownloadConfirmed'
+#   SIZE_MB='140'                      # optional download size hint
+#   ARCHS='aarch64 arm64'             # optional; skip where the arch differs
+set -u
+
+CONF_DIR="${EXTRAS_CONF_DIR:-/usr/share/proprietary-extras}"
+RUN="${EXTRAS_RUN:-/run/extras-confirm}"
+SRC_ID="ProprietaryExtras"
+log() { echo "extras-confirm: $*"; }
+
+# --- webOS notifications (best-effort: they never fail anything) --------------
+_json() {
+    python3 -I -c '
+import json, sys
+a = sys.argv[1:]
+print(json.dumps({k: json.loads(v[1:]) if v.startswith("@") else v
+                  for k, v in zip(a[::2], a[1::2])}))' "$@" 2>/dev/null
+}
+# A JSON object mapping each key in $1 (space-separated) to the boolean $2.
+_json_bool_map() {
+    python3 -I -c '
+import json, sys
+keys = sys.argv[1].split()
+val = sys.argv[2] == "true"
+print(json.dumps({k: val for k in keys}))' "$1" "$2" 2>/dev/null
+}
+_luna() { luna-send -n 1 "luna://$1" "$2" 2>/dev/null; }
+_pref() {
+    _luna com.palm.systemservice/getPreferences "$(_json keys "@[\"$1\"]")" \
+        | python3 -I -c 'import json,sys
+try: print(json.load(sys.stdin).get(sys.argv[1], ""))
+except Exception: print("")' "$1" 2>/dev/null
+}
+_is_true() { [ "$1" = "True" ] || [ "$1" = "true" ]; }
+_close_alert() {
+    _id=$(cat "$RUN/alert" 2>/dev/null || true)
+    [ -n "$_id" ] && _luna com.webos.notification/closeAlert "$(_json alertId "$_id")" >/dev/null 2>&1
+    rm -f "$RUN/alert" 2>/dev/null || true
+}
+# _alert <title> <message> <buttons-json-array>; one at a time (close the last).
+_alert() {
+    mkdir -p "$RUN" 2>/dev/null || true
+    _close_alert
+    _r=$(_luna com.webos.notification/createAlert \
+        "$(_json sourceId "$SRC_ID" title "$1" message "$2" buttons "@$3")")
+    printf '%s' "$_r" | sed -n 's/.*"alertId" *: *"\([^"]*\)".*/\1/p' > "$RUN/alert" 2>/dev/null || true
+}
+
+arch=$(uname -m)
+
+# --- gather the extras that are opted in but not yet confirmed -----------------
+confirm_prefs=""   # space-separated <x>DownloadConfirmed to turn on
+enable_prefs=""    # space-separated <x> opt-ins to turn off on "Not now"
+items=""           # "Title (about N MB)" per pending extra, for the message
+for conf in "$CONF_DIR"/*.conf; do
+    [ -r "$conf" ] || continue
+    TITLE=""; ENABLE_PREF=""; CONFIRM_PREF=""; SIZE_MB=""; ARCHS=""
+    # shellcheck source=/dev/null
+    . "$conf"
+    [ -n "$ENABLE_PREF" ] && [ -n "$CONFIRM_PREF" ] || continue
+    if [ -n "$ARCHS" ]; then
+        case " $ARCHS " in *" $arch "*) ;; *) continue ;; esac
+    fi
+    _is_true "$(_pref "$ENABLE_PREF")" || continue
+    _is_true "$(_pref "$CONFIRM_PREF")" && continue
+
+    confirm_prefs="$confirm_prefs $CONFIRM_PREF"
+    enable_prefs="$enable_prefs $ENABLE_PREF"
+    # Each extra's own size where the descriptor gives one (the PDK runtime's
+    # varies with the image, so it has none): no grand total, which would be
+    # wrong whenever one is missing.
+    item="${TITLE:-$CONFIRM_PREF}"
+    if [ -n "$SIZE_MB" ] && [ "$SIZE_MB" -gt 0 ] 2>/dev/null; then
+        item="$item (about ${SIZE_MB} MB)"
+    fi
+    if [ -z "$items" ]; then items="$item"; else items="$items; $item"; fi
+done
+
+# Nothing pending: make sure a prompt from a moment ago (a choice since changed)
+# is taken down, and stop.
+if [ -z "$confirm_prefs" ]; then
+    _close_alert
+    exit 0
+fi
+
+# --- Wi-Fi downloads without asking; mobile data asks once ---------------------
+conn=$(_luna com.palm.connectionmanager/getStatus '{}' | python3 -I -c 'import json,sys
+try:
+    n = json.load(sys.stdin)
+    wifi = n.get("wifi", {}).get("state") == "connected"
+    wan = n.get("wan", {}).get("connected") is True
+    print("wifi" if wifi else ("mobile" if wan else "none"))
+except Exception:
+    print("none")' 2>/dev/null)
+
+case "$conn" in
+    wifi)
+        _close_alert
+        _luna com.palm.systemservice/setPreferences "$(_json_bool_map "$confirm_prefs" true)" >/dev/null 2>&1
+        log "on Wi-Fi: downloading without asking -$confirm_prefs"
+        ;;
+    mobile)
+        msg="You chose these at setup: ${items}. LuneOS can download them now, but you are on mobile data, so this may cost you. They are proprietary; your use of them is subject to their makers' terms."
+        dl_btn=$(_json label Download buttonType ok \
+            onclick "luna://com.palm.systemservice/setPreferences" params "@$(_json_bool_map "$confirm_prefs" true)")
+        no_btn=$(_json label "Not now" buttonType cancel \
+            onclick "luna://com.palm.systemservice/setPreferences" params "@$(_json_bool_map "$enable_prefs" false)")
+        _alert "Download the extras you chose?" "$msg" "[$dl_btn, $no_btn]"
+        log "asked once on mobile data -$confirm_prefs"
+        ;;
+    *)
+        log "no usable connection yet; will ask when online"
+        ;;
+esac

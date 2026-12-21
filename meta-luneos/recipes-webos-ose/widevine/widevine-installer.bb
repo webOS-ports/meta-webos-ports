@@ -48,9 +48,20 @@ do_install() {
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/widevine-install.service ${D}${systemd_system_unitdir}/widevine-install.service
     install -m 0644 ${UNPACKDIR}/widevine-install.path    ${D}${systemd_system_unitdir}/widevine-install.path
+
+    # Descriptor for extras-confirm, the one shared download prompt: the
+    # preferences it sets and a size. arm64 only, like the installer.
+    install -d ${D}${datadir}/proprietary-extras
+    cat > ${D}${datadir}/proprietary-extras/widevine.conf <<EOF
+TITLE='Streaming DRM (Widevine)'
+ENABLE_PREF='enableWidevineCdm'
+CONFIRM_PREF='widevineDownloadConfirmed'
+SIZE_MB='140'
+ARCHS='aarch64 arm64'
+EOF
 }
 
 # Tools the on-device script uses: curl (download), ar (split the .deb), tar + xz
 # (unpack it). luna-send, used by the opt-in wrapper, is part of the base system.
 # org.webosports.app.progress shows the download in the notification list.
-RDEPENDS:${PN} = "curl tar xz binutils org.webosports.app.progress"
+RDEPENDS:${PN} = "curl tar xz binutils org.webosports.app.progress proprietary-extras-confirm"

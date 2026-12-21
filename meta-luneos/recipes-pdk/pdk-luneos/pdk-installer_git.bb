@@ -128,6 +128,15 @@ PDK_OVERLAY_SHA256='${PDK_PALM_OVERLAY_SHA256}'
 PDK_OVERLAY_SIZE='${PDK_PALM_OVERLAY_SIZE}'
 EOF
 
+    # Descriptor for extras-confirm, the one shared download prompt. No size:
+    # what the PDK runtime pulls in depends on the image's pinned files.
+    install -d ${D}${datadir}/proprietary-extras
+    cat > ${D}${datadir}/proprietary-extras/pdk.conf <<EOF
+TITLE='Legacy webOS games'
+ENABLE_PREF='enableLegacyPdk'
+CONFIRM_PREF='pdkDownloadConfirmed'
+EOF
+
     # /opt is read-only on an image with a read-only root; what is downloaded
     # lives under /var, and /opt/pdk is where pdk-run, appinstalld and the
     # titles' interpreter expect it.
@@ -163,7 +172,8 @@ FILES:${PN} = " \
     ${systemd_system_unitdir}/pdk-install.service ${systemd_system_unitdir}/pdk-install.path \
     ${sbindir}/pdk-hybridd ${webos_frameworksdir}/pdkhybrid \
     ${systemd_system_unitdir}/pdk-hybridd.socket ${systemd_system_unitdir}/pdk-hybridd.service \
-    ${libexecdir}/pdk ${datadir}/pdk ${sysconfdir}/pdk ${sysconfdir}/profile.d/pdk.sh \
+    ${libexecdir}/pdk ${datadir}/pdk ${datadir}/proprietary-extras/pdk.conf \
+    ${sysconfdir}/pdk ${sysconfdir}/profile.d/pdk.sh \
     ${PDK_PREFIX} ${base_libdir}/ld-linux.so.3 \
     ${sysconfdir}/fonts/conf.d/90-pdk-palm-fonts.conf \
     ${@' '.join('${datadir}/fonts/' + f for f in d.getVar('PDK_PALM_FONTS').split())} \
@@ -186,7 +196,7 @@ PACKAGE_ARCH = "${MACHINE_ARCH}"
 # download. PDK titles need PulseAudio's socket.
 RDEPENDS:${PN} = " \
     python3-core python3-compression python3-crypt python3-io python3-json python3-netclient \
-    luna-service2 org.webosports.app.progress pulseaudio-server \
+    luna-service2 org.webosports.app.progress pulseaudio-server proprietary-extras-confirm \
 "
 # Where the CPU cannot execute 32-bit ARM itself (or the kernel lacks AArch32
 # support), pdk-run runs titles under qemu.

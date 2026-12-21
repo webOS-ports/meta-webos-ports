@@ -61,6 +61,16 @@ MOJO_SHA256='${MOJO_FRAMEWORK_SHA256}'
 MOJO_SIZE='${MOJO_FRAMEWORK_SIZE}'
 EOF
 
+    # Descriptor for extras-confirm, the one shared download prompt.
+    install -d ${D}${datadir}/proprietary-extras
+    mb=$(expr \( ${MOJO_FRAMEWORK_SIZE} + 999999 \) / 1000000)
+    cat > ${D}${datadir}/proprietary-extras/mojo.conf <<EOF
+TITLE='Classic webOS apps'
+ENABLE_PREF='enableLegacyMojo'
+CONFIRM_PREF='mojoDownloadConfirmed'
+SIZE_MB='$mb'
+EOF
+
     # /usr is read-only on an image with a read-only root: the frameworks are
     # downloaded under /var, and apps find them where webOS kept them. The
     # links dangle until the owner installs. (WebAppMgr follows them: Mojo apps
@@ -74,6 +84,7 @@ EOF
 FILES:${PN} = " \
     ${bindir}/mojo-framework-install ${bindir}/mojo-framework-install-ifenabled \
     ${libexecdir}/mojo-framework ${sysconfdir}/mojo-framework \
+    ${datadir}/proprietary-extras/mojo.conf \
     ${systemd_system_unitdir}/mojo-framework-install.service \
     ${systemd_system_unitdir}/mojo-framework-install.path \
     ${webos_frameworksdir} \
@@ -91,6 +102,6 @@ RCONFLICTS:${PN} = "mojo-framework"
 # mojo-compat.js loads WebSQL (openDatabase) from websql-framework.
 RDEPENDS:${PN} = " \
     python3-core python3-compression python3-crypt python3-io python3-json python3-netclient \
-    luna-service2 org.webosports.app.progress \
+    luna-service2 org.webosports.app.progress proprietary-extras-confirm \
     mojoloader underscore foundation-frameworks websql-framework \
 "
