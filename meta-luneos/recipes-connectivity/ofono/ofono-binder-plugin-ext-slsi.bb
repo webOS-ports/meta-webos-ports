@@ -16,13 +16,12 @@ inherit pkgconfig
 
 COMPATIBLE_MACHINE = "^halium$"
 
-SRC_URI = "git://github.com/webOS-ports/ofono-binder-plugin-ext-slsi.git;protocol=https;branch=master \
-           file://0001-ims-an-AIMS_REGISTRATION-for-the-PDN-before-ours-isn.patch \
-           file://0002-ims-ask-for-IMS_SUPPORT_SERVICE-again-when-the-first.patch \
-           file://0003-ims-register-afresh-over-Wi-Fi-when-LTE-s-registrati.patch \
-"
-SRCREV = "175ccbcb3791eb15bafbd31d03c2df45bf9958cd"
+SRC_URI = "git://github.com/webOS-ports/ofono-binder-plugin-ext-slsi.git;protocol=https;branch=herrie/ims-registration-retries"
+# herrie/ims-registration-retries, pull request #1
+# on top of master; back to master once it is merged.
+SRCREV = "08409588298d8806da7d0fd9c8ab5a104bc2ed38"
 
+PE = "1"
 PV = "0.1+git"
 PR = "r2"
 

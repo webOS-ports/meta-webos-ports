@@ -17,14 +17,14 @@ DEPENDS = "ofono glib-2.0 dbus libglibutil"
 # reworked only in their #include lines. See src/ofono-ext-compat.h for
 # every assumption this package makes about oFono's internals.
 PV = "1.0-1+git"
-PE = "1"
+PE = "2"
 PR = "r1"
-SRCREV = "b24fecb5a6205bb0e21fb5a62c47f83d5dbce627"
-WEBOS_GIT_PARAM_BRANCH = "master"
+# herrie/missing-data-sim-grace, pull request #2
+# on top of master; back to master once it is merged.
+WEBOS_GIT_PARAM_BRANCH = "herrie/missing-data-sim-grace"
+SRCREV = "5e80ae342686152dbf7dece11e2b0e096f95896e"
 
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
-    file://0001-slot-manager-give-a-missing-data-SIM-time-to-come-ba.patch \
-"
+SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 inherit webos_ports_repo
 inherit pkgconfig

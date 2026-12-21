@@ -8,7 +8,10 @@ DEPENDS = "glib-2.0 luna-service2 json-c qtbase libxcrypt"
 PE = "2"
 PV = "1.0.0+git"
 PR = "r1"
-SRCREV = "b2ed8c449b63955c1619efcef6bb0b4526585c63"
+# herrie/fingerprint-lockout-after-passcode, pull request #7
+# on top of master; back to master once it is merged.
+WEBOS_GIT_PARAM_BRANCH = "herrie/fingerprint-lockout-after-passcode"
+SRCREV = "d78205a1e54a037e8de11c136d722a28b1e1d03a"
 
 WEBOS_SYSTEM_BUS_SKIP_DO_TASKS = ""
 
@@ -20,9 +23,7 @@ inherit webos_systemd
 
 LUNEOS_SYSTEMD_SERVICE = "${PN}.service"
 
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
-    file://0001-Lift-the-fingerprint-sensor-s-lockout-after-a-matched-passcode.patch \
-"
+SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 # The com.palm.securitypolicy db8 kinds and permissions moved here from
 # luna-sysmgr with the EAS policy engine that uses them.

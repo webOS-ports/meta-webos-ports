@@ -5,7 +5,7 @@ require chromium-host-llvm.inc
 
 PROVIDES = "virtual/webruntime"
 
-PR = "r2"
+PR = "r3"
 
 # Restated here as well as in webruntime_158.bb: this file is reached through
 

@@ -18,11 +18,14 @@ RDEPENDS:${PN} = "fuse-utils hdparm gphoto2 gphotofs sdparm gptfdisk-sgdisk e2fs
 
 RDEPENDS:${PN} += "${VIRTUAL-RUNTIME_pdm-plugin}"
 
-SRCREV = "5b48b4a2e623476afa47c1c94610c260f792ce7f"
+# herrie/persistent-alsa-control, pull request #7
+# on top of webOS-ports/webOS-OSE; back to webOS-ports/webOS-OSE once it is merged.
+WEBOS_GIT_PARAM_BRANCH = "herrie/persistent-alsa-control"
+SRCREV = "2dc5fb14c5265f983378c3010363c49b35cf10c6"
 
 PV = "1.0.1-88"
 
-PR = "r19"
+PR = "r20"
 
 inherit webos_component
 inherit webos_cmake
@@ -37,7 +40,6 @@ GROUPADD_PARAM:${PN} = "-g 2023 pdmgroup"
 USERADD_PACKAGES = "${PN}"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
-SRC_URI += "file://0001-60-persistent-alsa-control-run-snd-ctl-on-control-de.patch"
 
 inherit webos_systemd
 WEBOS_SYSTEMD_SERVICE = "physical-device-manager.service"

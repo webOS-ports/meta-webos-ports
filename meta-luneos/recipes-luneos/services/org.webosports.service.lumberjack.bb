@@ -15,12 +15,13 @@ inherit webos_systemd
 
 LUNEOS_SYSTEMD_SERVICE = "${PN}.service"
 
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
-    file://0001-role-take-calls-from-luna-send-only.patch \
-"
+SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 WEBOS_REPO_NAME = "lumberjack"
-SRCREV = "8af6f257319133c4bbee63c5f8aa168e9018136a"
+# herrie/role-luna-send-only, pull request #8
+# on top of webOS-ports/webOS-OSE; back to webOS-ports/webOS-OSE once it is merged.
+WEBOS_GIT_PARAM_BRANCH = "herrie/role-luna-send-only"
+SRCREV = "a5997b273c4a92423e3f36ea2e732d4cbd35d608"
 
 WEBOS_SYSTEM_BUS_SKIP_DO_TASKS = "1"
 WEBOS_SYSTEM_BUS_FILES_LOCATION = "${S}/files/sysbus"
