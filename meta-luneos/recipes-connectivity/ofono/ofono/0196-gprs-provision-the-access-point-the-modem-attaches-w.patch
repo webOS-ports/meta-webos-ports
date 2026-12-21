@@ -1,0 +1,282 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] gprs: provision the access point the modem attaches with
+
+oFono keeps one type per context, the lowest of the access point's, so
+an access point that is the network's initial attach (IA) one as well
+as its IMS one, as Verizon's is, became an IMS context and nothing said
+which access point to attach with: the modem driver attached with the
+internet context's settings, as it does everywhere.
+
+An access point that is IA but not internet now also gets an IA context
+of its own (named "Initial attach" when it was split off another type),
+so a modem driver can attach with it. Where the internet access point
+is the IA one nothing changes. An IA access point may have an empty APN:
+several networks attach with none and let the network pick.
+
+A SIM whose contexts were stored before gets its IA context once, the
+way the XCAP one is added ("IaProvisioned" in the gprs settings), so an
+IA context the user removed is not added back.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/gprs.c        | 120 +++++++++++++++++++++++++++++++++++-----------
+ src/provisiondb.c |  25 ++++++++++
+ src/provisiondb.h |   2 +
+ 3 files changed, 120 insertions(+), 27 deletions(-)
+
+diff --git a/src/gprs.c b/src/gprs.c
+index 7ac4605..43bca77 100644
+--- a/src/gprs.c
++++ b/src/gprs.c
+@@ -2384,21 +2384,37 @@ static DBusMessage *gprs_get_contexts(DBusConnection *conn,
+ 	return reply;
+ }
+ 
+-static void provision_context(const struct provision_db_entry *ap,
+-				struct ofono_gprs *gprs)
++/*
++ * An initial attach access point may have no APN at all: the modem then
++ * attaches without one and the network picks the default, which is what
++ * several networks list for it.
++ */
++static bool provisioned_apn_ok(enum ofono_gprs_context_type type,
++				const char *apn)
++{
++	if (type == OFONO_GPRS_CONTEXT_TYPE_IA && (apn == NULL || *apn == '\0'))
++		return true;
++
++	return is_valid_apn(apn);
++}
++
++static void provision_context_of_type(const struct provision_db_entry *ap,
++				struct ofono_gprs *gprs,
++				enum ofono_gprs_context_type type)
+ {
+ 	unsigned int id;
+ 	struct pri_context *context = NULL;
+-	enum ofono_gprs_context_type type;
++	const char *name = ap->name;
+ 
+-	/* Sanity check */
+-	if (ap == NULL)
+-		return;
++	/* An IA context split off an access point of another, lower type */
++	if (type == OFONO_GPRS_CONTEXT_TYPE_IA &&
++			(ap->type & (OFONO_GPRS_CONTEXT_TYPE_IA - 1)))
++		name = "Initial attach";
+ 
+-	if (ap->name && strlen(ap->name) > MAX_CONTEXT_NAME_LENGTH)
++	if (name && strlen(name) > MAX_CONTEXT_NAME_LENGTH)
+ 		return;
+ 
+-	if (is_valid_apn(ap->apn) == FALSE)
++	if (!provisioned_apn_ok(type, ap->apn))
+ 		return;
+ 
+ 	if (ap->username &&
+@@ -2426,15 +2442,7 @@ static void provision_context(const struct provision_db_entry *ap,
+ 	if (id > l_uintset_get_max(gprs->used_pids))
+ 		return;
+ 
+-	/*
+-	 * Right now oFono is not setup to handle contexts with multiple
+-	 * types due to the way the D-Bus API is structured.  This mainly
+-	 * affects Internet + MMS contexts.  For now, work around this
+-	 * by selecting the primary (lowest bit) context type
+-	 */
+-	type = 1 << (__builtin_ffs(ap->type) - 1);
+-
+-	context = pri_context_create(gprs, ap->name, type);
++	context = pri_context_create(gprs, name, type);
+ 	if (context == NULL)
+ 		return;
+ 
+@@ -2449,7 +2457,9 @@ static void provision_context(const struct provision_db_entry *ap,
+ 
+ 	context->context.auth_method = ap->auth_method;
+ 
+-	strcpy(context->context.apn, ap->apn);
++	if (ap->apn != NULL)
++		strcpy(context->context.apn, ap->apn);
++
+ 	context->context.proto = ap->proto;
+ 
+ 	if (type == OFONO_GPRS_CONTEXT_TYPE_MMS) {
+@@ -2473,6 +2483,31 @@ static void provision_context(const struct provision_db_entry *ap,
+ 	gprs->contexts = g_slist_append(gprs->contexts, context);
+ }
+ 
++/*
++ * Right now oFono is not setup to handle contexts with multiple types due to
++ * the way the D-Bus API is structured, so an access point becomes a context
++ * of its primary (lowest bit) type, plus an initial attach context where it
++ * is the network's one: see provision_db_context_types().
++ */
++static void provision_context(const struct provision_db_entry *ap,
++				struct ofono_gprs *gprs, unsigned int wanted)
++{
++	uint32_t types;
++
++	/* Sanity check */
++	if (ap == NULL)
++		return;
++
++	types = provision_db_context_types(ap->type, wanted);
++
++	while (types) {
++		uint32_t type = types & (~types + 1);
++
++		types &= ~type;
++		provision_context_of_type(ap, gprs, type);
++	}
++}
++
+ /*
+  * Provisioning a SIM's contexts also provisions its XCAP access point. A SIM
+  * whose contexts were stored before oFono knew the XCAP type gets it once,
+@@ -2481,6 +2516,9 @@ static void provision_context(const struct provision_db_entry *ap,
+  */
+ #define XCAP_PROVISIONED_KEY "XcapProvisioned"
+ 
++/* The same for the initial attach access point */
++#define IA_PROVISIONED_KEY "IaProvisioned"
++
+ static void provision_contexts(struct ofono_gprs *gprs, const char *mcc,
+ 				const char *mnc, const char *spn,
+ 				unsigned int types)
+@@ -2496,35 +2534,63 @@ static void provision_contexts(struct ofono_gprs *gprs, const char *mcc,
+ 
+ 	for (i = 0; i < count; i++)
+ 		if (settings[i].type & types)
+-			provision_context(&settings[i], gprs);
++			provision_context(&settings[i], gprs, types);
+ 
+ 	l_free(settings);
+ 
+-	if (gprs->settings && (types & OFONO_GPRS_CONTEXT_TYPE_XCAP)) {
++	if (gprs->settings == NULL)
++		return;
++
++	if (types & OFONO_GPRS_CONTEXT_TYPE_XCAP)
+ 		g_key_file_set_boolean(gprs->settings, SETTINGS_GROUP,
+ 					XCAP_PROVISIONED_KEY, TRUE);
++
++	if (types & OFONO_GPRS_CONTEXT_TYPE_IA)
++		g_key_file_set_boolean(gprs->settings, SETTINGS_GROUP,
++					IA_PROVISIONED_KEY, TRUE);
++
++	if (types & (OFONO_GPRS_CONTEXT_TYPE_XCAP | OFONO_GPRS_CONTEXT_TYPE_IA))
+ 		storage_sync(gprs->imsi, SETTINGS_STORE, gprs->settings);
+-	}
+ }
+ 
+-static bool gprs_needs_xcap_provisioning(struct ofono_gprs *gprs)
++static bool gprs_needs_provisioning(struct ofono_gprs *gprs, const char *key,
++					enum ofono_gprs_context_type type)
+ {
+ 	GSList *l;
+ 
+ 	if (gprs->settings == NULL || g_key_file_get_boolean(gprs->settings,
+-				SETTINGS_GROUP, XCAP_PROVISIONED_KEY, NULL))
++				SETTINGS_GROUP, key, NULL))
+ 		return false;
+ 
+ 	for (l = gprs->contexts; l; l = l->next) {
+ 		struct pri_context *ctx = l->data;
+ 
+-		if (ctx->type == OFONO_GPRS_CONTEXT_TYPE_XCAP)
++		if (ctx->type == type)
+ 			return false;
+ 	}
+ 
+ 	return true;
+ }
+ 
++/*
++ * The types a SIM whose contexts were loaded from storage still has to have
++ * provisioned, once each
++ */
++static unsigned int gprs_missing_types(struct ofono_gprs *gprs)
++{
++	unsigned int types = 0;
++
++	if (gprs_needs_provisioning(gprs, XCAP_PROVISIONED_KEY,
++					OFONO_GPRS_CONTEXT_TYPE_XCAP))
++		types |= OFONO_GPRS_CONTEXT_TYPE_XCAP;
++
++	if (gprs_needs_provisioning(gprs, IA_PROVISIONED_KEY,
++					OFONO_GPRS_CONTEXT_TYPE_IA))
++		types |= OFONO_GPRS_CONTEXT_TYPE_IA;
++
++	return types;
++}
++
+ static void remove_non_active_context(struct ofono_gprs *gprs,
+ 				struct pri_context *ctx, DBusConnection *conn)
+ {
+@@ -3416,10 +3482,10 @@ static void spn_read_cb(const char *spn, const char *dc, void *data)
+ 	struct ofono_modem *modem = __ofono_atom_get_modem(gprs->atom);
+ 	struct ofono_sim *sim = __ofono_atom_find(OFONO_ATOM_TYPE_SIM, modem);
+ 
+-	/* Contexts loaded from storage: only the XCAP one is missing */
++	/* Contexts loaded from storage: only the XCAP or IA one is missing */
+ 	provision_contexts(gprs, ofono_sim_get_mcc(sim),
+ 				ofono_sim_get_mnc(sim), spn,
+-				gprs->contexts ? OFONO_GPRS_CONTEXT_TYPE_XCAP : ~0U);
++				gprs->contexts ? gprs_missing_types(gprs) : ~0U);
+ 
+ 	ofono_sim_remove_spn_watch(sim, &gprs->spn_watch);
+ 
+@@ -3441,7 +3507,7 @@ void ofono_gprs_register(struct ofono_gprs *gprs)
+ 
+ 	gprs_load_settings(gprs, ofono_sim_get_imsi(sim));
+ 
+-	if (gprs->contexts && !gprs_needs_xcap_provisioning(gprs))
++	if (gprs->contexts && !gprs_missing_types(gprs))
+ 		goto finish;
+ 
+ 	ofono_sim_add_spn_watch(sim, &gprs->spn_watch, spn_read_cb, gprs, NULL);
+diff --git a/src/provisiondb.c b/src/provisiondb.c
+index 3e478c4..56063f8 100644
+--- a/src/provisiondb.c
++++ b/src/provisiondb.c
+@@ -570,3 +570,28 @@ size_t provision_db_pick_best(struct provision_db_entry *entries, size_t n,
+ 
+ 	return kept;
+ }
++
++/*
++ * The contexts to create for one access point, of the types wanted. oFono
++ * keeps one type per context, so an access point of several types becomes
++ * a context of its primary (lowest) type. An access point that is also the
++ * network's initial attach (IA) one gets an IA context of its own as well,
++ * so the modem can be told to attach with it, unless it is the internet
++ * access point: the modem attaches with the internet context's settings
++ * when there is no IA context, which is the same thing.
++ */
++uint32_t provision_db_context_types(uint32_t ap_type, uint32_t wanted)
++{
++	uint32_t types;
++
++	if (!ap_type)
++		return 0;
++
++	types = ap_type & (~ap_type + 1);
++
++	if ((ap_type & OFONO_GPRS_CONTEXT_TYPE_IA) &&
++			!(ap_type & OFONO_GPRS_CONTEXT_TYPE_INTERNET))
++		types |= OFONO_GPRS_CONTEXT_TYPE_IA;
++
++	return types & wanted;
++}
+diff --git a/src/provisiondb.h b/src/provisiondb.h
+index 4157f8e..7906942 100644
+--- a/src/provisiondb.h
++++ b/src/provisiondb.h
+@@ -34,3 +34,5 @@ int provision_db_lookup(struct provision_db *pdb,
+ 
+ size_t provision_db_pick_best(struct provision_db_entry *entries, size_t n,
+ 				const char *spn);
++
++uint32_t provision_db_context_types(uint32_t ap_type, uint32_t wanted);

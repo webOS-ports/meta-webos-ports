@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # oe-core's ofono_2.19.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r23"
+PR = "r24"
 
 # The modem stack differs per machine class. The default is the mainline
 # kernel stack; a Halium device instead drives its modem through
@@ -138,6 +138,8 @@ SRC_URI:append = " \
   file://0193-unit-test-hfp-ag-bluez5-drops-the-HUP-watch-from-epo.patch \
   file://0194-data-reach-Free-Mobile-s-MMSC-directly-at-its-address.patch \
   file://0195-sim-ignore-a-SIM-refresh-while-no-card-is-present.patch \
+  file://0196-gprs-provision-the-access-point-the-modem-attaches-w.patch \
+  file://0197-unit-test-provisioning-the-access-point-to-attach-wi.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
@@ -174,6 +176,57 @@ python ofono_add_xcap_apns() {
     bb.note('Added the XCAP access points of %d networks' % len(xcap))
 }
 do_patch[postfuncs] += "ofono_add_xcap_apns"
+
+# The access point to attach with where it is not the internet one (the IMS
+# one on Verizon, none at all on Vodafone DE, Orange FR and others), and the
+# MMS access point where the database has none (Verizon among them): from
+# Android's APN list by attach-mms-apns.py, which says where from. Again only
+# for networks the database has, and only a type the network lacks.
+SRC_URI:append = " file://attach-mms-apns.json"
+
+python ofono_add_attach_mms_apns() {
+    import json
+    import os
+
+    path = os.path.join(d.getVar('S'), 'data', 'provision.json')
+    with open(path) as f:
+        providers = json.load(f)
+
+    # An access point of type "ia" alone is only ever added here
+    if any(apn.get('type') == ['ia'] for p in providers for apn in p['apns']):
+        return
+
+    known = {i for p in providers if 'spn' not in p for i in p['ids']}
+
+    def having(kind):
+        return {i for p in providers if 'spn' not in p
+                for apn in p['apns'] if kind in apn.get('type', [])
+                for i in p['ids']}
+
+    lacking = {'ia': known - having('ia'), 'mms': known - having('mms')}
+
+    with open(os.path.join(d.getVar('UNPACKDIR'), 'attach-mms-apns.json')) as f:
+        found = json.load(f)
+
+    added = []
+    counts = {'ia': 0, 'mms': 0}
+    for p in found:
+        net = p['ids'][0]
+        apns = [apn for apn in p['apns']
+                if net in lacking[apn['type'][0]]]
+        for apn in apns:
+            counts[apn['type'][0]] += 1
+        if apns:
+            added.append(dict(p, apns=apns))
+
+    with open(path, 'w') as f:
+        json.dump(providers + added, f, indent=2, ensure_ascii=False)
+        f.write('\n')
+
+    bb.note('Added the initial attach access points of %d networks and the '
+            'MMS ones of %d' % (counts['ia'], counts['mms']))
+}
+do_patch[postfuncs] += "ofono_add_attach_mms_apns"
 
 # On Halium the modem is driven by ofono-binder-plugin. The in-tree ril
 # driver also claims /ril_0 and gets there first, so binder registration
