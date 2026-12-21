@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Mon, 21 Dec 2026 07:55:11 +0100
+Subject: [PATCH] [ofono-binder] Attach with the network's initial attach APN
+
+The initial attach APN was always the internet context's. Verizon and
+the networks on its core attach with their IMS access point instead,
+and several networks (Vodafone DE, Orange FR and others) with none at
+all, letting the network pick; that is what Android sends them.
+
+oFono now provisions an initial attach (IA) context for such a network.
+The plugin attaches with it when there is one, and with the internet
+context otherwise, as before; a change to either sets it again. With
+tests in unit_ia_apn.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_ia_apn.c            |  24 ++++++++
+ src/binder_ia_apn.h            |  12 ++++
+ src/binder_network.c           |   7 +--
+ unit/unit_ia_apn/unit_ia_apn.c | 107 +++++++++++++++++++++++++++++++++
+ 4 files changed, 146 insertions(+), 4 deletions(-)
+
+diff --git a/src/binder_ia_apn.c b/src/binder_ia_apn.c
+index 02df284..3946ba1 100644
+--- a/src/binder_ia_apn.c
++++ b/src/binder_ia_apn.c
+@@ -15,6 +15,8 @@
+ 
+ #include "binder_ia_apn.h"
+ 
++#include <ofono/gprs.h>
++#include <ofono/gprs-context.h>
+ #include <ofono/storage.h>
+ 
+ #include <string.h>
+@@ -121,6 +123,28 @@ binder_ia_apn_set_later(
+         error != RADIO_ERROR_REQUEST_NOT_SUPPORTED;
+ }
+ 
++/*
++ * oFono has an initial attach (IA) context only for a network that attaches
++ * with an access point other than its internet one: Verizon and the
++ * networks on its core attach with their IMS access point, several others
++ * with none at all (an empty APN, the network picks). Everywhere else the
++ * internet access point is the one, as it always was here.
++ */
++const struct ofono_gprs_primary_context*
++binder_ia_apn_context(
++    struct ofono_gprs* gprs)
++{
++    const struct ofono_gprs_primary_context* ia;
++
++    if (!gprs) {
++        return NULL;
++    }
++
++    ia = ofono_gprs_context_settings_by_type(gprs, OFONO_GPRS_CONTEXT_TYPE_IA);
++    return ia ? ia : ofono_gprs_context_settings_by_type(gprs,
++        OFONO_GPRS_CONTEXT_TYPE_INTERNET);
++}
++
+ /*
+  * Local Variables:
+  * mode: C
+diff --git a/src/binder_ia_apn.h b/src/binder_ia_apn.h
+index 9b15d5f..dcb83c7 100644
+--- a/src/binder_ia_apn.h
++++ b/src/binder_ia_apn.h
+@@ -65,6 +65,18 @@ binder_ia_apn_set_later(
+     RADIO_ERROR error)
+     BINDER_INTERNAL;
+ 
++struct ofono_gprs;
++struct ofono_gprs_primary_context;
++
++/*
++ * The access point the modem attaches with: the network's own initial
++ * attach one where oFono has it, the internet one otherwise
++ */
++const struct ofono_gprs_primary_context*
++binder_ia_apn_context(
++    struct ofono_gprs* gprs)
++    BINDER_INTERNAL;
++
+ #endif /* BINDER_IA_APN_H */
+ 
+ /*
+diff --git a/src/binder_network.c b/src/binder_network.c
+index 1da2178..df7533c 100644
+--- a/src/binder_network.c
++++ b/src/binder_network.c
+@@ -1125,10 +1125,8 @@ binder_network_try_set_initial_attach_apn(
+ {
+     if (self->set_initial_attach_apn &&
+         binder_network_can_set_initial_attach_apn(self)) {
+-        struct ofono_gprs* gprs = self->watch->gprs;
+         const struct ofono_gprs_primary_context* ctx =
+-            ofono_gprs_context_settings_by_type(gprs,
+-                OFONO_GPRS_CONTEXT_TYPE_INTERNET);
++            binder_ia_apn_context(self->watch->gprs);
+ 
+         if (ctx) {
+             self->set_initial_attach_apn = FALSE;
+@@ -1699,7 +1697,8 @@ binder_network_watch_gprs_settings_cb(
+         binder_network_check_data_profiles(self);
+     }
+ 
+-    if (type == OFONO_GPRS_CONTEXT_TYPE_INTERNET) {
++    if (type == OFONO_GPRS_CONTEXT_TYPE_INTERNET ||
++        type == OFONO_GPRS_CONTEXT_TYPE_IA) {
+         binder_network_check_initial_attach_apn(self);
+     }
+ }
+diff --git a/unit/unit_ia_apn/unit_ia_apn.c b/unit/unit_ia_apn/unit_ia_apn.c
+index 2bf7bee..aa19960 100644
+--- a/unit/unit_ia_apn/unit_ia_apn.c
++++ b/unit/unit_ia_apn/unit_ia_apn.c
+@@ -266,6 +266,108 @@ test_set_later(
+         RADIO_ERROR_REQUEST_NOT_SUPPORTED));
+ }
+ 
++/* oFono's contexts, by type: what the SIM's network was provisioned with */
++static struct ofono_gprs_primary_context test_internet = {
++    .apn = "vzwinternet"
++};
++static struct ofono_gprs_primary_context test_ia = {
++    .apn = "IMS"
++};
++static gboolean test_have_internet;
++static gboolean test_have_ia;
++static guint test_lookups;
++#define TEST_GPRS ((struct ofono_gprs*)&test_have_internet)
++
++const struct ofono_gprs_primary_context*
++ofono_gprs_context_settings_by_type(
++    struct ofono_gprs* gprs,
++    enum ofono_gprs_context_type type)
++{
++    g_assert(gprs == TEST_GPRS);
++    test_lookups++;
++
++    switch (type) {
++    case OFONO_GPRS_CONTEXT_TYPE_INTERNET:
++        return test_have_internet ? &test_internet : NULL;
++    case OFONO_GPRS_CONTEXT_TYPE_IA:
++        return test_have_ia ? &test_ia : NULL;
++    default:
++        g_assert_not_reached();
++        return NULL;
++    }
++}
++
++static
++void
++test_context_setup(
++    gboolean internet,
++    gboolean ia)
++{
++    test_have_internet = internet;
++    test_have_ia = ia;
++    test_lookups = 0;
++}
++
++/* Most networks: no IA context, the internet one is attached with */
++static
++void
++test_context_internet(
++    void)
++{
++    test_context_setup(TRUE, FALSE);
++    g_assert(binder_ia_apn_context(TEST_GPRS) == &test_internet);
++}
++
++/* Verizon and the like: the IA context, never the internet one */
++static
++void
++test_context_ia(
++    void)
++{
++    test_context_setup(TRUE, TRUE);
++    g_assert(binder_ia_apn_context(TEST_GPRS) == &test_ia);
++    g_assert_cmpuint(test_lookups, == ,1);
++}
++
++/* An IA context with no APN: the network picks, it is still the one */
++static
++void
++test_context_ia_empty(
++    void)
++{
++    static struct ofono_gprs_primary_context empty_ia = { .apn = "" };
++    const struct ofono_gprs_primary_context* saved = &test_ia;
++
++    test_context_setup(TRUE, TRUE);
++    test_ia = empty_ia;
++    g_assert(binder_ia_apn_context(TEST_GPRS) == saved);
++    g_assert_cmpstr(binder_ia_apn_context(TEST_GPRS)->apn, == ,"");
++    strcpy(test_ia.apn, "IMS");
++}
++
++/* An IA context alone, the internet one not there (yet) */
++static
++void
++test_context_ia_only(
++    void)
++{
++    test_context_setup(FALSE, TRUE);
++    g_assert(binder_ia_apn_context(TEST_GPRS) == &test_ia);
++}
++
++/* Nothing to attach with: nothing is set */
++static
++void
++test_context_none(
++    void)
++{
++    test_context_setup(FALSE, FALSE);
++    g_assert(!binder_ia_apn_context(TEST_GPRS));
++    test_context_setup(TRUE, TRUE);
++    g_assert(!binder_ia_apn_context(NULL));
++    g_assert_cmpuint(test_lookups, == ,0);
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -279,6 +381,11 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("no_slot"), test_no_slot);
+     g_test_add_func(TEST_("retry"), test_retry);
+     g_test_add_func(TEST_("set_later"), test_set_later);
++    g_test_add_func(TEST_("context_internet"), test_context_internet);
++    g_test_add_func(TEST_("context_ia"), test_context_ia);
++    g_test_add_func(TEST_("context_ia_empty"), test_context_ia_empty);
++    g_test_add_func(TEST_("context_ia_only"), test_context_ia_only);
++    g_test_add_func(TEST_("context_none"), test_context_none);
+     return g_test_run();
+ }
+ 
