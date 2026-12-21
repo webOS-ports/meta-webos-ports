@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r47"
+PR = "r48"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -51,10 +51,11 @@ WAYDROID_IMAGE_RDEPENDS:mindphone = ""
 # serves a current lineage-20.0 pair for waydroid_arm64, so the OTA path is both
 # correct and maintained here, unlike the frozen HALIUM_9 line. halium-arm64 and
 # halium-arm are the generic GSI rootfs images and fall under the same rule.
-# Machine names override "halium", so the two pinned machines can opt back in.
+# tissot-halium and mido-halium were pinned to waydroid-data while upstream's
+# channel had nothing for HALIUM_9. LuneOS's own channel (waydroid-channels.cfg)
+# serves the Android 17 image for every vendor type, HALIUM_9 included, so they
+# resolve theirs at runtime too, and keep getting updates.
 WAYDROID_IMAGE_RDEPENDS:halium = ""
-WAYDROID_IMAGE_RDEPENDS:tissot-halium = "waydroid-data"
-WAYDROID_IMAGE_RDEPENDS:mido-halium = "waydroid-data"
 
 # python3-pyclip is still required: clipboard_manager.py imports it at module
 # level in 1.6.3 and gates the whole clipboard thread on the import succeeding,
@@ -207,6 +208,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-session.service \
     file://waydroid-luneos.conf.mindphone \
     file://waydroid-luneos.conf.brax3-iode \
+    file://waydroid-channels.cfg \
 "
 
 # Needs quite new kernel (probably >= 3.18) and from LuneOS supported machines
@@ -340,6 +342,10 @@ do_install() {
     # Not in WEBOS_SYSTEMD_SERVICE: that would have it enabled, and it is
     # started on demand only. See the unit.
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-init.service ${D}${systemd_system_unitdir}
+
+    # The OTA channel "waydroid init" asks for images: LuneOS's own.
+    install -d ${D}${datadir}/waydroid-extra
+    install -m 0644 ${UNPACKDIR}/waydroid-channels.cfg ${D}${datadir}/waydroid-extra/channels.cfg
 }
 
 # Device specifics for waydroid-luneos-prepare. Only machines that need one
@@ -363,6 +369,7 @@ FILES:${PN} += " \
     ${datadir}/dbus-1 \
     ${datadir}/polkit-1 \
     ${datadir}/waydroid-luneos \
+    ${datadir}/waydroid-extra/channels.cfg \
     ${prefix}/libexec \
     ${webos_applicationsdir}/Waydroid \
     ${webos_applicationsdir}/org.webosports.app.waydroid-register \
