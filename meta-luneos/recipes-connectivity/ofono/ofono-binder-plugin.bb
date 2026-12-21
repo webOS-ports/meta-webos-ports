@@ -68,10 +68,11 @@ SRC_URI = "git://github.com/mer-hybris/ofono-binder-plugin.git;branch=master;pro
            file://0054-ofono-binder-Set-the-initial-attach-APN-again-after-.patch \
            file://0055-ofono-binder-Report-an-eUICC-with-no-profile-enabled.patch \
            file://0056-ofono-binder-Attach-with-the-network-s-initial-attach.patch \
+           file://0057-ofono-binder-Give-the-modem-an-edited-initial-attach-.patch \
 "
 
 PV = "1.1.44"
-PR = "r46"
+PR = "r47"
 SRCREV = "89e78ff2faec474510c995301dd4e6b0717d6613"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
