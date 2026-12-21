@@ -17,8 +17,10 @@ WEBRUNTIME_REPO_VERSION = "158"
 # name=chromium is load-bearing, see webruntime-repo_151.inc. lfs=0: the upstream
 # tarball carries third_party/litert's prebuilt binaries as Git LFS pointers
 # with no objects behind them, and nothing here uses them.
-SRC_URI = "git://github.com/webos-ports/chromium158.git;protocol=https;branch=main;name=chromium;lfs=0"
-SRCREV = "065ca1ef193e7e23f5a7f8f5088d611c7f583599"
+SRC_URI = "git://github.com/webos-ports/chromium158.git;protocol=https;branch=herrie/low-4gb-optout-and-angle-switch;name=chromium;lfs=0"
+# herrie/low-4gb-optout-and-angle-switch, pull request #7
+# on top of main; back to main once it is merged.
+SRCREV = "13177a80356e39d0788eeddd774b7452ad326b97"
 
 # The prebuilt toolchains below are too big for GitHub (100 MiB per file), so
 # they stay out of the repo and come from the release tarball of the same
@@ -83,14 +85,9 @@ do_configure:prepend() {
     ln -sfn ${STAGING_BINDIR_NATIVE}/ninja ${S}/depot_tools/ninja
 }
 
-# A device whose GPU driver can only map buffers below 4GB (Adreno 4xx on a
-# 3.10 kgsl) opts out of the low 4GB reservation with
-# /etc/webruntime/no-low-4gb-reservation; the machine layer installs it.
-SRC_URI:append:halium = " \
-    file://158/0001-Halium-let-a-device-opt-out-of-the-low-4GB-reservation.patch \
-"
-
-# The browser shell (Atlas) follows the per-device ANGLE switch WebAppMgr
-# already reads (WAM_USE_ANGLE=1 in /etc/wam/devices/<device>.conf, from the
-# wam recipe), so the browser gets WebGL wherever web apps do.
-SRC_URI += "file://158/0002-webOS-browser-shell-follow-the-per-device-ANGLE-switch.patch"
+# In the repository now (pull request #7): a device whose GPU driver can only
+# map buffers below 4GB (Adreno 4xx on a 3.10 kgsl) opts out of the low 4GB
+# reservation with /etc/webruntime/no-low-4gb-reservation, which the machine
+# layer installs; and the browser shell (Atlas) follows the per-device ANGLE
+# switch WebAppMgr already reads (WAM_USE_ANGLE=1 in
+# /etc/wam/devices/<device>.conf, from the wam recipe).
