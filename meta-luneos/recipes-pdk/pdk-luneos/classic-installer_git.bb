@@ -56,11 +56,21 @@ CLASSIC_SHA256='${CLASSIC_SHA256}'
 CLASSIC_SIZE='${CLASSIC_SIZE}'
 CLASSIC_PDK_RUN='/opt/pdk/pdk-run'
 EOF
+
+    # Descriptor for extras-confirm, the one shared download prompt.
+    install -d ${D}${datadir}/proprietary-extras
+    mb=$(expr \( ${CLASSIC_SIZE} + 999999 \) / 1000000)
+    cat > ${D}${datadir}/proprietary-extras/classic.conf <<EOF
+TITLE='Palm OS apps'
+ENABLE_PREF='enableLegacyClassic'
+CONFIRM_PREF='classicDownloadConfirmed'
+SIZE_MB='$mb'
+EOF
 }
 
 FILES:${PN} = " \
     ${bindir}/classic-install ${bindir}/classic-install-ifenabled \
-    ${libexecdir}/classic ${sysconfdir}/classic \
+    ${libexecdir}/classic ${sysconfdir}/classic ${datadir}/proprietary-extras/classic.conf \
     ${systemd_system_unitdir}/classic-install.service ${systemd_system_unitdir}/classic-install.path \
 "
 CONFFILES:${PN} = "${sysconfdir}/classic/sources.conf"
@@ -71,5 +81,5 @@ CONFFILES:${PN} = "${sysconfdir}/classic/sources.conf"
 # pdk-installer's download brings.
 RDEPENDS:${PN} = " \
     python3-core python3-crypt python3-io python3-json python3-netclient python3-threading \
-    luna-service2 org.webosports.app.progress pdk-installer \
+    luna-service2 org.webosports.app.progress pdk-installer proprietary-extras-confirm \
 "
