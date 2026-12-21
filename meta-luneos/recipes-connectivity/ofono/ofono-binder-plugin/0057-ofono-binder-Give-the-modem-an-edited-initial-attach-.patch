@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Mon, 21 Dec 2026 08:57:31 +0100
+Subject: [PATCH] [ofono-binder] Give the modem an edited initial attach APN
+
+The gprs settings handler only looked at whether an initial attach APN
+was needed at all, so an edited, added or removed internet or IA context
+reached the modem once the radio came back on or oFono was restarted.
+Remember what the modem was last told to attach with, and when one of
+those contexts changes, look once at idle (ResetContexts removes and
+adds every context) and tell it again only if the request it would get
+is different: the APN, credentials, protocol or authentication method.
+
+The handler fires now that oFono (LuneOS 0198) and ofono-ext pass the
+gprs settings changes on.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/binder_ia_apn.c            | 23 ++++++++++++++
+ src/binder_ia_apn.h            |  6 ++++
+ src/binder_network.c           | 46 ++++++++++++++++++++++++++++
+ unit/unit_ia_apn/unit_ia_apn.c | 56 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 131 insertions(+)
+
+diff --git a/src/binder_ia_apn.c b/src/binder_ia_apn.c
+index 3946ba1..8bfd3c5 100644
+--- a/src/binder_ia_apn.c
++++ b/src/binder_ia_apn.c
+@@ -145,6 +145,29 @@ binder_ia_apn_context(
+         OFONO_GPRS_CONTEXT_TYPE_INTERNET);
+ }
+ 
++/*
++ * Whether two contexts make the same initial attach request: what goes
++ * into it is the APN, the credentials, the protocol and the authentication
++ * method, so a new name, MMS setting or context id does not count.
++ */
++gboolean
++binder_ia_apn_same(
++    const struct ofono_gprs_primary_context* a,
++    const struct ofono_gprs_primary_context* b)
++{
++    if (a == b) {
++        return TRUE;
++    } else if (!a || !b) {
++        return FALSE;
++    } else {
++        return !strcmp(a->apn, b->apn) &&
++            !strcmp(a->username, b->username) &&
++            !strcmp(a->password, b->password) &&
++            a->proto == b->proto &&
++            a->auth_method == b->auth_method;
++    }
++}
++
+ /*
+  * Local Variables:
+  * mode: C
+diff --git a/src/binder_ia_apn.h b/src/binder_ia_apn.h
+index dcb83c7..bee4226 100644
+--- a/src/binder_ia_apn.h
++++ b/src/binder_ia_apn.h
+@@ -77,6 +77,12 @@ binder_ia_apn_context(
+     struct ofono_gprs* gprs)
+     BINDER_INTERNAL;
+ 
++gboolean
++binder_ia_apn_same(
++    const struct ofono_gprs_primary_context* a,
++    const struct ofono_gprs_primary_context* b)
++    BINDER_INTERNAL;
++
+ #endif /* BINDER_IA_APN_H */
+ 
+ /*
+diff --git a/src/binder_network.c b/src/binder_network.c
+index df7533c..e91ed77 100644
+--- a/src/binder_network.c
++++ b/src/binder_network.c
+@@ -53,6 +53,7 @@
+ typedef enum binder_network_timer {
+     TIMER_SET_RAT_HOLDOFF,
+     TIMER_FORCE_CHECK_PREF_MODE,
++    TIMER_CHECK_IA_APN,
+     TIMER_COUNT
+ } BINDER_NETWORK_TIMER;
+ 
+@@ -157,6 +158,9 @@ typedef struct binder_network_object {
+     gboolean remember_ia_apn;
+     gboolean force_ia_apn;
+     char* ia_apn_digest;
++    /* What the modem was last told to attach with */
++    struct ofono_gprs_primary_context ia_apn_sent;
++    gboolean ia_apn_sent_valid;
+     struct ofono_network_operator operator;
+     gboolean assert_rat;
+     gboolean force_gsm_when_radio_off;
+@@ -1086,6 +1090,9 @@ binder_network_set_initial_attach_apn(
+     char* digest = self->remember_ia_apn ?
+         binder_network_ia_apn_digest(self, ctx) : NULL;
+ 
++    self->ia_apn_sent = *ctx;
++    self->ia_apn_sent_valid = TRUE;
++
+     if (digest && !self->force_ia_apn &&
+         binder_ia_apn_is_set(self->watch->path, digest)) {
+         /*
+@@ -1153,6 +1160,44 @@ binder_network_check_initial_attach_apn(
+     binder_network_try_set_initial_attach_apn(self);
+ }
+ 
++/*
++ * The settings of the initial attach context changed, or it was added or
++ * removed. One look once oFono is done (ResetContexts removes and adds
++ * every context), and the modem is told again only where what it attaches
++ * with is now different. Before, an edited APN reached it only once the
++ * radio came back on or oFono was restarted.
++ */
++static
++gboolean
++binder_network_check_ia_apn_change(
++    gpointer user_data)
++{
++    BinderNetworkObject* self = THIS(user_data);
++    const struct ofono_gprs_primary_context* ctx =
++        binder_ia_apn_context(self->watch->gprs);
++
++    self->timer[TIMER_CHECK_IA_APN] = 0;
++    if (ctx && self->ia_apn_sent_valid &&
++        !binder_ia_apn_same(&self->ia_apn_sent, ctx) &&
++        binder_network_need_initial_attach_apn(self)) {
++        DBG_(self, "initial attach apn changed to \"%s\"", ctx->apn);
++        self->set_initial_attach_apn = TRUE;
++        binder_network_try_set_initial_attach_apn(self);
++    }
++    return G_SOURCE_REMOVE;
++}
++
++static
++void
++binder_network_ia_apn_changed(
++    BinderNetworkObject* self)
++{
++    if (!self->timer[TIMER_CHECK_IA_APN]) {
++        self->timer[TIMER_CHECK_IA_APN] =
++            g_idle_add(binder_network_check_ia_apn_change, self);
++    }
++}
++
+ static
+ void
+ binder_network_reset_initial_attach_apn(
+@@ -1700,6 +1745,7 @@ binder_network_watch_gprs_settings_cb(
+     if (type == OFONO_GPRS_CONTEXT_TYPE_INTERNET ||
+         type == OFONO_GPRS_CONTEXT_TYPE_IA) {
+         binder_network_check_initial_attach_apn(self);
++        binder_network_ia_apn_changed(self);
+     }
+ }
+ 
+diff --git a/unit/unit_ia_apn/unit_ia_apn.c b/unit/unit_ia_apn/unit_ia_apn.c
+index aa19960..3d5de31 100644
+--- a/unit/unit_ia_apn/unit_ia_apn.c
++++ b/unit/unit_ia_apn/unit_ia_apn.c
+@@ -368,6 +368,60 @@ test_context_none(
+     g_assert_cmpuint(test_lookups, == ,0);
+ }
+ 
++/*==========================================================================*
++ * same
++ *==========================================================================*/
++
++static
++void
++test_same_request(
++    void)
++{
++    struct ofono_gprs_primary_context a, b;
++
++    memset(&a, 0, sizeof(a));
++    g_strlcpy(a.apn, "vzwims", sizeof(a.apn));
++    g_strlcpy(a.username, "user", sizeof(a.username));
++    g_strlcpy(a.password, "secret", sizeof(a.password));
++    a.proto = OFONO_GPRS_PROTO_IPV4V6;
++    a.auth_method = OFONO_GPRS_AUTH_METHOD_CHAP;
++    b = a;
++
++    /* What does not go into the request does not count */
++    b.cid = a.cid + 3;
++    g_assert(binder_ia_apn_same(&a, &b));
++    g_assert(binder_ia_apn_same(&a, &a));
++    g_assert(binder_ia_apn_same(NULL, NULL));
++}
++
++static
++void
++test_same_differs(
++    void)
++{
++    struct ofono_gprs_primary_context a, b;
++
++    memset(&a, 0, sizeof(a));
++    g_strlcpy(a.apn, "vzwims", sizeof(a.apn));
++    a.proto = OFONO_GPRS_PROTO_IPV4V6;
++
++    b = a; g_strlcpy(b.apn, "vzwinternet", sizeof(b.apn));
++    g_assert(!binder_ia_apn_same(&a, &b));
++    b = a; b.apn[0] = 0;   /* empty: the network picks */
++    g_assert(!binder_ia_apn_same(&a, &b));
++    g_assert(!binder_ia_apn_same(&b, &a));
++    b = a; g_strlcpy(b.username, "u", sizeof(b.username));
++    g_assert(!binder_ia_apn_same(&a, &b));
++    b = a; g_strlcpy(b.password, "p", sizeof(b.password));
++    g_assert(!binder_ia_apn_same(&a, &b));
++    b = a; b.proto = OFONO_GPRS_PROTO_IP;
++    g_assert(!binder_ia_apn_same(&a, &b));
++    b = a; b.auth_method = OFONO_GPRS_AUTH_METHOD_PAP;
++    g_assert(!binder_ia_apn_same(&a, &b));
++    g_assert(!binder_ia_apn_same(&a, NULL));
++    g_assert(!binder_ia_apn_same(NULL, &a));
++}
++
+ int main(int argc, char* argv[])
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -386,6 +440,8 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("context_ia_empty"), test_context_ia_empty);
+     g_test_add_func(TEST_("context_ia_only"), test_context_ia_only);
+     g_test_add_func(TEST_("context_none"), test_context_none);
++    g_test_add_func(TEST_("same_request"), test_same_request);
++    g_test_add_func(TEST_("same_differs"), test_same_differs);
+     return g_test_run();
+ }
+ 
+-- 
+2.53.0
+

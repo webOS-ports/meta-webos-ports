@@ -18,11 +18,11 @@ DEPENDS = "ofono glib-2.0 dbus libglibutil"
 # every assumption this package makes about oFono's internals.
 PV = "1.0-1+git"
 PE = "2"
-PR = "r1"
+PR = "r2"
 # herrie/missing-data-sim-grace, pull request #2
 # on top of master; back to master once it is merged.
 WEBOS_GIT_PARAM_BRANCH = "herrie/missing-data-sim-grace"
-SRCREV = "5e80ae342686152dbf7dece11e2b0e096f95896e"
+SRCREV = "29308b24ac0efc3f67f026b532742ed40b16ccdb"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
