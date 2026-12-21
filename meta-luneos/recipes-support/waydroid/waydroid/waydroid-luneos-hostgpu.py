@@ -31,7 +31,8 @@ fragment: the driver asks for the mapper through its own libhidlbase, which
 only searches /vendor and needs the mapper declared. The host's media profiles
 are hidden as well, as Android 13 reads vendor_extra/etc first and aborts on a
 newer file. A 64-bit-only host gets the image's 32-bit ANGLE under its EGL
-name, so 32-bit processes still have GLES (in software).
+name, so 32-bit processes still have GLES (in software). An image as new as
+the host's vendor needs no view, but it gets that ANGLE all the same.
 
 Everything is built from the host's files on the device: nothing of the host's
 is shipped. A key over the host vendor build and the images says when it has
@@ -50,7 +51,7 @@ import struct
 import subprocess
 import sys
 
-VERSION = 1
+VERSION = 2
 HOST = "/vendor"
 WORK = "/var/lib/waydroid"
 LAYER = WORK + "/host-vendor.d"
@@ -341,16 +342,34 @@ def build(host, layer, overlay_new, names, llndk, image_hw):
     return mappers
 
 
-def angle_for_32bit(overlay_new, vendor_img, egl, vulkan):
-    """32-bit GLES for a host with no 32-bit driver: the image's ANGLE."""
+def angle_for_32bit(overlay_new, system_img, vendor_img, egl, vulkan):
+    """32-bit GLES for a host with no 32-bit driver: the image's ANGLE.
+
+    An Android 13 vendor image has ANGLE in its own lib/egl. Android 17 keeps
+    it in the system image's /system/lib instead, where the EGL loader, which
+    looks in the vendor's lib/egl, does not find it: those copies go into the
+    vendor overlay's lib, which the vendor's EGL namespace searches, and the
+    links in lib/egl point there. Their dependencies are all LLNDK.
+    """
     if not egl:
         return
+    gles = ("EGL", "GLESv1_CM", "GLESv2")
     lib_egl = image_list(vendor_img, "/lib/egl")
     lib_hw = image_list(vendor_img, "/lib/hw")
     links = {}
-    if all("lib%s_angle.so" % g in lib_egl for g in ("EGL", "GLESv1_CM", "GLESv2")):
-        for g in ("EGL", "GLESv1_CM", "GLESv2"):
+    if all("lib%s_angle.so" % g in lib_egl for g in gles):
+        for g in gles:
             links["vendor/lib/egl/lib%s_%s.so" % (g, egl)] = "lib%s_angle.so" % g
+    elif all(image_list(system_img, "/system/lib").get("lib%s_angle.so" % g) for g in gles):
+        os.makedirs(os.path.join(overlay_new, "vendor/lib"), exist_ok=True)
+        for g in gles:
+            name = "lib%s_angle.so" % g
+            dest = os.path.join(overlay_new, "vendor/lib", name)
+            debugfs(system_img, "dump /system/lib/%s %s" % (name, dest))
+            if not os.path.isfile(dest) or os.path.getsize(dest) == 0:
+                raise Error("could not copy %s out of %s" % (name, system_img))
+            os.chmod(dest, 0o644)
+            links["vendor/lib/egl/lib%s_%s.so" % (g, egl)] = "../" + name
     if vulkan and "vulkan.pastel.so" in lib_hw:
         links["vendor/lib/hw/vulkan.%s.so" % vulkan] = "vulkan.pastel.so"
     for rel, target in links.items():
@@ -407,9 +426,16 @@ def ours(overlay):
             continue
         for n in os.listdir(full):
             p = os.path.join(full, n)
-            if os.path.islink(p) and re.match(r"^(lib(EGL|GLESv1_CM|GLESv2)_angle"
+            if os.path.islink(p) and re.match(r"^(\.\./)?(lib(EGL|GLESv1_CM|GLESv2)_angle"
                                               r"|vulkan\.pastel)\.so$", os.readlink(p)):
                 found.append(os.path.join(d, n))
+    # The copies the links above point at, when the image keeps ANGLE in
+    # /system/lib: nothing else puts an ANGLE library into the vendor's lib.
+    lib = os.path.join(overlay, "vendor/lib")
+    for n in os.listdir(lib) if os.path.isdir(lib) else []:
+        if re.match(r"^lib(EGL|GLESv1_CM|GLESv2)_angle\.so$", n) and \
+                os.path.isfile(os.path.join(lib, n)):
+            found.append(os.path.join("vendor/lib", n))
     hw = os.path.join(overlay, "vendor/lib64/hw")
     for n in os.listdir(hw) if os.path.isdir(hw) else []:
         p = os.path.join(hw, n)
@@ -466,41 +492,56 @@ def setup(a):
         if not os.path.isfile(p):
             raise Error("%s is missing" % p)
     # An image as new as the host's vendor has no VNDK either and resolves the
-    # host's libraries as the host does: it takes the real /vendor.
+    # host's libraries as the host does: it takes the real /vendor, with no
+    # view. Its 32-bit processes still need GLES on a 64-bit-only host: the
+    # image's ANGLE as below. Without it the BraX3 (Android 16 vendor, no
+    # 32-bit EGL) ran Waydroid's Android 17 with a 32-bit zygote that aborted
+    # at every start ("couldn't find an OpenGL ES implementation") and took
+    # system_server down with it, every 30 s.
     image_sdk = re.search(r"^ro\.build\.version\.sdk=(\d+)$",
                           image_read(system_img, "/system/build.prop"), re.M)
     host_sdk = getprop("ro.vendor.build.version.sdk")
-    if image_sdk and host_sdk.isdigit() and int(image_sdk.group(1)) >= int(host_sdk):
+    view = not (image_sdk and host_sdk.isdigit() and
+                int(image_sdk.group(1)) >= int(host_sdk))
+    if os.path.isdir(os.path.join(a.host, "lib/egl")):
+        if view:
+            raise Error("the host has a 32-bit EGL; only 64-bit hosts are handled")
         if os.path.exists(a.state) or mounted(a.view):
             teardown(a)
             log("Android %s image on a %s vendor: host vendor view taken away"
                 % (image_sdk.group(1), host_sdk))
         return 0
-    if os.path.isdir(os.path.join(a.host, "lib/egl")):
-        raise Error("the host has a 32-bit EGL; only 64-bit hosts are handled")
     egl, vulkan = getprop("ro.hardware.egl"), getprop("ro.hardware.vulkan")
 
     key = hashlib.sha256("\n".join([
-        str(VERSION), getprop("ro.vendor.build.fingerprint"),
+        str(VERSION), "view" if view else "angle",
+        getprop("ro.vendor.build.fingerprint"),
         file_key(system_img), file_key(vendor_img),
         file_key(os.path.join(a.host, "lib64/egl"))]).encode()).hexdigest()
     state = load_state(a.state)
-    if state.get("key") != key or not os.path.isdir(a.layer):
-        names, llndk, image_hw = container_names(system_img, vendor_img)
+    if state.get("key") != key or (view and not os.path.isdir(a.layer)):
         layer_new, overlay_new = a.layer + ".new", a.layer + ".overlay"
         for d in (layer_new, overlay_new):
             if os.path.isdir(d):
                 shutil.rmtree(d)
             os.makedirs(d)
-        build(a.host, layer_new, overlay_new, names, llndk, image_hw)
-        angle_for_32bit(overlay_new, vendor_img, egl, vulkan)
+        if view:
+            names, llndk, image_hw = container_names(system_img, vendor_img)
+            build(a.host, layer_new, overlay_new, names, llndk, image_hw)
+        angle_for_32bit(overlay_new, system_img, vendor_img, egl, vulkan)
 
         if mounted(a.view):
             run("umount", a.view)
+            if not view:
+                log("Android %s image on a %s vendor: host vendor view taken away"
+                    % (image_sdk.group(1), host_sdk))
         remove_overlay_files(a.overlay, state.get("overlay", []))
         if os.path.isdir(a.layer):
             shutil.rmtree(a.layer)
-        os.rename(layer_new, a.layer)
+        if view:
+            os.rename(layer_new, a.layer)
+        else:
+            shutil.rmtree(layer_new)
         files = list_files(overlay_new)
         # Recorded before they are put in place, so that an interrupted run
         # still knows what to take away.
@@ -513,7 +554,7 @@ def setup(a):
             os.rename(src, dest)
         shutil.rmtree(overlay_new)
         save_state(a.state, {"key": key, "overlay": files})
-    if not mounted(a.view):
+    if view and not mounted(a.view):
         os.makedirs(a.view, exist_ok=True)
         run("mount", "-t", "overlay", "overlay", "-o",
             "ro,lowerdir=%s:%s" % (a.layer, a.host), a.view)
