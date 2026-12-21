@@ -1,0 +1,296 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] gprs: tell watchers when a context's settings change
+
+The modem plugins hand the network the attach APN, and before they had
+no way to learn that it was edited, added or removed, so a change only
+reached the modem once oFono was restarted or the radio came back on.
+Sailfish oFono emits __ofono_watch_gprs_settings_changed() for this
+from inside its fork; ofono-ext, which carries that watch out of tree,
+cannot be called from oFono, so oFono offers a watch that ofono-ext
+registers on and passes on.
+
+__ofono_gprs_add_settings_watch()/__ofono_gprs_remove_settings_watch():
+the callback gets the type and the settings of a context that was
+changed (APN, username, password, protocol, authentication or type),
+added (D-Bus, provisioning, a context the network activated) or
+removed; settings is NULL where the context is gone or no longer of
+that type, so a watcher looks the current one up.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [LuneOS: for the out-of-tree ofono-ext]
+---
+ src/gprs.c  | 80 +++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/ofono.h | 16 +++++++++++
+ 2 files changed, 96 insertions(+)
+
+diff --git a/src/gprs.c b/src/gprs.c
+index 58c9d5e..fab7105 100644
+--- a/src/gprs.c
++++ b/src/gprs.c
+@@ -72,6 +72,7 @@ struct ofono_gprs {
+ 	void *driver_data;
+ 	struct ofono_atom *atom;
+ 	unsigned int spn_watch;
++	struct ofono_watchlist *settings_watches;
+ };
+ 
+ struct ipv4_settings {
+@@ -962,6 +963,33 @@ static void pri_read_settings_callback(const struct ofono_error *error,
+ 					"Active", DBUS_TYPE_BOOLEAN, &value);
+ }
+ 
++/*
++ * Tells whoever watches the settings, such as the modem plugin through
++ * ofono-ext, that a context of this type was changed, added or removed.
++ * settings is NULL where the context is gone or no longer of the type.
++ */
++static void gprs_settings_changed(struct ofono_gprs *gprs,
++				enum ofono_gprs_context_type type,
++				const struct ofono_gprs_primary_context *settings)
++{
++	GSList *l;
++
++	if (gprs->settings_watches == NULL)
++		return;
++
++	for (l = gprs->settings_watches->items; l; l = l->next) {
++		struct ofono_watchlist_item *item = l->data;
++		ofono_gprs_settings_notify_cb_t notify = item->notify;
++
++		notify(gprs, type, settings, item->notify_data);
++	}
++}
++
++static void pri_settings_changed(struct pri_context *ctx)
++{
++	gprs_settings_changed(ctx->gprs, ctx->type, &ctx->context);
++}
++
+ static DBusMessage *pri_set_apn(struct pri_context *ctx, DBusConnection *conn,
+ 				DBusMessage *msg, const char *apn)
+ {
+@@ -988,6 +1016,7 @@ static DBusMessage *pri_set_apn(struct pri_context *ctx, DBusConnection *conn,
+ 					OFONO_CONNECTION_CONTEXT_INTERFACE,
+ 					"AccessPointName",
+ 					DBUS_TYPE_STRING, &apn);
++	pri_settings_changed(ctx);
+ 
+ 	return NULL;
+ }
+@@ -1018,6 +1047,7 @@ static DBusMessage *pri_set_username(struct pri_context *ctx,
+ 					OFONO_CONNECTION_CONTEXT_INTERFACE,
+ 					"Username",
+ 					DBUS_TYPE_STRING, &username);
++	pri_settings_changed(ctx);
+ 
+ 	return NULL;
+ }
+@@ -1048,6 +1078,7 @@ static DBusMessage *pri_set_password(struct pri_context *ctx,
+ 					OFONO_CONNECTION_CONTEXT_INTERFACE,
+ 					"Password",
+ 					DBUS_TYPE_STRING, &password);
++	pri_settings_changed(ctx);
+ 
+ 	return NULL;
+ }
+@@ -1057,6 +1088,7 @@ static DBusMessage *pri_set_type(struct pri_context *ctx, DBusConnection *conn,
+ {
+ 	GKeyFile *settings = ctx->gprs->settings;
+ 	enum ofono_gprs_context_type context_type;
++	enum ofono_gprs_context_type old_type;
+ 
+ 	if (gprs_context_string_to_type(type, &context_type) == FALSE)
+ 		return __ofono_error_invalid_format(msg);
+@@ -1064,6 +1096,7 @@ static DBusMessage *pri_set_type(struct pri_context *ctx, DBusConnection *conn,
+ 	if (ctx->type == context_type)
+ 		return dbus_message_new_method_return(msg);
+ 
++	old_type = ctx->type;
+ 	ctx->type = context_type;
+ 
+ 	if (settings) {
+@@ -1077,6 +1110,9 @@ static DBusMessage *pri_set_type(struct pri_context *ctx, DBusConnection *conn,
+ 					OFONO_CONNECTION_CONTEXT_INTERFACE,
+ 					"Type", DBUS_TYPE_STRING, &type);
+ 
++	gprs_settings_changed(ctx->gprs, old_type, NULL);
++	pri_settings_changed(ctx);
++
+ 	return NULL;
+ }
+ 
+@@ -1105,6 +1141,7 @@ static DBusMessage *pri_set_proto(struct pri_context *ctx,
+ 	ofono_dbus_signal_property_changed(conn, ctx->path,
+ 					OFONO_CONNECTION_CONTEXT_INTERFACE,
+ 					"Protocol", DBUS_TYPE_STRING, &str);
++	pri_settings_changed(ctx);
+ 
+ 	return NULL;
+ }
+@@ -1221,6 +1258,7 @@ static DBusMessage *pri_set_auth_method(struct pri_context *ctx,
+ 					OFONO_CONNECTION_CONTEXT_INTERFACE,
+ 					"AuthenticationMethod",
+ 					DBUS_TYPE_STRING, &str);
++	pri_settings_changed(ctx);
+ 
+ 	return NULL;
+ }
+@@ -2027,6 +2065,7 @@ static struct pri_context *add_context(struct ofono_gprs *gprs,
+ 	}
+ 
+ 	gprs->contexts = g_slist_append(gprs->contexts, context);
++	pri_settings_changed(context);
+ 
+ 	return context;
+ }
+@@ -2094,6 +2133,7 @@ void ofono_gprs_cid_activated(struct ofono_gprs  *gprs, unsigned int cid,
+ 					OFONO_CONNECTION_CONTEXT_INTERFACE,
+ 					"AccessPointName",
+ 					DBUS_TYPE_STRING, &apn);
++		pri_settings_changed(pri_ctx);
+ 	}
+ 
+ 	gc->driver->read_settings(gc, cid, pri_read_settings_callback, pri_ctx);
+@@ -2170,6 +2210,7 @@ static void gprs_deactivate_for_remove(const struct ofono_error *error,
+ 	struct pri_context *ctx = data;
+ 	struct ofono_gprs *gprs = ctx->gprs;
+ 	DBusConnection *conn = ofono_dbus_get_connection();
++	enum ofono_gprs_context_type type;
+ 	char *path;
+ 	const char *atompath;
+ 	dbus_bool_t value;
+@@ -2198,9 +2239,11 @@ static void gprs_deactivate_for_remove(const struct ofono_error *error,
+ 
+ 	/* Make a backup copy of path for signal emission below */
+ 	path = l_strdup(ctx->path);
++	type = ctx->type;
+ 
+ 	context_dbus_unregister(ctx);
+ 	gprs->contexts = g_slist_remove(gprs->contexts, ctx);
++	gprs_settings_changed(gprs, type, NULL);
+ 
+ 	__ofono_dbus_pending_reply(&gprs->pending,
+ 				dbus_message_new_method_return(gprs->pending));
+@@ -2217,6 +2260,7 @@ static DBusMessage *gprs_remove_context(DBusConnection *conn,
+ {
+ 	struct ofono_gprs *gprs = data;
+ 	struct pri_context *ctx;
++	enum ofono_gprs_context_type type;
+ 	const char *path;
+ 	const char *atompath;
+ 
+@@ -2253,8 +2297,10 @@ static DBusMessage *gprs_remove_context(DBusConnection *conn,
+ 	}
+ 
+ 	DBG("Unregistering context: %s", ctx->path);
++	type = ctx->type;
+ 	context_dbus_unregister(ctx);
+ 	gprs->contexts = g_slist_remove(gprs->contexts, ctx);
++	gprs_settings_changed(gprs, type, NULL);
+ 
+ 	g_dbus_send_reply(conn, msg, DBUS_TYPE_INVALID);
+ 
+@@ -2484,6 +2530,7 @@ static void provision_context_of_type(const struct provision_db_entry *ap,
+ 	}
+ 
+ 	gprs->contexts = g_slist_append(gprs->contexts, context);
++	pri_settings_changed(context);
+ }
+ 
+ /*
+@@ -2597,6 +2644,7 @@ static unsigned int gprs_missing_types(struct ofono_gprs *gprs)
+ static void remove_non_active_context(struct ofono_gprs *gprs,
+ 				struct pri_context *ctx, DBusConnection *conn)
+ {
++	enum ofono_gprs_context_type type;
+ 	char *path;
+ 	const char *atompath;
+ 
+@@ -2607,9 +2655,11 @@ static void remove_non_active_context(struct ofono_gprs *gprs,
+ 
+ 	/* Make a backup copy of path for signal emission below */
+ 	path = l_strdup(ctx->path);
++	type = ctx->type;
+ 
+ 	context_dbus_unregister(ctx);
+ 	gprs->contexts = g_slist_remove(gprs->contexts, ctx);
++	gprs_settings_changed(gprs, type, NULL);
+ 
+ 	atompath = __ofono_atom_get_path(gprs->atom);
+ 	g_dbus_emit_signal(conn, atompath, OFONO_CONNECTION_MANAGER_INTERFACE,
+@@ -3187,6 +3237,9 @@ static void gprs_remove(struct ofono_atom *atom)
+ 
+ 	g_slist_free(gprs->context_drivers);
+ 
++	__ofono_watchlist_free(gprs->settings_watches);
++	gprs->settings_watches = NULL;
++
+ 	if (gprs->driver && gprs->driver->remove)
+ 		gprs->driver->remove(gprs);
+ 
+@@ -3198,8 +3251,35 @@ OFONO_DEFINE_ATOM_CREATE(gprs, OFONO_ATOM_TYPE_GPRS, {
+ 	atom->netreg_status = -1;
+ 	atom->used_pids = l_uintset_new(MAX_CONTEXTS);
+ 	atom->used_cids = l_uintset_new_from_range(1, MAX_CONTEXTS - 1);
++	atom->settings_watches = __ofono_watchlist_new(g_free);
+ })
+ 
++unsigned int __ofono_gprs_add_settings_watch(struct ofono_gprs *gprs,
++				ofono_gprs_settings_notify_cb_t notify,
++				void *data, ofono_destroy_func destroy)
++{
++	struct ofono_watchlist_item *item;
++
++	if (gprs == NULL || notify == NULL || gprs->settings_watches == NULL)
++		return 0;
++
++	item = g_new0(struct ofono_watchlist_item, 1);
++	item->notify = notify;
++	item->destroy = destroy;
++	item->notify_data = data;
++
++	return __ofono_watchlist_add_item(gprs->settings_watches, item);
++}
++
++gboolean __ofono_gprs_remove_settings_watch(struct ofono_gprs *gprs,
++						unsigned int id)
++{
++	if (gprs == NULL || gprs->settings_watches == NULL || id == 0)
++		return FALSE;
++
++	return __ofono_watchlist_remove_item(gprs->settings_watches, id);
++}
++
+ static void netreg_watch(struct ofono_atom *atom,
+ 				enum ofono_atom_watch_condition cond,
+ 				void *data)
+diff --git a/src/ofono.h b/src/ofono.h
+index d22209c..49c5c40 100644
+--- a/src/ofono.h
++++ b/src/ofono.h
+@@ -367,6 +367,22 @@ gboolean __ofono_call_settings_is_busy(struct ofono_call_settings *cs);
+ #include <ofono/phonebook.h>
+ #include <ofono/gprs.h>
+ #include <ofono/gprs-context.h>
++
++/*
++ * A context of this type was changed, added or removed; settings is NULL
++ * where it is gone or no longer of the type. For ofono-ext's watch, which
++ * passes it on to the modem plugins.
++ */
++typedef void (*ofono_gprs_settings_notify_cb_t)(struct ofono_gprs *gprs,
++				enum ofono_gprs_context_type type,
++				const struct ofono_gprs_primary_context *settings,
++				void *data);
++
++unsigned int __ofono_gprs_add_settings_watch(struct ofono_gprs *gprs,
++				ofono_gprs_settings_notify_cb_t notify,
++				void *data, ofono_destroy_func destroy);
++gboolean __ofono_gprs_remove_settings_watch(struct ofono_gprs *gprs,
++						unsigned int id);
+ #include <ofono/radio-settings.h>
+ #include <ofono/audio-settings.h>
+ #include <ofono/ctm.h>
+-- 
+2.53.0
+
