@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # oe-core's ofono_2.19.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r24"
+PR = "r25"
 
 # The modem stack differs per machine class. The default is the mainline
 # kernel stack; a Halium device instead drives its modem through
@@ -140,6 +140,7 @@ SRC_URI:append = " \
   file://0195-sim-ignore-a-SIM-refresh-while-no-card-is-present.patch \
   file://0196-gprs-provision-the-access-point-the-modem-attaches-w.patch \
   file://0197-unit-test-provisioning-the-access-point-to-attach-wi.patch \
+  file://0198-gprs-tell-watchers-when-a-context-s-settings-change.patch \
 "
 
 # The XCAP access point of each network, which oFono's own provider data
