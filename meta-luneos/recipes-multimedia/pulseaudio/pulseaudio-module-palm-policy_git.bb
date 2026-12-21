@@ -20,12 +20,13 @@ RDEPENDS:${PN} = "pulseaudio-server"
 PV = "15.0+git"
 PE = "1"
 PR = "r1"
-SRCREV = "6dd04ce19eb356da006bfdeaf85a09c4665619d4"
+# herrie/palm-policy-reconnect-and-move, pull request #7 (take audiod's new
+# connection; skip streams being moved) on top of webOS-ports/webOS-OSE
+# 6dd04ce1. Back to webOS-ports/webOS-OSE once #7 is merged.
+SRCREV = "96cc646d8b1cbadfcd3a2725a61e05462526e545"
 
-SRC_URI = "git://github.com/webOS-ports/pulseaudio-webos.git;branch=webOS-ports/webOS-OSE;protocol=https \
+SRC_URI = "git://github.com/webOS-ports/pulseaudio-webos.git;branch=herrie/palm-policy-reconnect-and-move;protocol=https \
     file://Makefile \
-    file://0001-module-palm-policy-take-audiod-s-new-connection-instead-of-spinning.patch \
-    file://0002-module-palm-policy-skip-streams-that-are-being-moved.patch \
 "
 
 inherit pkgconfig
