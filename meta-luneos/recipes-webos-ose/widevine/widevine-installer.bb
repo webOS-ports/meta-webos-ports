@@ -61,6 +61,10 @@ ARCHS='aarch64 arm64'
 EOF
 }
 
+# The descriptor installed above lands under ${datadir}/proprietary-extras, which
+# the default FILES does not cover; ship it the way classic.conf and mojo.conf are.
+FILES:${PN} += "${datadir}/proprietary-extras/widevine.conf"
+
 # Tools the on-device script uses: curl (download), ar (split the .deb), tar + xz
 # (unpack it). luna-send, used by the opt-in wrapper, is part of the base system.
 # org.webosports.app.progress shows the download in the notification list.
