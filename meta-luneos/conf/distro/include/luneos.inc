@@ -331,12 +331,16 @@ WEBOS_LS2_CONF_VALIDATE_SKIP_GROUP = " \
 # and takes effect where the service is installed; it grants nothing elsewhere.
 # This is what is left after every name was checked against its provider, so a
 # name that appears here is not a misspelling:
+#   camera.operation, .query      com.webos.service.camera (left out where the
+#                                 machine has no camera, e.g. mindphone)
 #   eink.operation                org.webosports.service.eink (mp01)
-#   faceunlock.identify, .query   luneos-faced (front-facing camera)
+#   faceunlock.identify,          luneos-faced (front-facing camera)
+#   .operation, .query
 #   filemanager-service.operation org.webosports.app.filemanager (no image): the
 #                                 fallback of a Documents ipk without its service
 #   fingerprint.identify          webos-fingerprint-adapter (MACHINE_FEATURES
 #                                 fingerprint), once herrie/identify-group is in
+#   fingerprint.lockout           webos-fingerprint-adapter, as above
 #   fingerprint.operation         webos-fingerprint-adapter, as above
 #   fmradio.operation             org.webosports.service.fmradio (MACHINE_FEATURES
 #                                 fm-radio): the Music app's FM radio
@@ -345,11 +349,15 @@ WEBOS_LS2_CONF_VALIDATE_SKIP_GROUP = " \
 #   office.operation              org.webosports.service.office (no image yet):
 #                                 Documents uses LibreOffice when it is installed
 WEBOS_LS2_CONF_VALIDATE_SKIP_GROUP += " \
+    camera.operation \
+    camera.query \
     eink.operation \
     faceunlock.identify \
+    faceunlock.operation \
     faceunlock.query \
     filemanager-service.operation \
     fingerprint.identify \
+    fingerprint.lockout \
     fingerprint.operation \
     fmradio.operation \
     killswitch.query \
