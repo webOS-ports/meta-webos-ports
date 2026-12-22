@@ -12,8 +12,9 @@ SECTION = "webos/frameworks"
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
-SRC_URI = "git://github.com/webOS-ports/legacy-compat.git;protocol=https;branch=master"
-SRCREV = "e7da61aa50873d0ad160eb553fb1f9ff4a1313c2"
+# herrie/extras-confirm until https://github.com/webOS-ports/legacy-compat/pull/1 is merged
+SRC_URI = "git://github.com/webOS-ports/legacy-compat.git;protocol=https;branch=herrie/extras-confirm"
+SRCREV = "28984350e9d92cd55e583ab712da78104b456dd0"
 PV = "1.0.0+git"
 # The Mojo it downloads is set by mojo-framework-srcrev.inc, not by this recipe's own SRCREV, so
 # a new Mojo leaves PV as it was: PR goes up with each Mojo pin, or devices never see the change.

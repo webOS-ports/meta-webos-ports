@@ -17,7 +17,9 @@ RDEPENDS:${PN} += " \
 PE = "7"
 PV = "0.6-0+git"
 
-SRCREV = "3ac499328809d32d538f0e33ec31ad55e6f4ff6e"
+# herrie/client-window-size until https://github.com/webOS-ports/luna-next-cardshell/pull/555 is merged
+WEBOS_GIT_PARAM_BRANCH = "herrie/client-window-size"
+SRCREV = "59fe4509ea9cb8abc56147cb31089d9d3a654556"
 PR = "r3"
 
 inherit webos_ports_repo
