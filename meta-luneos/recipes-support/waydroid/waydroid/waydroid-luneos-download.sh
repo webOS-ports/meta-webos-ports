@@ -118,6 +118,36 @@ _wd_alert() {
         > "$WAYDROID_RUN/alert"
 }
 
+# What "waydroid init --plan" gave as the reason it failed, from its output: the
+# last line that names an error, without the time and level before it.
+_wd_plan_error() {
+    sed 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null |
+        sed -n 's/^.*\(ERROR\|[A-Za-z]*Error\): *//p' | tail -n 1
+}
+
+_wd_offline() {
+    _wd_luna com.palm.connectionmanager/getStatus '{}' |
+        grep -q '"isInternetConnectionAvailable" *: *false'
+}
+
+# That reason as something the user can act on. Only a phone that is offline is
+# told to connect: the other failures looked the same, and sent people with
+# good Wi-Fi looking for a fault that was not theirs.
+_wd_plan_message() {
+    if _wd_offline; then
+        echo "Waydroid downloads Android the first time it starts. Connect to the internet and try again."
+        return
+    fi
+    case "$1" in
+        *"OTA channel: "*)
+            _f=${1#*OTA channel: }
+            _f=${_f%%,*}
+            echo "Android isn't available to download for this phone right now (${_f##*/}). Try again later." ;;
+        "") echo "Waydroid couldn't check the Android download. Try again." ;;
+        *) echo "Waydroid couldn't check the Android download: $1" ;;
+    esac
+}
+
 # Puts the download of one system type to the user.
 #
 #   _wd_ask VANILLA|MICROG|GAPPS
@@ -138,10 +168,11 @@ _wd_ask() {
            echo "${WAYDROID_VENDOR_TYPE:-}")
     if ! WAYDROID_VENDOR_TYPE=$_vt \
             /usr/bin/waydroid init --plan "$_plan" -s "$(_wd_ota_type "$_sys")" \
-            >/dev/null 2>&1 ||
+            >"$WAYDROID_RUN/plan.log" 2>&1 ||
             [ ! -s "$_plan" ]; then
-        log "could not work out the download"
-        _wd_toast "Waydroid downloads Android the first time it starts. Connect to the internet and try again."
+        _why=$(_wd_plan_error "$WAYDROID_RUN/plan.log")
+        log "could not work out the download: ${_why:-no reason given}"
+        _wd_toast "$(_wd_plan_message "$_why")"
         return 1
     fi
 
