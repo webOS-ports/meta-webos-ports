@@ -116,6 +116,47 @@ if ! _is_true "$(_pref widevineDownloadConfirmed)"; then
     exit 0
 fi
 
+# --- is this a good moment? ----------------------------------------------------
+# A download that did not get through exits with 75, and widevine-install.service
+# runs this again later (RestartForceExitStatus). $RUN/retry holds how many
+# failed and on which network. A retry does not move to mobile data by itself:
+# on Wi-Fi the download was confirmed without asking, so nobody agreed to that.
+EX_RETRY=75
+MAX_TRIES=10
+_conn() {
+    _luna com.palm.connectionmanager/getStatus '{}' | python3 -I -c '
+import json, sys
+try:
+    n = json.load(sys.stdin)
+    if n.get("isInternetConnectionAvailable") is False:
+        print("none")
+    elif n.get("wifi", {}).get("state") == "connected":
+        print("wifi")
+    elif n.get("wan", {}).get("connected") is True:
+        print("mobile")
+    else:
+        print("unknown")
+except (ValueError, AttributeError):
+    print("unknown")' 2>/dev/null
+}
+_retry_later() {
+    mkdir -p "$RUN" 2>/dev/null || true
+    echo "$tries $1" > "$RUN/retry"
+    exit "$EX_RETRY"
+}
+tries=0; net=""
+[ -r "$RUN/retry" ] && read -r tries net < "$RUN/retry"
+case "$tries" in ''|*[!0-9]*) tries=0 ;; esac
+conn=$(_conn)
+if [ "$conn" = none ]; then
+    log "no internet connection; trying again later"
+    _retry_later "${net:-wifi}"
+fi
+if [ "$conn" = mobile ] && [ -n "$net" ] && [ "$net" != mobile ]; then
+    log "on mobile data now; waiting for Wi-Fi"
+    _retry_later "$net"
+fi
+
 # --- download (with progress) + install --------------------------------------
 mkdir -p "$RUN" 2>/dev/null || true
 if ! mkdir "$RUN/lock" 2>/dev/null; then
@@ -147,8 +188,12 @@ done
 wait "$cpid"; rc=$?
 if [ "$rc" -ne 0 ] || [ ! -s chrome.deb ]; then
     _state failed -1 "Download failed" 0 "$total"
-    _toast "Could not download streaming DRM. Check your connection; it will try again."
-    log "download failed (rc=$rc)"; exit 1
+    tries=$((tries + 1))
+    [ "$tries" -eq 1 ] && _toast "Could not download streaming DRM. Check your connection; it will try again."
+    log "download failed (try $tries): curl exit $rc"
+    [ "$tries" -lt "$MAX_TRIES" ] && _retry_later "$conn"
+    rm -f "$RUN/retry"
+    exit 1
 fi
 
 log "extracting Widevine CDM"
@@ -171,6 +216,7 @@ if [ -f "$SRC/LICENSE" ]; then cp "$SRC/LICENSE" "$WV_DIR/LICENSE"; chmod 0644 "
 
 _close_alert
 _state done 100 "" "$total" "$total"
+rm -f "$RUN/retry"
 ver="$(sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' "$WV_DIR/manifest.json" 2>/dev/null | head -n 1)"
 _toast "Streaming DRM is ready. Restart the browser to watch Netflix and other protected video."
 log "done (CDM ${ver:-unknown})"
