@@ -13,14 +13,12 @@ inherit allarch
 inherit webos_filesystem_paths
 inherit webos_system_bus
 
-# NOTE: this fetches github.com/webOS-ports/org.webosports.service.communityaccount,
-# which does not exist upstream yet. The service currently lives only in a local
-# checkout committed at the SRCREV below (a real commit, not a placeholder).
-# Push that repo to the webOS-ports org before building an image from this branch.
 PV = "1.0.0+git"
 PE = "1"
-SRCREV = "9ea6ddde567b1034915dc5ee35ac92e363849673"
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
+SRCREV = "0aa31fef5ec67c91b186b43d2c8afc7bcaa79d6d"
+# codepoet80's no-device-id-no-account until
+# https://github.com/webOS-ports/org.webosports.service.communityaccount/pull/3 is merged
+SRC_URI = "git://github.com/codepoet80/org.webosports.service.communityaccount.git;protocol=https;branch=no-device-id-no-account"
 
 CLEANBROKEN = "1"
 
