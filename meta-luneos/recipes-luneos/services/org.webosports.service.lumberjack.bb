@@ -18,10 +18,7 @@ LUNEOS_SYSTEMD_SERVICE = "${PN}.service"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 WEBOS_REPO_NAME = "lumberjack"
-# herrie/role-luna-send-only, pull request #8
-# on top of webOS-ports/webOS-OSE; back to webOS-ports/webOS-OSE once it is merged.
-WEBOS_GIT_PARAM_BRANCH = "herrie/role-luna-send-only"
-SRCREV = "a5997b273c4a92423e3f36ea2e732d4cbd35d608"
+SRCREV = "b9638e27547a5c18e08373c3e9a88a304fa77414"
 
 WEBOS_SYSTEM_BUS_SKIP_DO_TASKS = "1"
 WEBOS_SYSTEM_BUS_FILES_LOCATION = "${S}/files/sysbus"

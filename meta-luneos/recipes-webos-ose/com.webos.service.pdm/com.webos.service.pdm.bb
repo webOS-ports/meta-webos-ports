@@ -18,14 +18,11 @@ RDEPENDS:${PN} = "fuse-utils hdparm gphoto2 gphotofs sdparm gptfdisk-sgdisk e2fs
 
 RDEPENDS:${PN} += "${VIRTUAL-RUNTIME_pdm-plugin}"
 
-# herrie/persistent-alsa-control, pull request #7
-# on top of webOS-ports/webOS-OSE; back to webOS-ports/webOS-OSE once it is merged.
-WEBOS_GIT_PARAM_BRANCH = "herrie/persistent-alsa-control"
-SRCREV = "2dc5fb14c5265f983378c3010363c49b35cf10c6"
+SRCREV = "9102cd1ab5055e2a88406b230564e1c630b06857"
 
 PV = "1.0.1-88"
 
-PR = "r20"
+PR = "r21"
 
 inherit webos_component
 inherit webos_cmake

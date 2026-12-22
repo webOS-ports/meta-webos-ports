@@ -18,14 +18,11 @@ DEPENDS = "pulseaudio pulseaudio-pulsecore-private-headers alsa-lib"
 RDEPENDS:${PN} = "pulseaudio-server"
 
 PV = "15.0+git"
-PE = "1"
+PE = "2"
 PR = "r1"
-# herrie/palm-policy-reconnect-and-move, pull request #7 (take audiod's new
-# connection; skip streams being moved) on top of webOS-ports/webOS-OSE
-# 6dd04ce1. Back to webOS-ports/webOS-OSE once #7 is merged.
-SRCREV = "96cc646d8b1cbadfcd3a2725a61e05462526e545"
+SRCREV = "0fe59c3bbad94277f9604585c310d3f272da601a"
 
-SRC_URI = "git://github.com/webOS-ports/pulseaudio-webos.git;branch=herrie/palm-policy-reconnect-and-move;protocol=https \
+SRC_URI = "git://github.com/webOS-ports/pulseaudio-webos.git;branch=webOS-ports/webOS-OSE;protocol=https \
     file://Makefile \
 "
 
