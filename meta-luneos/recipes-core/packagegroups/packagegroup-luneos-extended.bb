@@ -529,6 +529,11 @@ RDEPENDS:${PN}:append:rpi = " waydroid"
 # "wvbridgectl install && wvbridgectl enable".
 RDEPENDS:${PN}:append:halium = " luneos-widevine-bridge"
 
+# luneos-keymint-bridge: bring the Halium container's hardware-backed KeyMint
+# into Waydroid's keystore2 in place of the software keymaster. Installs off;
+# enable it per device with "kmbridgectl install && kmbridgectl enable".
+RDEPENDS:${PN}:append:halium = " luneos-keymint-bridge"
+
 # Google's software Widevine CDM, which Netflix and every unlisted site use (the
 # bridge handles only its own site list). LuneOS ships only the installer; the
 # CDM itself is fetched from Google on the device when the owner opts in at First
