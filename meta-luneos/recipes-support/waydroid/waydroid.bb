@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r50"
+PR = "r51"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -181,6 +181,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0028-lxc-images-take-the-host-s-vendor-from-a-prepared-vi.patch \
     file://0036-lxc-tell-binder-when-the-container-is-frozen.patch \
     file://0037-lxc-read-the-VINTF-fragments-of-the-host-Android-s-APEXes.patch \
+    file://0038-seccomp-refuse-PTRACE_TRACEME-as-Android-s-SELinux-does.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://org.lineageos.platform-notification-fix.jar;unpack=0 \
     file://services-flagsecure-fix.jar;unpack=0 \
