@@ -5,13 +5,10 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7ca
 
 DEPENDS = "glib-2.0 luna-service2 json-c qtbase libxcrypt"
 
-PE = "2"
+PE = "3"
 PV = "1.0.0+git"
 PR = "r1"
-# herrie/fingerprint-lockout-after-passcode, pull request #7
-# on top of master; back to master once it is merged.
-WEBOS_GIT_PARAM_BRANCH = "herrie/fingerprint-lockout-after-passcode"
-SRCREV = "d78205a1e54a037e8de11c136d722a28b1e1d03a"
+SRCREV = "09b8921d71a6f31c6906245fbff22fea273bc8a7"
 
 WEBOS_SYSTEM_BUS_SKIP_DO_TASKS = ""
 

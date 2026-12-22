@@ -15,17 +15,15 @@ inherit webos_application
 inherit webos_tweaks
 inherit webos_app
 
-PE = "5"
+PE = "6"
 PV = "0.1.1-0+git"
 PR = "r1"
 
-# herrie/default-voice-modem, pull request #117 (dial on oFono's default voice
-# modem) on top of master 8010f5a5, which has #91 (post-dial pause), #92
-# (video calls), #106 (call duration in seconds), #107 (supplementary services
-# read only when asked) and #108 (VoLTE for calls over IMS). Back to master
-# once #117 is merged.
-WEBOS_GIT_PARAM_BRANCH = "herrie/default-voice-modem"
-SRCREV = "51ef5df4ddb82a53a715a4f7a7f43846e5625267"
+# master, which has pull requests #91 (post-dial pause), #92 (video calls),
+# #106 (count a call's duration in seconds), #107 (supplementary services read
+# only when asked), #108 (VoLTE for calls over IMS) and #117 (dial on oFono's
+# default voice modem).
+SRCREV = "03bd3eb3130157d4f2bc2330316bb759e76428bc"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
