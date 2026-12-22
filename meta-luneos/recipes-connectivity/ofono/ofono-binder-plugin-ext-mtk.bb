@@ -15,11 +15,13 @@ inherit pkgconfig
 # Needs libhybris for the Android properties
 COMPATIBLE_MACHINE = "^halium$"
 
-# The last branch of the stack proposed to FuriLabs (their #3 to #11)
-SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=pr/08-hidl-1x-2x-readme;protocol=https \
-           file://0001-mtk_ims_call-tell-oFono-when-the-other-party-holds-a.patch \
-"
-SRCREV = "6520e658d1e2d893bdcde3607dd3506c14752418"
+# luneos: the stack proposed to FuriLabs (their #3 to #11) as written against
+# this oFono's IMS API (get_registration_technology, BINDER_EXT_CALL_FLAG_IWLAN),
+# plus the Wi-Fi call flag and the remote hold. pr/08-hidl-1x-2x-readme, the
+# branch of FuriLabs #11, went back to an earlier version for their API, so it
+# no longer has 6520e658, which this recipe built until now.
+SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=luneos;protocol=https"
+SRCREV = "f6ff5dbb900bda66a23dddec44703e7e3d2f6bf6"
 
 PV = "1.2.3+git"
 PR = "r3"
