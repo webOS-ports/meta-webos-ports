@@ -43,6 +43,8 @@ POLL=5
 MAX_MISSES=3
 # Bound on a single launch attempt, before it is treated as failed.
 LAUNCH_TIMEOUT=45
+# Seconds Android gets to finish booting.
+BOOT_TIMEOUT=360
 
 log() { echo "waydroid-app${PKG:+ $PKG}: $*"; }
 
@@ -211,6 +213,46 @@ systemctl is-active --quiet waydroid-luneos-session.service ||
 closing=0
 cleaned=0
 
+# An entry in the notification list while Android starts. The shell takes the
+# loading card away after 20 seconds without a window, and Android's first boot
+# takes minutes, with nothing on screen to say so. Only after BOOT_ROW_DELAY:
+# an app opening on a running Android is there before that.
+BOOT_ROW=$WAYDROID_RUN/boot.json
+BOOT_ROW_DELAY=20
+row_pid=""
+
+boot_row_write() {
+    _wd_json state "$1" title "Starting Android" detail "This can take a few minutes" \
+        icon "$WAYDROID_ICON" percent @-1 pid "@$$" > "$BOOT_ROW.$$" &&
+        mv -f "$BOOT_ROW.$$" "$BOOT_ROW"
+}
+
+boot_row_start() {
+    mkdir -p "$WAYDROID_RUN"
+    (
+        trap - TERM INT EXIT
+        sleep "$BOOT_ROW_DELAY"
+        boot_row_write active &&
+            _wd_luna com.webos.applicationManager/launch "$(_wd_json \
+                id org.webosports.app.progress \
+                params "@$(_wd_json state "$BOOT_ROW")")" >/dev/null
+    ) &
+    row_pid=$!
+}
+
+boot_row_end() {
+    [ -n "$row_pid" ] || return 0
+    kill "$row_pid" 2>/dev/null
+    wait "$row_pid" 2>/dev/null
+    row_pid=""
+    rm -f "$BOOT_ROW.$$"
+    # Another launch's entry is left to that launch.
+    [ "$(_wd_field "$BOOT_ROW" pid)" = "$$" ] && boot_row_write "done"
+    return 0
+}
+
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
 # Runs on the way out, whichever way that is.
 #
 # This used to be wired to TERM and INT only, so it did not run when the script
@@ -245,6 +287,7 @@ cleanup() {
 run_cleanup() {
     [ "$cleaned" -eq 1 ] && return 0
     cleaned=1
+    boot_row_end
     # Not force-stopped as well when the warm launcher took the close. A tap
     # on a running app's icon makes SAM close this instance and launch a new
     # one, and a force-stop landing after that launch killed the app just
@@ -302,27 +345,32 @@ launch_once() {
     fi
 }
 
+boot_row_start
 if ! launch_once; then
     log "launch did not take; waiting for Android to finish booting"
-    i=0
+    # By the clock, not by counting passes: a read takes anything from no time
+    # to WPROP_TIMEOUT, and one that failed at once was counted as if it had
+    # taken all of it, which ended the wait long before the time was up.
+    # The first boot took 143 s on tissot.
+    boot_limit=$(($(uptime_s) + BOOT_TIMEOUT))
     booted=0
-    while [ "$i" -lt 240 ] && [ "$closing" -eq 0 ]; do
+    while [ "$(uptime_s)" -lt "$boot_limit" ] && [ "$closing" -eq 0 ]; do
         if [ "$(wprop sys.boot_completed)" = "1" ]; then
             booted=1
             break
         fi
-        # wprop already spent up to WPROP_TIMEOUT seconds when Android is not up.
-        i=$((i + WPROP_TIMEOUT + 2))
         sleep 2
     done
     if [ "$booted" -ne 1 ]; then
         log "Android did not finish booting"
+        boot_row_end
         [ "$closing" -eq 0 ] && waydroid_luneos_manage_menu "Waydroid" \
             "Android is taking too long to start. Restart it, or reinstall it: your Android apps and their data stay."
         exit 1
     fi
     if ! launch_once; then
         log "launch failed"
+        boot_row_end
         waydroid_luneos_manage_menu "Waydroid" \
             "Android started, but ${PKG:-it} didn't open. Restart Android, or reinstall it: your Android apps and their data stay."
         exit 1
@@ -357,6 +405,7 @@ while [ "$i" -lt 60 ] && [ "$closing" -eq 0 ]; do
     i=$((i + 2))
     sleep 2
 done
+boot_row_end
 
 # Held open while Android is showing anything, rather than while this
 # particular app is the one in front. In single-window mode only one Android
