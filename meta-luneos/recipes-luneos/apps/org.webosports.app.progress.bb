@@ -23,4 +23,7 @@ SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 FILES:${PN} += " \
     ${webos_applicationsdir}/org.webosports.app.progress \
+    ${datadir}/luna-service2/roles.d/org.webosports.app.progress.app.json \
+    ${datadir}/luna-service2/manifests.d/org.webosports.app.progress.manifest.json \
+    ${datadir}/luna-service2/client-permissions.d/org.webosports.app.progress.perm.json \
 "
