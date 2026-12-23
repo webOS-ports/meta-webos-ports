@@ -6,4 +6,4 @@
 PDK_GIT_REPO ?= "git://github.com/webOS-ports/pdk-luneos.git"
 PDK_GIT_BRANCH ?= "main"
 SRC_URI = "${PDK_GIT_REPO};protocol=https;branch=${PDK_GIT_BRANCH}"
-SRCREV = "c5b5e9a66114f43b18f90e2ce32a13d801ed5ea5"
+SRCREV = "2e08be7f86d637cb8744e54af3114e7b053ea569"
