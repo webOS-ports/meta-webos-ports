@@ -15,16 +15,16 @@ inherit pkgconfig
 # Needs libhybris for the Android properties
 COMPATIBLE_MACHINE = "^halium$"
 
-# luneos: the stack proposed to FuriLabs (their #3 to #11) as written against
-# this oFono's IMS API (get_registration_technology, BINDER_EXT_CALL_FLAG_IWLAN),
-# plus the Wi-Fi call flag and the remote hold. pr/08-hidl-1x-2x-readme, the
-# branch of FuriLabs #11, went back to an earlier version for their API, so it
-# no longer has 6520e658, which this recipe built until now.
+# luneos: the stack proposed to FuriLabs (their #4 to #11) on top of their
+# forky branch, which has the UBports work of #3 since they rebuilt it. It is
+# the same commit as pr/08-hidl-1x-2x-readme, the branch of FuriLabs #11, but
+# that one is rebased whenever the pull requests are. When luneos is rebased
+# too, bump SRCREV with it: a commit on no branch can't be fetched.
 SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=luneos;protocol=https"
-SRCREV = "f6ff5dbb900bda66a23dddec44703e7e3d2f6bf6"
+SRCREV = "e01c34a5785f85b8b5251fd156d1e2893eea2785"
 
 PV = "1.2.3+git"
-PR = "r3"
+PR = "r4"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "
