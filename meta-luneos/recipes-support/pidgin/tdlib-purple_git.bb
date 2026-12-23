@@ -24,6 +24,7 @@ SRC_URI += " \
     file://0010-webOS-hand-the-Messaging-app-received-files-file-URI.patch \
     file://0011-webOS-name-who-a-forward-is-from-whatever-it-came-fr.patch \
     file://0012-webOS-remove-a-deleted-account-s-store-again.patch \
+    file://0013-webOS-a-chat-muted-by-the-default-for-its-kind-is-mu.patch \
 "
 SRCREV_upstream = "80f3efbee4867828e14e23a5a1b27b8cbc8cbe0c"
 
