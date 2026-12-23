@@ -1,0 +1,278 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] webOS: a chat muted by the default for its kind is muted too
+
+Telegram mutes a chat either by a setting of its own or by the default
+for all private chats, groups or channels, which a chat with no setting
+of its own follows (use_default_mute_for). Only the first was given to
+the transport as the buddy list's "muted" flag, so a group muted by the
+default for groups still raised a notification for each message.
+
+TDLib tells the defaults in updateScopeNotificationSettings, at start
+and when they change; no update comes for the chats that follow them.
+They are now kept, looked up for a chat that follows them, and every
+chat's flag is worked out again when one changes. A chat's own setting
+still wins, muted or not.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [webOS specific]
+
+---
+ account-data.cpp         | 33 +++++++++++++++++
+ account-data.h           |  8 +++++
+ td-client.cpp            | 22 ++++++++----
+ test/libpurple-mock.cpp  |  2 +-
+ test/supergroup-test.cpp | 92 ++++++++++++++++++++++++++++++++++++++++++++++--
+ test/supergroup-test.h   |  3 +-
+ 6 files changed, 150 insertions(+), 10 deletions(-)
+
+diff --git a/account-data.cpp b/account-data.cpp
+index 815d7d0..b3fa830 100644
+--- a/account-data.cpp
++++ b/account-data.cpp
+@@ -530,6 +530,39 @@ void TdAccountData::updateChatNotificationSettings(ChatId chatId, td::td_api::ob
+         it->second.chat->notification_settings_ = std::move(settings);
+ }
+ 
++// webOS: the scope whose defaults a chat follows, as the constructor id of a NotificationSettingsScope
++static int32_t getNotificationScope(const td::td_api::chat &chat)
++{
++    if (chat.type_) {
++        if (chat.type_->get_id() == td::td_api::chatTypeBasicGroup::ID)
++            return td::td_api::notificationSettingsScopeGroupChats::ID;
++        if (chat.type_->get_id() == td::td_api::chatTypeSupergroup::ID) {
++            return static_cast<const td::td_api::chatTypeSupergroup &>(*chat.type_).is_channel_ ?
++                   td::td_api::notificationSettingsScopeChannelChats::ID :
++                   td::td_api::notificationSettingsScopeGroupChats::ID;
++        }
++    }
++    return td::td_api::notificationSettingsScopePrivateChats::ID;
++}
++
++void TdAccountData::updateScopeNotificationSettings(const td::td_api::NotificationSettingsScope &scope,
++                                                    const td::td_api::scopeNotificationSettings &settings)
++{
++    if (settings.mute_for_ > 0)
++        m_mutedScopes.insert(scope.get_id());
++    else
++        m_mutedScopes.erase(scope.get_id());
++}
++
++bool TdAccountData::isChatMuted(const td::td_api::chat &chat) const
++{
++    if (!chat.notification_settings_)
++        return false;
++    if (chat.notification_settings_->use_default_mute_for_)
++        return m_mutedScopes.count(getNotificationScope(chat)) != 0;
++    return chat.notification_settings_->mute_for_ > 0;
++}
++
+ void TdAccountData::updateSmallChatPhoto(ChatId chatId, td::td_api::object_ptr<td::td_api::file> photo)
+ {
+     auto it = m_chatInfo.find(chatId);
+diff --git a/account-data.h b/account-data.h
+index dfb5ab8..6da5be1 100644
+--- a/account-data.h
++++ b/account-data.h
+@@ -471,6 +471,12 @@ public:
+     void updateChatReadInbox(ChatId chatId, MessageId lastRead, int32_t unreadCount);
+     void updateChatActionBar(ChatId chatId, td::td_api::object_ptr<td::td_api::ChatActionBar> actionBar);
+     void updateChatNotificationSettings(ChatId chatId, td::td_api::object_ptr<td::td_api::chatNotificationSettings> settings);
++    // webOS: the defaults for all private chats, groups or channels, which chats without a setting of
++    // their own follow
++    void updateScopeNotificationSettings(const td::td_api::NotificationSettingsScope &scope,
++                                         const td::td_api::scopeNotificationSettings &settings);
++    // webOS: whether the chat is muted, by itself or by the default for its kind
++    bool isChatMuted(const td::td_api::chat &chat) const;
+     void updateSmallChatPhoto(ChatId chatId, td::td_api::object_ptr<td::td_api::file> photo);
+     void setContacts(const td::td_api::users &users);
+     void getContactsWithNoChat(std::vector<UserId> &userIds);
+@@ -665,6 +671,8 @@ private:
+     using UserMap = std::map<UserId, UserInfo>;
+     UserMap                            m_userInfo;
+     ChatMap                            m_chatInfo;
++    // webOS: scopes (the constructor id of a NotificationSettingsScope) that are muted
++    std::set<int32_t>                  m_mutedScopes;
+     std::map<BasicGroupId, GroupInfo>  m_groups;
+     std::map<SupergroupId, SupergroupInfo>  m_supergroups;
+     std::map<SecretChatId, SecretChatPtr>   m_secretChats;
+diff --git a/td-client.cpp b/td-client.cpp
+index 41a50eb..e63083a 100644
+--- a/td-client.cpp
++++ b/td-client.cpp
+@@ -358,6 +358,21 @@ void PurpleTdClient::processUpdate(td::td_api::Object &update)
+         break;
+     }
+ 
++    case td::td_api::updateScopeNotificationSettings::ID: {
++        // webOS: all private chats, groups or channels were muted/unmuted. TDLib sends these at
++        // start and on a change, and no update for the chats that follow them.
++        auto &scopeUpdate = static_cast<td::td_api::updateScopeNotificationSettings &>(update);
++        purple_debug_misc(config::pluginId, "Incoming update: scope notification settings\n");
++        if (scopeUpdate.scope_ && scopeUpdate.notification_settings_) {
++            m_data.updateScopeNotificationSettings(*scopeUpdate.scope_, *scopeUpdate.notification_settings_);
++            std::vector<const td::td_api::chat *> chats;
++            m_data.getChats(chats);
++            for (const td::td_api::chat *chat: chats)
++                updateChatMuteState(*chat);
++        }
++        break;
++    }
++
+     case td::td_api::updateOption::ID: {
+         const td::td_api::updateOption &option = static_cast<const td::td_api::updateOption &>(update);
+         updateOption(option, m_data);
+@@ -3970,12 +3985,7 @@ void PurpleTdClient::updateChatMuteState(const td::td_api::chat &chat)
+     if (!purple_account_is_connected(m_account))
+         return;
+ 
+-    // Effective per-chat mute: the user explicitly muted THIS chat (mute_for > 0 and not deferring
+-    // to the scope default). Scope-level defaults ("mute all groups/channels") are intentionally
+-    // not considered in this version - only an explicit per-chat mute suppresses notifications.
+-    bool muted = chat.notification_settings_ &&
+-                 !chat.notification_settings_->use_default_mute_for_ &&
+-                 (chat.notification_settings_->mute_for_ > 0);
++    bool muted = m_data.isChatMuted(chat);
+ 
+     // Resolve the blist node: a buddy for a 1:1 private chat, a chat for a group/supergroup.
+     PurpleBlistNode *node = nullptr;
+diff --git a/test/libpurple-mock.cpp b/test/libpurple-mock.cpp
+index 13e5a19..9e5cad6 100644
+--- a/test/libpurple-mock.cpp
++++ b/test/libpurple-mock.cpp
+@@ -1507,7 +1507,7 @@ const char *purple_blist_node_get_string(PurpleBlistNode *node, const char *key)
+     return static_cast<const char *>(g_hash_table_lookup(node->settings, key));
+ }
+ 
+-// The webOS "muted" and "archived" flags; nothing in the tests reads them back.
++// The webOS "muted" and "archived" flags, which purple_blist_node_get_string reads back as "1" or "0".
+ void purple_blist_node_set_bool(PurpleBlistNode *node, const char *key, gboolean value)
+ {
+     g_hash_table_insert(node->settings, const_cast<char *>(key), g_strdup(value ? "1" : "0"));
+diff --git a/test/supergroup-test.cpp b/test/supergroup-test.cpp
+index 2e598eb..059a2fc 100644
+--- a/test/supergroup-test.cpp
++++ b/test/supergroup-test.cpp
+@@ -6,7 +6,8 @@ static const char *NotificationWho = " ";
+ 
+ void SupergroupTest::loginWithSupergroup(object_ptr<supergroupFullInfo> fullInfo,
+                                          object_ptr<chatMembers> recentMembers,
+-                                         object_ptr<chatMembers> administrators)
++                                         object_ptr<chatMembers> administrators,
++                                         bool isChannel)
+ {
+     if (!fullInfo)
+         fullInfo = make_object<supergroupFullInfo>();
+@@ -34,7 +35,7 @@ void SupergroupTest::loginWithSupergroup(object_ptr<supergroupFullInfo> fullInfo
+             )),
+             make_object<updateSupergroup>(makeSupergroup(groupId, make_object<chatMemberStatusMember>(), 2)),
+             make_object<updateNewChat>(makeChat(
+-                groupChatId, make_object<chatTypeSupergroup>(groupId, false), groupChatTitle,
++                groupChatId, make_object<chatTypeSupergroup>(groupId, isChannel), groupChatTitle,
+                 nullptr, 0, 0, 0
+             )),
+             makeUpdateChatListMain(groupChatId)
+@@ -1297,3 +1298,90 @@ TEST_F(SupergroupTest, MessageDeletedNotAdministrator)
+         "The message " + userFirstNames[0] + " " + userLastNames[0] + " sent at " + deletedMessageTime(date) +
+         " has been deleted", PURPLE_MESSAGE_SYSTEM, 0));
+ }
++
++static object_ptr<chatNotificationSettings> makeChatMute(bool useDefault, int32_t muteFor)
++{
++    auto settings = make_object<chatNotificationSettings>();
++    settings->use_default_mute_for_ = useDefault;
++    settings->mute_for_ = muteFor;
++    return settings;
++}
++
++static object_ptr<updateScopeNotificationSettings> makeScopeMute(object_ptr<NotificationSettingsScope> scope,
++                                                                 int32_t muteFor)
++{
++    auto settings = make_object<scopeNotificationSettings>();
++    settings->mute_for_ = muteFor;
++    return make_object<updateScopeNotificationSettings>(std::move(scope), std::move(settings));
++}
++
++static std::string mutedFlag(PurpleAccount *account, const std::string &chatName)
++{
++    PurpleChat *chat = purple_blist_find_chat(account, chatName.c_str());
++    const char *flag = chat ? purple_blist_node_get_string(&chat->node, "muted") : nullptr;
++    return flag ? flag : "";
++}
++
++// A group follows the default for groups, and no other, unless it has a setting of its own
++TEST_F(SupergroupTest, WebosMutedByScopeDefault)
++{
++    loginWithSupergroup();
++    tgl.update(make_object<updateChatNotificationSettings>(groupChatId, makeChatMute(true, 0)));
++    ASSERT_EQ("0", mutedFlag(account, groupChatPurpleName));
++
++    tgl.update(makeScopeMute(make_object<notificationSettingsScopePrivateChats>(), 1000));
++    tgl.update(makeScopeMute(make_object<notificationSettingsScopeChannelChats>(), 1000));
++    ASSERT_EQ("0", mutedFlag(account, groupChatPurpleName));
++
++    tgl.update(makeScopeMute(make_object<notificationSettingsScopeGroupChats>(), 1000));
++    ASSERT_EQ("1", mutedFlag(account, groupChatPurpleName));
++
++    // Its own setting wins, either way
++    tgl.update(make_object<updateChatNotificationSettings>(groupChatId, makeChatMute(false, 0)));
++    ASSERT_EQ("0", mutedFlag(account, groupChatPurpleName));
++    tgl.update(make_object<updateChatNotificationSettings>(groupChatId, makeChatMute(false, 1000)));
++    tgl.update(makeScopeMute(make_object<notificationSettingsScopeGroupChats>(), 0));
++    ASSERT_EQ("1", mutedFlag(account, groupChatPurpleName));
++
++    // Back to the default, now unmuted
++    tgl.update(make_object<updateChatNotificationSettings>(groupChatId, makeChatMute(true, 1000)));
++    ASSERT_EQ("0", mutedFlag(account, groupChatPurpleName));
++}
++
++// A broadcast channel follows the default for channels, not the one for groups
++TEST_F(SupergroupTest, WebosChannelMutedByScopeDefault)
++{
++    loginWithSupergroup(nullptr, nullptr, nullptr, true);
++    tgl.update(make_object<updateChatNotificationSettings>(groupChatId, makeChatMute(true, 0)));
++    tgl.update(makeScopeMute(make_object<notificationSettingsScopeGroupChats>(), 1000));
++    ASSERT_EQ("0", mutedFlag(account, groupChatPurpleName));
++    tgl.update(makeScopeMute(make_object<notificationSettingsScopeChannelChats>(), 1000));
++    ASSERT_EQ("1", mutedFlag(account, groupChatPurpleName));
++}
++
++// TDLib tells the defaults at login before the chats that follow them
++TEST_F(SupergroupTest, WebosScopeDefaultKnownBeforeChat)
++{
++    object_ptr<updateNewChat> newChat = standardPrivateChat(0);
++    newChat->chat_->notification_settings_ = makeChatMute(true, 0);
++    login(
++        {
++            makeScopeMute(make_object<notificationSettingsScopePrivateChats>(), 1000),
++            standardUpdateUser(0), std::move(newChat), makeUpdateChatListMain(chatIds[0])
++        },
++        make_object<users>(1, std::vector<int64_t>(1, userIds[0])),
++        make_object<chats>(1, std::vector<int64_t>(1, chatIds[0])),
++        {
++            std::make_unique<AddBuddyEvent>(purpleUserName(0), userFirstNames[0] + " " + userLastNames[0],
++                                            account, nullptr, nullptr, nullptr),
++        }, {},
++        {
++            std::make_unique<UserStatusEvent>(account, purpleUserName(0), PURPLE_STATUS_AWAY),
++            std::make_unique<AccountSetAliasEvent>(account, selfFirstName + " " + selfLastName),
++            std::make_unique<ShowAccountEvent>(account)
++        }
++    );
++    PurpleBuddy *buddy = purple_find_buddy(account, purpleUserName(0).c_str());
++    ASSERT_NE(nullptr, buddy);
++    ASSERT_STREQ("1", purple_blist_node_get_string(&buddy->node, "muted"));
++}
+diff --git a/test/supergroup-test.h b/test/supergroup-test.h
+index d765207..28efec2 100644
+--- a/test/supergroup-test.h
++++ b/test/supergroup-test.h
+@@ -12,7 +12,8 @@ protected:
+ 
+     void loginWithSupergroup(object_ptr<supergroupFullInfo> fullInfo = nullptr,
+                              object_ptr<chatMembers> recentMembers = nullptr,
+-                             object_ptr<chatMembers> administrators = nullptr);
++                             object_ptr<chatMembers> administrators = nullptr,
++                             bool isChannel = false);
+     // A member's message received, which opens the conversation if it is the first
+     void receiveMemberMessage(int64_t messageId, unsigned userIndex, int32_t date, bool first);
+ };
