@@ -16,7 +16,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 # NOTE: the repository is currently private; an anonymous CI/Jenkins fetch will
 # fail until it is made public or a deploy key is configured for this layer.
 SRC_URI = "git://github.com/webOS-ports/luneos-keymint-bridge.git;protocol=https;branch=main"
-SRCREV = "a565e881c101bce3b83c86912580a50fd646f5c5"
+SRCREV = "b35acfab95c251cb84ad69da918c3ec404290087"
 PV = "0.1+git${SRCPV}"
 
 # The bridge drives the Android container and Waydroid at runtime, so it only
