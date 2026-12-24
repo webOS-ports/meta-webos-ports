@@ -12,7 +12,7 @@ PV = "0.15.2+git"
 # epoch is what sensorfw-conf's RREPLACES tells the packages before the split
 # by: their versions differ only in the git hash, which does not sort.
 PE = "2"
-PR = "r1"
+PR = "r2"
 SRCREV = "a1af4b071b7f7de2c95233ad886c6652afbb1c6e"
 DEPENDS = "qtbase luna-sysmgr-common luna-service2 json-c glib-2.0"
 
@@ -23,6 +23,7 @@ SRC_URI = " \
     file://0005-compasschain-link-the-sibling-libraries-it-calls.patch \
     file://0007-sensormanager-never-block-the-main-thread-on-a-full-.patch \
     file://0008-sensord-Handle-local-socket-errors-with-Qt-5.15-and.patch \
+    file://0009-hybris-ignore-events-from-a-sensor-that-is-not-in-us.patch \
 "
 
 do_configure:prepend() {
