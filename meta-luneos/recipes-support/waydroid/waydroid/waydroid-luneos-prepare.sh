@@ -15,7 +15,6 @@ WAYDROID_IMAGES_DIR="${WAYDROID_IMAGES_DIR:-}"
 WAYDROID_HOST_HAL_LIBS="${WAYDROID_HOST_HAL_LIBS:-}"
 WAYDROID_HOST_GPU="${WAYDROID_HOST_GPU:-}"
 WAYDROID_VENDOR_TYPE="${WAYDROID_VENDOR_TYPE:-}"
-WAYDROID_NO_HOST_GNSS="${WAYDROID_NO_HOST_GNSS:-}"
 
 log() { echo "waydroid-prepare: $*"; }
 
@@ -906,30 +905,59 @@ enable_hce() {
     log "HCE enabled: RF tech constrained to NFC-A/B in the container"
 }
 
-# ------------------------------------------------------------- the host's GNSS
+# ------------------------------------------------------------- GNSS
 #
-# The HALIUM images look up the HIDL HALs named in /system/etc/hosthals.xml on
-# the host's hwbinder (dev/host_hwbinder), android.hardware.gnss among them. On
-# the BraX3 the host's MediaTek GNSS HAL registers HIDL GNSS 1.0 to 2.1 there,
-# so Android's system_server took it, and its AGnssRil.setCallback never
-# returned: the GNSS init blocked android.fg, and the watchdog restarted
-# system_server about every 100 s (Android 17 image, 21 Dec 2026). A Pixel
-# host registers no HIDL GNSS, so there the lookup finds nothing and Android
-# simply has no GNSS. Machines that set WAYDROID_NO_HOST_GNSS=1 get an overlay
-# copy of the image's list without it: Android then locates by network only.
-drop_host_gnss() {
-    out=/var/lib/waydroid/overlay/system/etc/hosthals.xml
-    marker="<!-- Written by waydroid-luneos-prepare: the image's list without the host's GNSS (WAYDROID_NO_HOST_GNSS). -->"
-    ours=0
-    [ -f "$out" ] && grep -qF "$marker" "$out" && ours=1
-    if [ "$WAYDROID_NO_HOST_GNSS" != 1 ]; then
-        [ "$ours" = 1 ] && rm -f "$out" && log "Android uses the host's GNSS again"
-        return 0
+# LuneOS's location service owns the GPS. The session serves Android its own
+# GNSS HAL (android.hardware.gnss.IGnss/default, AIDL V2) and feeds it from
+# that service (gnss_provider in waydroid.cfg, "auto" by default).
+#
+# Two overlay files make Android use it:
+#
+# - a VINTF fragment declaring the AIDL HAL. Android waits for a declared GNSS
+#   HAL without a timeout (waitForVintfService), so the declaration belongs
+#   here, next to the session that serves it, and not in the image. It is left
+#   out when gnss_provider is "none".
+#
+# - a copy of the image's /system/etc/hosthals.xml without android.hardware.gnss.
+#   The HALIUM images otherwise look the HIDL GNSS HAL up on the host's
+#   hwbinder too. On MediaTek hosts (BraX3, Q25) Android took the host's HAL,
+#   whose AGnssRil.setCallback then never returned, and the watchdog restarted
+#   system_server every 70-100 s. It also kept the GPS from LuneOS.
+serve_gnss() {
+    cfg=/var/lib/waydroid/waydroid.cfg
+    provider=$(sed -n 's/^gnss_provider[[:space:]]*=[[:space:]]*//p' "$cfg" 2>/dev/null)
+
+    vintf=/var/lib/waydroid/overlay/vendor/etc/vintf/manifest/luneos-gnss.xml
+    # Declared and not served, Android would wait for it forever.
+    if [ ! -d /usr/lib/waydroid/tools/services/gnss ]; then
+        [ -f "$vintf" ] && rm -f "$vintf" && log "this Waydroid serves no GNSS HAL"
+    elif [ "$provider" = none ]; then
+        [ -f "$vintf" ] && rm -f "$vintf" && log "Android has no GNSS (gnss_provider = none)"
+    elif [ ! -f "$vintf" ]; then
+        mkdir -p "$(dirname "$vintf")" || return 1
+        cat > "$vintf.new" <<'EOF' && mv "$vintf.new" "$vintf" || { rm -f "$vintf.new"; return 1; }
+<!-- Written by waydroid-luneos-prepare: the GNSS HAL the Waydroid session serves. -->
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.gnss</name>
+        <version>2</version>
+        <interface>
+            <name>IGnss</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+</manifest>
+EOF
+        log "Android gets its GNSS from the LuneOS location service"
     fi
+
+    out=/var/lib/waydroid/overlay/system/etc/hosthals.xml
+    marker="<!-- Written by waydroid-luneos-prepare: the image's list without the host's GNSS. -->"
+    ours=0
+    [ -f "$out" ] && grep -q "^<!-- Written by waydroid-luneos-prepare" "$out" && ours=1
     # Some other file there is the user's; leave it.
     [ -f "$out" ] && [ "$ours" = 0 ] && return 0
-    images=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' \
-        /var/lib/waydroid/waydroid.cfg 2>/dev/null)
+    images=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$cfg" 2>/dev/null)
     img=${images:-/var/lib/waydroid/images}/system.img
     [ -f "$img" ] || return 0
     list=$(debugfs -R "cat /system/etc/hosthals.xml" "$img" 2>/dev/null)
@@ -949,8 +977,13 @@ drop_host_gnss() {
                                      if (buf !~ /<name>android\.hardware\.gnss</) print buf }
                     next }
             { print }'
-    } > "$tmp" && mv "$tmp" "$out" || { rm -f "$tmp"; return 1; }
-    [ "$ours" = 1 ] || log "Android does not take the host's GNSS (WAYDROID_NO_HOST_GNSS)"
+    } > "$tmp" || { rm -f "$tmp"; return 1; }
+    if [ -f "$out" ] && cmp -s "$tmp" "$out"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    mv "$tmp" "$out" || { rm -f "$tmp"; return 1; }
+    log "Android does not take the host's GNSS HAL"
 }
 
 rc=0
@@ -964,7 +997,7 @@ disable_external_camera || rc=1
 disable_camera_provider || rc=1
 enable_hce          || rc=1
 apply_flagsecure_fix || rc=1
-drop_host_gnss      || rc=1
+serve_gnss          || rc=1
 
 # refresh_container_config runs "waydroid upgrade -o", which regenerates
 # waydroid_base.prop from scratch. Every append below therefore has to happen
