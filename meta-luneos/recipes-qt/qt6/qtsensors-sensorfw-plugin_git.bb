@@ -23,7 +23,11 @@ inherit webos_ports_repo
 inherit qt6-cmake
 inherit webos_cmake
 
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE};"
+SRC_URI = " \
+    ${WEBOS_PORTS_GIT_REPO_COMPLETE}; \
+    file://0001-Never-hold-up-the-application-for-sensorfwd.patch \
+    file://0002-Name-the-lid-types-by-their-class.patch \
+"
 
 do_install:append() {
     if [ "${sysconfdir}" != "${OE_QMAKE_PATH_QT_SETTINGS}" ] ; then
