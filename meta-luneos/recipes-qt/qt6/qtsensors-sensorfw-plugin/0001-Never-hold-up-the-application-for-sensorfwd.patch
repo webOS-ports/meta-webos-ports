@@ -1,0 +1,838 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] Never hold up the application for sensorfwd
+
+All calls of the sensorfw client library wait for sensorfwd's answer, for up
+to 25 s, on the thread that starts the sensor. sensorfwd opens the hardware
+when a sensor is first requested, on the thread that answers those calls, and
+on Halium looks for the sensors HAL for 5 s before it gives up and exits.
+
+On a device without a working sensors HAL (Meizu M6T) that stopped the
+compositor each time the display came on: it starts the accelerometer then,
+and drew its first frame 5.8 to 6.5 s later, when sensorfwd had exited.
+systemd starts sensorfwd again, so the next time was the same. With sensorfwd
+masked the first frame came after 1.3 to 1.5 s.
+
+Request the sensor with a call of our own first, and use the library only once
+sensorfwd has handed it out:
+
+- a sensorfwd that answers within 200 ms per call is used right away, inside
+  start(), as before;
+- otherwise the question is asked again in the background and the sensor is
+  started when the answer comes, if it is still wanted then;
+- a sensor that is not available is left alone for 5 s, doubling up to 5
+  minutes, for the whole process: applications create their QSensor again and
+  again, and each question can cost a restart of sensorfwd.
+
+When sensorfwd is restarted, do not ask the new one to stop a session of the
+old one either.
+
+tests/tst_sensordprobe runs the accelerometer backend against a fake sensorfwd
+that works, is slow, hangs, crashes or lacks the sensor (-DBUILD_TESTS=ON).
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7f318a3..8f0a0f9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -10,6 +10,7 @@ pkg_check_modules(SENSORFW sensord-qt6 REQUIRED IMPORTED_TARGET)
+ 
+ qt_add_library(qtsensors_sensorfw MODULE
+     main.cpp
++    sensordprobe.cpp sensordprobe.h
+     sensorfwaccelerometer.cpp sensorfwaccelerometer.h
+     sensorfwals.cpp sensorfwals.h
+     sensorfwcompass.cpp sensorfwcompass.h
+@@ -35,4 +36,10 @@ target_link_libraries(qtsensors_sensorfw PUBLIC
+ 
+ install(TARGETS qtsensors_sensorfw
+         LIBRARY DESTINATION ${INSTALL_PLUGINSDIR}/sensors/)
++option(BUILD_TESTS "Build the tests" OFF)
++if(BUILD_TESTS)
++    enable_testing()
++    add_subdirectory(tests)
++endif()
++
+ install(FILES Sensors.conf DESTINATION /etc/xdg/QtProject/)
+diff --git a/sensordprobe.cpp b/sensordprobe.cpp
+new file mode 100644
+index 0000000..0da420f
+--- /dev/null
++++ b/sensordprobe.cpp
+@@ -0,0 +1,189 @@
++// Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#include "sensordprobe.h"
++
++#include <QtCore/QCoreApplication>
++#include <QtCore/QDebug>
++#include <QtDBus/QDBusConnection>
++#include <QtDBus/QDBusError>
++#include <QtDBus/QDBusMessage>
++#include <QtDBus/QDBusPendingCallWatcher>
++#include <QtDBus/QDBusPendingReply>
++#include <QtDBus/QDBusReply>
++#include <QtDBus/QDBusServiceWatcher>
++
++#include <algorithm>
++
++// How long the caller may be held up, per call. A sensorfwd that works
++// answers in a few ms.
++static const int firstAnswerMs = 200;
++// How long to wait for an answer in the background.
++static const int backgroundAnswerMs = 30000;
++// A sensor that failed is asked for again after this long, doubling each time.
++// Asking is not free: sensorfwd exits when it finds no sensors HAL.
++static const int firstRetryMs = 5000;
++static const int maxRetryMs = 300000;
++
++static QDBusMessage managerCall(const char *method, const QVariantList &arguments)
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(
++            QStringLiteral("com.nokia.SensorService"), QStringLiteral("/SensorManager"),
++            QStringLiteral("local.SensorManager"), QLatin1String(method));
++    message.setArguments(arguments);
++    message.setAutoStartService(false);
++    return message;
++}
++
++static QDBusMessage loadPluginCall(const QString &sensor)
++{
++    return managerCall("loadPlugin", { sensor });
++}
++
++static QDBusMessage requestSensorCall(const QString &sensor)
++{
++    return managerCall("requestSensor", { sensor, QCoreApplication::applicationPid() });
++}
++
++// The session was only to see whether there is one to be had.
++static void releaseSession(const QString &sensor, int session)
++{
++    QDBusConnection::systemBus().asyncCall(
++            managerCall("releaseSensor", { sensor, session, QCoreApplication::applicationPid() }));
++}
++
++SensordProbe *SensordProbe::instance()
++{
++    // Not destroyed: that would be after the application object is gone.
++    static SensordProbe *const probe = new SensordProbe;
++    return probe;
++}
++
++SensordProbe::SensordProbe()
++{
++    auto *watcher = new QDBusServiceWatcher(QStringLiteral("com.nokia.SensorService"),
++                                            QDBusConnection::systemBus(),
++                                            QDBusServiceWatcher::WatchForUnregistration, this);
++    connect(watcher, &QDBusServiceWatcher::serviceUnregistered,
++            this, &SensordProbe::sensordUnregistered);
++}
++
++SensordProbe::State SensordProbe::check(const QString &sensor)
++{
++    const Entry entry = m_entries.value(sensor);
++
++    if (entry.state == Pending || entry.state == Ready)
++        return entry.state;
++    if (entry.state == Failed && !entry.retry.hasExpired())
++        return Failed;
++
++    // Once it has failed the caller is not held up for it again.
++    if (entry.failures == 0) {
++        const State state = askNow(sensor);
++        if (state != Pending)
++            return state;
++    }
++    askInBackground(sensor);
++    return Pending;
++}
++
++// Pending when there is no answer in time.
++SensordProbe::State SensordProbe::askNow(const QString &sensor)
++{
++    QDBusConnection bus = QDBusConnection::systemBus();
++
++    const QDBusReply<bool> loaded = bus.call(loadPluginCall(sensor), QDBus::Block, firstAnswerMs);
++    if (!loaded.isValid() && loaded.error().type() == QDBusError::NoReply)
++        return Pending;
++    if (!loaded.isValid() || !loaded.value())
++        return conclude(sensor, false);
++
++    const QDBusReply<int> session = bus.call(requestSensorCall(sensor), QDBus::Block, firstAnswerMs);
++    if (!session.isValid() && session.error().type() == QDBusError::NoReply)
++        return Pending;
++    if (!session.isValid() || session.value() < 0)
++        return conclude(sensor, false);
++
++    releaseSession(sensor, session.value());
++    return conclude(sensor, true);
++}
++
++void SensordProbe::askInBackground(const QString &sensor)
++{
++    const quint64 request = ++m_lastRequest;
++    Entry &entry = m_entries[sensor];
++    entry.state = Pending;
++    entry.request = request;
++
++    QDBusConnection bus = QDBusConnection::systemBus();
++    auto *loading = new QDBusPendingCallWatcher(
++            bus.asyncCall(loadPluginCall(sensor), backgroundAnswerMs), this);
++    connect(loading, &QDBusPendingCallWatcher::finished, this,
++            [this, sensor, request](QDBusPendingCallWatcher *call) {
++        call->deleteLater();
++        const QDBusPendingReply<bool> loaded = *call;
++        if (loaded.isError() || !loaded.value()) {
++            answered(sensor, request, false);
++            return;
++        }
++
++        auto *requesting = new QDBusPendingCallWatcher(
++                QDBusConnection::systemBus().asyncCall(requestSensorCall(sensor),
++                                                       backgroundAnswerMs), this);
++        connect(requesting, &QDBusPendingCallWatcher::finished, this,
++                [this, sensor, request](QDBusPendingCallWatcher *requestCall) {
++            requestCall->deleteLater();
++            const QDBusPendingReply<int> session = *requestCall;
++            const bool ready = !session.isError() && session.value() >= 0;
++            if (ready)
++                releaseSession(sensor, session.value());
++            answered(sensor, request, ready);
++        });
++    });
++}
++
++void SensordProbe::answered(const QString &sensor, quint64 request, bool ready)
++{
++    // An answer from before sensorfwd went away says nothing any more.
++    const Entry entry = m_entries.value(sensor);
++    if (entry.state != Pending || entry.request != request)
++        return;
++
++    conclude(sensor, ready);
++    Q_EMIT finished(sensor, ready);
++}
++
++SensordProbe::State SensordProbe::conclude(const QString &sensor, bool ready)
++{
++    Entry &entry = m_entries[sensor];
++    if (ready) {
++        if (entry.failures > 0)
++            qInfo() << "sensorfwd has" << sensor << "after all";
++        entry.state = Ready;
++        entry.failures = 0;
++        return Ready;
++    }
++
++    const int retryMs = std::min(maxRetryMs, firstRetryMs << std::min(entry.failures, 6));
++    if (entry.failures == 0)
++        qWarning() << "sensorfwd can not provide" << sensor << "- going on without it";
++    entry.state = Failed;
++    entry.failures++;
++    entry.retry.setRemainingTime(retryMs);
++    return Failed;
++}
++
++void SensordProbe::sensordUnregistered()
++{
++    const QStringList sensors = m_entries.keys();
++    for (const QString &sensor : sensors) {
++        const State state = m_entries.value(sensor).state;
++        if (state == Ready) {
++            m_entries[sensor].state = Unknown;
++        } else if (state == Pending) {
++            // Most likely it went because of the question.
++            conclude(sensor, false);
++            Q_EMIT finished(sensor, false);
++        }
++    }
++}
+diff --git a/sensordprobe.h b/sensordprobe.h
+new file mode 100644
+index 0000000..85b134b
+--- /dev/null
++++ b/sensordprobe.h
+@@ -0,0 +1,66 @@
++// Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#ifndef SENSORDPROBE_H
++#define SENSORDPROBE_H
++
++#include <QtCore/QDeadlineTimer>
++#include <QtCore/QHash>
++#include <QtCore/QObject>
++#include <QtCore/QString>
++
++/*
++ * Whether sensorfwd can hand out a sensor, found out without letting the
++ * caller wait for it.
++ *
++ * The sensorfw client library only has blocking calls, and sensorfwd opens
++ * the hardware when a sensor is first requested. Where that hangs or fails,
++ * the application hangs with it. So a sensor is requested here first, and the
++ * library is used only once sensorfwd has answered.
++ *
++ * Shared by all backends in the process: a sensor that failed is left alone
++ * for a while, also when the application creates its QSensor again.
++ */
++class SensordProbe : public QObject
++{
++    Q_OBJECT
++public:
++    enum State {
++        Unknown, // not asked yet, or sensorfwd has gone since
++        Pending, // asked, no answer yet: finished() will tell
++        Ready,   // sensorfwd has handed it out
++        Failed   // not available; asked again after a while
++    };
++
++    static SensordProbe *instance();
++
++    // Asks sensorfwd where needed. Waits a moment for the answer the first
++    // time only, so that with a working sensorfwd the sensor is Ready at once.
++    State check(const QString &sensor);
++
++Q_SIGNALS:
++    // For a sensor check() returned Pending for.
++    void finished(const QString &sensor, bool ready);
++
++private Q_SLOTS:
++    void sensordUnregistered();
++
++private:
++    struct Entry {
++        State state = Unknown;
++        int failures = 0;
++        quint64 request = 0;
++        QDeadlineTimer retry;
++    };
++
++    SensordProbe();
++    State askNow(const QString &sensor);
++    void askInBackground(const QString &sensor);
++    void answered(const QString &sensor, quint64 request, bool ready);
++    State conclude(const QString &sensor, bool ready);
++
++    QHash<QString, Entry> m_entries;
++    quint64 m_lastRequest = 0;
++};
++
++#endif
+diff --git a/sensorfwsensorbase.cpp b/sensorfwsensorbase.cpp
+index 9736857..2c44e5f 100644
+--- a/sensorfwsensorbase.cpp
++++ b/sensorfwsensorbase.cpp
+@@ -24,7 +24,8 @@ SensorfwSensorBase::SensorfwSensorBase(QSensor *sensor)
+       m_maxBufferSize(1),
+       m_available(false),
+       running(false),
+-      m_attemptRestart(false)
++      m_attemptRestart(false),
++      m_startWhenReady(false)
+ 
+ {
+     watcher = new QDBusServiceWatcher("com.nokia.SensorService",QDBusConnection::systemBus(),
+@@ -37,6 +38,8 @@ SensorfwSensorBase::SensorfwSensorBase(QSensor *sensor)
+             this, SLOT(sensordUnregistered()));
+ 
+     connect(sensor, SIGNAL(alwaysOnChanged()),this,SLOT(standyOverrideChanged()));
++    connect(SensordProbe::instance(), &SensordProbe::finished,
++            this, &SensorfwSensorBase::probeFinished);
+ 
+     m_available = QDBusConnection::systemBus().interface()->isServiceRegistered("com.nokia.SensorService");
+     if (m_available)
+@@ -102,6 +105,9 @@ void SensorfwSensorBase::start()
+         } else {
+             qWarning() << "m_sensorInterface did not start, error code:" << returnCode;
+         }
++    } else if (m_startWhenReady) {
++        // Stays active: probeFinished() starts it, or stops it after all.
++        return;
+     }
+     sensorStopped();
+ }
+@@ -112,6 +118,42 @@ void SensorfwSensorBase::stop()
+         m_sensorInterface->stop();
+     running = false;
+     m_attemptRestart = false;
++    m_startWhenReady = false;
++}
++
++// False when the sensor can not be used now; start() asks again then.
++bool SensorfwSensorBase::sensorIsReady(const QString &name)
++{
++    const SensordProbe::State state = SensordProbe::instance()->check(name);
++    if (state == SensordProbe::Ready) {
++        m_startWhenReady = false;
++        return true;
++    }
++
++    // An interface from before belongs to a sensorfwd that has gone.
++    m_sensorInterface = 0;
++    reinitIsNeeded = true;
++    m_startWhenReady = state == SensordProbe::Pending;
++    if (state == SensordProbe::Failed)
++        sensorError(KErrNotFound);
++    return false;
++}
++
++void SensorfwSensorBase::probeFinished(const QString &name, bool ready)
++{
++    if (!m_startWhenReady || name != sensorName())
++        return;
++    m_startWhenReady = false;
++
++    // Created but not started, or stopped since: start() will see to it.
++    if (!sensor()->isActive())
++        return;
++    if (ready) {
++        start();
++    } else {
++        sensorStopped();
++        sensorError(KErrNotFound);
++    }
+ }
+ 
+ void SensorfwSensorBase::setRanges(qreal correctionFactor)
+@@ -190,10 +232,13 @@ void SensorfwSensorBase::connectToSensord()
+         return;
+     }
+     if (running || m_attemptRestart) {
+-        stop();
++        // No stop(): that would ask this sensorfwd to stop a session of the
++        // previous one, and wait for it.
++        running = false;
++        m_attemptRestart = false;
++        m_sensorInterface = 0;
+         reinitIsNeeded = true;
+         start();
+-        reinitIsNeeded = false;
+     }
+ }
+ 
+diff --git a/sensorfwsensorbase.h b/sensorfwsensorbase.h
+index db78017..da5f93d 100644
+--- a/sensorfwsensorbase.h
++++ b/sensorfwsensorbase.h
+@@ -8,6 +8,7 @@
+ #include <QtSensors/qsensorbackend.h>
+ #include <sensormanagerinterface.h>
+ #include <abstractsensor_i.h>
++#include "sensordprobe.h"
+ 
+ #include <QtSensors/QAmbientLightSensor>
+ #include <QtSensors/QIRProximitySensor>
+@@ -44,8 +45,12 @@ protected:
+         if (!initDone) {
+             if (!m_remoteSensorManager) {
+                 qDebug() << "There is no sensor manager yet, do not initialize" << name;
++                reinitIsNeeded = true;
+                 return;
+             }
++            // Everything from here on blocks until sensorfwd answers.
++            if (!sensorIsReady(name))
++                return;
+             if (!m_remoteSensorManager->loadPlugin(name)) {
+                 sensorError(KErrNotFound);
+                 return;
+@@ -57,6 +62,7 @@ protected:
+             m_sensorInterface = const_cast<T*>(T::listenInterface(name));
+         }
+         initDone = initSensorInterface(name);
++        reinitIsNeeded = !initDone;
+     };
+ 
+ 
+@@ -69,6 +75,7 @@ protected:
+ 
+ private:
+     bool initSensorInterface(QString const &);
++    bool sensorIsReady(const QString &name);
+     static SensorManagerInterface* m_remoteSensorManager;
+     int m_prevOutputRange;
+     bool doConnectAfterCheck();
+@@ -78,7 +85,9 @@ private:
+     bool m_available;
+     bool running;
+     bool m_attemptRestart;
++    bool m_startWhenReady;
+ private slots:
++    void probeFinished(const QString &name, bool ready);
+     void connectToSensord();
+     void sensordUnregistered();
+     void standyOverrideChanged();
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+new file mode 100644
+index 0000000..139cf1b
+--- /dev/null
++++ b/tests/CMakeLists.txt
+@@ -0,0 +1,21 @@
++find_package(Qt6 REQUIRED COMPONENTS Test)
++
++qt_add_executable(tst_sensordprobe
++    tst_sensordprobe.cpp
++    ../sensordprobe.cpp ../sensordprobe.h
++    ../sensorfwsensorbase.cpp ../sensorfwsensorbase.h
++    ../sensorfwaccelerometer.cpp ../sensorfwaccelerometer.h
++)
++target_include_directories(tst_sensordprobe PRIVATE ..)
++target_link_libraries(tst_sensordprobe PRIVATE
++        Qt::Core
++        Qt::DBus
++        Qt::Network
++        Qt::Sensors
++        Qt::Test
++        PkgConfig::SENSORFW
++)
++add_test(NAME tst_sensordprobe
++         COMMAND dbus-run-session -- sh -c "DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS exec $<TARGET_FILE:tst_sensordprobe>")
++set_tests_properties(tst_sensordprobe PROPERTIES
++        ENVIRONMENT "FAKE_SENSORFWD=${CMAKE_CURRENT_SOURCE_DIR}/fakesensorfwd.py")
+diff --git a/tests/fakesensorfwd.py b/tests/fakesensorfwd.py
+new file mode 100644
+index 0000000..5f658c3
+--- /dev/null
++++ b/tests/fakesensorfwd.py
+@@ -0,0 +1,98 @@
++#!/usr/bin/env python3
++# Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++# SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++"""A sensorfwd that works, is slow, hangs, dies or has no sensors.
++
++Usage: fakesensorfwd.py good|slow|hang|crash|nosensor
++Prints a line for every call it gets, for the test to count.
++"""
++import os
++import socket
++import sys
++import time
++
++import gi
++gi.require_version("Gio", "2.0")
++from gi.repository import Gio, GLib
++
++mode = sys.argv[1]
++loop = GLib.MainLoop()
++session = 0
++clients = []
++
++
++def say(text):
++    print(text, flush=True)
++
++
++def on_socket(listener, _condition):
++    client, _ = listener.accept()
++    client.send(b"\n")
++    clients.append(client)
++    return True
++
++
++path = os.path.join(os.environ["SENSORFW_SOCKET_PATH"], "run")
++os.makedirs(path, exist_ok=True)
++path = os.path.join(path, "sensord.sock")
++if os.path.exists(path):
++    os.unlink(path)
++listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++listener.bind(path)
++listener.listen()
++GLib.io_add_watch(listener, GLib.IO_IN, on_socket)
++
++
++def on_message(connection, message, incoming):
++    if not incoming or message.get_message_type() != Gio.DBusMessageType.METHOD_CALL:
++        return message
++    if not (message.get_path() or "").startswith("/SensorManager"):
++        return message
++    GLib.idle_add(handle, connection, message)
++    return None
++
++
++def handle(connection, message):
++    global session
++    member = message.get_member()
++    say(member)
++    value = None
++    if member == "loadPlugin":
++        value = GLib.Variant("(b)", (True,))
++    elif member == "requestSensor":
++        if mode == "hang":
++            time.sleep(3600)
++        if mode == "slow":
++            # As the hardware being opened: only the first time.
++            if session == 0:
++                time.sleep(1.5)
++        if mode == "crash":
++            time.sleep(1.5)
++            os._exit(1)
++        if mode == "nosensor":
++            value = GLib.Variant("(i)", (-1,))
++        else:
++            session += 1
++            value = GLib.Variant("(i)", (session,))
++    elif member == "releaseSensor":
++        value = GLib.Variant("(b)", (True,))
++    elif member == "getAvailableIntervals" or member == "getAvailableDataRanges":
++        value = GLib.Variant("(a(ddd))", ([],))
++    elif member == "getAvailableBufferSizes":
++        value = GLib.Variant("(a(uu))", ([],))
++    reply = Gio.DBusMessage.new_method_reply(message)
++    if value is not None:
++        reply.set_body(value)
++    connection.send_message(reply, Gio.DBusSendMessageFlags.NONE)
++    return False
++
++
++bus = Gio.DBusConnection.new_for_address_sync(
++    os.environ["DBUS_SYSTEM_BUS_ADDRESS"],
++    Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
++    | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
++bus.add_filter(on_message)
++Gio.bus_own_name_on_connection(bus, "com.nokia.SensorService",
++                               Gio.BusNameOwnerFlags.NONE,
++                               lambda *_: say("registered"), None)
++loop.run()
+diff --git a/tests/tst_sensordprobe.cpp b/tests/tst_sensordprobe.cpp
+new file mode 100644
+index 0000000..22142f3
+--- /dev/null
++++ b/tests/tst_sensordprobe.cpp
+@@ -0,0 +1,234 @@
++// Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++/*
++ * No state of sensorfwd may hold up an application that starts a sensor.
++ * Runs the real backend against fakesensorfwd.py on a private bus:
++ *   dbus-run-session -- env FAKE_SENSORFWD=.../fakesensorfwd.py tst_sensordprobe
++ */
++#include <QtSensors/QAccelerometer>
++#include <QtSensors/QSensorBackend>
++#include <QtSensors/QSensorManager>
++#include <QtCore/QElapsedTimer>
++#include <QtCore/QProcess>
++#include <QtCore/QTemporaryDir>
++#include <QtDBus/QDBusConnection>
++#include <QtDBus/QDBusConnectionInterface>
++#include <QtTest/QtTest>
++
++#include "sensorfwaccelerometer.h"
++
++class Factory : public QSensorBackendFactory
++{
++public:
++    QSensorBackend *createBackend(QSensor *sensor) override
++    {
++        return new sensorfwaccelerometer(sensor);
++    }
++};
++
++// Two calls of 200 ms at most, and room for a loaded machine.
++static const int heldUpMs = 700;
++// Once a sensor has failed nothing waits for it.
++static const int notHeldUpMs = 100;
++
++class tst_SensordProbe : public QObject
++{
++    Q_OBJECT
++
++private:
++    Factory m_factory;
++    QTemporaryDir m_dir;
++    QProcess m_fake;
++    QByteArray m_calls;
++
++    bool registered() const
++    {
++        return QDBusConnection::systemBus().interface()->isServiceRegistered(
++                QStringLiteral("com.nokia.SensorService"));
++    }
++
++    void startFake(const char *mode)
++    {
++        m_calls.clear();
++        m_fake.start(qEnvironmentVariable("PYTHON", QStringLiteral("python3")),
++                     { qEnvironmentVariable("FAKE_SENSORFWD"), QLatin1String(mode) });
++        QVERIFY(m_fake.waitForStarted());
++        QTRY_VERIFY(registered());
++        // registered() asks the bus; the client library goes by its signal.
++        QTRY_VERIFY(SensorManagerInterface::instance().isValid());
++    }
++
++    int count(const char *call)
++    {
++        m_fake.waitForReadyRead(100);
++        m_calls += m_fake.readAllStandardOutput();
++        return int(m_calls.split('\n').count(call));
++    }
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        QVERIFY(QDBusConnection::systemBus().isConnected());
++        QVERIFY(qEnvironmentVariableIsSet("FAKE_SENSORFWD"));
++        qputenv("SENSORFW_SOCKET_PATH", QByteArray(m_dir.path().toLocal8Bit() + '/'));
++        m_fake.setProcessChannelMode(QProcess::ForwardedErrorChannel);
++        QSensorManager::registerBackend(QAccelerometer::sensorType, sensorfwaccelerometer::id,
++                                        &m_factory);
++    }
++
++    void cleanup()
++    {
++        if (m_fake.state() != QProcess::NotRunning) {
++            m_fake.kill();
++            m_fake.waitForFinished();
++        }
++        QTRY_VERIFY(!registered());
++        QTRY_VERIFY(!SensorManagerInterface::instance().isValid());
++    }
++
++    void noSensorfwd()
++    {
++        QElapsedTimer timer;
++        timer.start();
++        QAccelerometer sensor;
++        QVERIFY(!sensor.start());
++        QVERIFY2(timer.elapsed() < notHeldUpMs, qPrintable(QString::number(timer.elapsed())));
++    }
++
++    // As before the probe: active and sampling as soon as start() returns.
++    void goodSensorfwdStartsAtOnce()
++    {
++        startFake("good");
++        QAccelerometer sensor;
++        QVERIFY(sensor.start());
++        QVERIFY(sensor.isActive());
++        QCOMPARE(count("start"), 1);
++        sensor.stop();
++        QVERIFY(sensor.start());
++        QCOMPARE(count("start"), 2);
++    }
++
++    void slowSensorfwdStartsLater()
++    {
++        startFake("slow");
++        QAccelerometer sensor;
++        QElapsedTimer timer;
++        timer.start();
++        sensor.start();
++        QVERIFY2(timer.elapsed() < heldUpMs, qPrintable(QString::number(timer.elapsed())));
++        QVERIFY(sensor.isActive());
++        QCOMPARE(count("start"), 0);
++        QTRY_COMPARE_WITH_TIMEOUT(count("start"), 1, 5000);
++        QVERIFY(sensor.isActive());
++    }
++
++    void stoppedWhileWaitingStaysStopped()
++    {
++        startFake("slow");
++        QAccelerometer sensor;
++        sensor.start();
++        sensor.stop();
++        QTest::qWait(2500);
++        QVERIFY(count("releaseSensor") >= 1);
++        QCOMPARE(count("start"), 0);
++        QVERIFY(!sensor.isActive());
++        QVERIFY(sensor.start());
++        QCOMPARE(count("start"), 1);
++    }
++
++    void createdWhileWaitingIsNotStarted()
++    {
++        startFake("slow");
++        QAccelerometer sensor;
++        QVERIFY(sensor.connectToBackend());
++        QTest::qWait(2500);
++        QVERIFY(count("releaseSensor") >= 1);
++        QCOMPARE(count("start"), 0);
++        QVERIFY(!sensor.isActive());
++    }
++
++    void deletedWhileWaitingIsHarmless()
++    {
++        startFake("slow");
++        {
++            QAccelerometer sensor;
++            sensor.start();
++        }
++        QTest::qWait(2500);
++        QCOMPARE(count("start"), 0);
++    }
++
++    // These leave the accelerometer marked as failed: keep them last.
++    void hangingSensorfwd()
++    {
++        startFake("hang");
++        QElapsedTimer timer;
++        timer.start();
++        QAccelerometer sensor;
++        sensor.start();
++        QVERIFY2(timer.elapsed() < heldUpMs, qPrintable(QString::number(timer.elapsed())));
++
++        // The application creating it again does not wait, nor ask, again.
++        timer.restart();
++        QAccelerometer again;
++        again.start();
++        QVERIFY2(timer.elapsed() < notHeldUpMs, qPrintable(QString::number(timer.elapsed())));
++        m_fake.kill();
++        QVERIFY(m_fake.waitForFinished());
++        QTRY_VERIFY(!sensor.isActive());
++        QTRY_VERIFY(!again.isActive());
++    }
++
++    void failedSensorIsLeftAloneThenRecovers()
++    {
++        startFake("good");
++        QAccelerometer sensor;
++        QVERIFY(!sensor.start());
++        QCOMPARE(count("requestSensor"), 0);
++
++        // The first retry is due 5 s after the failure. In the background.
++        QTest::qWait(5500);
++        sensor.start();
++        QVERIFY(sensor.isActive());
++        QTRY_COMPARE_WITH_TIMEOUT(count("start"), 1, 3000);
++        QVERIFY(sensor.isActive());
++    }
++
++    void crashingSensorfwdIsNotAskedAgain()
++    {
++        startFake("crash");
++        QAccelerometer sensor;
++        QElapsedTimer timer;
++        timer.start();
++        sensor.start();
++        QVERIFY2(timer.elapsed() < heldUpMs, qPrintable(QString::number(timer.elapsed())));
++        QTRY_VERIFY_WITH_TIMEOUT(!sensor.isActive(), 5000);
++        QTRY_COMPARE(m_fake.state(), QProcess::NotRunning);
++        QVERIFY(count("requestSensor") >= 1);
++        QTRY_VERIFY(!SensorManagerInterface::instance().isValid());
++
++        startFake("crash"); // systemd starting it again
++        for (int i = 0; i < 5; ++i) {
++            QAccelerometer again;
++            timer.restart();
++            QVERIFY(!again.start());
++            QVERIFY2(timer.elapsed() < notHeldUpMs, qPrintable(QString::number(timer.elapsed())));
++        }
++        QCOMPARE(count("requestSensor"), 0);
++        QCOMPARE(m_fake.state(), QProcess::Running);
++    }
++
++    void sensorfwdWithoutTheSensor()
++    {
++        QTest::qWait(5500);
++        startFake("nosensor");
++        QAccelerometer sensor;
++        sensor.start();
++        QTRY_VERIFY_WITH_TIMEOUT(!sensor.isActive(), 3000);
++        QCOMPARE(count("start"), 0);
++    }
++};
++
++QTEST_GUILESS_MAIN(tst_SensordProbe)
++#include "tst_sensordprobe.moc"
