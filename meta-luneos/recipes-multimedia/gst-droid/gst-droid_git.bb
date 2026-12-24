@@ -33,7 +33,7 @@ COMPATIBLE_MACHINE = "^halium$"
 # camera-heal.conf is luneos-device-config's sparse file, not a bbappend's.)
 
 PV = "0.20260508+git"
-PR = "r7"
+PR = "r8"
 SRCREV = "e5152aee90dbb9b81c6bc45073b1fa86fc0c4194"
 SRC_URI = "git://github.com/sailfishos/gst-droid.git;branch=master;protocol=https \
     file://0001-droidcamsrc-allow-recorder-video-in-raw-preview.patch \
