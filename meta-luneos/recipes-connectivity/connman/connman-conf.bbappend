@@ -7,7 +7,7 @@ EXTENDPRAUTO:append = "webos4"
 # oe-core's connman-conf.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever main.conf or the files below change what is built.
-PR = "r6"
+PR = "r7"
 
 SRC_URI += " \
     file://main.conf \
@@ -81,6 +81,18 @@ do_install:append() {
 # these links is ofono's.
 do_install:append:halium() {
     sed -i 's/^\(NetworkInterfaceBlacklist = .*\)$/\1,wlan1,p2p0,aware_nmi,p2p-dev,p2p,ccmni-lan,rmnet_usb/' \
+        ${D}${sysconfdir}/connman/main.conf
+}
+
+# The M6T's MT6750 kernel (3.18) has ccmni0..17 and, for a second modem,
+# cc3mni0..7. Its ccmni driver answers every ioctl it does not know with
+# success, SIOCGIWNAME included, so connman took all 26 for Wi-Fi cards, handed
+# them to wpa_supplicant, and "enable wifi" and scans never reached wlan0. This
+# only keeps connman from making devices of them; mobile data is ofono's, as on
+# rmnet_usb above. For this machine only: on other MediaTek kernels the numbered
+# interfaces are not mistaken for Wi-Fi.
+do_install:append:m6t-halium() {
+    sed -i 's/^\(NetworkInterfaceBlacklist = .*\)$/\1,ccmni,cc3mni/' \
         ${D}${sysconfdir}/connman/main.conf
 }
 
