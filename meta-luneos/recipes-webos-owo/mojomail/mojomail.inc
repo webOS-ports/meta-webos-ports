@@ -8,7 +8,7 @@ DEPENDS = "jemalloc db8 boost curl libpalmsocket libsandbox pmloglib icu json-c 
 
 PV = "2.0.0-99+git"
 PR = "r1"
-SRCREV = "a188784edbffb23d247547bea6026bb62b3f8a82"
+SRCREV = "88e40004568997494fb7396e533b67ec060c9894"
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/mojomail:"
 
