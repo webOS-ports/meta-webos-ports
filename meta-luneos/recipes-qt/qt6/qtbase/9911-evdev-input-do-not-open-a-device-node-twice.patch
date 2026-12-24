@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH] evdev input: do not open a device node twice
+
+The evdev keyboard, mouse, touch and tablet managers connect
+QDeviceDiscovery::deviceDetected straight to their add functions, and those
+open a new handler for whatever node they are given. udev announces "add"
+for a device that is already there whenever something re-triggers it with
+no "remove" before: "udevadm trigger", or the coldboot of an Android
+container's ueventd, which writes "add" into every device's uevent file.
+Each manager then holds two handlers on the same node, and every event of
+the device is delivered twice.
+
+On LuneOS this happens on every boot of a phone with Waydroid: the
+compositor starts first, Waydroid's Android starts after it and coldboots,
+and from then on every key of the Q25's keyboard is typed twice.
+
+Skip a node that already has a handler. A device that really went away and
+came back has had its "remove" first, which takes it off the list.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+diff --git a/src/platformsupport/input/evdevkeyboard/qevdevkeyboardmanager.cpp b/src/platformsupport/input/evdevkeyboard/qevdevkeyboardmanager.cpp
+index da82cf1..0739c47 100644
+--- a/src/platformsupport/input/evdevkeyboard/qevdevkeyboardmanager.cpp
++++ b/src/platformsupport/input/evdevkeyboard/qevdevkeyboardmanager.cpp
+@@ -56,6 +56,11 @@ QEvdevKeyboardManager::~QEvdevKeyboardManager()
+ 
+ void QEvdevKeyboardManager::addKeyboard(const QString &deviceNode)
+ {
++    // Opened a second time, every key of the device would arrive twice.
++    if (m_keyboards.contains(deviceNode)) {
++        qCDebug(qLcEvdevKey, "Keyboard at %ls is open already", qUtf16Printable(deviceNode));
++        return;
++    }
+     qCDebug(qLcEvdevKey, "Adding keyboard at %ls", qUtf16Printable(deviceNode));
+     auto keyboard = QEvdevKeyboardHandler::create(deviceNode, m_spec, m_defaultKeymapFile);
+     if (keyboard) {
+diff --git a/src/platformsupport/input/evdevmouse/qevdevmousemanager.cpp b/src/platformsupport/input/evdevmouse/qevdevmousemanager.cpp
+index a9619a5..00ba7e8 100644
+--- a/src/platformsupport/input/evdevmouse/qevdevmousemanager.cpp
++++ b/src/platformsupport/input/evdevmouse/qevdevmousemanager.cpp
+@@ -115,6 +115,10 @@ void QEvdevMouseManager::handleWheelEvent(QPoint delta)
+ 
+ void QEvdevMouseManager::addMouse(const QString &deviceNode)
+ {
++    if (m_mice.contains(deviceNode)) {
++        qCDebug(qLcEvdevMouse, "Mouse at %ls is open already", qUtf16Printable(deviceNode));
++        return;
++    }
+     qCDebug(qLcEvdevMouse, "Adding mouse at %ls", qUtf16Printable(deviceNode));
+     auto handler = QEvdevMouseHandler::create(deviceNode, m_spec);
+     if (handler) {
+diff --git a/src/platformsupport/input/evdevtablet/qevdevtabletmanager.cpp b/src/platformsupport/input/evdevtablet/qevdevtabletmanager.cpp
+index 6395e57..cd91d17 100644
+--- a/src/platformsupport/input/evdevtablet/qevdevtabletmanager.cpp
++++ b/src/platformsupport/input/evdevtablet/qevdevtabletmanager.cpp
+@@ -56,6 +56,10 @@ QEvdevTabletManager::~QEvdevTabletManager()
+ 
+ void QEvdevTabletManager::addDevice(const QString &deviceNode)
+ {
++    if (m_activeDevices.contains(deviceNode)) {
++        qCDebug(qLcEvdevTablet, "Device at %ls is open already", qUtf16Printable(deviceNode));
++        return;
++    }
+     qCDebug(qLcEvdevTablet, "Adding device at %ls", qUtf16Printable(deviceNode));
+     auto handler = std::make_unique<QEvdevTabletHandlerThread>(deviceNode, m_spec);
+     if (handler) {
+diff --git a/src/platformsupport/input/evdevtouch/qevdevtouchmanager.cpp b/src/platformsupport/input/evdevtouch/qevdevtouchmanager.cpp
+index dbfe1ba..9a991ee 100644
+--- a/src/platformsupport/input/evdevtouch/qevdevtouchmanager.cpp
++++ b/src/platformsupport/input/evdevtouch/qevdevtouchmanager.cpp
+@@ -56,6 +56,10 @@ QEvdevTouchManager::~QEvdevTouchManager()
+ 
+ void QEvdevTouchManager::addDevice(const QString &deviceNode)
+ {
++    if (m_activeDevices.contains(deviceNode)) {
++        qCDebug(qLcEvdevTouch, "evdevtouch: Device at %ls is open already", qUtf16Printable(deviceNode));
++        return;
++    }
+     qCDebug(qLcEvdevTouch, "evdevtouch: Adding device at %ls", qUtf16Printable(deviceNode));
+     auto handler = std::make_unique<QEvdevTouchScreenHandlerThread>(deviceNode, m_spec);
+     if (handler) {
+diff --git a/src/platformsupport/input/shared/devicehandlerlist_p.h b/src/platformsupport/input/shared/devicehandlerlist_p.h
+index facd194..89608c1 100644
+--- a/src/platformsupport/input/shared/devicehandlerlist_p.h
++++ b/src/platformsupport/input/shared/devicehandlerlist_p.h
+@@ -18,6 +18,7 @@
+ #include <QString>
+ #include <private/qglobal_p.h>
+ 
++#include <algorithm>
+ #include <vector>
+ #include <memory>
+ 
+@@ -36,6 +37,15 @@ public:
+         v.push_back({deviceNode, std::move(handler)});
+     }
+ 
++    // A device node udev announces again while its handler is still open:
++    // an "add" for every device that something re-triggers (a coldboot by an
++    // Android container's ueventd, "udevadm trigger"), with no "remove" first.
++    bool contains(const QString &deviceNode) const
++    {
++        return std::any_of(v.cbegin(), v.cend(),
++                           [&] (const Device &d) { return d.deviceNode == deviceNode; });
++    }
++
+     bool remove(const QString &deviceNode)
+     {
+         const auto deviceNodeMatches = [&] (const Device &d) { return d.deviceNode == deviceNode; };

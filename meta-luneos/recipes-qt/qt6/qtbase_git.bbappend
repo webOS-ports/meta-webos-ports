@@ -133,6 +133,12 @@ SRC_URI:append = " file://9909-QFileSystemEngine-fall-back-when-renameat2-is-ENO
 # is what kept the Settings pages from launching on Halium.
 SRC_URI:append = " file://9910-wayland-egl-create-the-wl_egl_window-at-least-1x1.patch;minver=6.12.0"
 
+# udev announces "add" again for devices already there when something
+# re-triggers them (Waydroid's ueventd coldboot, after the compositor has
+# started), and the evdev managers opened a second handler each time: every key
+# of the Q25's keyboard was typed twice.
+SRC_URI:append = " file://9911-evdev-input-do-not-open-a-device-node-twice.patch;minver=6.12.0"
+
 # FIXME: Patches below can be dropped once all qmake-dependent components are switched to cmake.
 # https://bugreports.qt.io/browse/WEBOSCI-66
 # https://bugreports.qt.io/browse/WEBOSCI-81
