@@ -102,6 +102,14 @@ if [ -n "${REASON}" ]; then
     # every plugin from flash while WebAppMgr was starting.
     CACHE=$(systemctl show-environment 2>/dev/null | sed -n 's/^XDG_CACHE_HOME=//p')
     [ -n "${CACHE}" ] || CACHE="${XDG_CACHE_HOME:-${HOME:-/root}/.cache}"
+    # GStreamer remembers a plugin that failed to load, and tries it again only when its file changes. But
+    # whether gst-droid loads depends on the Android side: on the Meizu M6T it failed once, before that was
+    # complete, and droidcamsrc then stayed unknown for good. A registry without it is of no use here.
+    REGISTRY="${CACHE}/gstreamer-1.0/registry-droid.bin"
+    if [ -f "${REGISTRY}" ] && ! grep -q droidcamsrc "${REGISTRY}"; then
+        echo "gst-droid-gate: gst-droid is missing from ${REGISTRY}, having it rebuilt"
+        rm -f "${REGISTRY}"
+    fi
     # gst-droid's AAC elements, out of the running. They rank PRIMARY+1, so
     # decodebin and encodebin take them over FFmpeg's, and neither works:
     # droidadec fails to start on the TouchPad (every AAC file, mono or
