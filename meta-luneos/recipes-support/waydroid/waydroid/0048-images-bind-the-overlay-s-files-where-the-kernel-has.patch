@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 24 Dec 2026 17:43:22 +0100
+Subject: [PATCH] images: bind the overlay's files where the kernel has no
+ overlayfs
+
+A 3.x kernel has no overlayfs. The overlay mount then failed, Waydroid
+turned mount_overlays off for good, and nothing put in the overlay
+reached Android: on LuneOS that is the GNSS manifest, the host HAL
+list, permissions, keymaps and the jars waydroid-luneos-prepare puts
+there.
+
+Without overlayfs, bind the overlay's files over the image's instead.
+A file the image has is bound over it. A directory the overlay adds
+files to (or replaces a symlink in) is copied under overlay_bind, the
+overlay's files go into the copy, and the copy is bound over the
+directory; more than 64 MiB is not copied. mount_overlays stays on.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Inappropriate [LuneOS specific]
+---
+ tools/config/__init__.py |  1 +
+ tools/helpers/images.py  | 36 +++++++++------
+ tools/helpers/mount.py   | 98 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 120 insertions(+), 15 deletions(-)
+
+diff --git a/tools/config/__init__.py b/tools/config/__init__.py
+index e0f80f9..1591684 100644
+--- a/tools/config/__init__.py
++++ b/tools/config/__init__.py
+@@ -60,6 +60,7 @@ defaults["rootfs"] = defaults["work"] + "/rootfs"
+ defaults["overlay"] = defaults["work"] + "/overlay"
+ defaults["overlay_rw"] = defaults["work"] + "/overlay_rw"
+ defaults["overlay_work"] = defaults["work"] + "/overlay_work"
++defaults["overlay_bind"] = defaults["work"] + "/overlay_bind"
+ defaults["data"] = defaults["work"] + "/data"
+ defaults["lxc"] = defaults["work"] + "/lxc"
+ defaults["host_perms"] = defaults["work"] + "/host-permissions"
+diff --git a/tools/helpers/images.py b/tools/helpers/images.py
+index 58b556f..275a39a 100644
+--- a/tools/helpers/images.py
++++ b/tools/helpers/images.py
+@@ -225,30 +225,36 @@ def make_prop(args, cfg, full_props_path):
+             f.write(prop + "\n")
+     os.chmod(full_props_path, 0o644)
+ 
++def mount_overlay_or_binds(args, part):
++    """
++    Put Waydroid's overlay over the rootfs (part "") or its vendor ("/vendor"):
++    with overlayfs, or with bind mounts on a kernel that has none.
++    """
++    name = part.lstrip("/") or "system"
++    lower = tools.config.defaults["overlay"] + part
++    dest = tools.config.defaults["rootfs"] + part
++    try:
++        helpers.mount.mount_overlay(args, [lower, dest], dest,
++                                    upper_dir=tools.config.defaults["overlay_rw"] + "/" + name,
++                                    work_dir=tools.config.defaults["overlay_work"] + "/" + name)
++        return
++    except RuntimeError:
++        logging.warning("Mounting the %s overlay failed, binding its files instead", name)
++    helpers.mount.bind_overlay(args, lower, dest,
++                               tools.config.defaults["overlay_bind"] + "/" + name,
++                               exclude=() if part else ("vendor",))
++
+ def mount_rootfs(args, images_dir, session):
+     cfg = tools.config.load(args)
+     helpers.mount.mount(args, images_dir + "/system.img",
+                         tools.config.defaults["rootfs"], umount=True)
+     if cfg["waydroid"]["mount_overlays"] == "True":
+-        try:
+-            helpers.mount.mount_overlay(args, [tools.config.defaults["overlay"],
+-                                               tools.config.defaults["rootfs"]],
+-                                    tools.config.defaults["rootfs"],
+-                                    upper_dir=tools.config.defaults["overlay_rw"] + "/system",
+-                                    work_dir=tools.config.defaults["overlay_work"] + "/system")
+-        except RuntimeError:
+-            cfg["waydroid"]["mount_overlays"] = "False"
+-            tools.config.save(args, cfg)
+-            logging.warning("Mounting overlays failed. The feature has been disabled.")
++        mount_overlay_or_binds(args, "")
+ 
+     helpers.mount.mount(args, images_dir + "/vendor.img",
+                            tools.config.defaults["rootfs"] + "/vendor")
+     if cfg["waydroid"]["mount_overlays"] == "True":
+-        helpers.mount.mount_overlay(args, [tools.config.defaults["overlay"] + "/vendor",
+-                                           tools.config.defaults["rootfs"] + "/vendor"],
+-                                    tools.config.defaults["rootfs"] + "/vendor",
+-                                    upper_dir=tools.config.defaults["overlay_rw"] + "/vendor",
+-                                    work_dir=tools.config.defaults["overlay_work"] + "/vendor")
++        mount_overlay_or_binds(args, "/vendor")
+ 
+     if cfg["waydroid"]["vendor_type"] != "MAINLINE":
+         vendor = tools.config.host_vendor()
+diff --git a/tools/helpers/mount.py b/tools/helpers/mount.py
+index 236ff5b..a69b997 100644
+--- a/tools/helpers/mount.py
++++ b/tools/helpers/mount.py
+@@ -1,5 +1,6 @@
+ # Copyright 2021 Oliver Smith
+ # SPDX-License-Identifier: GPL-3.0-or-later
++import logging
+ import os
+ import tools.helpers.run
+ from tools.helpers.version import versiontuple, kernel_version
+@@ -151,6 +152,103 @@ def mount(args, source, destination, create_folders=True, umount=False,
+     if not ismount(destination):
+         raise RuntimeError("Mount failed: " + source + " -> " + destination)
+ 
++# The most bind_overlay() copies of one directory: a kernel without overlayfs
++# should not cost a copy of a whole library directory at every start.
++OVERLAY_BIND_MAX_COPY = 64 * 1024 * 1024
++
++
++def _is_dir(path):
++    return os.path.isdir(path) and not os.path.islink(path)
++
++
++def _tree_size(path):
++    total = 0
++    for root, _, names in os.walk(path):
++        for name in names:
++            total += os.lstat(os.path.join(root, name)).st_size
++    return total
++
++
++def plan_bind_overlay(overlay, target, exclude=()):
++    """
++    Work out how bind_overlay() puts the files of overlay over target.
++    :param exclude: top-level entries of overlay to leave out
++    :returns: (dirs, files), paths relative to target. Each of dirs is replaced
++              by a copy with the overlay's files added: the overlay adds a file
++              there, or replaces a symlink, which a bind mount cannot do. Each
++              of files is a regular file of target bound over by the overlay's.
++              "" in dirs means the overlay adds a file at the top of target.
++    """
++    dirs = set()
++    files = []
++    for root, subdirs, names in os.walk(overlay):
++        rel_root = os.path.relpath(root, overlay)
++        if rel_root == ".":
++            rel_root = ""
++            subdirs[:] = [d for d in subdirs if d not in exclude]
++            names = [n for n in names if n not in exclude]
++        links = [d for d in subdirs if os.path.islink(os.path.join(root, d))]
++        for name in names + links:
++            rel = os.path.join(rel_root, name)
++            src = os.path.join(overlay, rel)
++            dst = os.path.join(target, rel)
++            if not os.path.islink(src) and not os.path.isfile(src):
++                continue
++            if _is_dir(dst):
++                logging.warning("Overlay file %s would hide directory %s; "
++                                "skipped", src, dst)
++                continue
++            if (not os.path.islink(src) and os.path.isfile(dst)
++                    and not os.path.islink(dst)):
++                files.append(rel)
++                continue
++            parent = os.path.dirname(rel)
++            while parent and not _is_dir(os.path.join(target, parent)):
++                parent = os.path.dirname(parent)
++            dirs.add(parent)
++
++    def inside(rel, outer):
++        return outer == "" or rel.startswith(outer + "/")
++
++    top = sorted(d for d in dirs
++                 if not any(o != d and inside(d, o) for o in dirs))
++    files = [f for f in files if not any(inside(f, d) for d in top)]
++    return top, sorted(files)
++
++
++def bind_overlay(args, overlay, target, staging, exclude=()):
++    """
++    Put the files of overlay over target with bind mounts, for a kernel
++    without overlayfs (3.x). A file target has is bound over; a directory the
++    overlay adds to is copied to staging, the overlay's files go into the copy,
++    and the copy is bound over the directory.
++    :param exclude: top-level entries of overlay to leave out
++    """
++    if not os.path.isdir(overlay):
++        return
++    dirs, files = plan_bind_overlay(overlay, target, exclude)
++    for rel in dirs:
++        if not rel:
++            logging.warning("Overlay %s adds files at the top of %s; skipped",
++                            overlay, target)
++            continue
++        orig = os.path.join(target, rel)
++        size = _tree_size(orig)
++        if size > OVERLAY_BIND_MAX_COPY:
++            logging.warning("Overlay files for %s skipped: copying its %d "
++                            "bytes is too much", orig, size)
++            continue
++        copy = os.path.join(staging, rel)
++        tools.helpers.run.user(args, ["rm", "-rf", copy])
++        tools.helpers.run.user(args, ["mkdir", "-p", os.path.dirname(copy)])
++        tools.helpers.run.user(args, ["cp", "-a", orig, copy])
++        tools.helpers.run.user(args, ["cp", "-a",
++                                      os.path.join(overlay, rel) + "/.", copy])
++        bind(args, copy, orig, create_folders=False)
++    for rel in files:
++        bind_file(args, os.path.join(overlay, rel), os.path.join(target, rel))
++
++
+ def mount_overlay(args, lower_dirs, destination, upper_dir=None, work_dir=None,
+                   create_folders=True, readonly=True):
+     """
+-- 
+2.53.0
+
