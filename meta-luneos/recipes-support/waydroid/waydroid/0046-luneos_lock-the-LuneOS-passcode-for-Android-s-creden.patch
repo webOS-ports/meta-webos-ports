@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 24 Dec 2026 10:49:25 +0100
+Subject: [PATCH 46/47] luneos_lock: the LuneOS passcode for Android's
+ credential prompts
+
+Android's credential is a random stand-in only this service knows, so a
+prompt inside Android (developer options, an MDM app) asked for something
+the user could not give. The patched LockSettingsService now hands what
+the user enters to the hardware service (transaction 1000), which checks
+it with com.webos.service.auth and answers with the stand-in; a wrong
+passcode comes back with the LuneOS lockout. Only Android's system server
+may ask, only for user 0. With no LuneOS lock it is refused, with a
+notice to set one. The stand-in itself is no way in: the host's own
+commands run as root and never come here.
+
+The stand-in follows the LuneOS passcode: of its kind (PIN, password,
+pattern) and no stronger, by getPasscodeMetrics (length, character
+classes, longest run); while those are not known yet, the weakest of its
+kind. A device policy that wants more gets a notice to change the lock in
+LuneOS. A credential Android has of its own is replaced too, as root with
+the saved synthetic password. A change keeps the previous stand-in until
+Android has taken the new one, and a set or clear is checked afterwards:
+the shell reports success even when LockSettingsService refused.
+
+The hardware service runs in the container manager, so this service now
+starts and stops there rather than in the session.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [LuneOS specific]
+---
+ tools/actions/container_manager.py |   2 +
+ tools/actions/session_manager.py   |   2 -
+ tools/interfaces/IHardware.py      |  19 +-
+ tools/services/hardware_manager.py |   4 +-
+ tools/services/luneos_lock.py      | 317 +++++++++++++++++++++++++----
+ 5 files changed, 305 insertions(+), 39 deletions(-)
+
+diff --git a/tools/actions/container_manager.py b/tools/actions/container_manager.py
+index 6e17b0a..f898006 100644
+--- a/tools/actions/container_manager.py
++++ b/tools/actions/container_manager.py
+@@ -223,6 +223,7 @@ def do_start(args, session):
+ 
+     helpers.lxc.start(args)
+     services.hardware_manager.start(args)
++    services.luneos_lock.start(args)
+ 
+     args.session = session
+ 
+@@ -234,6 +235,7 @@ def stop(args, quit_session=True):
+ 
+     try:
+         services.hardware_manager.stop(args)
++        services.luneos_lock.stop(args)
+         status = helpers.lxc.status(args)
+         if status != "STOPPED":
+             helpers.lxc.stop(args)
+diff --git a/tools/actions/session_manager.py b/tools/actions/session_manager.py
+index 1a2542d..4b40fad 100644
+--- a/tools/actions/session_manager.py
++++ b/tools/actions/session_manager.py
+@@ -108,7 +108,6 @@ def start(args, unlocked_cb=None, background=True):
+     services.clipboard_manager.start(args)
+     services.notification_manager.start(args, session)
+     services.gnss.start(args)
+-    services.luneos_lock.start(args)
+     service(args, mainloop)
+ 
+ def do_stop(args, looper):
+@@ -116,7 +115,6 @@ def do_stop(args, looper):
+     services.clipboard_manager.stop(args)
+     services.notification_manager.stop(args)
+     services.gnss.stop(args)
+-    services.luneos_lock.stop(args)
+     looper.quit()
+ 
+ def stop(args):
+diff --git a/tools/interfaces/IHardware.py b/tools/interfaces/IHardware.py
+index 9f1f4cf..07b847c 100644
+--- a/tools/interfaces/IHardware.py
++++ b/tools/interfaces/IHardware.py
+@@ -14,8 +14,12 @@ TRANSACTION_reboot = 4
+ TRANSACTION_upgrade = 5
+ TRANSACTION_upgrade2 = 6
+ TRANSACTION_shutdownRequest = 7
++# LuneOS: LockSettingsService asks with a raw transaction; far from AIDL's own codes.
++TRANSACTION_verifyHostCredential = 1000
++SYSTEM_UID = 1000
+ 
+-def add_service(args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shutdownRequest):
++def add_service(args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shutdownRequest,
++                verifyHostCredential=None):
+     helpers.drivers.loadBinderNodes(args)
+     try:
+         serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
+@@ -61,6 +65,19 @@ def add_service(args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shut
+             arg1 = reader.read_string16()
+             shutdownRequest(arg1)
+             local_response.append_int32(0)
++        elif code == TRANSACTION_verifyHostCredential and verifyHostCredential:
++            if req.sender_euid() != SYSTEM_UID:
++                logging.warning("{}: refused a credential check from uid {}".format(
++                    SERVICE_NAME, req.sender_euid()))
++                return local_response, -1  # EPERM
++            status, user_id = reader.read_int32()
++            status, kind = reader.read_int32()
++            entered = reader.read_string16() or ""
++            answer, credential, lockout = verifyHostCredential(user_id, kind, entered)
++            local_response.append_int32(0)
++            local_response.append_int32(answer)
++            local_response.append_string16(credential)
++            local_response.append_int32(lockout)
+         else:
+             return local_response, -99999 # Some error unknown to binder to force a RemoteException
+ 
+diff --git a/tools/services/hardware_manager.py b/tools/services/hardware_manager.py
+index 072df41..28948fe 100644
+--- a/tools/services/hardware_manager.py
++++ b/tools/services/hardware_manager.py
+@@ -9,6 +9,7 @@ import tools.actions.session_manager
+ import tools.config
+ from tools import helpers
+ from tools.interfaces import IHardware
++from tools.services import luneos_lock
+ 
+ stopping = False
+ 
+@@ -61,7 +62,8 @@ def start(args):
+     def service_thread():
+         while not stopping:
+             IHardware.add_service(
+-                args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shutdownRequest)
++                args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shutdownRequest,
++                verifyHostCredential=luneos_lock.verify_host_credential)
+ 
+     global stopping
+     stopping = False
+diff --git a/tools/services/luneos_lock.py b/tools/services/luneos_lock.py
+index d56e437..acb03d8 100644
+--- a/tools/services/luneos_lock.py
++++ b/tools/services/luneos_lock.py
+@@ -3,13 +3,20 @@
+ """Give Android a credential while LuneOS has a passcode.
+ 
+ Apps that need a secured device (MDM, banking) look at Android's lock
+-credential. The host locks the device, so Android gets a random password
+-that only this service knows, kept in STATE_FILE. It is set when LuneOS
+-gets a passcode, removed when LuneOS has none, and verified whenever the
+-LuneOS screen is unlocked, which also unlocks a locked Android user.
+-
+-A credential the user set inside Android is never touched: changing or
+-removing it needs the old one.
++credential. The host locks the device, so Android gets a random stand-in
++of the same kind (PIN, password, pattern) and no stronger than the LuneOS
++passcode, that only this service knows, kept in STATE_FILE. It is set when
++LuneOS gets a passcode, removed when LuneOS has none (unless a device
++policy needs one), and verified whenever the LuneOS screen is unlocked,
++which also unlocks a locked Android user.
++
++When Android asks the user for the credential, the user enters the LuneOS
++passcode: LockSettingsService hands it to verify_host_credential(), which
++checks it with com.webos.service.auth and answers with the stand-in.
++
++LuneOS is in charge: Android refuses changes from its own Settings, and a
++credential Android had before is replaced (as root, with the synthetic
++password Waydroid keeps, so the old one is not needed).
+ """
+ import json
+ import logging
+@@ -30,24 +37,80 @@ STATE_FILE = STATE_DIR + "/android-credential"
+ LOCK_MODE_URI = "luna://com.webos.service.auth/getDeviceLockMode"
+ LOCK_STATUS_URI = "luna://com.palm.display/control/lockStatus"
+ 
+-# Upper, lower, digit and symbol: meets any password quality a device
+-# policy can ask for.
+-PASSWORD_LENGTH = 24
+ SYMBOLS = "!#%+-.=@_"
+ 
+ # What LockSettingsShellCommand prints when it did what it was asked.
+ VERIFIED = "Lock credential verified successfully"
+-PASSWORD_SET = "Password set to"
+ CLEARED = "Lock credential cleared"
++SET = {"pin": ("set-pin", "Pin set to"),
++       "password": ("set-password", "Password set to"),
++       "pattern": ("set-pattern", "Pattern set to")}
++PASSWORD_SET = SET["password"][1]
++
++# LockPatternUtils.CREDENTIAL_TYPE_*
++ANDROID_PATTERN = 1
++ANDROID_PIN = 3
++ANDROID_PASSWORD = 4
++
++# Answers to LockSettingsService, as it reads them.
++HOST_PASS = 0
++HOST_MATCHED = 1
++HOST_WRONG = 2
++HOST_NOT_LOCKED = 3
++
++MATCH_URI = "luna://com.webos.service.auth/matchDevicePasscode"
++METRICS_URI = "luna://com.webos.service.auth/getPasscodeMetrics"
++SCREENLOCK_APP = "org.webosports.app.settings.screenlock"
++NOTICE_INTERVAL = 600
++
+ 
++def kind_for(lock_mode):
++    """The kind of Android credential that stands in for a LuneOS lock mode."""
++    return lock_mode if lock_mode in ("pin", "pattern") else "password"
+ 
+-def new_password():
+-    classes = [string.ascii_uppercase, string.ascii_lowercase, string.digits, SYMBOLS]
+-    alphabet = "".join(classes)
+-    while True:
+-        pw = "".join(secrets.choice(alphabet) for _ in range(PASSWORD_LENGTH))
+-        if all(any(c in cls for c in pw) for cls in classes):
+-            return pw
++
++def _metric(metrics, key, default):
++    try:
++        value = int((metrics or {}).get(key, default))
++    except (TypeError, ValueError):
++        return default
++    return value if value >= 0 else default
++
++
++def new_credential(kind, metrics=None):
++    """A random credential no stronger than the LuneOS passcode its metrics describe.
++
++    Without metrics (a passcode set before luna-authmanager kept them) the
++    weakest one LuneOS allows: an MDM is never told of a stronger lock than
++    there is. A longer run of one character only makes it weaker.
++    """
++    known = bool(metrics) and _metric(metrics, "length", 0) > 0
++    length = max(4, _metric(metrics, "length", 4)) if known else 4
++    if kind == "pattern":
++        dots = list("123456789")
++        length = min(length, 9)
++        return "".join(dots.pop(secrets.randbelow(len(dots))) for _ in range(length))
++    if kind == "pin":
++        run = min(length, max(1, _metric(metrics, "maxSequence", length))) if known else length
++        digits = [secrets.choice(string.digits) for _ in range(length)]
++        start = secrets.randbelow(length - run + 1)
++        repeated = secrets.choice(string.digits)
++        digits[start:start + run] = [repeated] * run
++        return "".join(digits)
++    if not known:
++        return "".join(secrets.choice(string.ascii_lowercase) for _ in range(4))
++    pools = [(string.ascii_uppercase, _metric(metrics, "upper", 0)),
++             (string.ascii_lowercase, _metric(metrics, "lower", 0)),
++             (string.digits, _metric(metrics, "digits", 0)),
++             (SYMBOLS, _metric(metrics, "symbols", 0))]
++    chars = [secrets.choice(pool) for pool, count in pools for _ in range(count)]
++    while len(chars) < length:
++        chars.append(secrets.choice(string.ascii_lowercase))
++    chars = chars[:length]
++    shuffled = []
++    while chars:
++        shuffled.append(chars.pop(secrets.randbelow(len(chars))))
++    return "".join(shuffled)
+ 
+ 
+ def run_android(*cmd):
+@@ -68,25 +131,62 @@ class LockSync:
+         self.state_file = state_file
+         self.lock = threading.Lock()
+         self.luneos_secured = None
++        self.lock_mode = None
++        self.metrics = None
+         self.screen_locked = None
++        self.last_notice = 0
+ 
+     # -- the stored password
+ 
+     def load(self):
++        return self.load_kind()[1]
++
++    def load_metrics(self):
+         try:
+             with open(self.state_file, encoding="utf-8") as f:
+-                return f.read().strip() or None
++                state = json.loads(f.read())
++            return state.get("metrics") if isinstance(state, dict) else None
++        except (OSError, ValueError):
++            return None
++
++    def load_kind(self):
++        """(kind, credential), or (None, None) when there is none."""
++        try:
++            with open(self.state_file, encoding="utf-8") as f:
++                text = f.read().strip()
+         except OSError:
++            return None, None
++        if not text:
++            return None, None
++        try:
++            state = json.loads(text)
++        except ValueError:
++            return "password", text   # written before kinds were kept
++        if not isinstance(state, dict) or not state.get("credential"):
++            return None, None
++        return state.get("kind", "password"), state["credential"]
++
++    def load_previous(self):
++        """The credential Android had before a change still under way, or None."""
++        try:
++            with open(self.state_file, encoding="utf-8") as f:
++                state = json.loads(f.read())
++        except (OSError, ValueError):
+             return None
++        return state.get("previous") or None if isinstance(state, dict) else None
+ 
+-    def save(self, pw):
++    def save(self, pw, kind="password", metrics=None, previous=None):
+         d = os.path.dirname(self.state_file)
+         os.makedirs(d, mode=0o700, exist_ok=True)
+         os.chmod(d, 0o700)
+         tmp = self.state_file + ".new"
+         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+         with os.fdopen(fd, "w", encoding="utf-8") as f:
+-            f.write(pw + "\n")
++            state = {"kind": kind, "credential": pw, "metrics": metrics}
++            if previous:
++                # Android checks the old credential with us while it changes.
++                state["previous"] = previous
++            f.write(json.dumps(state) + "\n")
+             f.flush()
+             os.fsync(f.fileno())
+         os.rename(tmp, self.state_file)
+@@ -123,16 +223,37 @@ class LockSync:
+ 
+     # -- what to do
+ 
++    def set_credential(self, kind, new, old=None):
++        verb, done = SET[kind]
++        argv = [verb] + (["--old", old] if old else []) + [new]
++        ok, out = self.lock_settings(done, *argv)
++        out = out.replace(new, "***")
++        if old:
++            out = out.replace(old, "***")
++        if ok and self.verify(new) is not True:
++            # The shell says "set" even when LockSettingsService refused.
++            return False, "Android kept its credential"
++        return ok, out.strip()
++
+     def reconcile(self):
+         with self.lock:
+             if self.luneos_secured is None:
+                 return
+-            pw = self.load()
++            stored_kind, pw = self.load_kind()
+             ours = False
+             if pw is not None:
+                 result = self.verify(pw)
+                 if result is None:
+                     return
++                previous = self.load_previous()
++                if not result and previous:
++                    # A change that did not finish: Android kept the old one.
++                    result = self.verify(previous)
++                    if result is None:
++                        return
++                    if result:
++                        pw = previous
++                        self.save(pw, stored_kind)
+                 ours = result
+                 if not ours:
+                     # Changed or cleared inside Android. Never try it again:
+@@ -140,37 +261,71 @@ class LockSync:
+                     self.forget()
+                     pw = None
+             if self.luneos_secured and not ours:
+-                if not self.android_unsecured():
+-                    logging.info("LockSync: Android has a credential of its own; "
+-                                 "leaving it")
+-                    return
+-                pw = new_password()
+-                self.save(pw)
+-                ok, out = self.lock_settings(PASSWORD_SET, "set-password", pw)
++                # A credential Android has of its own (set before LuneOS managed
++                # it) is replaced too: as root, without the old one.
++                had_one = not self.android_unsecured()
++                kind = kind_for(self.lock_mode)
++                pw = new_credential(kind, self.metrics)
++                self.save(pw, kind, self.metrics)
++                ok, out = self.set_credential(kind, pw)
+                 if ok:
+-                    logging.info("LockSync: Android is secured, as LuneOS is")
++                    logging.info("LockSync: Android is secured, as LuneOS is%s",
++                                 " (it had a credential of its own)" if had_one else "")
+                 else:
+                     self.forget()
+-                    logging.error("LockSync: could not secure Android: %s",
+-                                  out.replace(pw, "***").strip())
++                    self.refused(out, "could not secure Android")
++            elif self.luneos_secured and (stored_kind != kind_for(self.lock_mode)
++                                          or self.load_metrics() != self.metrics):
++                kind = kind_for(self.lock_mode)
++                old_metrics = self.load_metrics()
++                new = new_credential(kind, self.metrics)
++                self.save(new, kind, self.metrics, previous=pw)
++                ok, out = self.set_credential(kind, new, old=pw)
++                if ok:
++                    self.save(new, kind, self.metrics)
++                    logging.info("LockSync: Android's credential follows LuneOS's again")
++                else:
++                    self.save(pw, stored_kind, old_metrics)
++                    self.refused(out, "could not change Android's credential")
+             elif not self.luneos_secured and ours:
+                 ok, out = self.lock_settings(CLEARED, "clear", "--old", pw)
++                if ok and self.verify(pw) is not False:
++                    ok, out = False, "Android kept its credential"
+                 if ok:
+                     self.forget()
+                     logging.info("LockSync: LuneOS has no passcode; nor has Android")
+                 elif "admin policies" in out:
+                     logging.info("LockSync: a device policy needs a credential; "
+                                  "keeping Android's")
++                    self.notice_no_lock()
+                 else:
+                     logging.error("LockSync: could not clear Android's credential: %s",
+                                   out.replace(pw, "***").strip())
+ 
++    def refused(self, out, what):
++        if "admin policies" in out:
++            logging.warning("LockSync: a device policy wants a stronger screen lock than "
++                            "LuneOS's")
++            self.notice("Set a stronger screen lock",
++                        "Your organization needs a stronger screen lock than this one. "
++                        "Change it in LuneOS.")
++        else:
++            logging.error("LockSync: %s: %s", what, out)
++
+     def on_lock_mode(self, reply):
+         if not reply.get("returnValue", False) or "lockMode" not in reply:
+             return
+-        secured = reply["lockMode"] not in ("none", "")
+-        if secured != self.luneos_secured:
++        mode = reply["lockMode"]
++        secured = mode not in ("none", "")
++        # Asked again on every update: getDeviceLockMode subscribers are told
++        # when the metrics become known, but not what they are.
++        metrics = self.fetch_metrics() if secured else None
++        if not isinstance(metrics, dict):
++            metrics = None
++        if secured != self.luneos_secured or mode != self.lock_mode or metrics != self.metrics:
+             self.luneos_secured = secured
++            self.lock_mode = mode
++            self.metrics = metrics
+             self.reconcile()
+ 
+     def on_lock_status(self, reply):
+@@ -189,6 +344,97 @@ class LockSync:
+                                     "inside Android; leaving it")
+ 
+ 
++    # -- LockSettingsService asking
++
++    def verify_host_credential(self, entered_kind, entered):
++        """(status, credential, lockout seconds) for a credential entered in Android.
++
++        Runs on the binder thread of the hardware service; it must not take
++        self.lock.
++        """
++        stored_kind, pw = self.load_kind()
++        if pw is None:
++            return HOST_PASS, "", 0
++        # Only prompts get here: the host's own commands use the stand-in directly.
++        # While a change is under way Android still has the previous one.
++        android_has = self.load_previous() or pw
++        if self.luneos_secured is False:
++            logging.info("LockSync: Android asked for its credential, but LuneOS has no lock")
++            self.notice_no_lock()
++            return HOST_NOT_LOCKED, "", 0
++        passcode = luneos_passcode(entered_kind, entered)
++        reply = self.match(passcode) if passcode else None
++        if reply is not None and reply.get("returnValue"):
++            logging.info("LockSync: Android's credential prompt took the LuneOS passcode")
++            return HOST_MATCHED, android_has, 0
++        lockout = int((reply or {}).get("lockoutSeconds", 0) or 0)
++        logging.info("LockSync: Android's credential prompt got a wrong passcode")
++        return HOST_WRONG, "", lockout
++
++    def fetch_metrics(self):
++        """The LuneOS passcode's metrics (getPasscodeMetrics), or None."""
++        try:
++            p = subprocess.run([LUNA_SEND, "-n", "1", METRICS_URI, "{}"],
++                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
++                               timeout=30, check=False)
++            reply = json.loads(p.stdout.decode(errors="replace").strip().splitlines()[-1])
++        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as e:
++            logging.error("LockSync: could not read the passcode's metrics: %s", e)
++            return None
++        return reply.get("passcodeMetrics") if isinstance(reply, dict) else None
++
++    def match(self, passcode):
++        try:
++            p = subprocess.run([LUNA_SEND, "-n", "1", MATCH_URI,
++                                json.dumps({"passCode": passcode})],
++                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
++                               timeout=30, check=False)
++            return json.loads(p.stdout.decode(errors="replace").strip().splitlines()[-1])
++        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as e:
++            logging.error("LockSync: could not check the passcode: %s", e)
++            return None
++
++    def notice_no_lock(self):
++        self.notice("Set a screen lock",
++                    "Your Android apps need a screen lock. Set a PIN or password in LuneOS.")
++
++    def notice(self, title, message):
++        now = time.monotonic()
++        if self.last_notice and now - self.last_notice < NOTICE_INTERVAL:
++            return
++        self.last_notice = now
++        payload = {"sourceId": "Waydroid", "title": title, "message": message,
++                   "onclick": {"appId": SCREENLOCK_APP}, "persistent": True}
++        try:
++            p = subprocess.run([LUNA_SEND, "-n", "1", "luna://com.webos.notification/createToast",
++                                json.dumps(payload)], stdout=subprocess.PIPE,
++                               stderr=subprocess.DEVNULL, timeout=30, check=False)
++            if b'"returnValue": true' not in p.stdout and b'"returnValue":true' not in p.stdout:
++                logging.error("LockSync: the screen lock notice was refused: %s",
++                              p.stdout.decode(errors="replace").strip())
++        except (OSError, subprocess.TimeoutExpired) as e:
++            logging.error("LockSync: could not post the screen lock notice: %s", e)
++
++
++def luneos_passcode(kind, entered):
++    """The LuneOS form of what was entered: a pattern as its dots, 0-based, joined by "-"."""
++    if kind != ANDROID_PATTERN:
++        return entered
++    dots = [ord(c) - ord("1") for c in entered]
++    if not dots or any(d < 0 or d > 8 for d in dots):
++        return None
++    return "-".join(str(d) for d in dots)
++
++
++_sync = None
++
++
++def verify_host_credential(user_id, entered_kind, entered):
++    if _sync is None or user_id != 0:
++        return HOST_PASS, "", 0
++    return _sync.verify_host_credential(entered_kind, entered)
++
++
+ _stopping = threading.Event()
+ _procs = []
+ 
+@@ -221,8 +467,9 @@ def _subscribe(uri, callback):
+ def start(args):
+     if not (os.path.exists(AUTH_SERVICE) and os.path.exists(LUNA_SEND)):
+         return
++    global _sync
+     _stopping.clear()
+-    sync = LockSync()
++    sync = _sync = LockSync()
+ 
+     def run():
+         deadline = time.monotonic() + 300
+-- 
+2.53.0
+
