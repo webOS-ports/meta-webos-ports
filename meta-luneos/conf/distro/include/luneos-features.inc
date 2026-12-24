@@ -80,7 +80,7 @@ MACHINE_FEATURES:append:rpi = " vc4graphics"
 #   - the serial console login on machines that have one (e.g. the PinePhone's
 #     ttyS0, meta-pine64-luneos);
 #   - the unauthenticated debug shells of the initramfs, and busybox telnetd
-#     (meta-smartphone, INITRAMFS_DEBUG_SHELL; a LUNEOS_ENABLE_ADB = "1" debug
+#     (meta-smartphone, INITRAMFS_DEBUG_SHELL; a KERNEL_DEBUG_BOOT_TO_ADB = "1" debug
 #     boot image of the Halium kernel recipes turns those on as well).
 LUNEOS_DEBUG_ACCESS ??= "0"
 
@@ -92,4 +92,4 @@ LUNEOS_DEBUG_ACCESS ??= "0"
 #     on the build host built into root's authorized_keys. Empty by default;
 #     never for an image that leaves your desk;
 #   - on a running device, over adb: adb shell luneos-ssh-addkey < ~/.ssh/id_ed25519.pub
-INITRAMFS_DEBUG_SHELL ?= "${@'1' if '1' in (d.getVar('LUNEOS_DEBUG_ACCESS'), d.getVar('LUNEOS_ENABLE_ADB')) else '0'}"
+INITRAMFS_DEBUG_SHELL ?= "${@'1' if '1' in (d.getVar('LUNEOS_DEBUG_ACCESS'), d.getVar('KERNEL_DEBUG_BOOT_TO_ADB')) else '0'}"
