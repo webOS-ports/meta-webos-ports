@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 24 Dec 2026 07:33:48 +0100
+Subject: [PATCH] gnss: add a LuneOS location provider
+
+Feed the GNSS HAL from com.webos.service.location: subscribe to its
+getLocationUpdates through luna-send, which prints one reply per line,
+and pass each fix on. The service owns the GPS hardware, so Android no
+longer opens the host's GNSS HAL a second time.
+
+While the user keeps LuneOS location off, the service answers with an
+error and the subscription is retried every 30 s. Values the service
+reports as -1 are left out of the fix.
+
+"auto" picks this provider when the location service is installed.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [LuneOS specific]
+---
+ tools/services/gnss/gnss_manager.py       |  10 +-
+ tools/services/gnss/providers/__init__.py |   4 +-
+ tools/services/gnss/providers/luneos.py   | 146 ++++++++++++++++++++++
+ 3 files changed, 158 insertions(+), 2 deletions(-)
+ create mode 100644 tools/services/gnss/providers/luneos.py
+
+diff --git a/tools/services/gnss/gnss_manager.py b/tools/services/gnss/gnss_manager.py
+index 9de18a6..f9e0d84 100644
+--- a/tools/services/gnss/gnss_manager.py
++++ b/tools/services/gnss/gnss_manager.py
+@@ -19,7 +19,8 @@ from tools.interfaces.gnss.IGnssCallback import (
+     CAPABILITY_MEASUREMENTS,
+ )
+ import tools.config
+-from tools.services.gnss.providers import DummyLocationProvider, LomiriLocationProvider
++from tools.services.gnss.providers import (DummyLocationProvider, LomiriLocationProvider,
++                                           LuneOSLocationProvider)
+ 
+ 
+ class Gnss(IGnss):
+@@ -341,11 +342,18 @@ def _create_provider(cfg):
+         logging.info("Gnss: Using Lomiri location provider")
+         return provider
+ 
++    if provider_type == "luneos":
++        logging.info("Gnss: Using LuneOS location provider")
++        return LuneOSLocationProvider(cfg)
++
+     if provider_type == "dummy":
+         logging.info("Gnss: Using dummy location provider")
+         return DummyLocationProvider(cfg)
+ 
+     if provider_type == "auto":
++        if LuneOSLocationProvider.is_available():
++            logging.info("Gnss: Using LuneOS location provider (auto)")
++            return LuneOSLocationProvider(cfg)
+         if LomiriLocationProvider.is_available():
+             provider = LomiriLocationProvider(cfg)
+             logging.info("Gnss: Using Lomiri location provider (auto)")
+diff --git a/tools/services/gnss/providers/__init__.py b/tools/services/gnss/providers/__init__.py
+index d9bd2d4..0aec85a 100644
+--- a/tools/services/gnss/providers/__init__.py
++++ b/tools/services/gnss/providers/__init__.py
+@@ -1,5 +1,7 @@
+ from .base import LocationProvider
+ from .dummy import DummyLocationProvider
+ from .lomiri import LomiriLocationProvider
++from .luneos import LuneOSLocationProvider
+ 
+-__all__ = ['LocationProvider', 'DummyLocationProvider', 'LomiriLocationProvider']
++__all__ = ['LocationProvider', 'DummyLocationProvider', 'LomiriLocationProvider',
++           'LuneOSLocationProvider']
+diff --git a/tools/services/gnss/providers/luneos.py b/tools/services/gnss/providers/luneos.py
+new file mode 100644
+index 0000000..68532e4
+--- /dev/null
++++ b/tools/services/gnss/providers/luneos.py
+@@ -0,0 +1,146 @@
++"""
++LuneOS location service provider.
++
++Subscribes to getLocationUpdates of com.webos.service.location on the luna
++bus through luna-send, which prints one JSON reply per line. The service owns
++the GPS hardware; Android gets its fixes from here instead of opening the
++host's GNSS HAL a second time.
++
++Location stays off while the user has both LuneOS location handlers switched
++off: the service then answers with an error, and the subscription is retried.
++"""
++
++import json
++import logging
++import os
++import subprocess
++from typing import Callable, Optional, Dict, Any
++
++from gi.repository import GLib
++
++from .base import LocationProvider
++
++SERVICE = "com.webos.service.location"
++SERVICE_FILE = "/usr/share/luna-service2/services.d/" + SERVICE + ".service"
++LUNA_SEND = "/usr/bin/luna-send"
++RETRY_SECONDS = 30
++
++
++class LuneOSLocationProvider(LocationProvider):
++
++    @staticmethod
++    def is_available() -> bool:
++        return os.path.exists(SERVICE_FILE) and os.access(LUNA_SEND, os.X_OK)
++
++    def __init__(self, config=None):
++        super().__init__(config)
++        self._proc = None
++        self._watch = 0
++        self._retry = 0
++        self._buf = b""
++        self.on_location = None
++
++    def start(self,
++              on_location: Callable[[Dict[str, Any]], None],
++              on_nmea: Optional[Callable[[int, str], None]] = None,
++              on_satellites: Optional[Callable[[list], None]] = None) -> bool:
++        self.on_location = on_location
++        return self._subscribe()
++
++    def stop(self) -> None:
++        self.on_location = None
++        if self._retry:
++            GLib.source_remove(self._retry)
++            self._retry = 0
++        self._close()
++
++    def _subscribe(self) -> bool:
++        self._close()
++        payload = json.dumps({"subscribe": True, "minimumInterval": 1000})
++        try:
++            self._proc = subprocess.Popen(
++                [LUNA_SEND, "-i", "luna://" + SERVICE + "/getLocationUpdates", payload],
++                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
++        except OSError as e:
++            logging.error(f"LuneOSLocationProvider: cannot run luna-send: {e}")
++            self._proc = None
++            return False
++        os.set_blocking(self._proc.stdout.fileno(), False)
++        self._watch = GLib.io_add_watch(self._proc.stdout.fileno(),
++                                        GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
++                                        self._on_output)
++        logging.debug("LuneOSLocationProvider: subscribed")
++        return True
++
++    def _close(self):
++        if self._watch:
++            GLib.source_remove(self._watch)
++            self._watch = 0
++        if self._proc:
++            try:
++                self._proc.terminate()
++                self._proc.wait(timeout=2)
++            except (OSError, subprocess.TimeoutExpired):
++                self._proc.kill()
++                self._proc.wait()
++            self._proc.stdout.close()
++            self._proc = None
++        self._buf = b""
++
++    def _schedule_retry(self):
++        if self.on_location and not self._retry:
++            self._retry = GLib.timeout_add_seconds(RETRY_SECONDS, self._on_retry)
++
++    def _on_retry(self):
++        self._retry = 0
++        if self.on_location:
++            self._subscribe()
++        return GLib.SOURCE_REMOVE
++
++    def _on_output(self, fd, condition):
++        try:
++            data = os.read(fd, 65536)
++        except BlockingIOError:
++            return True
++        except OSError:
++            data = b""
++        if not data:
++            # luna-send ended: the service went away or refused us.
++            self._watch = 0
++            self._close()
++            self._schedule_retry()
++            return False
++        self._buf += data
++        while b"\n" in self._buf:
++            line, self._buf = self._buf.split(b"\n", 1)
++            self._handle(line.strip())
++        return True
++
++    def _handle(self, line: bytes):
++        if not line.startswith(b"{"):
++            return
++        try:
++            reply = json.loads(line)
++        except ValueError:
++            return
++        if not reply.get("returnValue", False):
++            logging.debug(f"LuneOSLocationProvider: {reply.get('errorText', 'error')} "
++                          f"({reply.get('errorCode')})")
++            self._close()
++            self._schedule_retry()
++            return
++        if "latitude" not in reply or "longitude" not in reply:
++            return
++        location = {
++            "latitude": float(reply["latitude"]),
++            "longitude": float(reply["longitude"]),
++            "timestamp": int(reply.get("timestamp", 0)),
++        }
++        # The service reports -1 for a value it does not have.
++        for ours, theirs in (("altitude", "altitude"), ("accuracy", "horizAccuracy"),
++                             ("speed", "speed"), ("bearing", "direction")):
++            value = reply.get(theirs)
++            if value is not None and value >= 0:
++                location[ours] = float(value)
++        if self.on_location:
++            self.on_location(location)

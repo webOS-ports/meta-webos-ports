@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r51"
+PR = "r52"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -182,6 +182,13 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0036-lxc-tell-binder-when-the-container-is-frozen.patch \
     file://0037-lxc-read-the-VINTF-fragments-of-the-host-Android-s-APEXes.patch \
     file://0038-seccomp-refuse-PTRACE_TRACEME-as-Android-s-SELinux-does.patch \
+    file://0039-gnss-implement-GNSS-AIDL-HAL-and-add-location-provid.patch \
+    file://0040-gnss-Always-report-horizontal-accuracy.patch \
+    file://0041-gnss-Log-Lomiri-position-updates-at-debug-level.patch \
+    file://0042-gnss-Close-the-Lomiri-session-when-stopping.patch \
+    file://0043-gnss-Keep-the-provider-running-for-60-s-after-Androi.patch \
+    file://0044-gnss-add-a-LuneOS-location-provider.patch \
+    file://0045-luneos_lock-give-Android-a-credential-while-LuneOS-h.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://org.lineageos.platform-notification-fix.jar;unpack=0 \
     file://services-flagsecure-fix.jar;unpack=0 \
