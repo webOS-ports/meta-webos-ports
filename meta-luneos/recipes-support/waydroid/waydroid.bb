@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r52"
+PR = "r53"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -189,6 +189,8 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0043-gnss-Keep-the-provider-running-for-60-s-after-Androi.patch \
     file://0044-gnss-add-a-LuneOS-location-provider.patch \
     file://0045-luneos_lock-give-Android-a-credential-while-LuneOS-h.patch \
+    file://0046-luneos_lock-the-LuneOS-passcode-for-Android-s-creden.patch \
+    file://0047-notification_manager-messages-with-actions-are-notif.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://org.lineageos.platform-notification-fix.jar;unpack=0 \
     file://services-flagsecure-fix.jar;unpack=0 \
