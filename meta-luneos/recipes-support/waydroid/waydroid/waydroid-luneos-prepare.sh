@@ -420,6 +420,23 @@ set_no_gl_preload() {
         && log "zygote does not preload the GL driver (vendor SDK $sdk keeps x18 for itself)"
 }
 
+# Properties only this machine needs, as "name=value" words in WAYDROID_PROPS
+# of its /etc/default/waydroid-luneos. They take the place of the same name in
+# the generated file.
+set_machine_props() {
+    [ -n "${WAYDROID_PROPS:-}" ] || return 0
+    base=/var/lib/waydroid/waydroid_base.prop
+    [ -f "$base" ] || return 0
+    for prop in $WAYDROID_PROPS; do
+        case $prop in *=*) ;; *) log "WAYDROID_PROPS: no value in '$prop'"; continue ;; esac
+        grep -qxF "$prop" "$base" && continue
+        awk -v name="${prop%%=*}=" 'index($0, name) != 1' "$base" > "$base.new" &&
+            echo "$prop" >> "$base.new" && mv "$base.new" "$base" ||
+            { rm -f "$base.new"; return 1; }
+        log "set $prop"
+    done
+}
+
 # --------------------------------------------------- no background subsurface
 #
 # When the compositor offers both wl_subcompositor and wp_viewporter, Waydroid's
@@ -1015,6 +1032,7 @@ set_no_background_subsurface || rc=1
 set_no_secure_windows || rc=1
 set_no_gl_preload   || rc=1
 set_surfaceflinger_props || rc=1
+set_machine_props   || rc=1
 pin_resolution || rc=1
 pick_gl_for_vmwgfx  || rc=1
 exit $rc
