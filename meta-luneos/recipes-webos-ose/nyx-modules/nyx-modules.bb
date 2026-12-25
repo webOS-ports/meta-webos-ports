@@ -22,9 +22,9 @@ RDEPENDS:${PN} += "nyx-conf"
 # merged as commits) rather than webosose plus a patch stack. Pinned with a
 # plain SRCREV: submission tags are a webosose convention and this branch
 # carries none.
-SRCREV = "21606e7870afba61a3f9d39342b8724768ea7f08"
+SRCREV = "e1390109f1e42b6dc55b7a744d9fdf17a4242571"
 
-PR = "r67"
+PR = "r68"
 
 EXTRA_OECMAKE += "\
     -DDISTRO_VERSION:STRING='${DISTRO_VERSION}' \

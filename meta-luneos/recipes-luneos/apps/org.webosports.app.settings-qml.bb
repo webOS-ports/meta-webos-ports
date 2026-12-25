@@ -18,7 +18,7 @@ PV = "0.4.0-1+git"
 WEBOS_REPO_NAME = "org.webosports.app.settings"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
-SRCREV = "b94b43dbd1ee2b5fa765475cfb2ac38f7218a01b"
+SRCREV = "ff62464699a724e3de2974a6e6a626154fee43c6"
 # This app is developed on qml-based, not master.
 WEBOS_GIT_PARAM_BRANCH = "qml-based"
 
