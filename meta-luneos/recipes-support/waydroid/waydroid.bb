@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r55"
+PR = "r56"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -193,6 +193,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0047-notification_manager-messages-with-actions-are-notif.patch \
     file://0048-images-bind-the-overlay-s-files-where-the-kernel-has.patch \
     file://0049-lxc-bind-the-LuneOS-KeyMint-bridge-socket-directory.patch \
+    file://0050-images-bind-the-host-s-EGL-only-where-the-image-has.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://org.lineageos.platform-notification-fix.jar;unpack=0 \
     file://services-flagsecure-fix.jar;unpack=0 \
@@ -221,6 +222,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-session.service \
     file://waydroid-luneos.conf.mindphone \
     file://waydroid-luneos.conf.brax3-iode \
+    file://waydroid-luneos.conf.m6t \
     file://waydroid-channels.cfg \
 "
 
@@ -366,6 +368,11 @@ do_install() {
 do_install:append:mindphone() {
     install -d ${D}${sysconfdir}/default
     install -m 0644 ${UNPACKDIR}/waydroid-luneos.conf.mindphone ${D}${sysconfdir}/default/waydroid-luneos
+}
+
+do_install:append:m6t-halium() {
+    install -d ${D}${sysconfdir}/default
+    install -m 0644 ${UNPACKDIR}/waydroid-luneos.conf.m6t ${D}${sysconfdir}/default/waydroid-luneos
 }
 
 # The HALIUM_13 vendor image on the host's Mali driver, through the host
