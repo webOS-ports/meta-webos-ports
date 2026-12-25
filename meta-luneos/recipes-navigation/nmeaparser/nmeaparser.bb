@@ -7,7 +7,7 @@ SECTION = "location"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=cf0a9a81f2741b7dba6a03714bd18a38"
 
-PR = "r1"
+PR = "r2"
 PV = "1.0+git"
 
 inherit webos_cmake
@@ -16,5 +16,6 @@ SRCREV = "d3029a5dc8833d9e76146259a6a4ff9bf225d9e2"
 SRC_URI = "git://github.com/VisualGPS/NMEAParser.git;branch=master;protocol=https \
     file://0001-Changes-to-support-compilation.patch \
     file://0002-NMEA-checksum-passing-to-nyx-module.patch \
+    file://0003-GSV-check-the-sentence-number-before-it-is-used-as-a.patch \
 "
 EXTRA_OECMAKE += "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
