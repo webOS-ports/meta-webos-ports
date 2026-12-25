@@ -19,7 +19,7 @@ LIC_FILES_CHKSUM = "file://debian/copyright;md5=a8c8bc0f09b5c02c7332dcda700ec1dc
 DEPENDS = "glib-2.0 libgbinder sqlite3 openssl gstreamer1.0 libpam libfart"
 
 PV = "0.1+git"
-PR = "r5"
+PR = "r6"
 # forky with FuriLabs/biomd PR #1 merged: overridable Makefile paths,
 # WITH_FACE, free-form finger names, the AIDL backend and the Gatekeeper
 # reconnect, which LuneOS used to carry as patches. The two patches are
@@ -39,6 +39,7 @@ SRC_URI = " \
     file://0008-fingerprint-scale-the-touchscreen-to-display-pixels-for-an-under-display-sensor.patch \
     file://0009-fingerprint-send-ICancellationSignal-cancel-as-the-oneway-call-it-is.patch \
     file://0010-fingerprint-light-an-optical-under-display-sensor-with-the-panel-s-local-HBM.patch \
+    file://0011-fingerprint-print-the-HIDL-HAL-s-64-bit-values-correctly-on-32-bit.patch \
 "
 
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
