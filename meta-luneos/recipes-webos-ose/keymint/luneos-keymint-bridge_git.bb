@@ -14,9 +14,23 @@ SECTION = "webos/base"
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
-# NOTE: the repository is currently private; an anonymous CI/Jenkins fetch will
-# fail until it is made public or a deploy key is configured for this layer.
-SRC_URI = "git://github.com/webOS-ports/luneos-keymint-bridge.git;protocol=https;branch=main"
+# The repository is private, so the bridge is only built where this is set, in
+# local.conf or a file it includes (luneos-secrets' secrets.conf):
+#
+#   LUNEOS_KEYMINT_BRIDGE = "1"
+#
+# Unset, this recipe is skipped and packagegroup-luneos-extended leaves it out:
+# Waydroid then uses its software KeyMint, as it does while the bridge is off.
+LUNEOS_KEYMINT_BRIDGE ??= "0"
+
+python () {
+    if not bb.utils.to_boolean(d.getVar('LUNEOS_KEYMINT_BRIDGE')):
+        raise bb.parse.SkipRecipe('LUNEOS_KEYMINT_BRIDGE is not set (luneos-secrets); the repository is private')
+}
+
+# Over ssh, with the key GitHub knows you by: bitbake cannot ask for the user
+# name and token that https needs for a private repository.
+SRC_URI = "git://git@github.com/webOS-ports/luneos-keymint-bridge.git;protocol=ssh;branch=main"
 SRCREV = "38a5c361dad6c7b0133675ca062a0dcd5d049e24"
 PV = "0.1+git${SRCPV}"
 
