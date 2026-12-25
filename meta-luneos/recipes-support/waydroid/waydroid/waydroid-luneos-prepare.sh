@@ -15,6 +15,14 @@ WAYDROID_IMAGES_DIR="${WAYDROID_IMAGES_DIR:-}"
 WAYDROID_HOST_HAL_LIBS="${WAYDROID_HOST_HAL_LIBS:-}"
 WAYDROID_HOST_GPU="${WAYDROID_HOST_GPU:-}"
 WAYDROID_VENDOR_TYPE="${WAYDROID_VENDOR_TYPE:-}"
+# Real FBE (fscrypt) for the Android /data - off unless a machine opts in. See
+# setup_fbe() below for what each of these does.
+WAYDROID_FBE="${WAYDROID_FBE:-0}"
+WAYDROID_FBE_POLICY_VERSION="${WAYDROID_FBE_POLICY_VERSION:-2}"
+WAYDROID_FBE_MKFS_CONSERVATIVE="${WAYDROID_FBE_MKFS_CONSERVATIVE:-0}"
+WAYDROID_FBE_SIZE_MB="${WAYDROID_FBE_SIZE_MB:-4096}"
+WAYDROID_FBE_DATADIR="${WAYDROID_FBE_DATADIR:-/home/root/.local/share/waydroid/data}"
+WAYDROID_FBE_IMAGE="${WAYDROID_FBE_IMAGE:-/var/lib/waydroid/luneos/data.img}"
 
 log() { echo "waydroid-prepare: $*"; }
 
@@ -1003,6 +1011,136 @@ EOF
     log "Android does not take the host's GNSS HAL"
 }
 
+# ----------------------------------------------------------------- real FBE (fscrypt)
+#
+# Give the Android /data real file-based encryption, so an MDM that reads the
+# DevicePolicyManager encryption state (Intune's compliance check) sees per-user
+# FBE and marks the device compliant. Off by default: LuneOS Waydroid otherwise
+# reports ro.crypto.state "unsupported" because the container's /data is a plain
+# directory on the host filesystem with no ext4 "encrypt" feature, so vold never
+# runs FBE. dm-crypt on the host would not help - the MDM looks at the Android
+# crypto state, not the block device.
+#
+# Only when the machine's /etc/default/waydroid-luneos sets WAYDROID_FBE=1 and
+# the kernel actually offers ext4 fscrypt, this:
+#   - gives the container a /data that is a fresh ext4 image carrying the
+#     "encrypt" feature, loop-mounted over the data dir (the plain dir stays
+#     beneath it, untouched), so Android's fake mount_all emits FILE_ENCRYPTED
+#     and init takes the FBE path (installkey -> vold -> init_user0);
+#   - sets ro.crypto.state=encrypted and ro.crypto.type=file from a vendor .rc
+#     at "on post-fs" - deliberately NOT a build prop: ro.crypto.type seen at
+#     early init (before post-fs) makes init abort the whole boot;
+#   - on a kernel with only v1 fscrypt (no FS_IOC_ADD_ENCRYPTION_KEY - the 3.18
+#     Halium kernels) forces vold to v1 policies with ro.crypto.volume.flags=v1.
+#     v2 is the default and the CTS requirement, but Intune checks the
+#     encryption state, not the policy version, and v1 is the path vold keeps
+#     for exactly these kernels.
+#
+# Works on kernels with the v2 fscrypt keyring ioctl (FS_IOC_ADD_ENCRYPTION_KEY):
+# validated in prototype on bluejay (6.1) and mindphone (4.14, v2+Adiantum). It
+# does NOT work on a v1-only kernel (the 3.18 Halium kernels, e.g. m6t): there
+# "vdc cryptfs enablefilecrypto" exits 25 (enablefilecrypto_failed) and init
+# reboots, with or without the v1 flag - the SDK-37 image's vold cannot finish
+# key setup without the v2 ioctl, so the 3.18 fleet needs a kernel backport, not
+# this. WAYDROID_FBE_POLICY_VERSION and the v1 flag are kept for a future kernel
+# that offers v1 through a real fstab fileencryption flag.
+#
+# NOTE (follow-up, not yet done here): the prototype that proved this also needed
+# a keystore2/keymint-readiness gate in the container's init.rc, inserted before
+# "installkey", to avoid an intermittent enablefilecrypto race. setup_fbe does
+# not deliver that gate yet, so enable a device here only once the gate is added
+# and the whole path is validated through a built image.
+#
+# The image is empty, so turning FBE on starts a FRESH Android profile: the
+# device re-runs first-time setup and must re-enrol any MDM. There is no
+# in-place migration of an existing plain /data. Reversible: with WAYDROID_FBE
+# unset the vendor .rc is removed and the image unmounted on the next prepare,
+# and the container is back to a plain /data.
+setup_fbe() {
+    _rc_dir=/var/lib/waydroid/overlay/vendor/etc/init
+    _rc_out=$_rc_dir/luneos-fbe.rc
+    _dd=$WAYDROID_FBE_DATADIR
+    _img=$WAYDROID_FBE_IMAGE
+
+    _is_mounted() { awk -v d="$1" '$2==d{f=1} END{exit !f}' /proc/mounts; }
+    _img_loops() { losetup -j "$_img" 2>/dev/null | cut -d: -f1; }
+
+    # Opted out: undo. Remove the vendor .rc; unmount the image if it is ours.
+    if [ "$WAYDROID_FBE" != 1 ]; then
+        _changed=0
+        [ -f "$_rc_out" ] && rm -f "$_rc_out" && _changed=1
+        if _is_mounted "$_dd" && [ -n "$(_img_loops)" ]; then
+            umount "$_dd" 2>/dev/null && _changed=1
+            for _l in $(_img_loops); do losetup -d "$_l" 2>/dev/null; done
+        fi
+        [ "$_changed" = 1 ] && log "FBE off: /data back to a plain directory"
+        return 0
+    fi
+
+    # The kernel must offer fscrypt for an ext4 "encrypt" image to mount and for
+    # vold to set a policy. /sys/fs/ext4/features/encryption is the cheapest
+    # probe; absent means no fscrypt, so leave /data plain rather than wedge boot.
+    if [ ! -e /sys/fs/ext4/features/encryption ]; then
+        log "FBE requested but this kernel has no ext4 fscrypt - leaving /data plain"
+        return 0
+    fi
+
+    # The encrypt /data image, created once (sparse). On a kernel whose ext4
+    # cannot mount the modern default feature set (the 3.18 Halium kernels reject
+    # orphan_file/metadata_csum_seed with "bad superblock"),
+    # WAYDROID_FBE_MKFS_CONSERVATIVE=1 pins a feature set those kernels accept.
+    if [ ! -f "$_img" ]; then
+        mkdir -p "${_img%/*}" || return 1
+        dd if=/dev/zero of="$_img" bs=1048576 seek="$WAYDROID_FBE_SIZE_MB" count=0 2>/dev/null \
+            || { log "FBE: could not create $_img"; return 1; }
+        if [ "$WAYDROID_FBE_MKFS_CONSERVATIVE" = 1 ]; then
+            _feats='-O none -O has_journal,ext_attr,resize_inode,dir_index,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,encrypt'
+        else
+            _feats='-O encrypt'
+        fi
+        if ! mkfs.ext4 -F $_feats -b 4096 -m 0 -L waydroid-fbe "$_img" >/dev/null 2>&1; then
+            log "FBE: mkfs of $_img failed"; rm -f "$_img"; return 1
+        fi
+        log "FBE: created encrypt /data image $_img (${WAYDROID_FBE_SIZE_MB}MB, policy v$WAYDROID_FBE_POLICY_VERSION)"
+    fi
+
+    # Mount it over the container's /data dir if not already. The plain dir
+    # beneath stays intact; the container sees the empty encrypt filesystem.
+    mkdir -p "$_dd" || return 1
+    if ! { _is_mounted "$_dd" && [ -n "$(_img_loops)" ]; }; then
+        _loop=$(losetup -f --show "$_img") || { log "FBE: losetup $_img failed"; return 1; }
+        if ! mount -t ext4 "$_loop" "$_dd"; then
+            log "FBE: mounting $_img over $_dd failed (feature mismatch? set WAYDROID_FBE_MKFS_CONSERVATIVE=1)"
+            losetup -d "$_loop" 2>/dev/null; return 1
+        fi
+        # Android owns /data; vold re-chmods, but init expects system:system 0771.
+        chown system:system "$_dd" 2>/dev/null
+        chmod 0771 "$_dd" 2>/dev/null
+        log "FBE: /data is the encrypt image ($_loop)"
+    fi
+
+    # The crypto state/type (and the v1 flag when asked) for the container's
+    # init, from the vendor overlay. "on post-fs", i.e. before vold at
+    # post-fs-data. Mode 0644: init skips any .rc that is group/other-writable.
+    mkdir -p "$_rc_dir" || return 1
+    _tmp=$_rc_out.new
+    {
+        echo '# Written by waydroid-luneos-prepare (setup_fbe): tells the container its'
+        echo '# /data is file-based-encrypted so vold runs FBE. See setup_fbe() there.'
+        echo 'on post-fs'
+        echo '    setprop ro.crypto.state encrypted'
+        echo '    setprop ro.crypto.type file'
+        [ "$WAYDROID_FBE_POLICY_VERSION" = 1 ] && echo '    setprop ro.crypto.volume.flags v1'
+    } > "$_tmp" || { rm -f "$_tmp"; return 1; }
+    if [ -f "$_rc_out" ] && cmp -s "$_tmp" "$_rc_out"; then
+        rm -f "$_tmp"
+    else
+        chmod 0644 "$_tmp"
+        mv -f "$_tmp" "$_rc_out" || { rm -f "$_tmp"; return 1; }
+        log "FBE: wrote $_rc_out (policy v$WAYDROID_FBE_POLICY_VERSION)"
+    fi
+}
+
 rc=0
 alloc_binder_nodes  || rc=1
 bind_images         || rc=1
@@ -1026,6 +1164,9 @@ serve_gnss          || rc=1
 setup_host_gpu || rc=1
 refresh_container_config || rc=1
 keep_missing_namespaces || rc=1
+# After the config refresh so the overlay dirs are settled; before the container
+# starts (this whole script runs ahead of waydroid-container.service).
+setup_fbe           || rc=1
 
 set_no_ril          || rc=1
 set_no_background_subsurface || rc=1
