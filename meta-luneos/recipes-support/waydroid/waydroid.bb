@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r56"
+PR = "r57"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -223,6 +223,8 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos.conf.mindphone \
     file://waydroid-luneos.conf.brax3-iode \
     file://waydroid-luneos.conf.m6t \
+    file://zramswap.conf.m6t \
+    file://zram-on-m6t.conf \
     file://waydroid-channels.cfg \
 "
 
@@ -266,6 +268,12 @@ inherit webos_systemd
 # SRC_URI entry per unit name, so deleting it fails the build at fetch time.
 WEBOS_SYSTEMD_SERVICE = "waydroid-container.service \
     waydroid-luneos-prepare.service waydroid-luneos-session.service \
+    waydroid-luneos-launchd.service waydroid-luneos-thaw.service"
+
+# Android fills the memory of the M6T (1.75 GB) by itself, so there it starts
+# with the first Android app and not with the phone: waydroid-luneos-app starts
+# both units when they are not running.
+SYSTEMD_SERVICE:${PN}:m6t-halium = "waydroid-luneos-prepare.service \
     waydroid-luneos-launchd.service waydroid-luneos-thaw.service"
 
 CLEANBROKEN = "1"
@@ -373,6 +381,11 @@ do_install:append:mindphone() {
 do_install:append:m6t-halium() {
     install -d ${D}${sysconfdir}/default
     install -m 0644 ${UNPACKDIR}/waydroid-luneos.conf.m6t ${D}${sysconfdir}/default/waydroid-luneos
+
+    # Swap for LuneOS and Android together.
+    install -d ${D}${sysconfdir}/default/zram ${D}${systemd_system_unitdir}/zram-on.service.d
+    install -m 0644 ${UNPACKDIR}/zramswap.conf.m6t ${D}${sysconfdir}/default/zram/zramswap.conf
+    install -m 0644 ${UNPACKDIR}/zram-on-m6t.conf ${D}${systemd_system_unitdir}/zram-on.service.d/50-m6t.conf
 }
 
 # The HALIUM_13 vendor image on the host's Mali driver, through the host
