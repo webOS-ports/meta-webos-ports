@@ -194,7 +194,6 @@ LIBHYBRIS_RDEPENDS = " \
     qt6-qpa-hwcomposer-plugin \
     bluebinder \
     halium-torch-bridge \
-    halium-sharedsecret \
     \
     exiv2 \
     libpulse-simple0 \
