@@ -33,6 +33,7 @@ EXTRA_OEMAKE = " \
     LIBDIR=${libdir} \
     INCLUDEDIR=${includedir} \
     DATADIR=${datadir} \
+    'LDFLAGS_SO=-shared ${LDFLAGS}' \
 "
 
 do_compile() {
