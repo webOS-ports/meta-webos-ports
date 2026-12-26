@@ -1,5 +1,5 @@
 DESCRIPTION = "Derive device configuration at runtime so one rootfs boots on any device"
-PR = "r82"
+PR = "r83"
 
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
@@ -61,6 +61,9 @@ do_install() {
 
     install -d ${D}${datadir}/luneos/adaptations
     cp -r ${UNPACKDIR}/adaptations/* ${D}${datadir}/luneos/adaptations/
+    # The KEY2's vendor sets ro.product.vendor.device to bbf100, its model number,
+    # and that is the codename luneos-adaptation looks up.
+    ln -sf athena ${D}${datadir}/luneos/adaptations/bbf100
 
     install -d ${D}${libdir}/luneos-device-config/generators
     install -m 0755 ${UNPACKDIR}/generators/* ${D}${libdir}/luneos-device-config/generators/
