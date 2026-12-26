@@ -30,7 +30,11 @@ inherit webos_systemd
 
 LUNEOS_SYSTEMD_SERVICE = "imlibpurpleservice.service"
 
-SRCREV = "eaa903542f67691e020bd80d730598246ab8a78f"
+# TEMP build-from-fork pin for the imchannel pagination fix (PR pending on
+# webOS-ports/webOS-OSE). Revert to the webOS-OSE SRCREV once the PR merges.
+WEBOS_PORTS_GIT_REPO = "git://github.com/Herrie82"
+WEBOS_GIT_PARAM_BRANCH = "herrie/imchannel-pagination"
+SRCREV = "1ba021232eafd1d7695da5b3e7204cbae6aa506a"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 

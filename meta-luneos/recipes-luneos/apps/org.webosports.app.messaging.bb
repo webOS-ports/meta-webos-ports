@@ -5,7 +5,11 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7ca
 
 PE = "3"
 PV = "0.0.1-2+git"
-SRCREV = "3344f0e6240dd7b74d63ee92769dea38e62d55b8"
+# Temporary override: Teams rooms-ordering (lastMessageTimestamp + backfill),
+# webOS-ports/org.webosports.messaging PR for herrie/teams-room-order. Drop the
+# branch override and move SRCREV to the merge commit once merged.
+WEBOS_GIT_PARAM_BRANCH = "herrie/teams-room-order"
+SRCREV = "46f26ffa30751ad2c78ead574201cd5260e4ebc4"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths
