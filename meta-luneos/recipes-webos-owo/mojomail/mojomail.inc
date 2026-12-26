@@ -14,7 +14,7 @@ PR = "r1"
 # webOS-ports/webOS-OSE, at which point SRCREV moves to that merge and the branch
 # override below is dropped.
 WEBOS_GIT_PARAM_BRANCH = "herrie/eas"
-SRCREV = "5ab4b3885ace7015c15e84fc6808ff27ff0e2b7e"
+SRCREV = "60665707d7d9a0df94842c401994ae3105eecf39"
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/mojomail:"
 
