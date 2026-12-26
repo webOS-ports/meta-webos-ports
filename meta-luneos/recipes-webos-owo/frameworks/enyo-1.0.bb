@@ -7,7 +7,11 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7ca
 
 PV = "1.0-128.2+git"
 PE = "4"
-SRCREV = "829a2298dad3f4490d054514da77e02e9c03d5cf"
+# Temporary override: addressing search-as-you-type fix (webOS-ports/enyo-1.0
+# PR for herrie/addressing-input-event). Drop back to webOS-ports/master once
+# merged, moving SRCREV to the merge commit.
+WEBOS_GIT_PARAM_BRANCH = "herrie/addressing-input-event"
+SRCREV = "6e48b44ee564ff7eb612d91f4de04d3ec8d4e329"
 
 inherit webos_ports_fork_repo
 inherit webos_filesystem_paths
