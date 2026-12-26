@@ -21,6 +21,7 @@ SRC_URI = " \
     git://github.com/FuriLabs/face-analysis-recognition-toolkit.git;protocol=https;branch=forky \
     file://0001-Makefile-make-flags-and-install-paths-cross-build-fr.patch \
     file://0002-detector-make-the-NNAPI-delegate-optional.patch \
+    file://0003-detector-lock-the-enrolled-face-data.patch \
 "
 
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
