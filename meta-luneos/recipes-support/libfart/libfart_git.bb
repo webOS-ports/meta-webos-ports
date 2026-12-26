@@ -33,6 +33,7 @@ EXTRA_OEMAKE = " \
     LIBDIR=${libdir} \
     INCLUDEDIR=${includedir} \
     DATADIR=${datadir} \
+    TF_CFLAGS= \
     'LDFLAGS_SO=-shared ${LDFLAGS}' \
 "
 
