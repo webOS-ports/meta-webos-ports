@@ -194,7 +194,6 @@ LIBHYBRIS_RDEPENDS = " \
     qt6-qpa-hwcomposer-plugin \
     bluebinder \
     halium-torch-bridge \
-    halium-sharedsecret \
     \
     exiv2 \
     libpulse-simple0 \
@@ -531,8 +530,10 @@ RDEPENDS:${PN}:append:halium = " luneos-widevine-bridge"
 
 # luneos-keymint-bridge: bring the Halium container's hardware-backed KeyMint
 # into Waydroid's keystore2 in place of the software keymaster. Installs off;
-# enable it per device with "kmbridgectl install && kmbridgectl enable".
-RDEPENDS:${PN}:append:halium = " luneos-keymint-bridge"
+# enable it per device with "kmbridgectl enable --reset-waydroid". Its repository
+# is private: only builds that set LUNEOS_KEYMINT_BRIDGE (see the recipe) have it.
+LUNEOS_KEYMINT_BRIDGE ??= "0"
+RDEPENDS:${PN}:append:halium = "${@' luneos-keymint-bridge' if bb.utils.to_boolean(d.getVar('LUNEOS_KEYMINT_BRIDGE')) else ''}"
 
 # Google's software Widevine CDM, which Netflix and every unlisted site use (the
 # bridge handles only its own site list). LuneOS ships only the installer; the

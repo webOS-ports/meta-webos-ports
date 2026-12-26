@@ -1,0 +1,167 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 26 Dec 2026 06:30:13 +0100
+Subject: [PATCH] lite: build NNAPI on Linux, optionally through libhybris
+
+CMake forces NNAPI off unless the target is Android, which also leaves out
+the TfLiteNnapiDelegate* C API that libfart uses. Honour TFLITE_ENABLE_NNAPI
+everywhere, and leave out nnapi_handler.cc: only the tests use it, and it
+does not build against the system Eigen.
+
+libneuralnetworks.so is a bionic library that glibc's dlopen() cannot load.
+Add TFLITE_NNAPI_HYBRIS to load it, and read the Android SDK version, through
+libhybris.
+
+Based on commits 91cc555dbe07 and 0a13444418e2 by Bardia Moshiri in
+https://github.com/FuriLabs/tensorflow
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [libhybris specific]
+---
+diff --git a/tensorflow/lite/CMakeLists.txt b/tensorflow/lite/CMakeLists.txt
+index 79eeba0..2591f6c 100644
+--- a/tensorflow/lite/CMakeLists.txt
++++ b/tensorflow/lite/CMakeLists.txt
+@@ -81,7 +81,8 @@ option(TFLITE_ENABLE_LABEL_IMAGE "Enable label_image example" OFF)
+ option(TFLITE_ENABLE_BENCHMARK_MODEL "Enable the benchmark_model tool" OFF)
+ option(TFLITE_ENABLE_RUY "Enable experimental RUY integration" OFF)
+ option(TFLITE_ENABLE_RESOURCE "Enable experimental support for resources" ON)
+-option(TFLITE_ENABLE_NNAPI "Enable NNAPI (Android only)." ON)
++option(TFLITE_ENABLE_NNAPI "Enable NNAPI." ON)
++option(TFLITE_NNAPI_HYBRIS "Load Android's NNAPI through libhybris." OFF)
+ cmake_dependent_option(TFLITE_ENABLE_NNAPI_VERBOSE_VALIDATION "Enable NNAPI verbose validation." OFF
+                        "TFLITE_ENABLE_NNAPI" ON)
+ option(TFLITE_ENABLE_MMAP "Enable MMAP (unsupported on Windows)" ON)
+@@ -124,9 +125,6 @@ if("${CMAKE_SYSTEM_NAME}" STREQUAL "Android")
+   set(_TFLITE_ENABLE_RUY ON)
+ endif()
+ set(_TFLITE_ENABLE_NNAPI "${TFLITE_ENABLE_NNAPI}")
+-if(NOT "${CMAKE_SYSTEM_NAME}" STREQUAL "Android")
+-  set(_TFLITE_ENABLE_NNAPI OFF)
+-endif()
+ set(_TFLITE_ENABLE_MMAP "${TFLITE_ENABLE_MMAP}")
+ if(${CMAKE_SYSTEM_NAME} MATCHES "Windows")
+   # See https://github.com/tensorflow/tensorflow/blob/\
+@@ -513,13 +511,18 @@ if(_TFLITE_ENABLE_NNAPI)
+     FILTER "(_test_list|_disabled)\\.(cc|h)$"
+   )
+   populate_tflite_source_vars(
+-    "nnapi" TFLITE_NNAPI_SRCS FILTER "(_disabled)\\.(cc|h)$"
++    "nnapi" TFLITE_NNAPI_SRCS FILTER "(_disabled|nnapi_handler)\\.(cc|h)$"
+   )
+ 
+   list(APPEND TFLITE_NNAPI_SRCS
+     "${TFLITE_SOURCE_DIR}/nnapi/sl/SupportLibrary.cc"
+   )
+ 
++  if(TFLITE_NNAPI_HYBRIS)
++    list(APPEND TFLITE_TARGET_PRIVATE_OPTIONS "-DTFLITE_NNAPI_HYBRIS")
++    list(APPEND TFLITE_TARGET_DEPENDENCIES hybris-common android-properties)
++  endif()
++
+   if(${TFLITE_ENABLE_NNAPI_VERBOSE_VALIDATION})
+     list(APPEND TFLITE_TARGET_PUBLIC_OPTIONS "-DNNAPI_VERBOSE_VALIDATION")
+   endif()
+diff --git a/tensorflow/lite/delegates/nnapi/nnapi_delegate.cc b/tensorflow/lite/delegates/nnapi/nnapi_delegate.cc
+index e1ee122..f9ecfe5 100644
+--- a/tensorflow/lite/delegates/nnapi/nnapi_delegate.cc
++++ b/tensorflow/lite/delegates/nnapi/nnapi_delegate.cc
+@@ -777,7 +777,7 @@ std::unique_ptr<NNMemory> NNMemory::Create(const NnApi* nnapi, const char* name,
+                                            size_t size) {
+   if (nnapi && name && size > 0) {
+     int fd = 0;
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TFLITE_NNAPI_HYBRIS)
+     fd = nnapi->ASharedMemory_create(name, size);
+ #else
+     // For non-Android platforms ASharedMemory_create needs unique name to
+@@ -825,7 +825,7 @@ NNMemory::~NNMemory() {
+   if (nn_memory_handle_) {
+     nnapi_->ANeuralNetworksMemory_free(nn_memory_handle_);
+   }
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TFLITE_NNAPI_HYBRIS)
+   if (fd_ >= 0) close(fd_);
+ #else
+   if (!shm_region_name_.empty()) shm_unlink(shm_region_name_.c_str());
+diff --git a/tensorflow/lite/nnapi/nnapi_implementation.cc b/tensorflow/lite/nnapi/nnapi_implementation.cc
+index 5f77293..e6c06a0 100644
+--- a/tensorflow/lite/nnapi/nnapi_implementation.cc
++++ b/tensorflow/lite/nnapi/nnapi_implementation.cc
+@@ -29,6 +29,14 @@ limitations under the License.
+ #ifdef __ANDROID__
+ #include <sys/system_properties.h>
+ #endif  // __ANDROID__
++#ifdef TFLITE_NNAPI_HYBRIS
++#include <hybris/common/dlfcn.h>
++#include <hybris/properties/properties.h>
++#define dlopen hybris_dlopen
++#define dlsym hybris_dlsym
++#define dlerror hybris_dlerror
++#define __system_property_get(name, value) property_get(name, value, "")
++#endif  // TFLITE_NNAPI_HYBRIS
+ 
+ #define EXPAND_VA_ARGS(...) , ##__VA_ARGS__
+ #define NNAPI_LOG(format, ...) \
+@@ -36,7 +44,7 @@ limitations under the License.
+ 
+ namespace {
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TFLITE_NNAPI_HYBRIS)
+ // See frameworks/base/core/java/android/os/Process.java in AOSP.
+ const int kFirstIsolatedUid = 99000;
+ const int kLastIsolatedUid = 99999;
+@@ -81,7 +89,7 @@ void* LoadFunction(void* handle, const char* name, bool optional) {
+   return fn;
+ }
+ 
+-#ifndef __ANDROID__
++#if !defined(__ANDROID__) && !defined(TFLITE_NNAPI_HYBRIS)
+ // Add /dev/shm implementation of shared memory for non-Android platforms
+ int ASharedMemory_create(const char* name, size_t size) {
+   // Each call to ASharedMemory_create produces a unique memory space, hence
+@@ -176,7 +184,7 @@ const NnApi LoadNnApi() {
+   NnApi nnapi = {};
+   nnapi.android_sdk_version = 0;
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TFLITE_NNAPI_HYBRIS)
+   nnapi.android_sdk_version = GetAndroidSdkVersion();
+   if (nnapi.android_sdk_version < 27) {
+     NNAPI_LOG("nnapi error: requires android sdk version to be at least %d",
+@@ -198,7 +206,7 @@ const NnApi LoadNnApi() {
+   // instances of nn api RT
+   static const char nnapi_library_name[] = "libneuralnetworks.so";
+   libneuralnetworks = dlopen(nnapi_library_name, RTLD_LAZY | RTLD_LOCAL);
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TFLITE_NNAPI_HYBRIS)
+   // Note: If there is an problem trying to open the NNAPI library on a
+   // non-Android system, the error message is suppressed. This is to avoid
+   // showing confusing errors when running in environments that do not support
+@@ -246,7 +254,7 @@ const NnApi LoadNnApi() {
+   LOAD_FUNCTION(libneuralnetworks, ANeuralNetworksEvent_wait);
+   LOAD_FUNCTION(libneuralnetworks, ANeuralNetworksEvent_free);
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TFLITE_NNAPI_HYBRIS)
+   nnapi.ASharedMemory_create = getASharedMemory_create();
+ #else
+   // Mock ASharedMemory_create only if libneuralnetworks.so was successfully
+@@ -414,7 +422,7 @@ const NnApi LoadNnApi() {
+   LOAD_FUNCTION_OPTIONAL(libneuralnetworks,
+                          SL_ANeuralNetworksDiagnostic_registerCallbacks);
+ 
+-#ifndef __ANDROID__
++#if !defined(__ANDROID__) && !defined(TFLITE_NNAPI_HYBRIS)
+   // If libneuralnetworks.so is loaded, but android_sdk_version is not set,
+   // then determine android_sdk_version by testing which functions are
+   // available.
+@@ -479,7 +487,7 @@ std::unique_ptr<const NnApi> CreateNnApiFromSupportLibrary(
+   ASSIGN_SL_FUNCTION_TO_NNAPI(ANeuralNetworksEvent_wait);
+   ASSIGN_SL_FUNCTION_TO_NNAPI(ANeuralNetworksEvent_free);
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(TFLITE_NNAPI_HYBRIS)
+   nnapi->ASharedMemory_create = getASharedMemory_create();
+ #else
+   nnapi->ASharedMemory_create = ASharedMemory_create;

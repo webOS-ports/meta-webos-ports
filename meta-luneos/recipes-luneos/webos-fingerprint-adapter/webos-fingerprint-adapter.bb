@@ -12,8 +12,9 @@ DEPENDS = "luna-service2 libpbnjson glib-2.0 glib-2.0-native"
 RRECOMMENDS:${PN} += "biomd"
 
 PV = "0.1.0-1+git"
-PR = "r4"
-SRCREV = "0a71026328f5c50e8377b2a89d2d7cb2cf56c2e5"
+PR = "r5"
+# WIP branch; back to master once it is merged
+SRCREV = "7e39dc6617fff7f4226fb628f3ce858b73a73ae7"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths
@@ -23,6 +24,7 @@ inherit webos_system_bus
 inherit webos_systemd
 
 WEBOS_REPO_NAME = "webos-fingerprint-adapter"
+WEBOS_GIT_PARAM_BRANCH = "herrie/udfps-illumination"
 
 LUNEOS_SYSTEMD_SERVICE = "${PN}.service"
 

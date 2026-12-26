@@ -1,8 +1,8 @@
 SUMMARY = "Biometric service provider"
 DESCRIPTION = "biomd is FuriLabs' biometrics daemon: one system service covering \
 both fingerprint and face. The fingerprint backend talks to the Android HAL \
-directly over binder via libgbinder - android.hardware.biometrics.fingerprint@2.1 \
-and android.hardware.gatekeeper@1.0 - so unlike droidian-fpd it needs no \
+directly over binder via libgbinder - the fingerprint and Gatekeeper HALs, HIDL \
+or AIDL - so unlike droidian-fpd it needs no \
 libhybris and no Android-side biometry shim. The face backend drives libfart: \
 it keeps the enrolled face encrypted and matches the frames a client hands it, \
 capturing nothing itself. It exposes io.FuriOS.Biomd on the system bus, and also \
@@ -11,35 +11,31 @@ webos-fingerprint-adapter and luneos-faced bridge it onto luna-service2."
 HOMEPAGE = "https://github.com/FuriLabs/biomd"
 SECTION = "webos/support"
 
-# Note: GPL-2.0-only, and it links libfart which is GPL-2.0-only as well.
-LICENSE = "GPL-2.0-only"
-LIC_FILES_CHKSUM = "file://debian/copyright;md5=a8c8bc0f09b5c02c7332dcda700ec1dc"
+# GPL-3.0-or-later since the revision below, as is the libfart it links.
+LICENSE = "GPL-3.0-or-later"
+LIC_FILES_CHKSUM = "file://debian/copyright;md5=3ffb3a436e8a6e265813833a5af29b90"
 
 # The face backend links libfart, and with it opencv and tensorflow-lite.
 DEPENDS = "glib-2.0 libgbinder sqlite3 openssl gstreamer1.0 libpam libfart"
 
 PV = "0.1+git"
-PR = "r6"
-# forky with FuriLabs/biomd PR #1 merged: overridable Makefile paths,
-# WITH_FACE, free-form finger names, the AIDL backend and the Gatekeeper
-# reconnect, which LuneOS used to carry as patches. The two patches are
-# FuriLabs/biomd PR #2, which is based on this revision.
-SRCREV = "84055a18c8a5c06a7ffe319395c5380ac77d72ae"
+PR = "r8"
+# The patches are meant for FuriLabs/biomd; on an optical under-display sensor
+# they need a client that lights it, which is webos-fingerprint-adapter.
+SRCREV = "5a9b5b6f7ad3fb06a24d35d6db29c692ab0e7d2e"
 SRC_URI = " \
     git://github.com/FuriLabs/biomd.git;protocol=https;branch=forky \
     file://biomd-hal-wait.sh \
     file://10-hal-wait.conf \
-    file://0001-fingerprint-read-and-write-AIDL-parcelables-with-libgbinder-s-helpers.patch \
-    file://0002-fingerprint-enrol-with-a-token-for-the-HAL-s-challenge-on-AIDL.patch \
-    file://0003-fingerprint-log-the-AIDL-HAL-s-version-and-full-sensor-properties.patch \
-    file://0004-fingerprint-use-the-HIDL-Gatekeeper-on-AIDL-fingerprint-HALs-that-have-no-AIDL-one.patch \
-    file://0005-fingerprint-tell-an-under-display-sensor-s-HAL-where-the-finger-is.patch \
-    file://0006-fingerprint-publish-an-under-display-sensor-s-type-and-location.patch \
-    file://0007-fingerprint-lift-the-sensor-s-lockout-once-the-passcode-was-shown.patch \
-    file://0008-fingerprint-scale-the-touchscreen-to-display-pixels-for-an-under-display-sensor.patch \
-    file://0009-fingerprint-send-ICancellationSignal-cancel-as-the-oneway-call-it-is.patch \
-    file://0010-fingerprint-light-an-optical-under-display-sensor-with-the-panel-s-local-HBM.patch \
-    file://0011-fingerprint-print-the-HIDL-HAL-s-64-bit-values-correctly-on-32-bit.patch \
+    file://0001-fingerprint-send-ICancellationSignal-cancel-as-onewa.patch \
+    file://0002-fingerprint-print-64-bit-HIDL-values-with-G_GUINT64_.patch \
+    file://0003-gatekeeper-split-out-of-the-fingerprint-backends.patch \
+    file://0004-biomd-agree-the-KeyMint-shared-secret.patch \
+    file://0005-fingerprint-wait-for-the-AIDL-HAL-between-challenge-.patch \
+    file://0006-fingerprint-add-ResetLockout.patch \
+    file://0007-fingerprint-publish-an-under-display-sensor-s-type-a.patch \
+    file://0008-fingerprint-report-touches-on-an-under-display-senso.patch \
+    file://0009-fingerprint-let-a-client-light-an-optical-under-disp.patch \
 "
 
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
