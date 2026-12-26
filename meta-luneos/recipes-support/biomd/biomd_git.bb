@@ -19,7 +19,7 @@ LIC_FILES_CHKSUM = "file://debian/copyright;md5=3ffb3a436e8a6e265813833a5af29b90
 DEPENDS = "glib-2.0 libgbinder sqlite3 openssl gstreamer1.0 libpam libfart"
 
 PV = "0.1+git"
-PR = "r8"
+PR = "r9"
 # The patches are meant for FuriLabs/biomd; on an optical under-display sensor
 # they need a client that lights it, which is webos-fingerprint-adapter.
 SRCREV = "5a9b5b6f7ad3fb06a24d35d6db29c692ab0e7d2e"
@@ -27,7 +27,7 @@ SRC_URI = " \
     git://github.com/FuriLabs/biomd.git;protocol=https;branch=forky \
     file://biomd-hal-wait.sh \
     file://10-hal-wait.conf \
-    file://0001-fingerprint-send-ICancellationSignal-cancel-as-onewa.patch \
+    file://0001-fingerprint-fix-cancelling-and-misses-with-an-AIDL-H.patch \
     file://0002-fingerprint-print-64-bit-HIDL-values-with-G_GUINT64_.patch \
     file://0003-gatekeeper-split-out-of-the-fingerprint-backends.patch \
     file://0004-biomd-agree-the-KeyMint-shared-secret.patch \
