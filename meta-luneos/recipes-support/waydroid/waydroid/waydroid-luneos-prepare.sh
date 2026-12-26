@@ -15,6 +15,9 @@ WAYDROID_IMAGES_DIR="${WAYDROID_IMAGES_DIR:-}"
 WAYDROID_HOST_HAL_LIBS="${WAYDROID_HOST_HAL_LIBS:-}"
 WAYDROID_HOST_GPU="${WAYDROID_HOST_GPU:-}"
 WAYDROID_VENDOR_TYPE="${WAYDROID_VENDOR_TYPE:-}"
+# How many apps Android keeps in memory while nobody uses them; empty leaves it
+# to Android. See limit_cached_apps() below.
+WAYDROID_MAX_CACHED_APPS="${WAYDROID_MAX_CACHED_APPS:-}"
 # Real FBE (fscrypt) for the Android /data - off unless a machine opts in. See
 # setup_fbe() below for what each of these does.
 WAYDROID_FBE="${WAYDROID_FBE:-0}"
@@ -614,6 +617,59 @@ disable_camera_provider() {
     log "no camera on this device, masking Android's camera provider"
 }
 
+# ----------------------------------------------------- fewer apps kept cached
+#
+# Android 17 keeps up to 1024 unused app processes and leaves it to lmkd to end
+# them when memory runs short. lmkd learns about that from /proc/pressure or a
+# memory cgroup in /dev/memcg. A 3.x kernel has no /proc/pressure, and the
+# container has no /dev/memcg: on the Meizu M6T it never ended a single app.
+#
+# The limit is not a system property but a DeviceConfig value, which only a
+# running system_server can take, so init sets it when Android has started. Every
+# time, because Google Play services may replace the values of that namespace.
+#
+# On its own it does nothing for the first 10 minutes after the user is unlocked:
+# Android then spares cached apps, so as not to slow down a phone's boot. Here
+# Android starts whenever its first app is opened, and may be closed again before
+# those 10 minutes are over, so that time goes to 0.
+#
+# Android remembers both values in its /data: removing the setting here stops
+# setting them, "device_config delete activity_manager <name>" in the container
+# forgets them.
+limit_cached_apps() {
+    out=/var/lib/waydroid/overlay/system/etc/init/zz-luneos-cached-apps.rc
+
+    case $WAYDROID_MAX_CACHED_APPS in
+    "")
+        [ -e "$out" ] || return 0
+        rm -f "$out" || return 1
+        log "no limit on cached apps any more"
+        return 0
+        ;;
+    *[!0-9]*)
+        log "WAYDROID_MAX_CACHED_APPS: '$WAYDROID_MAX_CACHED_APPS' is not a number"
+        return 1
+        ;;
+    esac
+
+    mkdir -p "${out%/*}" || return 1
+    tmp=$out.new
+    {
+        echo '# Written by waydroid-luneos-prepare, see limit_cached_apps() there.'
+        echo 'on property:sys.boot_completed=1'
+        echo "    exec_background - root root -- /system/bin/cmd device_config put activity_manager max_cached_processes $WAYDROID_MAX_CACHED_APPS"
+        echo '    exec_background - root root -- /system/bin/cmd device_config put activity_manager no_kill_cached_processes_post_boot_completed_duration_millis 0'
+    } > "$tmp" || return 1
+    chmod 0644 "$tmp" || return 1
+
+    if [ -f "$out" ] && cmp -s "$tmp" "$out"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    mv -f "$tmp" "$out" || return 1
+    log "Android keeps at most $WAYDROID_MAX_CACHED_APPS cached apps"
+}
+
 # ------------------------------------------- SurfaceFlinger configstore props
 #
 # The container runs its own SurfaceFlinger, and SurfaceFlingerProperties falls
@@ -1150,6 +1206,7 @@ apply_notification_fix || rc=1
 apply_keyboard_layout || rc=1
 disable_external_camera || rc=1
 disable_camera_provider || rc=1
+limit_cached_apps   || rc=1
 enable_hce          || rc=1
 apply_flagsecure_fix || rc=1
 serve_gnss          || rc=1
