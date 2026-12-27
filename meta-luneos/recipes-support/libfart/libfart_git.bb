@@ -15,13 +15,8 @@ LIC_FILES_CHKSUM = "file://debian/copyright;md5=27512263cb97adf0f42294fe29da8551
 DEPENDS = "opencv libtensorflow-lite flatbuffers libgbinder glib-2.0 nlohmann-json"
 
 PV = "0.1+git"
-SRCREV = "1d3bf6305e69b0519eb814d0376879a8c26747a4"
-SRC_URI = " \
-    git://github.com/FuriLabs/face-analysis-recognition-toolkit.git;protocol=https;branch=forky \
-    file://0001-Makefile-make-flags-and-install-paths-cross-build-fr.patch \
-    file://0002-detector-make-the-NNAPI-delegate-optional.patch \
-    file://0003-detector-lock-the-enrolled-face-data.patch \
-"
+SRCREV = "d284bffec9e4ee53576f111469314c07db68767b"
+SRC_URI = "git://github.com/FuriLabs/face-analysis-recognition-toolkit.git;protocol=https;branch=forky"
 
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
 
