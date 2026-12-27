@@ -15,6 +15,10 @@ WAYDROID_IMAGES_DIR="${WAYDROID_IMAGES_DIR:-}"
 WAYDROID_HOST_HAL_LIBS="${WAYDROID_HOST_HAL_LIBS:-}"
 WAYDROID_HOST_GPU="${WAYDROID_HOST_GPU:-}"
 WAYDROID_VENDOR_TYPE="${WAYDROID_VENDOR_TYPE:-}"
+# Remove the host (Halium) binder bind from the container, closing an app's
+# direct path to the host's TEE HALs. Off unless a machine opts in, and only
+# where graphics does not use it. See restrict_host_binder() below.
+WAYDROID_DROP_HOST_BINDER="${WAYDROID_DROP_HOST_BINDER:-0}"
 # How many apps Android keeps in memory while nobody uses them; empty leaves it
 # to Android. See limit_cached_apps() below.
 WAYDROID_MAX_CACHED_APPS="${WAYDROID_MAX_CACHED_APPS:-}"
@@ -926,6 +930,67 @@ keep_missing_namespaces() {
     log "container keeps the host's$keep namespace(s), as the kernel lacks some"
 }
 
+# --------------------------------------------- the host binder: an app's way to the TEE
+#
+# Opt-in (WAYDROID_DROP_HOST_BINDER=1 in /etc/default/waydroid-luneos). The
+# container bind-mounts the host (Halium) binder at /dev/host_binder, mode 0666,
+# and with no SELinux any process in Waydroid - an app uid included - can ask the
+# host's servicemanager for its real TEE HALs (KeyMint, RemotelyProvisionedComponent,
+# the identity credential store, the AIDL gatekeeper) and call them, bypassing the
+# keymint-bridge and its caller check entirely. Shown on brax3: an app uid read
+# getHardwareInfo from the real TEE over host_binder. Waydroid's own keystore2 does
+# not need host_binder - it uses the software keymaster, or the bridge over
+# /dev/kmbridge - so removing the bind closes that path with nothing lost there.
+# Confirmed on sargo (HALIUM_12L): with it gone Waydroid still boots to the launcher
+# and renders.
+#
+# Off by default and per device, because of graphics. Where the host composer is
+# HIDL (older Halium) Waydroid draws over host_hwbinder and never touches
+# host_binder, so dropping it is free; where the composer is AIDL (newer Halium,
+# e.g. HALIUM_13) surfaceflinger holds host_binder and dropping it takes the display
+# down. Enable only after checking the screen still works on that device. This does
+# not touch host_hwbinder (graphics needs it), so on a HIDL-keymaster device the HIDL
+# keymaster reached over host_hwbinder stays reachable; on an AIDL-KeyMint device it
+# closes the whole raw-TEE path. Written after refresh_container_config, which
+# regenerates config_nodes, like keep_missing_namespaces above.
+restrict_host_binder() {
+    [ "$WAYDROID_DROP_HOST_BINDER" = 1 ] || return 0
+    cfg=/var/lib/waydroid/lxc/waydroid/config_nodes
+    [ -f "$cfg" ] || return 0
+    grep -q "dev/host_binder" "$cfg" || return 0
+    sed -i '\#/dev/binder dev/host_binder#d' "$cfg" || return 1
+    log "removed the host_binder bind: Waydroid can no longer reach the host's AIDL TEE HALs"
+}
+
+# ----------------------------------------- container hardening: what does not work
+#
+# The container keeps a wide lxc.cap.keep and the device cgroup allows everything,
+# so root in Waydroid is close to root on the host. Three ways to narrow it were
+# tried on 2026-12-27 (sargo, Pixel 3a; brax3, MT6835) and do not work; written
+# here so they are not tried again. keep_missing_namespaces above is where a
+# working one would go - a sed of the generated config, after
+# refresh_container_config.
+#
+#  - Dropping CAP_MKNOD breaks the boot. Android's init makes its early device
+#    nodes with mknod() before ueventd (/dev/kmsg first); without the capability:
+#      waydroid-init: Failed to create /dev/kmsg: Operation not permitted
+#    and the container never starts. The TEE nodes an app might want (qseecom,
+#    smcinvoke, citadel0, block/dm-*) are ueventd's, not in config_nodes, so they
+#    cannot be removed by dropping mknod - they are root-only (crw-------) anyway.
+#    Removing them would mean bind-mounting every needed node plus a device cgroup
+#    allowlist (deny a, then allow each major:minor), which is large and per-device.
+#  - Dropping CAP_SYS_ADMIN breaks the boot too: zygote, vold and apexd mount.
+#  - A user namespace is not available. brax3's kernel has CONFIG_USER_NS off (GKI
+#    KMI); sargo's has it but maps root 1:1 with no lxc.idmap, and id-shifting needs
+#    idmapped mounts (5.12+, not sargo's 4.9) and image/data relabelling Waydroid
+#    does not do.
+#
+# The vector these would have narrowed is secondary: an app does not need any of
+# this to reach the host TEE, as it can call the host KeyMint/RKP HALs straight
+# over /dev/host_binder (see the keymint-bridge README). Closing THAT - keeping the
+# security HALs off the binder Waydroid sees, which only its graphics/media/camera/
+# bluetooth clients use - would be the change worth making.
+
 # ------------------------------------------------------------------- NFC / HCE
 #
 # Opt-in (WAYDROID_HCE=1 in /etc/default/waydroid-luneos). Default off: patches
@@ -1221,6 +1286,7 @@ serve_gnss          || rc=1
 setup_host_gpu || rc=1
 refresh_container_config || rc=1
 keep_missing_namespaces || rc=1
+restrict_host_binder || rc=1
 # After the config refresh so the overlay dirs are settled; before the container
 # starts (this whole script runs ahead of waydroid-container.service).
 setup_fbe           || rc=1
