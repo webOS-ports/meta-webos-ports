@@ -30,11 +30,19 @@ inherit webos_systemd
 
 LUNEOS_SYSTEMD_SERVICE = "imlibpurpleservice.service"
 
-# TEMP build-from-fork pin for the imchannel pagination fix (PR pending on
-# webOS-ports/webOS-OSE). Revert to the webOS-OSE SRCREV once the PR merges.
-WEBOS_PORTS_GIT_REPO = "git://github.com/Herrie82"
-WEBOS_GIT_PARAM_BRANCH = "herrie/imchannel-pagination"
-SRCREV = "1ba021232eafd1d7695da5b3e7204cbae6aa506a"
+# TEMP branch pin for the imchannel pagination + Teams Rooms-ordering fixes
+# (webOS-ports/imlibpurpleservice#35). Revert to the webOS-OSE SRCREV once the
+# PR merges. herrie/teams-work-prpl-fix builds on
+# herrie/imchannel-server-lastmessage (pagination + reading the plugin's
+# per-chat "last_activity" so the Rooms list orders by recency) and adds the
+# Teams work-prpl selection fix: getPrplProtocolIdFromServiceName now prefers
+# prpl-eionrobb-msteams so an organizational Teams account signs in against its
+# own tenant instead of the consumer tenant (AADSTS7000012), plus a login()
+# guard that drops a stale personal-protocol duplicate account for the same
+# webOS account.
+WEBOS_PORTS_GIT_REPO = "git://github.com/webOS-ports"
+WEBOS_GIT_PARAM_BRANCH = "herrie/teams-work-prpl-fix"
+SRCREV = "b39f14783ffd39d5782b06ee53a111997585dfa1"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 

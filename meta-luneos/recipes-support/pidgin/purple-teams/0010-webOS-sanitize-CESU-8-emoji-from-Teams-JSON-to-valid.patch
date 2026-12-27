@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Fri, 26 Dec 2026 22:05:00 +0100
+Subject: [PATCH] webOS: sanitize CESU-8 emoji from Teams JSON to valid UTF-8
+
+Microsoft's Teams/Skype services emit non-BMP characters (emoji) as CESU-8:
+each UTF-16 surrogate half is written as its own 3-byte sequence (ED A0-AF
+80-BF for the high half, ED B0-BF 80-BF for the low half), which is invalid
+UTF-8. json-glib passes those bytes straight through into chat topics, display
+names and message text, so the strings handed to the webOS transport are
+invalid UTF-8 and crash db8 consumers (and anything else) that assume UTF-8 --
+e.g. a group chat named "... GLS Christmas Event 2026" with a leading emoji.
+
+Re-encode any CESU-8 surrogate pair as proper 4-byte UTF-8 in the single
+json_decode() chokepoint that every Teams response flows through, and replace
+any unpaired surrogate with U+FFFD. Valid 3-byte ED sequences (ED 80-9F ...,
+e.g. Hangul) are left intact. The common case (no 0xED byte) returns the input
+untouched with no allocation.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Submitted [https://github.com/EionRobb/purple-teams]
+---
+ teams_util.c | 77 +++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 76 insertions(+), 1 deletion(-)
+
+--- a/teams_util.c
++++ b/teams_util.c
+@@ -88,11 +88,87 @@
+ 	return string;
+ }
+ 
++/* Microsoft's Teams/Skype services emit non-BMP characters (emoji) as CESU-8:
++ * each UTF-16 surrogate half is written as its own 3-byte sequence (ED A0-AF
++ * 80-BF for the high half, ED B0-BF 80-BF for the low half), which is invalid
++ * UTF-8. json-glib passes those bytes straight through into topics, display
++ * names and message text, so the strings handed to the webOS transport are
++ * invalid UTF-8 and crash db8 consumers that assume UTF-8. Re-encode any CESU-8
++ * surrogate pair as proper 4-byte UTF-8, and replace any unpaired surrogate with
++ * U+FFFD. Valid 3-byte ED sequences (ED 80-9F ..., e.g. Hangul) are left intact.
++ * Returns a newly-allocated NUL-terminated buffer and sets *out_len when a
++ * rewrite was needed, or NULL when the input is already clean. */
++static gchar *
++teams_cesu8_to_utf8(const gchar *data, gssize len, gsize *out_len)
++{
++	const guchar *s;
++	gsize n, i;
++	GString *out;
++	gboolean changed = FALSE;
++
++	if (data == NULL)
++		return NULL;
++	n = (len < 0) ? strlen(data) : (gsize) len;
++	s = (const guchar *) data;
++
++	if (memchr(s, 0xED, n) == NULL)
++		return NULL;
++
++	out = g_string_sized_new(n);
++	for (i = 0; i < n; ) {
++		if (i + 2 < n && s[i] == 0xED && s[i+1] >= 0xA0 && s[i+1] <= 0xAF
++				&& s[i+2] >= 0x80 && s[i+2] <= 0xBF) {
++			guint hi = ((s[i] & 0x0F) << 12) | ((s[i+1] & 0x3F) << 6) | (s[i+2] & 0x3F);
++			if (i + 5 < n && s[i+3] == 0xED && s[i+4] >= 0xB0 && s[i+4] <= 0xBF
++					&& s[i+5] >= 0x80 && s[i+5] <= 0xBF) {
++				guint lo = ((s[i+3] & 0x0F) << 12) | ((s[i+4] & 0x3F) << 6) | (s[i+5] & 0x3F);
++				guint cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
++				g_string_append_c(out, (gchar) (0xF0 | (cp >> 18)));
++				g_string_append_c(out, (gchar) (0x80 | ((cp >> 12) & 0x3F)));
++				g_string_append_c(out, (gchar) (0x80 | ((cp >> 6) & 0x3F)));
++				g_string_append_c(out, (gchar) (0x80 | (cp & 0x3F)));
++				i += 6;
++				changed = TRUE;
++				continue;
++			}
++			g_string_append(out, "\xEF\xBF\xBD");
++			i += 3;
++			changed = TRUE;
++			continue;
++		}
++		if (i + 2 < n && s[i] == 0xED && s[i+1] >= 0xB0 && s[i+1] <= 0xBF
++				&& s[i+2] >= 0x80 && s[i+2] <= 0xBF) {
++			g_string_append(out, "\xEF\xBF\xBD");
++			i += 3;
++			changed = TRUE;
++			continue;
++		}
++		g_string_append_c(out, (gchar) s[i]);
++		i += 1;
++	}
++
++	if (!changed) {
++		g_string_free(out, TRUE);
++		return NULL;
++	}
++	if (out_len)
++		*out_len = out->len;
++	return g_string_free(out, FALSE);
++}
++
+ JsonNode *
+ json_decode(const gchar *data, gssize len)
+ {
+ 	JsonParser *parser = json_parser_new();
+ 	JsonNode *root = NULL;
++	gchar *sanitized;
++	gsize sanitized_len = 0;
++	
++	sanitized = teams_cesu8_to_utf8(data, len, &sanitized_len);
++	if (sanitized != NULL) {
++		data = sanitized;
++		len = (gssize) sanitized_len;
++	}
+ 	
+ 	if (!data || !json_parser_load_from_data(parser, data, len, NULL))
+ 	{
+@@ -104,6 +180,7 @@
+ 		}
+ 	}
+ 	g_object_unref(parser);
++	g_free(sanitized);
+ 	
+ 	return root;
+ }

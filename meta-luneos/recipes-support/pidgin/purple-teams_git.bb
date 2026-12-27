@@ -20,6 +20,13 @@ SRC_URI += " \
     file://0004-webOS-Always-report-the-account-as-active-and-Availa.patch \
     file://0005-webOS-Ring-and-drive-Teams-calls-from-the-webOS-Phon.patch \
     file://0006-webOS-Keep-the-picture-we-send-upright-as-the-phone-.patch \
+    file://0007-Show-a-modern-one-to-one-Teams-chat-as-a-1-1-not-a-gr.patch \
+    file://0008-webOS-thread-1-1-chats-as-people-and-order-Rooms-by-.patch \
+    file://0009-webOS-fetch-work-refresh-token-from-the-LuneOS-token.patch \
+    file://0010-webOS-sanitize-CESU-8-emoji-from-Teams-JSON-to-valid.patch \
+    file://0011-webOS-show-a-channel-sender-s-name-not-the-raw-orgid.patch \
+    file://0012-webOS-don-t-leak-a-Giphy-image-URL-into-the-message-.patch \
+    file://0013-webOS-strip-mention-markup-so-its-schema-URL-can-t-l.patch \
 "
 PE = "4"
 SRCREV_upstream = "867346535ffb98d82249bb7f0bc287472a09f286"

@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Fri, 26 Dec 2026 21:50:00 +0100
+Subject: [PATCH] webOS: fetch the work refresh token from the LuneOS token
+ bridge
+
+An organizational (work/school) Teams account on an Intune tenant cannot
+refresh its OAuth token directly: Azure returns AADSTS530002 ("device must
+be compliant") unless the token comes from the Intune-managed Microsoft Auth
+Broker. The LuneOS teams-token-bridge (127.0.0.1:8732/mint, sibling of the
+EAS bridge) mints a Conditional-Access-compliant refresh token from the
+broker's Company Portal cache.
+
+In the WORK build, try the bridge first at login; on any failure (consumer
+tenant, no bridge, non-2xx) fall back to the stored credential via
+teams_webos_login_dispatch(), so a personal account or a device without the
+bridge still logs in exactly as before. The personal build is unchanged.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [webOS specific]
+---
+ libteams.c | 124 ++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 123 insertions(+), 1 deletion(-)
+
+--- a/libteams.c
++++ b/libteams.c
+@@ -699,6 +699,98 @@
+ 	g_free(prefix);
+ }
+ 
++/* webOS: run the normal Teams auth path from the account credential -- a stored
++ * refresh_token (silent refresh), a "webauth:<url>" auth-code, or the device-code
++ * flow. Factored out of teams_login() so the work build can first try the LuneOS
++ * token bridge and fall back here when it is unreachable. */
++static void
++teams_webos_login_dispatch(TeamsAccount *sa)
++{
++	PurpleConnection *pc = sa->pc;
++	const gchar *password = purple_connection_get_password(pc);
++	if (password && *password && !purple_strequal(password, "devicecode")
++			&& !g_str_has_prefix(password, "webauth:")) {
++		g_free(sa->refresh_token);
++		sa->refresh_token = g_strdup(password);
++		purple_connection_update_progress(pc, _("Authenticating"), 1, 3);
++		teams_oauth_refresh_token(sa);
++	} else if (password && g_str_has_prefix(password, "webauth:")) {
++		purple_debug_info("teams", "Using webauth auth-code from OAuth browser\n");
++		teams_do_authcode_login(sa, password + strlen("webauth:"));
++	} else {
++		teams_do_devicecode_login(sa);
++	}
++}
++
++#ifndef ENABLE_TEAMS_PERSONAL
++/* webOS work Teams + Intune Conditional Access: an organizational account cannot
++ * refresh its own token directly -- Azure returns AADSTS530002 ("device must be
++ * compliant") unless the token originates from the Intune-managed Microsoft Auth
++ * Broker. The LuneOS teams-token-bridge (127.0.0.1:8732/mint, sibling of the EAS
++ * bridge) mints a Conditional-Access-compliant refresh token from the broker's
++ * cache. Try it first; on any failure fall back to the stored credential so a
++ * consumer tenant, or a device with no bridge, still logs in. */
++static void
++teams_webos_bridge_login_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
++{
++	TeamsAccount *sa = user_data;
++	gchar *rt = NULL;
++
++	if (purple_http_response_is_successful(response)) {
++		const gchar *data;
++		gsize len;
++		JsonObject *obj;
++		data = purple_http_response_get_data(response, &len);
++		obj = json_decode_object(data, len);
++		if (obj) {
++			if (json_object_has_member(obj, "refreshToken")) {
++				const gchar *r = json_object_get_string_member(obj, "refreshToken");
++				if (r && *r)
++					rt = g_strdup(r);
++			}
++			if (json_object_has_member(obj, "tenant")) {
++				const gchar *tn = json_object_get_string_member(obj, "tenant");
++				if (tn && *tn) {
++					g_free(sa->tenant);
++					sa->tenant = g_strdup(tn);
++				}
++			}
++			json_object_unref(obj);
++		}
++	}
++
++	if (rt) {
++		PurpleConnection *pc = sa->pc;
++		purple_debug_info("teams", "Using Conditional-Access-compliant refresh token from the LuneOS token bridge\n");
++		g_free(sa->refresh_token);
++		sa->refresh_token = rt; /* take ownership */
++		if (PURPLE_IS_CONNECTION(pc))
++			purple_connection_update_progress(pc, _("Authenticating"), 1, 3);
++		teams_oauth_refresh_token(sa);
++	} else {
++		purple_debug_info("teams", "LuneOS token bridge unavailable; using stored credential\n");
++		teams_webos_login_dispatch(sa);
++	}
++}
++
++static void
++teams_webos_bridge_try_login(TeamsAccount *sa)
++{
++	PurpleConnection *pc = sa->pc;
++	PurpleHttpRequest *request;
++
++	if (!PURPLE_IS_CONNECTION(pc)) {
++		teams_webos_login_dispatch(sa);
++		return;
++	}
++	request = purple_http_request_new("http://127.0.0.1:8732/mint");
++	purple_http_request_set_method(request, "GET");
++	purple_http_request_set_timeout(request, 15);
++	purple_http_request(pc, request, teams_webos_bridge_login_cb, sa);
++	purple_http_request_unref(request);
++}
++#endif /* !ENABLE_TEAMS_PERSONAL */
++
+ static void
+ teams_login(PurpleAccount *account)
+ {
+@@ -764,29 +856,15 @@
+ 		sa->tenant = g_strdup(tenant);
+ 	}
+ 	
+-	if (password && *password && !purple_strequal(password, "devicecode")
+-			&& !g_str_has_prefix(password, "webauth:")) {
+-		sa->refresh_token = g_strdup(password);
+-		purple_connection_update_progress(pc, _("Authenticating"), 1, 3);
+-		teams_oauth_refresh_token(sa);
+-	} else {
+-		/* Credential is the "devicecode" sentinel, empty, or a "webauth:<redirect
+-		 * URL>" captured by an embedding OAuth browser. (Some transports reject an
+-		 * EMPTY stored password before login is even called, so accounts may store a
+-		 * non-empty sentinel instead.)
+-		 *
+-		 * Personal/TFL: (1) a "webauth:" auth-code URL -> exchange it for tokens; else
+-		 * (2) the interactive device-code flow. A refresh_token saved by an earlier
+-		 * login is the password itself and takes the branch above; that is also why a
+-		 * one-shot "webauth:" code is never replayed: once exchanged, the password is
+-		 * overwritten with the refresh_token. */
+-		if (password && g_str_has_prefix(password, "webauth:")) {
+-			purple_debug_info("teams", "Using webauth auth-code from OAuth browser\n");
+-			teams_do_authcode_login(sa, password + strlen("webauth:"));
+-		} else {
+-			teams_do_devicecode_login(sa);
+-		}
+-	}
++#ifndef ENABLE_TEAMS_PERSONAL
++	/* webOS work Teams: try the Intune-managed LuneOS token bridge first; its token
++	 * is Conditional-Access-compliant. teams_webos_bridge_try_login() falls back to
++	 * the stored credential (saved RT / webauth / device-code) when the bridge is
++	 * unreachable or returns nothing. */
++	teams_webos_bridge_try_login(sa);
++#else
++	teams_webos_login_dispatch(sa);
++#endif
+ 	
+ 	if (!conversation_updated_signal) {
+ 		conversation_updated_signal = purple_signal_connect(purple_conversations_get_handle(), "conversation-updated", purple_connection_get_protocol(pc), PURPLE_CALLBACK(teams_mark_conv_seen), NULL);
