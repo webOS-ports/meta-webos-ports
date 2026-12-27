@@ -19,7 +19,7 @@ LIC_FILES_CHKSUM = "file://debian/copyright;md5=3ffb3a436e8a6e265813833a5af29b90
 DEPENDS = "glib-2.0 libgbinder sqlite3 openssl gstreamer1.0 libpam libfart"
 
 PV = "0.1+git"
-PR = "r11"
+PR = "r12"
 # The patches are meant for FuriLabs/biomd; on an optical under-display sensor
 # they need a client that lights it, which is webos-fingerprint-adapter.
 SRCREV = "787ea4d7de803409c0466eb6f2688d742bfaf7b3"
