@@ -554,14 +554,11 @@ RDEPENDS:${PN} += "pdk-installer"
 # PDK runtime.
 RDEPENDS:${PN} += "classic-installer"
 
-# Waydroid needs a kernel of 3.18 or newer (binder, ashmem and the namespaces its
-# LineageOS container uses), and the four Halium machines on a 3.4 vendor kernel
-# (sm-t520 is the fourth, the Exynos 5420 tablet) have none of that. The ":halium" line above would otherwise pull waydroid and its
-# 18.1 system image into them; for mako-halium, which is 32-bit ARM, that fetch
-# does not even work, because the checksums in waydroid-data are the arm64 builds.
-RDEPENDS:${PN}:remove:hammerhead-halium = "waydroid waydroid-sensors"
-RDEPENDS:${PN}:remove:tenderloin-halium = "waydroid waydroid-sensors"
-RDEPENDS:${PN}:remove:mako-halium = "waydroid waydroid-sensors"
+# Waydroid needs binder, ashmem, memfd with sealing, IPC namespaces and ptys in
+# the container. hammerhead-halium, mako-halium and tenderloin-halium have them
+# through backports in their 3.4 kernels (see waydroid-kernel.inc); the 3.4
+# kernels below do not, and the ":halium" line above would otherwise pull
+# waydroid into them. sm-t520, the Exynos 5420 tablet, is the first; it drops
 # bluebinder as well: the tablet's Android Bluetooth HAL aborts with "Unimplemented packet type 12"
 # after opening /dev/ttySAC0, so bluebinder only times out, and bcm-hciattach.service in
 # systemd-machine-units brings the controller up instead, as on hammerhead-halium.
