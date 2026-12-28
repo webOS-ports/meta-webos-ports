@@ -33,6 +33,7 @@ SRC_URI += " \
     file://0014-Poll-for-messages-on-a-work-account-too.patch \
     file://0015-Do-not-report-a-presence-that-shows-nothing-new.patch \
     file://0016-Renew-the-registrations-alone-every-five-minutes.patch \
+    file://0017-webOS-push-presence-for-the-people-talked-to-lately.patch \
     file://teams-token-bridge.service \
 "
 PE = "4"

@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Mon, 28 Dec 2026 12:50:32 +0100
+Subject: [PATCH] webOS: push presence for the people talked to lately
+
+The plug-in subscribes to the presence of every contact it learns of: the
+chat list, the buddy list, suggestions, "working with" and chat members. On
+a Q25 that is 350 contacts and a presence frame every five seconds, all
+day, for a contact list that is seldom looked at.
+
+For the messaging service, subscribe only to a buddy whose one-to-one chat
+had a message in the last three weeks. The time comes from the chat list's
+lastMessage and from each message that arrives, and is kept on the buddy as
+"last_activity". A message from somebody else subscribes to them at once.
+The other buddies are looked up every quarter of an hour, in one request.
+
+Pidgin and other UIs keep every subscription.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [webOS specific]
+
+---
+ libteams.h       |  1 +
+ teams_contacts.c | 30 +++++++++++++++++++++++
+ teams_contacts.h |  3 +++
+ teams_messages.c | 62 +++++++++++++++++++++++++++++++++++++++++++++++-
+ teams_messages.h |  3 +++
+ 5 files changed, 98 insertions(+), 1 deletion(-)
+
+diff --git a/libteams.h b/libteams.h
+index c0e18eb..f17ce43 100644
+--- a/libteams.h
++++ b/libteams.h
+@@ -299,6 +299,7 @@ struct _TeamsAccount {
+ 	gchar *trouter_surl;
+ 	gboolean trouter_renewal;    /* teams_trouter_register() runs from its five-minute timer */
+ 	time_t friend_list_time;     /* when teams_trouter_register() last fetched the friend list */
++	time_t slow_presence_time;   /* webOS: when the buddies with no pushed presence were last looked up */
+ 	guint trouter_ping_timeout;
+ 	guint trouter_command_count;
+ 	guint trouter_registration_timeout;
+diff --git a/teams_contacts.c b/teams_contacts.c
+index 252a7bd..461bf3a 100644
+--- a/teams_contacts.c
++++ b/teams_contacts.c
+@@ -2780,6 +2780,32 @@ teams_find_chat_in_group(PurpleAccount *account, const char *id, PurpleGroup *gr
+ 	return teams_find_chat_from_node(account, id, PURPLE_BLIST_NODE(group));
+ }
+ 
++#ifdef TEAMS_WEBOS
++/* webOS: when the last message of a chat in the chat list was sent, 0 when it does not say. A
++ * message's id is its time in milliseconds. */
++time_t
++teams_chat_last_message_time(JsonObject *chat)
++{
++	JsonObject *last = json_object_get_object_member(chat, "lastMessage");
++	const gchar *id, *when;
++	gint64 ms;
++
++	if (last == NULL) {
++		return 0;
++	}
++	id = json_object_get_string_member(last, "id");
++	ms = id ? g_ascii_strtoll(id, NULL, 10) : 0;
++	if (ms > G_GINT64_CONSTANT(1000000000000) && ms < G_GINT64_CONSTANT(100000000000000)) {
++		return (time_t) (ms / 1000);
++	}
++	when = json_object_get_string_member(last, "composeTime");
++	if (when == NULL) {
++		when = json_object_get_string_member(last, "composetime");
++	}
++	return (when != NULL && *when) ? purple_str_to_time(when, TRUE, NULL, NULL, NULL) : 0;
++}
++#endif
++
+ static void
+ teams_get_friend_list_teams_cb(TeamsAccount *sa, JsonNode *node, gpointer user_data)
+ {
+@@ -2862,6 +2888,10 @@ teams_get_friend_list_teams_cb(TeamsAccount *sa, JsonNode *node, gpointer user_d
+ 				buddy = purple_buddy_new(sa->account, buddyid, NULL);
+ 				purple_blist_add_buddy(buddy, NULL, group, NULL);
+ 			}
++#ifdef TEAMS_WEBOS
++			// webOS: presence is pushed for the people talked to lately, and this says when
++			teams_presence_note_chat(sa, buddyid, teams_chat_last_message_time(chat));
++#endif
+ 
+ 			// If an earlier sync (or an older build) had added this 1:1 as a blist chat it would
+ 			// still surface as a Room. Remove it now that it is a person conversation; its
+diff --git a/teams_contacts.h b/teams_contacts.h
+index c5c8931..f3b8559 100644
+--- a/teams_contacts.h
++++ b/teams_contacts.h
+@@ -82,5 +82,8 @@ gboolean teams_check_authrequests(TeamsAccount *sa);
+ 
+ void teams_set_mood_message(TeamsAccount *sa, const gchar *mood);
+ PurpleChat *teams_find_chat(PurpleAccount *account, const char *id);
++#ifdef TEAMS_WEBOS
++time_t teams_chat_last_message_time(JsonObject *chat);
++#endif
+ 
+ #endif /* TEAMS_CONTACTS_H */
+diff --git a/teams_messages.c b/teams_messages.c
+index 7a997be..c313369 100644
+--- a/teams_messages.c
++++ b/teams_messages.c
+@@ -1928,6 +1928,14 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+ 			gchar *html = NULL;
+ 			gint64 skypeemoteoffset = 0;
+ 			PurpleIMConversation *imconv;
++
++#ifdef TEAMS_WEBOS
++			// webOS: a message in this chat makes its buddy one whose presence is pushed
++			if (teams_ui_takes_data() && convbuddyname != NULL) {
++				teams_presence_note_chat(sa, convbuddyname, composetimestamp);
++				teams_subscribe_to_single_contact_status(sa, convbuddyname);
++			}
++#endif
+ 			
+ 			if (json_object_has_member(resource, "skypeemoteoffset")) {
+ 				skypeemoteoffset = g_ascii_strtoll(json_object_get_string_member(resource, "skypeemoteoffset"), NULL, 10);
+@@ -3501,6 +3509,42 @@ teams_got_contact_statuses(TeamsAccount *sa, JsonNode *node, gpointer user_data)
+ 	}
+ }
+ 
++#ifdef TEAMS_WEBOS
++/* webOS: presence is pushed for the people talked to lately only. Pushed for every contact, a
++ * phone with 350 of them got a presence frame every few seconds, all day, for a contact list
++ * that is seldom looked at. A buddy counts as talked to lately for three weeks after the last
++ * message of the one-to-one chat with them; the time is kept on the buddy, as "last_activity",
++ * which a chat has too. The others are looked up every quarter of an hour instead, in one
++ * request: see teams_poll_contact_statuses(). */
++#define TEAMS_PRESENCE_RECENT_SECONDS (21 * 24 * 60 * 60)
++#define TEAMS_PRESENCE_SLOW_POLL_SECONDS (15 * 60)
++
++void
++teams_presence_note_chat(TeamsAccount *sa, const gchar *who, time_t when)
++{
++	PurpleBuddy *buddy = (who != NULL && when > 0) ? purple_blist_find_buddy(sa->account, who) : NULL;
++
++	if (buddy != NULL && (gint) when > purple_blist_node_get_int(PURPLE_BLIST_NODE(buddy), "last_activity")) {
++		purple_blist_node_set_int(PURPLE_BLIST_NODE(buddy), "last_activity", (gint) when);
++	}
++}
++
++static gboolean
++teams_presence_pushed_for(TeamsAccount *sa, const gchar *who)
++{
++	PurpleBuddy *buddy;
++
++	if (!teams_ui_takes_data()) {
++		return TRUE;
++	}
++	buddy = purple_blist_find_buddy(sa->account, who);
++	return buddy != NULL &&
++		purple_blist_node_get_int(PURPLE_BLIST_NODE(buddy), "last_activity") >= (gint) (time(NULL) - TEAMS_PRESENCE_RECENT_SECONDS);
++}
++#else
++#define teams_presence_pushed_for(sa, who) TRUE
++#endif
++
+ static void
+ teams_lookup_contact_statuses(TeamsAccount *sa, GSList *contacts)
+ {
+@@ -3579,16 +3623,27 @@ teams_poll_contact_statuses(gpointer user_data)
+ 	TeamsAccount *sa = user_data;
+ 	GSList *buddies, *cur;
+ 	GSList *contacts = NULL;
++	gboolean others_too = FALSE;
+ 
+ 	if (!PURPLE_CONNECTION_IS_VALID(sa->pc)) {
+ 		sa->presence_poll_timeout = 0;
+ 		return G_SOURCE_REMOVE;
+ 	}
+ 
++#ifdef TEAMS_WEBOS
++	// webOS: every quarter of an hour, also the buddies whose presence is not pushed.
++	if (teams_ui_takes_data() && time(NULL) - sa->slow_presence_time >= TEAMS_PRESENCE_SLOW_POLL_SECONDS) {
++		sa->slow_presence_time = time(NULL);
++		others_too = TRUE;
++	}
++#endif
++
+ 	buddies = purple_blist_find_buddies(sa->account, NULL);
+ 	for (cur = buddies; cur != NULL; cur = cur->next) {
+ 		const gchar *name = purple_buddy_get_name(cur->data);
+-		if (teams_contact_needs_presence_polling(name) && !teams_is_user_self(sa, name)) {
++		if ((teams_contact_needs_presence_polling(name) ||
++		     (others_too && !g_str_has_prefix(name, "+") && g_hash_table_lookup(sa->subscribed_contacts, name) == NULL)) &&
++		    !teams_is_user_self(sa, name)) {
+ 			contacts = g_slist_prepend(contacts, g_strdup(name));
+ 		}
+ 	}
+@@ -3736,6 +3791,11 @@ teams_subscribe_to_contact_status(TeamsAccount *sa, GSList *contacts)
+ 			continue;
+ 		}
+ 
++		// webOS: only the people talked to lately, see teams_presence_note_chat()
++		if (!teams_presence_pushed_for(sa, cur->data)) {
++			continue;
++		}
++
+ 		// Skip contacts we've already subscribed to avoid duplicate subscriptions
+ 		// and the server-side snapshot storm they cause.
+ 		if (g_hash_table_lookup(sa->subscribed_contacts, (gconstpointer) cur->data) != NULL) {
+diff --git a/teams_messages.h b/teams_messages.h
+index 2ca78c6..27a672d 100644
+--- a/teams_messages.h
++++ b/teams_messages.h
+@@ -62,6 +62,9 @@ void teams_chat_set_topic(PurpleConnection *pc, int id, const char *topic);
+ void teams_got_contact_statuses(TeamsAccount *sa, JsonNode *node, gpointer user_data);
+ void teams_subscribe_to_contact_status(TeamsAccount *sa, GSList *contacts);
+ void teams_subscribe_to_single_contact_status(TeamsAccount *sa, const gchar *username);
++#ifdef TEAMS_WEBOS
++void teams_presence_note_chat(TeamsAccount *sa, const gchar *who, time_t when);
++#endif
+ void teams_resubscribe_all_contact_statuses(TeamsAccount *sa);
+ gboolean teams_poll_contact_statuses(gpointer user_data);
+ void teams_unsubscribe_from_contact_status(TeamsAccount *sa, const gchar *who);
