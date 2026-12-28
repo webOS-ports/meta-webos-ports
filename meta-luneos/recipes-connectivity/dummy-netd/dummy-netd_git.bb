@@ -23,6 +23,10 @@ inherit pkgconfig systemd
 # unit/ are not built here either.
 # 0006 answers bionic's gethostbyname(), which Qualcomm's xtra-daemon
 # looks its XTRA servers up with.
+# 0007 serves netd on /dev/hwbinder (HIDL) and /dev/binder (AIDL) both, and
+# lets go of the one that has no service manager: on an AIDL only device
+# (Pixel 9a) holding on to /dev/hwbinder was a line in the kernel log every
+# second. No /etc/sysconfig/dummy_netd is needed to pick a device.
 SRC_URI = "git://github.com/mer-hybris/dummy_netd.git;branch=master;protocol=https \
     file://0001-dummy_netd-Fix-DNS-proxy-error-handling.patch \
     file://0002-dummy_netd-Create-the-DNS-proxy-socket-with-its-mode.patch \
@@ -30,10 +34,11 @@ SRC_URI = "git://github.com/mer-hybris/dummy_netd.git;branch=master;protocol=htt
     file://0004-dummy_netd-Log-a-line-at-a-time.patch \
     file://0005-dummy_netd-Drop-the-OEM-networks-of-a-client-that-ha.patch \
     file://0006-dummy_netd-Answer-gethostbyname-on-the-DNS-proxy.patch \
+    file://0007-dummy_netd-Serve-HIDL-and-AIDL-and-drop-a-binder-devi.patch \
 "
 
 PV = "1.0.4+git"
-PR = "r1"
+PR = "r2"
 SRCREV = "ea3e678ccf03328a09580b111b97d611920a19e6"
 
 # The Makefile sets CC itself, so it has to come in on the command line.

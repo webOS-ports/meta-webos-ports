@@ -1,0 +1,731 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Subject: [PATCH] dummy_netd: Serve HIDL and AIDL, and drop a binder device with
+ no service manager
+
+Which binder device a vendor looks for netd on can't be told from the
+Android version: a base that is new enough for the AIDL INetd can still
+come with a netmgrd that asks for android.system.net.netd@1.1 on
+/dev/hwbinder. So far that took a --device in /etc/sysconfig/dummy_netd
+for each such adaptation. Without --device, serve both.
+
+The other half is a system with no hwservicemanager at all (AIDL only,
+the Pixel 9a). libgbinder keeps checking for a service manager that
+isn't there, a ping a second for as long as its GBinderServiceManager is
+held, and the kernel logs each one:
+
+  binder: 9938:9938 transaction call to 0:0 failed .../29189/-22,
+  code 256921159 size 32-0
+
+Android's init starts its service managers together. So once one of
+them is there, a device whose service manager is still missing two
+checks later (30 to 60 seconds) is let go of. While none is there, the
+container isn't up yet and both are kept. A device given with --device
+is the only one served, and is kept whatever happens, as before.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ Makefile                 |   2 +-
+ dummy_netd.c             | 171 +++++++++++++++++++++++-------
+ netd_devices.c           |  75 ++++++++++++++
+ netd_devices.h           |  73 +++++++++++++
+ unit/Makefile            |   5 +-
+ unit/test_netd_devices.c | 264 +++++++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 552 insertions(+), 38 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 272bb7c..d76b88d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -28,7 +28,7 @@ all: debug release
+ # Sources
+ #
+ 
+-SRC = dummy_netd.c dns_proxy.c oem_network.c
++SRC = dummy_netd.c dns_proxy.c netd_devices.c oem_network.c
+ 
+ #
+ # Directories
+diff --git a/dummy_netd.c b/dummy_netd.c
+index b789553..3399d1a 100644
+--- a/dummy_netd.c
++++ b/dummy_netd.c
+@@ -52,12 +52,16 @@
+ #define NETD_SLOT "default"
+ #define NETD_AIDL_SLOT "android.system.net.netd.INetd/default"
+ 
++/* How often to look whether a binder device has a service manager */
++#define NETD_DEVICE_CHECK_SEC (30)
++
+ #define RET_OK      0
+ #define RET_CMDLINE 1
+ #define RET_ERR     2
+ 
+ #include "dns_proxy.h"
+ #include "oem_network.h"
++#include "netd_devices.h"
+ 
+ #define IP_PATH "/sbin/ip"
+ 
+@@ -322,40 +326,134 @@ netd_opt_verbose(
+     return TRUE;
+ }
+ 
++typedef struct netd_endpoint {
++    GBinderServiceManager* sm;
++    GBinderLocalObject* obj;
++    GBinderServiceName* name;
++} NetdEndpoint;
++
++static
++NetdEndpoint*
++netd_endpoint_new(
++    const char* dev,
++    OemNetworks* oem)
++{
++    GBinderServiceManager* sm = gbinder_servicemanager_new(dev);
++    NetdEndpoint* ep;
++
++    if (!sm) {
++        /* libgbinder prints the error in this case */
++        return NULL;
++    }
++    ep = g_new0(NetdEndpoint, 1);
++    ep->sm = sm;
++    if (!g_strcmp0(dev, HWBINDER_DEVICE)) {
++        static const char* const ifaces[] = {
++            NETD_IFACE, NETD_IFACE_1_0, NULL
++        };
++
++        ep->obj = gbinder_servicemanager_new_local_object2
++            (sm, ifaces, netd_handler, oem);
++        ep->name = gbinder_servicename_new(sm, ep->obj, NETD_SLOT);
++    } else {
++        ep->obj = gbinder_servicemanager_new_local_object
++            (sm, NETD_AIDL_IFACE, netd_handler, NULL);
++        gbinder_local_object_set_stability(ep->obj, GBINDER_STABILITY_VINTF);
++        ep->name = gbinder_servicename_new(sm, ep->obj, NETD_AIDL_SLOT);
++    }
++    return ep;
++}
++
++static
++void
++netd_endpoint_free(
++    NetdEndpoint* ep)
++{
++    if (ep) {
++        gbinder_servicename_unref(ep->name);
++        gbinder_servicemanager_unref(ep->sm);
++        gbinder_local_object_drop(ep->obj);
++        g_free(ep);
++    }
++}
++
++static
++gboolean
++netd_endpoint_present(
++    void* endpoint)
++{
++    return gbinder_servicemanager_is_present(((NetdEndpoint*)endpoint)->sm);
++}
++
++static
++void
++netd_endpoint_drop(
++    const char* path,
++    void* endpoint)
++{
++    GINFO("No service manager on %s, not serving it", path);
++    netd_endpoint_free(endpoint);
++}
++
++static const NetdDeviceOps netd_device_ops = {
++    netd_endpoint_present,
++    netd_endpoint_drop
++};
++
++typedef struct netd_devices {
++    NetdDevice dev[2];
++    guint count;
++} NetdDevices;
++
++static
++gboolean
++netd_devices_timer(
++    gpointer user_data)
++{
++    NetdDevices* devices = user_data;
++
++    return netd_devices_check(devices->dev, devices->count, &netd_device_ops) ?
++        G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
++}
++
+ static
+ int
+ netd_run(
+     const char* dev)
+ {
+-    GBinderServiceManager* svcmgr = gbinder_servicemanager_new(dev);
++    /* Without a device on the command line both are tried */
++    static const char* const both[] = { HWBINDER_DEVICE, BINDER_DEVICE };
++    const char* const* paths = dev ? &dev : both;
++    const guint n = dev ? 1 : G_N_ELEMENTS(both);
++    NetdDevices devices;
++    OemNetworks* oem = NULL;
++    guint i, served = 0;
++
++    memset(&devices, 0, sizeof(devices));
++    for (i = 0; i < n; i++) {
++        if (!g_strcmp0(paths[i], HWBINDER_DEVICE) && !netd_no_oem && !oem) {
++            oem = oem_networks_new(&netd_oem_ops, netd_ipv6_forward, NULL);
++            oem_networks_flush_stale(oem);
++        }
++        devices.dev[i].path = paths[i];
++        devices.dev[i].endpoint = netd_endpoint_new(paths[i], oem);
++        if (devices.dev[i].endpoint) {
++            served++;
++        }
++    }
++    devices.count = n;
+ 
+-    if (svcmgr) {
++    if (served) {
+         GMainLoop* loop = g_main_loop_new(NULL, TRUE);
+         guint sigterm = g_unix_signal_add(SIGTERM, netd_signal, loop);
+         guint sigint = g_unix_signal_add(SIGINT, netd_signal, loop);
+-        GBinderLocalObject* obj;
+-        GBinderServiceName* name;
+-        OemNetworks* oem = NULL;
+-
+-        if (!g_strcmp0(dev, HWBINDER_DEVICE)) {
+-            static const char* const ifaces[] = {
+-                NETD_IFACE, NETD_IFACE_1_0, NULL
+-            };
+-
+-            if (!netd_no_oem) {
+-                oem = oem_networks_new(&netd_oem_ops, netd_ipv6_forward, NULL);
+-                oem_networks_flush_stale(oem);
+-            }
+-            obj = gbinder_servicemanager_new_local_object2
+-                (svcmgr, ifaces, netd_handler, oem);
+-            name = gbinder_servicename_new
+-                (svcmgr, obj, NETD_SLOT);
+-        } else {
+-            obj = gbinder_servicemanager_new_local_object
+-                (svcmgr, NETD_AIDL_IFACE, netd_handler, NULL);
+-            gbinder_local_object_set_stability(obj, GBINDER_STABILITY_VINTF);
+-            name = gbinder_servicename_new
+-                (svcmgr, obj, NETD_AIDL_SLOT);
++        GSource* timer = NULL;
++
++        if (served > 1) {
++            /* See netd_devices.h */
++            timer = g_timeout_source_new_seconds(NETD_DEVICE_CHECK_SEC);
++            g_source_set_callback(timer, netd_devices_timer, &devices, NULL);
++            g_source_attach(timer, NULL);
+         }
+ 
+         if (!dns_proxy_start())
+@@ -372,20 +470,21 @@ netd_run(
+         dns_proxy_stop();
+ 
+         /* Exiting on signal */
++        if (timer) {
++            g_source_destroy(timer);
++            g_source_unref(timer);
++        }
+         g_source_remove(sigterm);
+         g_source_remove(sigint);
+         g_main_loop_unref(loop);
++    }
+ 
+-        gbinder_servicename_unref(name);
+-        gbinder_servicemanager_unref(svcmgr);
+-        gbinder_local_object_drop(obj);
+-        /* Undo the rules, routes and forwarding netmgrd asked for */
+-        oem_networks_free(oem);
+-        return RET_OK;
+-    } else {
+-        /* libgbinder prints the error in this case */
+-        return RET_ERR;
++    for (i = 0; i < n; i++) {
++        netd_endpoint_free(devices.dev[i].endpoint);
+     }
++    /* Undo the rules, routes and forwarding netmgrd asked for */
++    oem_networks_free(oem);
++    return served ? RET_OK : RET_ERR;
+ }
+ 
+ int main(int argc, char* argv[])
+@@ -398,7 +497,7 @@ int main(int argc, char* argv[])
+         { "verbose", 'v', G_OPTION_FLAG_NO_ARG, G_OPTION_ARG_CALLBACK,
+            netd_opt_verbose, "Enable debug output", NULL },
+         { "device", 'd', 0, G_OPTION_ARG_STRING, &dev,
+-          "Binder device [" HWBINDER_DEVICE "]", "DEVICE" },
++          "Binder device [" HWBINDER_DEVICE " and " BINDER_DEVICE "]", "DEVICE" },
+         { "ipv6-forward", '6', 0, G_OPTION_ARG_NONE, &netd_ipv6_forward,
+           "Let setIpForwardEnable turn on IPv6 forwarding too", NULL },
+         { "no-oem-networks", 'n', 0, G_OPTION_ARG_NONE, &netd_no_oem,
+@@ -418,7 +517,7 @@ int main(int argc, char* argv[])
+             fprintf(stderr, "%s", help);
+             g_free(help);
+         } else {
+-            ret = netd_run((dev && dev[0]) ? dev : HWBINDER_DEVICE);
++            ret = netd_run((dev && dev[0]) ? dev : NULL);
+         }
+     } else {
+         GERR("%s", error->message);
+diff --git a/netd_devices.c b/netd_devices.c
+new file mode 100644
+index 0000000..f265905
+--- /dev/null
++++ b/netd_devices.c
+@@ -0,0 +1,75 @@
++/*
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * You may use this file under the terms of BSD license as follows:
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ *   1. Redistributions of source code must retain the above copyright
++ *      notice, this list of conditions and the following disclaimer.
++ *   2. Redistributions in binary form must reproduce the above copyright
++ *      notice, this list of conditions and the following disclaimer in the
++ *      documentation and/or other materials provided with the distribution.
++ *   3. Neither the names of the copyright holders nor the names of its
++ *      contributors may be used to endorse or promote products derived
++ *      from this software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "netd_devices.h"
++
++gboolean
++netd_devices_check(
++    NetdDevice* devs,
++    guint count,
++    const NetdDeviceOps* ops)
++{
++    gboolean any = FALSE, undecided = FALSE;
++    guint i, served = 0;
++
++    for (i = 0; i < count; i++) {
++        if (devs[i].endpoint) {
++            served++;
++            if (ops->present(devs[i].endpoint)) {
++                any = TRUE;
++            }
++        }
++    }
++    if (!any) {
++        /* Nothing is up (yet): no reason to prefer one over another */
++        for (i = 0; i < count; i++) {
++            devs[i].absent = 0;
++        }
++        return served > 1;
++    }
++    for (i = 0; i < count; i++) {
++        NetdDevice* dev = devs + i;
++
++        if (!dev->endpoint) {
++            continue;
++        } else if (ops->present(dev->endpoint)) {
++            dev->absent = 0;
++        } else if (++(dev->absent) < NETD_DEVICE_ABSENT_CHECKS) {
++            undecided = TRUE;
++        } else {
++            void* endpoint = dev->endpoint;
++
++            dev->endpoint = NULL;
++            ops->drop(dev->path, endpoint);
++        }
++    }
++    return undecided;
++}
+diff --git a/netd_devices.h b/netd_devices.h
+new file mode 100644
+index 0000000..09af825
+--- /dev/null
++++ b/netd_devices.h
+@@ -0,0 +1,73 @@
++/*
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * You may use this file under the terms of BSD license as follows:
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ *   1. Redistributions of source code must retain the above copyright
++ *      notice, this list of conditions and the following disclaimer.
++ *   2. Redistributions in binary form must reproduce the above copyright
++ *      notice, this list of conditions and the following disclaimer in the
++ *      documentation and/or other materials provided with the distribution.
++ *   3. Neither the names of the copyright holders nor the names of its
++ *      contributors may be used to endorse or promote products derived
++ *      from this software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#ifndef NETD_DEVICES_H
++#define NETD_DEVICES_H
++
++#include <glib.h>
++
++/*
++ * Which binder devices to serve netd on.
++ *
++ * A vendor asks for netd over HIDL (/dev/hwbinder) or AIDL (/dev/binder),
++ * and the Android version doesn't say which: there are Android 16 vendors
++ * whose netmgrd still wants the HIDL one. So both are served. But a device
++ * with no service manager costs a ping a second for as long as we hold on
++ * to it (libgbinder waiting for the manager to appear), each one a line in
++ * the kernel log, and an AIDL only system has no hwservicemanager at all.
++ *
++ * Android's init starts its service managers together. So once one of
++ * them is there, another one that stays away for NETD_DEVICE_ABSENT_CHECKS
++ * checks in a row isn't coming, and its device is dropped. While none is
++ * there the container isn't up yet, and nothing is dropped.
++ */
++
++#define NETD_DEVICE_ABSENT_CHECKS (2)
++
++typedef struct netd_device {
++    const char* path;
++    void* endpoint;         /* NULL: not served (any more) */
++    guint absent;
++} NetdDevice;
++
++typedef struct netd_device_ops {
++    gboolean (*present)(void* endpoint);
++    void (*drop)(const char* path, void* endpoint);
++} NetdDeviceOps;
++
++/* Returns FALSE once there's nothing left to decide */
++gboolean
++netd_devices_check(
++    NetdDevice* devs,
++    guint count,
++    const NetdDeviceOps* ops);
++
++#endif /* NETD_DEVICES_H */
+diff --git a/unit/Makefile b/unit/Makefile
+index e199f40..400d9d0 100644
+--- a/unit/Makefile
++++ b/unit/Makefile
+@@ -8,7 +8,7 @@ ifeq ($(SAN),1)
+ CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer \
+   -fno-sanitize-recover=all
+ endif
+-TESTS = test_oem_network test_dns_proxy
++TESTS = test_oem_network test_dns_proxy test_netd_devices
+ 
+ all: $(TESTS)
+ 
+@@ -18,6 +18,9 @@ test_oem_network: test_oem_network.c ../oem_network.c ../oem_network.h gutil_log
+ test_dns_proxy: test_dns_proxy.c ../dns_proxy.c ../dns_proxy.h gutil_log.h
+ 	$(CC) $(CFLAGS) test_dns_proxy.c -o $@ $(LIBS)
+ 
++test_netd_devices: test_netd_devices.c ../netd_devices.c ../netd_devices.h
++	$(CC) $(CFLAGS) test_netd_devices.c ../netd_devices.c -o $@ $(LIBS)
++
+ run: $(TESTS)
+ 	for t in $(TESTS); do ./$$t || exit 1; done
+ 
+diff --git a/unit/test_netd_devices.c b/unit/test_netd_devices.c
+new file mode 100644
+index 0000000..dae9586
+--- /dev/null
++++ b/unit/test_netd_devices.c
+@@ -0,0 +1,264 @@
++/*
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * You may use this file under the terms of BSD license, see LICENSE.
++ */
++
++#include "netd_devices.h"
++
++#include <string.h>
++
++typedef struct test_endpoint {
++    gboolean present;
++    int dropped;
++} TestEndpoint;
++
++static GString* test_dropped;
++
++static
++gboolean
++test_present(
++    void* endpoint)
++{
++    return ((TestEndpoint*)endpoint)->present;
++}
++
++static
++void
++test_drop(
++    const char* path,
++    void* endpoint)
++{
++    ((TestEndpoint*)endpoint)->dropped++;
++    g_string_append(test_dropped, path);
++}
++
++static const NetdDeviceOps test_ops = { test_present, test_drop };
++
++static
++void
++test_setup(
++    NetdDevice* devs,
++    TestEndpoint* hw,
++    TestEndpoint* bn)
++{
++    memset(devs, 0, 2 * sizeof(*devs));
++    memset(hw, 0, sizeof(*hw));
++    memset(bn, 0, sizeof(*bn));
++    devs[0].path = "hw";
++    devs[0].endpoint = hw;
++    devs[1].path = "bn";
++    devs[1].endpoint = bn;
++    if (test_dropped) {
++        g_string_set_size(test_dropped, 0);
++    } else {
++        test_dropped = g_string_new(NULL);
++    }
++}
++
++/* Both service managers are there: nothing to drop, nothing to wait for */
++static
++void
++test_both(
++    void)
++{
++    NetdDevice devs[2];
++    TestEndpoint hw, bn;
++
++    test_setup(devs, &hw, &bn);
++    hw.present = bn.present = TRUE;
++    g_assert_false(netd_devices_check(devs, 2, &test_ops));
++    g_assert_true(devs[0].endpoint == &hw);
++    g_assert_true(devs[1].endpoint == &bn);
++    g_assert_cmpstr(test_dropped->str, ==, "");
++}
++
++/* AIDL only: hwbinder goes after NETD_DEVICE_ABSENT_CHECKS checks, once */
++static
++void
++test_aidl_only(
++    void)
++{
++    NetdDevice devs[2];
++    TestEndpoint hw, bn;
++    guint i;
++
++    test_setup(devs, &hw, &bn);
++    bn.present = TRUE;
++    for (i = 1; i < NETD_DEVICE_ABSENT_CHECKS; i++) {
++        g_assert_true(netd_devices_check(devs, 2, &test_ops));
++        g_assert_true(devs[0].endpoint == &hw);
++        g_assert_cmpstr(test_dropped->str, ==, "");
++    }
++    g_assert_false(netd_devices_check(devs, 2, &test_ops));
++    g_assert_null(devs[0].endpoint);
++    g_assert_true(devs[1].endpoint == &bn);
++    g_assert_cmpstr(test_dropped->str, ==, "hw");
++    g_assert_cmpint(hw.dropped, ==, 1);
++
++    /* Later checks leave it alone, whatever the dropped one would say */
++    hw.present = TRUE;
++    g_assert_false(netd_devices_check(devs, 2, &test_ops));
++    g_assert_cmpint(hw.dropped, ==, 1);
++    g_assert_cmpint(bn.dropped, ==, 0);
++}
++
++/* HIDL only, the other way around */
++static
++void
++test_hidl_only(
++    void)
++{
++    NetdDevice devs[2];
++    TestEndpoint hw, bn;
++    guint i;
++
++    test_setup(devs, &hw, &bn);
++    hw.present = TRUE;
++    for (i = 0; i < NETD_DEVICE_ABSENT_CHECKS; i++) {
++        netd_devices_check(devs, 2, &test_ops);
++    }
++    g_assert_true(devs[0].endpoint == &hw);
++    g_assert_null(devs[1].endpoint);
++    g_assert_cmpstr(test_dropped->str, ==, "bn");
++}
++
++/* The container isn't up: wait, however long it takes, and drop nothing */
++static
++void
++test_none_yet(
++    void)
++{
++    NetdDevice devs[2];
++    TestEndpoint hw, bn;
++    guint i;
++
++    test_setup(devs, &hw, &bn);
++    for (i = 0; i < 10 * NETD_DEVICE_ABSENT_CHECKS; i++) {
++        g_assert_true(netd_devices_check(devs, 2, &test_ops));
++    }
++    g_assert_cmpstr(test_dropped->str, ==, "");
++
++    /* Then both come up */
++    hw.present = bn.present = TRUE;
++    g_assert_false(netd_devices_check(devs, 2, &test_ops));
++    g_assert_cmpstr(test_dropped->str, ==, "");
++}
++
++/* The second one shows up a check after the first: it is kept */
++static
++void
++test_late(
++    void)
++{
++    NetdDevice devs[2];
++    TestEndpoint hw, bn;
++    guint i;
++
++    test_setup(devs, &hw, &bn);
++    bn.present = TRUE;
++    for (i = 1; i < NETD_DEVICE_ABSENT_CHECKS; i++) {
++        g_assert_true(netd_devices_check(devs, 2, &test_ops));
++    }
++    hw.present = TRUE;
++    g_assert_false(netd_devices_check(devs, 2, &test_ops));
++    g_assert_true(devs[0].endpoint == &hw);
++    g_assert_cmpstr(test_dropped->str, ==, "");
++    g_assert_cmpuint(devs[0].absent, ==, 0);
++}
++
++/*
++ * One was missing, then the container went away altogether (a restart):
++ * the count starts again, the missing one isn't dropped on the first
++ * check after the other one is back.
++ */
++static
++void
++test_restart(
++    void)
++{
++    NetdDevice devs[2];
++    TestEndpoint hw, bn;
++    guint i;
++
++    test_setup(devs, &hw, &bn);
++    bn.present = TRUE;
++    for (i = 1; i < NETD_DEVICE_ABSENT_CHECKS; i++) {
++        g_assert_true(netd_devices_check(devs, 2, &test_ops));
++    }
++    bn.present = FALSE;
++    g_assert_true(netd_devices_check(devs, 2, &test_ops));
++    g_assert_cmpuint(devs[0].absent, ==, 0);
++    bn.present = TRUE;
++    for (i = 1; i < NETD_DEVICE_ABSENT_CHECKS; i++) {
++        g_assert_true(netd_devices_check(devs, 2, &test_ops));
++        g_assert_cmpstr(test_dropped->str, ==, "");
++    }
++    g_assert_false(netd_devices_check(devs, 2, &test_ops));
++    g_assert_cmpstr(test_dropped->str, ==, "hw");
++}
++
++/* A device given on the command line is alone, and never dropped */
++static
++void
++test_single(
++    void)
++{
++    NetdDevice dev;
++    TestEndpoint ep;
++    guint i;
++
++    memset(&dev, 0, sizeof(dev));
++    memset(&ep, 0, sizeof(ep));
++    dev.path = "hw";
++    dev.endpoint = &ep;
++    g_string_set_size(test_dropped, 0);
++    for (i = 0; i < 2 * NETD_DEVICE_ABSENT_CHECKS; i++) {
++        g_assert_false(netd_devices_check(&dev, 1, &test_ops));
++    }
++    ep.present = TRUE;
++    g_assert_false(netd_devices_check(&dev, 1, &test_ops));
++    g_assert_true(dev.endpoint == &ep);
++    g_assert_cmpint(ep.dropped, ==, 0);
++}
++
++/* A device that could not be opened at all has no endpoint from the start */
++static
++void
++test_unopened(
++    void)
++{
++    NetdDevice devs[2];
++    TestEndpoint hw, bn;
++    guint i;
++
++    test_setup(devs, &hw, &bn);
++    devs[0].endpoint = NULL;
++    for (i = 0; i < 2 * NETD_DEVICE_ABSENT_CHECKS; i++) {
++        g_assert_false(netd_devices_check(devs, 2, &test_ops));
++    }
++    bn.present = TRUE;
++    g_assert_false(netd_devices_check(devs, 2, &test_ops));
++    g_assert_true(devs[1].endpoint == &bn);
++    g_assert_cmpstr(test_dropped->str, ==, "");
++    g_assert_false(netd_devices_check(NULL, 0, &test_ops));
++}
++
++int main(int argc, char* argv[])
++{
++    int ret;
++
++    g_test_init(&argc, &argv, NULL);
++    test_dropped = g_string_new(NULL);
++    g_test_add_func("/devices/both", test_both);
++    g_test_add_func("/devices/aidl_only", test_aidl_only);
++    g_test_add_func("/devices/hidl_only", test_hidl_only);
++    g_test_add_func("/devices/none_yet", test_none_yet);
++    g_test_add_func("/devices/late", test_late);
++    g_test_add_func("/devices/restart", test_restart);
++    g_test_add_func("/devices/single", test_single);
++    g_test_add_func("/devices/unopened", test_unopened);
++    ret = g_test_run();
++    g_string_free(test_dropped, TRUE);
++    return ret;
++}
