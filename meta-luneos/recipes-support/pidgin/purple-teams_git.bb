@@ -31,6 +31,8 @@ SRC_URI += " \
     file://0012-webOS-don-t-leak-a-Giphy-image-URL-into-the-message-.patch \
     file://0013-webOS-strip-mention-markup-so-its-schema-URL-can-t-l.patch \
     file://0014-Poll-for-messages-on-a-work-account-too.patch \
+    file://0015-Do-not-report-a-presence-that-shows-nothing-new.patch \
+    file://0016-Renew-the-registrations-alone-every-five-minutes.patch \
     file://teams-token-bridge.service \
 "
 PE = "4"
