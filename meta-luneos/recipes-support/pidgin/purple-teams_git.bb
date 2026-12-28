@@ -34,6 +34,10 @@ SRC_URI += " \
     file://0015-Do-not-report-a-presence-that-shows-nothing-new.patch \
     file://0016-Renew-the-registrations-alone-every-five-minutes.patch \
     file://0017-webOS-push-presence-for-the-people-talked-to-lately.patch \
+    file://0018-Do-not-sign-in-again-when-a-token-is-renewed.patch \
+    file://0019-Do-not-log-a-critical-for-a-conversation-not-open.patch \
+    file://0020-Fetch-the-friend-list-once-at-sign-in.patch \
+    file://0021-Fetch-messages-when-the-server-says-it-left-some-out.patch \
     file://teams-token-bridge.service \
 "
 PE = "4"
