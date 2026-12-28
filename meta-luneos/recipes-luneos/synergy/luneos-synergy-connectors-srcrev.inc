@@ -11,5 +11,5 @@
 # branch only while LuneOS needs that pull request before it is merged. Set it back to main, with
 # LSC_SRCREV on the merge, once it is in.
 #
-LSC_BRANCH = "main"
-LSC_SRCREV = "c953d8659f5d29b28ff332f9c0680ee51ae3c8f1"
+LSC_BRANCH = "herrie/teams-token-bridge"
+LSC_SRCREV = "5d19b283840d07c3e8c50d3600efd1e673072ed2"

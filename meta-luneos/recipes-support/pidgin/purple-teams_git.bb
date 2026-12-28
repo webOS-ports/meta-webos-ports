@@ -31,6 +31,7 @@ SRC_URI += " \
     file://0012-webOS-don-t-leak-a-Giphy-image-URL-into-the-message-.patch \
     file://0013-webOS-strip-mention-markup-so-its-schema-URL-can-t-l.patch \
     file://0014-Poll-for-messages-on-a-work-account-too.patch \
+    file://teams-token-bridge.service \
 "
 PE = "4"
 SRCREV_upstream = "7de325d9cb3056d06d796b9f532a7125fd376864"
@@ -69,6 +70,21 @@ EXTRA_OEMAKE = " \
 
 RDEPENDS:${PN} += "teams-media"
 
+# teams-token-bridge, the daemon 0009 asks for a managed work account's sign-in token
+# (127.0.0.1:8732/mint). It is in its own package and nothing pulls it in: it is of use only where
+# the Waydroid work profile holds the Microsoft Auth Broker and the EAS bridge's keys are
+# provisioned (luneos-synergy-mail, /etc/eas-token-bridge), which it reads too. Without it the
+# plug-in signs in with its stored credential.
+inherit systemd
+PACKAGES =+ "${PN}-token-bridge"
+SUMMARY:${PN}-token-bridge = "Sign-in tokens for a managed Teams work account, from the Waydroid broker"
+FILES:${PN}-token-bridge = "${libexecdir}/teams-token-bridge ${systemd_system_unitdir}/teams-token-bridge.service"
+SYSTEMD_PACKAGES = "${PN}-token-bridge"
+SYSTEMD_SERVICE:${PN}-token-bridge = "teams-token-bridge.service"
+# python3 with urllib/ssl/http.server/json from the stdlib, and the openssl CLI for the AES-CBC
+# decrypt, as the EAS bridge.
+RDEPENDS:${PN}-token-bridge = "python3-core python3-modules openssl-bin"
+
 do_compile() {
     oe_runmake
 }
@@ -99,4 +115,13 @@ do_install() {
         ${D}${webos_sysbus_servicedir}/
     install -m 0644 ${CONNECTORS_DIR}/im/teams/files/sysbus/com.palm.teams.call.perm.json \
         ${D}${webos_sysbus_permissionsdir}/
+
+    # The token bridge and its unit. The connectors repository ships no unit, so it is carried
+    # here and templated, as luneos-synergy-mail does for the EAS bridge.
+    install -d ${D}${libexecdir} ${D}${systemd_system_unitdir}
+    install -m 0755 ${CONNECTORS_DIR}/im/teams/service/teams-token-bridge ${D}${libexecdir}/teams-token-bridge
+    sed -e 's|@BINDIR@|${bindir}|g' -e 's|@LIBEXECDIR@|${libexecdir}|g' \
+        ${UNPACKDIR}/teams-token-bridge.service \
+        > ${D}${systemd_system_unitdir}/teams-token-bridge.service
+    chmod 0644 ${D}${systemd_system_unitdir}/teams-token-bridge.service
 }
