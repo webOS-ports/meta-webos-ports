@@ -15,9 +15,9 @@ Upstream-Status: Pending
 ---
  Makefile                      |   1 +
  include/udfps_touch.h         |  84 ++++++
- src/fingerprint_binder_aidl.c | 174 ++++++++++++
+ src/fingerprint_binder_aidl.c | 197 ++++++++++++++
  src/udfps_touch.c             | 489 ++++++++++++++++++++++++++++++++++
- 4 files changed, 748 insertions(+)
+ 4 files changed, 771 insertions(+)
  create mode 100644 include/udfps_touch.h
  create mode 100644 src/udfps_touch.c
 
@@ -124,7 +124,7 @@ index 0000000..2c938d9
 +
 +#endif // UDFPS_TOUCH_H
 diff --git a/src/fingerprint_binder_aidl.c b/src/fingerprint_binder_aidl.c
-index 153642f..96a96cc 100644
+index 4c4e704..1b3c54a 100644
 --- a/src/fingerprint_binder_aidl.c
 +++ b/src/fingerprint_binder_aidl.c
 @@ -7,6 +7,7 @@
@@ -135,7 +135,7 @@ index 153642f..96a96cc 100644
  #include <string.h>
  #include <gbinder.h>
  
-@@ -29,6 +30,9 @@ enum FingerprintAidlFunctions {
+@@ -31,6 +32,9 @@ enum FingerprintAidlFunctions {
      FP_CREATE_SESSION,                                      /* 2 */
  };
  
@@ -145,7 +145,7 @@ index 153642f..96a96cc 100644
  /* android.hardware.biometrics.fingerprint.ISession */
  enum SessionAidlFunctions {
      SESSION_GENERATE_CHALLENGE = GBINDER_FIRST_CALL_TRANSACTION, /* 1 */
-@@ -42,6 +46,15 @@ enum SessionAidlFunctions {
+@@ -44,6 +48,15 @@ enum SessionAidlFunctions {
      SESSION_INVALIDATE_AUTHENTICATOR_ID,                    /* 9 */
      SESSION_RESET_LOCKOUT,                                  /* 10 */
      SESSION_CLOSE,                                          /* 11 */
@@ -161,7 +161,7 @@ index 153642f..96a96cc 100644
  };
  
  /* android.hardware.biometrics.fingerprint.FingerprintSensorType */
-@@ -122,6 +135,7 @@ struct _BiomFingerprintAidl {
+@@ -124,6 +137,7 @@ struct _BiomFingerprintAidl {
  
      Gatekeeper* gatekeeper;
  
@@ -169,7 +169,7 @@ index 153642f..96a96cc 100644
      gint32 sensor_id;
      gint32 sensor_type;
      gint32 sensor_x;
-@@ -129,6 +143,10 @@ struct _BiomFingerprintAidl {
+@@ -131,6 +145,13 @@ struct _BiomFingerprintAidl {
      gint32 sensor_radius;
      gboolean available;
  
@@ -177,10 +177,13 @@ index 153642f..96a96cc 100644
 +    UdfpsTouch* udfps;
 +    gint64 gesture_start_ms;
 +
++    /* an enroll or authenticate the HAL has not ended yet */
++    gboolean op_active;
++
      /* enrollment in progress, waiting for onChallengeGenerated */
      gboolean enroll_pending;
-     guint enroll_idle_id;
-@@ -220,6 +238,116 @@ fingerprint_aidl_write_auth_token(GBinderWriter* writer, const HwAuthToken* hat)
+     gchar* enroll_password;
+@@ -208,6 +229,116 @@ fingerprint_aidl_write_auth_token(GBinderWriter* writer, const HwAuthToken* hat)
      gbinder_writer_finish_parcelable(&token);
  }
  
@@ -297,25 +300,75 @@ index 153642f..96a96cc 100644
  static void
  fingerprint_aidl_take_cancel_signal(BiomFingerprintAidl* self, GBinderReader* reader)
  {
-@@ -259,6 +387,8 @@ fingerprint_aidl_send_enroll(BiomFingerprintAidl* self, const HwAuthToken* hat)
+@@ -225,6 +356,14 @@ fingerprint_aidl_take_cancel_signal(BiomFingerprintAidl* self, GBinderReader* re
+     }
+ }
+ 
++/* the HAL has ended an enroll or authenticate */
++static void
++fingerprint_aidl_op_ended(BiomFingerprintAidl* self)
++{
++    fingerprint_aidl_udfps_stop(self);
++    self->op_active = FALSE;
++}
++
+ /* ICancellationSignal enroll(in HardwareAuthToken hat); */
+ static gboolean
+ fingerprint_aidl_send_enroll(BiomFingerprintAidl* self, const HwAuthToken* hat)
+@@ -240,12 +379,18 @@ fingerprint_aidl_send_enroll(BiomFingerprintAidl* self, const HwAuthToken* hat)
+     gbinder_local_request_init_writer(req, &writer);
+     fingerprint_aidl_write_auth_token(&writer, hat);
+ 
++    /* the HAL may end it before the call returns */
++    self->op_active = TRUE;
+     reply = gbinder_client_transact_sync_reply(self->session_client, SESSION_ENROLL,
+                                                req, &status);
  
      if (aidl_reply_ok(reply, status, &reader, "ISession::enroll")) {
          fingerprint_aidl_take_cancel_signal(self, &reader);
 +        if (self->op_active)
 +            fingerprint_aidl_udfps_start(self);
          success = TRUE;
-     } else {
-         self->op_active = FALSE;
-@@ -304,6 +434,8 @@ fingerprint_aidl_schedule_revoke(BiomFingerprintAidl* self);
- static void
- fingerprint_aidl_op_ended(BiomFingerprintAidl* self)
- {
-+    fingerprint_aidl_udfps_stop(self);
++    } else {
++        self->op_active = FALSE;
+     }
+ 
+     gbinder_remote_reply_unref(reply);
+@@ -378,6 +523,7 @@ fingerprint_aidl_handle_error(BiomFingerprintAidl* self, GBinderReader* reader)
+         gbinder_reader_read_int32(reader, &vendor_code)) {
+ 
+         g_debug("onError error: %d, vendor_code: %d", error, vendor_code);
++        fingerprint_aidl_op_ended(self);
+ 
+         /* late, from the identification that ended in the lockout */
+         if (self->lockout_reset && error == AIDL_ERROR_CANCELED)
+@@ -413,6 +559,9 @@ fingerprint_aidl_handle_enrollment_progress(BiomFingerprintAidl* self, GBinderRe
+         g_debug("onEnrollmentProgress enrollment_id: %d, remaining: %d",
+                 enrollment_id, remaining);
+ 
++        if (remaining == 0)
++            fingerprint_aidl_op_ended(self);
 +
-     self->op_active = FALSE;
-     if (self->reset_deferred && !self->reset_idle_id)
-         self->reset_idle_id = g_idle_add(fingerprint_aidl_reset_deferred_idle, self);
-@@ -780,6 +912,28 @@ fingerprint_aidl_session_callback(GBinderLocalObject* obj, GBinderRemoteRequest*
+         if (self->callbacks.enroll_result)
+             self->callbacks.enroll_result(self->user_data, (guint32)enrollment_id,
+                                           0 /* no group on AIDL */, (guint32)remaining);
+@@ -432,6 +581,7 @@ fingerprint_aidl_handle_authentication_succeeded(BiomFingerprintAidl* self, GBin
+     /* void onAuthenticationSucceeded(in int enrollmentId, in HardwareAuthToken hat); */
+     if (gbinder_reader_read_int32(reader, &enrollment_id)) {
+         g_debug("onAuthenticationSucceeded enrollment_id: %d", enrollment_id);
++        fingerprint_aidl_op_ended(self);
+ 
+         if (self->callbacks.authenticated)
+             self->callbacks.authenticated(self->user_data, (guint32)enrollment_id, 0);
+@@ -539,6 +689,7 @@ fingerprint_aidl_session_callback(GBinderLocalObject* obj, GBinderRemoteRequest*
+         case CB_ON_LOCKOUT_TIMED:
+         case CB_ON_LOCKOUT_PERMANENT:
+             g_debug("onLockout (code %u)", code);
++            fingerprint_aidl_op_ended(self);
+             /* the HAL may answer before the call returns */
+             self->lockout_reset = TRUE;
+             if (!fingerprint_aidl_reset_lockout(self))
+@@ -577,6 +728,28 @@ fingerprint_aidl_session_callback(GBinderLocalObject* obj, GBinderRemoteRequest*
          (gbinder_local_object_new_reply(obj), 0) : NULL;
  }
  
@@ -344,7 +397,7 @@ index 153642f..96a96cc 100644
  /* SensorLocation { int displayId; int sensorLocationX; int sensorLocationY;
   *                  int sensorRadius; ... } */
  static void
-@@ -934,8 +1088,22 @@ fingerprint_aidl_init(const FingerprintAidlCallbacks* callbacks, gpointer user_d
+@@ -731,8 +904,22 @@ fingerprint_aidl_init(const FingerprintAidlCallbacks* callbacks, gpointer user_d
      }
      gbinder_local_object_set_stability(self->session_callback, GBINDER_STABILITY_VINTF);
  
@@ -367,16 +420,26 @@ index 153642f..96a96cc 100644
      if (!fingerprint_aidl_create_session(self)) {
          g_warning("Failed to open an AIDL fingerprint session");
          fingerprint_aidl_cleanup(self);
-@@ -1061,6 +1229,8 @@ fingerprint_aidl_perform_authentication(BiomFingerprintAidl* self)
+@@ -835,12 +1022,18 @@ fingerprint_aidl_perform_authentication(BiomFingerprintAidl* self)
+     gbinder_local_request_init_writer(req, &writer);
+     gbinder_writer_append_int64(&writer, 0);
+ 
++    /* the HAL may end it before the call returns */
++    self->op_active = TRUE;
+     reply = gbinder_client_transact_sync_reply(self->session_client, SESSION_AUTHENTICATE,
+                                                 req, &status);
  
      if (aidl_reply_ok(reply, status, &reader, "ISession::authenticate")) {
          fingerprint_aidl_take_cancel_signal(self, &reader);
 +        if (self->op_active)
 +            fingerprint_aidl_udfps_start(self);
          success = TRUE;
-     } else {
-         self->op_active = FALSE;
-@@ -1097,6 +1267,8 @@ fingerprint_aidl_cancel_operation(BiomFingerprintAidl* self)
++    } else {
++        self->op_active = FALSE;
+     }
+ 
+     gbinder_remote_reply_unref(reply);
+@@ -875,6 +1068,8 @@ fingerprint_aidl_cancel_operation(BiomFingerprintAidl* self)
          return TRUE;
      }
  
@@ -385,8 +448,8 @@ index 153642f..96a96cc 100644
      if (!self->cancel_client) {
          g_debug("No operation to cancel");
          return FALSE;
-@@ -1174,6 +1346,8 @@ fingerprint_aidl_cleanup(BiomFingerprintAidl* self)
-     fingerprint_aidl_drop_reset(self);
+@@ -944,6 +1139,8 @@ fingerprint_aidl_cleanup(BiomFingerprintAidl* self)
+     self->enroll_pending = FALSE;
      fingerprint_aidl_forget_password(self);
  
 +    g_clear_pointer(&self->udfps, udfps_touch_free);
