@@ -12,9 +12,9 @@ DEPENDS = "luna-service2 libpbnjson glib-2.0 glib-2.0-native"
 RRECOMMENDS:${PN} += "biomd"
 
 PV = "0.1.0-1+git"
-PR = "r6"
+PR = "r7"
 # WIP branch; back to master once it is merged
-SRCREV = "ad65e8cc972dff38dfb3c17c239f68c761393760"
+SRCREV = "f5cc18b18dcee4a2b4c9f46eb419874f92f48262"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths
