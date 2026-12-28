@@ -19,20 +19,17 @@ LIC_FILES_CHKSUM = "file://debian/copyright;md5=3ffb3a436e8a6e265813833a5af29b90
 DEPENDS = "glib-2.0 libgbinder sqlite3 openssl gstreamer1.0 libpam libfart"
 
 PV = "0.1+git"
-PR = "r15"
+PR = "r16"
 # The patches are meant for FuriLabs/biomd; on an optical under-display sensor
 # they need a client that lights it, which is webos-fingerprint-adapter.
-SRCREV = "3a3ed561e89c9be546e768ed14ad901f6aa54d84"
+SRCREV = "8714e9ec02471cab01f58552bdf727f986c08b93"
 SRC_URI = " \
     git://github.com/FuriLabs/biomd.git;protocol=https;branch=forky \
     file://biomd-hal-wait.sh \
     file://10-hal-wait.conf \
-    file://0001-fingerprint-simplify-the-AIDL-enrollment.patch \
-    file://0002-fingerprint-reset-the-AIDL-lockout-automatically.patch \
-    file://0003-gatekeeper-drop-gatekeeper_has_credential.patch \
-    file://0004-fingerprint-publish-an-under-display-sensor-s-type-a.patch \
-    file://0005-fingerprint-report-touches-on-an-under-display-senso.patch \
-    file://0006-fingerprint-let-a-client-light-an-optical-under-disp.patch \
+    file://0001-fingerprint-publish-an-under-display-sensor-s-type-a.patch \
+    file://0002-fingerprint-report-touches-on-an-under-display-senso.patch \
+    file://0003-fingerprint-let-a-client-light-an-optical-under-disp.patch \
 "
 
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
