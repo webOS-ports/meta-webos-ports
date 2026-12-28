@@ -30,6 +30,7 @@ SRC_URI += " \
     file://0011-webOS-show-a-channel-sender-s-name-not-the-raw-orgid.patch \
     file://0012-webOS-don-t-leak-a-Giphy-image-URL-into-the-message-.patch \
     file://0013-webOS-strip-mention-markup-so-its-schema-URL-can-t-l.patch \
+    file://0014-Poll-for-messages-on-a-work-account-too.patch \
 "
 PE = "4"
 SRCREV_upstream = "7de325d9cb3056d06d796b9f532a7125fd376864"
