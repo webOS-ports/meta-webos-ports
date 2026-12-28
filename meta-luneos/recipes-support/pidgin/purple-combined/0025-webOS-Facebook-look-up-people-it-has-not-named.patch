@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alan Morford <alan-morford@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 09:23:16 +0100
+Subject: [PATCH] webOS: Facebook: look up people it has not named
+
+The login brings only the most recent contacts, and an encrypted message
+only its sender's id, so anyone else was shown as a number. Ask Facebook
+who they are. An encrypted message waits for the answer, for up to five
+seconds, so that it is stored with the name.
+
+Upstream-Status: Inappropriate [webOS specific]
+Signed-off-by: Alan Morford <alan-morford@users.noreply.github.com>
+---
+ gometa.go              |  6 +++
+ gometa_e2ee.go         | 11 ++++-
+ gometa_names.go        | 89 ++++++++++++++++++++++++++++++++++++++++
+ gometa_names_test.go   | 92 ++++++++++++++++++++++++++++++++++++++++++
+ gometa_receive_test.go |  7 +++-
+ 5 files changed, 203 insertions(+), 2 deletions(-)
+
+diff --git a/gometa.go b/gometa.go
+index 41bcde1..9a7d808 100644
+--- a/gometa.go
++++ b/gometa.go
+@@ -238,6 +238,7 @@ type gometaHandler struct {
+ 	groupName  map[int64]string // thread key -> the group's own name, "" for none
+ 	groupTitle map[int64]string // thread key -> the title made of its members' names
+ 	pictureKey map[int64]string // fbid -> the profile picture last asked for
++	nameAsked  map[int64]chan struct{} // fbid -> closed when Facebook has answered who that is
+ }
+ 
+ type e2eeMsgInfo struct {
+@@ -281,7 +282,11 @@ func (h *gometaHandler) sendMessage(who, text, replyTo string, x gometaSendExtra
+ 	// E2EE thread is silently rejected by Facebook (HandleInvalidSendToOpen).
+ 	h.mu.Lock()
+ 	isE2EE := h.e2eeContacts[threadID]
++	isGroup := h.threadGroup[threadID]
+ 	h.mu.Unlock()
++	if !isGroup {
++		h.askName(threadID) // webOS: a chat started with somebody by id (gometa_names.go)
++	}
+ 	if isE2EE {
+ 		if err := h.sendE2EE(threadID, text, replyTo, x); err != nil {
+ 			h.logger.Warn().Err(err).Int64("thread", threadID).Msg("e2ee send failed")
+@@ -613,6 +618,7 @@ func (h *gometaHandler) parseTable(tbl *table.LSTable) {
+ 		purple_handle_receipt_watermark(h.account, "ts:"+strconv.FormatInt(r.ThreadKey, 10),
+ 			strconv.FormatInt(r.DeliveredWatermarkTimestampMs, 10), "delivered")
+ 	}
++	h.askTableNames(tbl) // after every row that could have named them
+ }
+ 
+ // addContact records a display name and adds/updates the buddy, skipping empty ids and self.
+diff --git a/gometa_e2ee.go b/gometa_e2ee.go
+index 3b14fff..bf6fe8a 100644
+--- a/gometa_e2ee.go
++++ b/gometa_e2ee.go
+@@ -147,7 +147,6 @@ func (h *gometaHandler) handleE2EEMessage(evt *events.FBMessage) {
+ 	if senderFbid != 0 {
+ 		h.e2eeContacts[senderFbid] = true
+ 	}
+-	name := h.contactName[senderFbid]
+ 	// Drop the echo of a message we just sent from here (tracked by the id we passed to SendFBMessage).
+ 	var mine bool
+ 	if otid, err := strconv.ParseInt(string(evt.Info.ID), 10, 64); err == nil {
+@@ -158,6 +157,16 @@ func (h *gometaHandler) handleE2EEMessage(evt *events.FBMessage) {
+ 	if mine {
+ 		return
+ 	}
++	// webOS: an encrypted message says who sent it by id only. Ask Facebook for a name we do not have
++	// before the message is stored, as the chat is called by it (gometa_names.go).
++	if evt.Info.Chat.Server == waTypes.GroupServer {
++		h.waitNames(senderFbid)
++	} else {
++		h.waitNames(chatFbid, senderFbid)
++	}
++	h.mu.Lock()
++	name := h.contactName[senderFbid]
++	h.mu.Unlock()
+ 
+ 	var text string
+ 	switch msg := evt.Message.(type) {
+diff --git a/gometa_names.go b/gometa_names.go
+index 1d9fe23..f1a8d86 100644
+--- a/gometa_names.go
++++ b/gometa_names.go
+@@ -15,13 +15,16 @@ package main
+ import "C"
+ 
+ import (
++	"context"
+ 	"net/http"
+ 	"net/url"
+ 	"path"
+ 	"strconv"
+ 	"strings"
++	"time"
+ 	"unsafe"
+ 
++	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+ )
+ 
+@@ -100,6 +103,92 @@ func (h *gometaHandler) memberTitle(threadKey int64) string {
+ 	return title
+ }
+ 
++// ---- people Facebook has not named ----
++
++// gometaNameWait is how long an encrypted message is held for its sender's name. The answer still
++// counts when it comes later: the buddy is named then.
++var gometaNameWait = 5 * time.Second
++
++// askName asks Facebook who someone is, once per login unless it could not be asked. The login brings
++// only the most recent contacts, and an encrypted message only its sender's id, so anyone else was
++// shown as a number. The channel is closed when there is nothing more to wait for; nil when the name
++// is known.
++func (h *gometaHandler) askName(fbid int64) <-chan struct{} {
++	if fbid == 0 || fbid == h.selfID {
++		return nil
++	}
++	h.mu.Lock()
++	if h.contactName[fbid] != "" {
++		h.mu.Unlock()
++		return nil
++	}
++	if done, ok := h.nameAsked[fbid]; ok {
++		h.mu.Unlock()
++		return done
++	}
++	if h.nameAsked == nil {
++		h.nameAsked = make(map[int64]chan struct{})
++	}
++	done := make(chan struct{})
++	h.nameAsked[fbid] = done
++	h.mu.Unlock()
++	gometaGo(func() {
++		defer close(done)
++		ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
++		defer cancel()
++		err := h.net().waitSend(ctx)
++		var resp *table.LSTable
++		if err == nil {
++			resp, err = h.net().sendTask(ctx, &socket.GetContactsFullTask{ContactID: fbid})
++		}
++		if err == nil {
++			err = gometaTaskError(resp)
++		}
++		if err != nil {
++			h.logger.Warn().Int64("contact", fbid).Err(err).Msg("contact not looked up")
++			h.mu.Lock()
++			delete(h.nameAsked, fbid) // the next message asks again
++			h.mu.Unlock()
++			return
++		}
++		h.parseTable(resp)
++	})
++	return done
++}
++
++// waitNames has the names of these people asked for and waits a little for the answers. Not for
++// parseTable, which may be running on the goroutine the answer has to come in on.
++func (h *gometaHandler) waitNames(fbids ...int64) {
++	timeout := time.NewTimer(gometaNameWait)
++	defer timeout.Stop()
++	for _, fbid := range fbids {
++		done := h.askName(fbid)
++		if done == nil {
++			continue
++		}
++		select {
++		case <-done:
++		case <-timeout.C:
++			return
++		}
++	}
++}
++
++// askTableNames asks for whoever a table has a 1:1 chat with, or a message from, without a name.
++func (h *gometaHandler) askTableNames(tbl *table.LSTable) {
++	for _, t := range tbl.LSDeleteThenInsertThread {
++		if t.ThreadType.IsOneToOne() {
++			h.askName(t.ThreadKey)
++		}
++	}
++	for _, m := range tbl.LSInsertMessage {
++		h.askName(m.SenderId)
++	}
++	for _, m := range tbl.LSUpsertMessage {
++		h.askName(m.SenderId)
++	}
++}
++
+ // ---- profile pictures ----
+ 
+ // gometaMaxPicture bounds a profile picture, which is kept in memory and as a buddy icon.
+diff --git a/gometa_names_test.go b/gometa_names_test.go
+index a0fd305..054672e 100644
+--- a/gometa_names_test.go
++++ b/gometa_names_test.go
+@@ -6,8 +6,11 @@ import (
+ 	"errors"
+ 	"reflect"
+ 	"testing"
++	"time"
+ 
++	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
++	waTypes "go.mau.fi/whatsmeow/types"
+ )
+ 
+ const gmPeer4, gmPeer5 = int64(100000000000005), int64(100000000000006)
+@@ -147,3 +150,92 @@ func TestGometaNewsOfAGroupKeepsFacebooksID(t *testing.T) {
+ 		t.Errorf("ids %q, want %q", r.noticeIDs, want)
+ 	}
+ }
++
++func gmWho(names map[int64]string) func(socket.Task) *table.LSTable {
++	return func(task socket.Task) *table.LSTable {
++		t, ok := task.(*socket.GetContactsFullTask)
++		if !ok || names[t.ContactID] == "" {
++			return &table.LSTable{}
++		}
++		return &table.LSTable{LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: t.ContactID, Name: names[t.ContactID]}}}
++	}
++}
++
++func TestGometaEncryptedMessageFromAStrangerIsNamed(t *testing.T) {
++	h, r := newTestGometa(t)
++	r.answer = gmWho(map[int64]string{gmPeer: "Anna Bakker"})
++	h.handleE2EEMessage(gmFBMessage(gmJID(gmPeer), gmJID(gmPeer), "1", gmText("hi")))
++	h.handleE2EEMessage(gmFBMessage(gmJID(gmPeer), gmJID(gmPeer), "2", gmText("again")))
++	if len(r.messages) != 2 || r.messages[0].name != "Anna Bakker" || h.contactName[gmPeer] != "Anna Bakker" {
++		t.Errorf("messages %+v", r.messages)
++	}
++	if len(r.lookups) != 1 {
++		t.Errorf("asked %d times", len(r.lookups))
++	}
++}
++
++func TestGometaMessageIsKeptWhenTheNameCannotBeHad(t *testing.T) {
++	h, r := newTestGometa(t)
++	r.taskErr = errors.New("offline")
++	h.handleE2EEMessage(gmFBMessage(gmJID(gmPeer), gmJID(gmPeer), "1", gmText("hi")))
++	r.taskErr, r.answer = nil, gmWho(map[int64]string{gmPeer: "Anna"})
++	h.handleE2EEMessage(gmFBMessage(gmJID(gmPeer), gmJID(gmPeer), "2", gmText("again")))
++	if len(r.messages) != 2 || r.messages[0].name != "" || r.messages[1].name != "Anna" {
++		t.Errorf("messages %+v", r.messages)
++	}
++}
++
++func TestGometaSlowNameDoesNotHoldTheMessage(t *testing.T) {
++	h, r := newTestGometa(t)
++	prev := gometaNameWait
++	gometaNameWait = 20 * time.Millisecond
++	defer func() { gometaNameWait = prev }()
++	var late func()
++	gometaGo = func(f func()) { late = f }
++	r.answer = gmWho(map[int64]string{gmPeer: "Anna"})
++	h.handleE2EEMessage(gmFBMessage(gmJID(gmPeer), gmJID(gmPeer), "1", gmText("hi")))
++	if len(r.messages) != 1 {
++		t.Fatalf("messages %+v", r.messages)
++	}
++	late()
++	if h.contactName[gmPeer] != "Anna" {
++		t.Error("the late name was lost")
++	}
++}
++
++func TestGometaOwnMessageToAStrangerNamesTheChat(t *testing.T) {
++	h, r := newTestGometa(t)
++	r.answer = gmWho(map[int64]string{gmPeer: "Anna"})
++	h.handleE2EEMessage(gmFBMessage(gmJID(gmPeer), gmJID(gmSelf), "1", gmText("hi")))
++	if h.contactName[gmPeer] != "Anna" || len(r.lookups) != 1 {
++		t.Errorf("names %+v, %d tasks", h.contactName, len(r.lookups))
++	}
++}
++
++func TestGometaNamelessChatIsLookedUp(t *testing.T) {
++	h, r := newTestGometa(t)
++	r.answer = gmWho(map[int64]string{gmPeer: "Anna"})
++	h.parseTable(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
++		{ThreadKey: gmPeer, ThreadType: table.ONE_TO_ONE}, {ThreadKey: gmPeer2, ThreadType: table.ONE_TO_ONE, ThreadName: "Ben"}}})
++	if h.contactName[gmPeer] != "Anna" || len(r.lookups) != 1 {
++		t.Errorf("names %+v, %d tasks", h.contactName, len(r.lookups))
++	}
++}
++
++func TestGometaWritingToAStrangerNamesTheChat(t *testing.T) {
++	h, r := newTestGometa(t)
++	r.answer = gmWho(map[int64]string{gmPeer: "Anna"})
++	h.sendMessage(itoa(gmPeer), "hi", "", gometaSendExtras{})
++	if h.contactName[gmPeer] != "Anna" {
++		t.Errorf("names %+v", h.contactName)
++	}
++}
++
++func TestGometaEncryptedGroupIsNotLookedUpAsAPerson(t *testing.T) {
++	h, r := newTestGometa(t)
++	group := waTypes.JID{User: itoa(gmGroup), Server: waTypes.GroupServer}
++	h.handleE2EEMessage(gmFBMessage(group, gmJID(gmPeer), "1", gmText("hi")))
++	if !reflect.DeepEqual(r.lookups, []int64{gmPeer}) {
++		t.Errorf("looked up %v", r.lookups)
++	}
++}
+diff --git a/gometa_receive_test.go b/gometa_receive_test.go
+index 59460ce..1a3e400 100644
+--- a/gometa_receive_test.go
++++ b/gometa_receive_test.go
+@@ -70,6 +70,7 @@ type gmRecorder struct {
+ 	icons     []gmPicture                      // and the ones handed over, link = the bytes
+ 	answer    func(socket.Task) *table.LSTable // what a task other than a send answers
+ 	taskErr   error                            // what such a task returns
++	lookups   []int64                          // the people whose name was asked for
+ 
+ 	presences []gmPresence
+ 	markReads []gmMarkRead
+@@ -153,7 +154,11 @@ func (r *gmRecorder) sendFB(_ context.Context, to waTypes.JID, msg armadillo.Rea
+ func (r *gmRecorder) sendTask(_ context.Context, task socket.Task) (*table.LSTable, error) {
+ 	t, ok := task.(*socket.SendMessageTask)
+ 	if !ok {
+-		r.tasks = append(r.tasks, gmTask{task, false})
++		if who, isLookup := task.(*socket.GetContactsFullTask); isLookup {
++			r.lookups = append(r.lookups, who.ContactID)
++		} else {
++			r.tasks = append(r.tasks, gmTask{task, false})
++		}
+ 		if r.taskErr != nil {
+ 			return nil, r.taskErr
+ 		}
+-- 
+2.34.1
+

@@ -30,6 +30,9 @@ PE = "5"
 #                       credentials; it is meant for the same pull request. 0023 moves
 #                       mautrix-meta to main 0896a57, which registers encrypted chats without the
 #                       ICDC fetch Facebook now answers with 404; back to a release once one has it.
+#                       0024 names untitled Facebook groups after their members, fetches profile
+#                       pictures and keeps a message once across logins; 0025 looks up people the
+#                       login did not name.
 #   meowcaller          WhatsApp calling, which go.mod replaces with ./third_party/meowcaller.
 #                       main imports whatsmeow as github.com/polymorfa/hypermeow, a renamed copy;
 #                       meowcaller/0001 points it back at go.mau.fi/whatsmeow, the module
@@ -67,6 +70,8 @@ SRC_URI += " \
     file://0021-webOS-Facebook-integration.patch \
     file://0022-gometa-keep-the-Facebook-session-when-Facebook-cann.patch \
     file://0023-gometa-move-mautrix-meta-to-0896a57-for-encrypted-chat.patch \
+    file://0024-webOS-Facebook-name-untitled-groups-fetch-profile-pi.patch \
+    file://0025-webOS-Facebook-look-up-people-it-has-not-named.patch \
     file://meowcaller/0001-Build-against-upstream-whatsmeow.patch;patchdir=third_party/meowcaller \
     file://meowcaller/0002-mlow-speed-up-the-encoder-for-32-bit-ARM.patch;patchdir=third_party/meowcaller \
     file://meowcaller/0003-Fix-the-video-call-media-path-against-live-WhatsApp-.patch;patchdir=third_party/meowcaller \

@@ -1,0 +1,770 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alan Morford <alan-morford@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:08:34 +0100
+Subject: [PATCH] webOS: Facebook: name untitled groups, fetch profile
+ pictures, keep messages once
+
+A group without a name was shown as "Facebook". It is now called after its
+members, as in Messenger. Contacts get their profile picture as the buddy
+icon.
+
+System lines and our own group messages from another device carry
+Facebook's id, so a new login no longer stores them again, and our own are
+filed as sent.
+
+Upstream-Status: Inappropriate [webOS specific]
+Signed-off-by: Alan Morford <alan-morford@users.noreply.github.com>
+---
+ gometa.go              |  29 +++++-
+ gometa_groups.go       |  10 ++-
+ gometa_names.go        | 197 +++++++++++++++++++++++++++++++++++++++++
+ gometa_names_test.go   | 149 +++++++++++++++++++++++++++++++
+ gometa_receive_test.go |  38 +++++---
+ gometa_sink.go         |  14 ++-
+ gometabridge.c         |  61 ++++++++++---
+ gometabridge.h         |   4 +
+ 8 files changed, 467 insertions(+), 35 deletions(-)
+ create mode 100644 gometa_names.go
+ create mode 100644 gometa_names_test.go
+
+diff --git a/gometa.go b/gometa.go
+index f491d74..41bcde1 100644
+--- a/gometa.go
++++ b/gometa.go
+@@ -234,6 +234,10 @@ type gometaHandler struct {
+ 	parity gometaParity
+ 	// webOS: who is in each group chat, by thread key (gometa_groups.go), under mu.
+ 	members map[int64]map[int64]bool
++	// webOS: names and pictures (gometa_names.go), under mu.
++	groupName  map[int64]string // thread key -> the group's own name, "" for none
++	groupTitle map[int64]string // thread key -> the title made of its members' names
++	pictureKey map[int64]string // fbid -> the profile picture last asked for
+ }
+ 
+ type e2eeMsgInfo struct {
+@@ -503,6 +507,7 @@ func (h *gometaHandler) parseTable(tbl *table.LSTable) {
+ 	// Full contact rows.
+ 	for _, c := range tbl.LSDeleteThenInsertContact {
+ 		h.addContact(c.Id, c.Name)
++		h.notePicture(c.Id, c.ProfilePictureLargeUrl, c.ProfilePictureUrl, c.ProfilePictureLargeFallbackUrl, c.ProfilePictureFallbackUrl)
+ 	}
+ 	// Referenced contacts (arrive when a thread/message names someone); skip our own row.
+ 	for _, c := range tbl.LSVerifyContactRowExists {
+@@ -510,6 +515,7 @@ func (h *gometaHandler) parseTable(tbl *table.LSTable) {
+ 			continue
+ 		}
+ 		h.addContact(c.ContactId, c.Name)
++		h.notePicture(c.ContactId, c.ProfilePictureUrl, c.ProfilePictureFallbackUrl)
+ 	}
+ 	// Threads: a 1:1 thread's ThreadKey IS the other user's fbid (ThreadName = their name),
+ 	// so it becomes a buddy; a group thread becomes a chat.
+@@ -530,18 +536,28 @@ func (h *gometaHandler) parseTable(tbl *table.LSTable) {
+ 		}
+ 		h.mu.Unlock()
+ 		if isGroup {
++			h.setGroupName(t.ThreadKey, t.ThreadName)
+ 			h.notifyChat(t.ThreadKey, t.ThreadName)
+ 		} else {
+ 			h.addContact(t.ThreadKey, t.ThreadName)
+ 		}
+ 	}
+-	// Group participants become buddies too.
++	// Group participants become buddies too. webOS: a nickname is for the one group, so it is a name
++	// only for someone who has no other.
+ 	for _, p := range tbl.LSAddParticipantIdToGroupThread {
+-		h.addContact(p.ContactId, p.Nickname)
++		h.mu.Lock()
++		known := h.contactName[p.ContactId] != ""
++		h.mu.Unlock()
++		if known {
++			h.addContact(p.ContactId, "")
++		} else {
++			h.addContact(p.ContactId, p.Nickname)
++		}
+ 	}
+ 	// webOS: who is in each group, and a group's new name (gometa_groups.go).
+ 	h.handleParticipantTables(tbl)
+ 	h.handleThreadNames(tbl)
++	h.nameGroups(tbl) // before the messages, which are stored with the group's title
+ 	// webOS: which Facebook thread an encrypted chat is, for its read state (gometa_presence.go).
+ 	h.noteHybridThreads(tbl)
+ 	// webOS: a 1:1 chat's partner typing (gometa_presence.go).
+@@ -656,7 +672,7 @@ func (h *gometaHandler) handleMessage(m *table.LSInsertMessage, atts []gometaFBA
+ 	// message whose text says it in words; it is a notice in the chat, nobody's message
+ 	// (mautrix-meta makes it an m.notice).
+ 	if m.IsAdminMessage {
+-		h.out().notice(msg.conv, isGroup, m.Text, msg.ts)
++		h.out().notice(msg.conv, isGroup, m.Text, msg.ts, messageID)
+ 		return
+ 	}
+ 	// webOS replies: the message it answers, as Facebook gives it with the reply, for the quote.
+@@ -759,13 +775,18 @@ func gometaNotifyMessage(account *PurpleAccount, m gometaIncoming) {
+ }
+ 
+ // gometaNotifySystem writes a line nobody sent into a chat (a 1:1 one, or a group's by thread key).
+-func gometaNotifySystem(account *PurpleAccount, conv string, isGroup bool, text string, ts int64) {
++// id is Facebook's for the line, "" for one of our own: Facebook sends a chat's newest line again at
++// every login, and the transport stored it again for want of an id to know it by.
++func gometaNotifySystem(account *PurpleAccount, conv string, isGroup bool, text string, ts int64, id string) {
+ 	if conv == "" || text == "" {
+ 		return
+ 	}
+ 	msg := C.gometa_message_t{account: account, msgtype: C.char(C.gometa_message_type_system), timestamp: C.time_t(ts)}
+ 	msg.conv = C.CString(conv)
+ 	msg.text = C.CString(text)
++	if id != "" {
++		msg.id = C.CString(id)
++	}
+ 	if isGroup {
+ 		msg.isGroup = 1
+ 	}
+diff --git a/gometa_groups.go b/gometa_groups.go
+index 0580617..4b64612 100644
+--- a/gometa_groups.go
++++ b/gometa_groups.go
+@@ -240,6 +240,9 @@ func (h *gometaHandler) handleThreadNames(tbl *table.LSTable) {
+ 		h.mu.Lock()
+ 		isGroup := h.threadGroup[n.ThreadKey]
+ 		h.mu.Unlock()
++		if n.ThreadKey != 0 && isGroup {
++			h.setGroupName(n.ThreadKey, name)
++		}
+ 		if n.ThreadKey != 0 && name != "" && isGroup {
+ 			h.notifyChat(n.ThreadKey, name)
+ 		}
+@@ -251,7 +254,7 @@ func (h *gometaHandler) handleThreadNames(tbl *table.LSTable) {
+ // groupFailed says in the group what it did not take.
+ func (h *gometaHandler) groupFailed(threadKey int64, what string, err error) {
+ 	h.logger.Warn().Err(err).Int64("thread", threadKey).Str("change", what).Msg("group change failed")
+-	h.out().notice(strconv.FormatInt(threadKey, 10), true, fmt.Sprintf("Could not %s: %v", what, err), time.Now().Unix())
++	h.out().notice(strconv.FormatInt(threadKey, 10), true, fmt.Sprintf("Could not %s: %v", what, err), time.Now().Unix(), "")
+ }
+ 
+ // gometaTaskError is the error Facebook answered a task with (LSIssueNewError), else nil.
+@@ -328,7 +331,7 @@ func (h *gometaHandler) groupCreate(name string, people []int64) {
+ 	}
+ 	h.pushMembers(threadKey)
+ 	if !gometaHasNews(resp, threadKey) {
+-		h.out().notice(strconv.FormatInt(threadKey, 10), true, fmt.Sprintf("You created the group %q.", name), time.Now().Unix())
++		h.out().notice(strconv.FormatInt(threadKey, 10), true, fmt.Sprintf("You created the group %q.", name), time.Now().Unix(), "")
+ 	}
+ }
+ 
+@@ -408,6 +411,7 @@ func (h *gometaHandler) groupRename(threadKey int64, name string) {
+ 		h.groupFailed(threadKey, "rename the group", err)
+ 		return
+ 	}
++	h.setGroupName(threadKey, name)
+ 	h.notifyChat(threadKey, name)
+ }
+ 
+@@ -419,6 +423,6 @@ func (h *gometaHandler) groupLeave(threadKey int64) {
+ 		return
+ 	}
+ 	if !gometaHasNews(resp, threadKey) {
+-		h.out().notice(strconv.FormatInt(threadKey, 10), true, "You left the group.", time.Now().Unix())
++		h.out().notice(strconv.FormatInt(threadKey, 10), true, "You left the group.", time.Now().Unix(), "")
+ 	}
+ }
+diff --git a/gometa_names.go b/gometa_names.go
+new file mode 100644
+index 0000000..1d9fe23
+--- /dev/null
++++ b/gometa_names.go
+@@ -0,0 +1,197 @@
++//go:build gometa
++
++package main
++
++// webOS: what a Facebook chat is called and the picture beside it.
++//
++// A group nobody named has no name in Facebook's tables either: Messenger lists who is in it, and so
++// does nameGroups. A contact's row carries links to its profile picture, which becomes the buddy's
++// icon; the C half says whether the picture is one it already has, so each is fetched once.
++
++/*
++#include "gometabridge.h"
++#include <stdlib.h>
++*/
++import "C"
++
++import (
++	"net/http"
++	"net/url"
++	"path"
++	"strconv"
++	"strings"
++	"unsafe"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix/table"
++)
++
++// ---- groups without a name ----
++
++// gometaTitleNames is how many of a group's members its title names before it counts the rest.
++const gometaTitleNames = 3
++
++// setGroupName keeps the name Facebook has for a group, "" for none.
++func (h *gometaHandler) setGroupName(threadKey int64, name string) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if h.groupName == nil {
++		h.groupName = make(map[int64]string)
++	}
++	h.groupName[threadKey] = name
++}
++
++// nameGroups titles each group without a name after its members, again when that has changed: people
++// come and go, and their names can arrive after the group does.
++func (h *gometaHandler) nameGroups(tbl *table.LSTable) {
++	if len(tbl.LSDeleteThenInsertContact)+len(tbl.LSVerifyContactRowExists)+len(tbl.LSDeleteThenInsertThread)+
++		len(tbl.LSAddParticipantIdToGroupThread)+len(tbl.LSRemoveParticipantFromThread)+
++		len(tbl.LSRemoveAllParticipantsForThread)+len(tbl.LSSyncUpdateThreadName) == 0 {
++		return
++	}
++	h.mu.Lock()
++	var unnamed []int64
++	for k := range h.members {
++		if h.threadGroup[k] && h.groupName[k] == "" {
++			unnamed = append(unnamed, k)
++		}
++	}
++	h.mu.Unlock()
++	for _, k := range unnamed {
++		title := h.memberTitle(k)
++		h.mu.Lock()
++		if h.groupTitle == nil {
++			h.groupTitle = make(map[int64]string)
++		}
++		changed := title != "" && title != h.groupTitle[k]
++		if changed {
++			h.groupTitle[k] = title
++		}
++		h.mu.Unlock()
++		if changed {
++			h.out().chat(k, title)
++		}
++	}
++}
++
++// memberTitle names a group's members as Messenger does: one by the full name, more by the first
++// ("Anna, Ben, Chi +2"). Members whose name is not known are only counted; "" when none is.
++func (h *gometaHandler) memberTitle(threadKey int64) string {
++	members := h.groupMembers(threadKey)
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	var names []string
++	for _, fbid := range members {
++		name := strings.TrimSpace(h.contactName[fbid])
++		if name == "" || len(names) == gometaTitleNames {
++			continue
++		}
++		if len(members) > 1 {
++			name = strings.Fields(name)[0]
++		}
++		names = append(names, name)
++	}
++	if len(names) == 0 {
++		return ""
++	}
++	title := strings.Join(names, ", ")
++	if rest := len(members) - len(names); rest > 0 {
++		title += " +" + strconv.Itoa(rest)
++	}
++	return title
++}
++
++// ---- profile pictures ----
++
++// gometaMaxPicture bounds a profile picture, which is kept in memory and as a buddy icon.
++const gometaMaxPicture = 2 << 20
++
++// gometaPictureSlots is how many pictures are fetched at a time: a login brings every contact's.
++var gometaPictureSlots = make(chan struct{}, 4)
++
++// gometaPictureKey names the picture behind a link. The link is signed and new every time, the
++// file's name is the picture's own, whatever its size. "" for a link that is not one to fetch.
++func gometaPictureKey(link string) string {
++	u, err := url.Parse(link)
++	if err != nil || u.Scheme != "https" || u.Host == "" {
++		return ""
++	}
++	key := path.Base(u.Path)
++	if key == "." || key == "/" {
++		return ""
++	}
++	return key
++}
++
++// notePicture asks for a contact's picture by the first usable link, once per picture and login.
++func (h *gometaHandler) notePicture(fbid int64, links ...string) {
++	if fbid == 0 || fbid == h.selfID {
++		return
++	}
++	for _, link := range links {
++		key := gometaPictureKey(link)
++		if key == "" {
++			continue
++		}
++		h.mu.Lock()
++		if h.pictureKey == nil {
++			h.pictureKey = make(map[int64]string)
++		}
++		seen := h.pictureKey[fbid] == key
++		h.pictureKey[fbid] = key
++		h.mu.Unlock()
++		if !seen {
++			h.out().picture(fbid, link, key)
++		}
++		return
++	}
++}
++
++// fetchPicture downloads a contact's picture and hands it over as the buddy's icon. One that fails
++// is left for the next login: the chat shows Messenger's icon until then.
++func (h *gometaHandler) fetchPicture(fbid int64, link, key string) {
++	gometaPictureSlots <- struct{}{}
++	defer func() { <-gometaPictureSlots }()
++	data, err := h.net().fetch(h.ctx, link, "")
++	if err != nil {
++		h.logger.Warn().Int64("contact", fbid).Err(err).Msg("profile picture not fetched")
++		return
++	}
++	if len(data) == 0 || len(data) > gometaMaxPicture || !strings.HasPrefix(http.DetectContentType(data), "image/") {
++		h.logger.Warn().Int64("contact", fbid).Int("bytes", len(data)).Msg("not a profile picture")
++		return
++	}
++	h.out().pictureData(fbid, data, key)
++}
++
++// gometa_go_fetch_picture is called on the main thread for a picture the buddy does not have yet.
++//
++//export gometa_go_fetch_picture
++func gometa_go_fetch_picture(account *PurpleAccount, who, link, key *C.char) {
++	h, ok := gometaHandlers[account]
++	if !ok {
++		return
++	}
++	fbid, err := strconv.ParseInt(C.GoString(who), 10, 64)
++	if err != nil {
++		return
++	}
++	l, k := C.GoString(link), C.GoString(key)
++	gometaGo(func() { h.fetchPicture(fbid, l, k) })
++}
++
++func gometaNotifyPicture(account *PurpleAccount, fbid int64, link, key string) {
++	msg := C.gometa_message_t{account: account, msgtype: C.char(C.gometa_message_type_picture)}
++	msg.who = C.CString(strconv.FormatInt(fbid, 10))
++	msg.text = C.CString(link)
++	msg.id = C.CString(key)
++	C.gometa_process_message(msg)
++}
++
++func gometaNotifyPictureData(account *PurpleAccount, fbid int64, data []byte, key string) {
++	msg := C.gometa_message_t{account: account, msgtype: C.char(C.gometa_message_type_picture_data)}
++	msg.who = C.CString(strconv.FormatInt(fbid, 10))
++	msg.id = C.CString(key)
++	msg.blob = unsafe.Pointer(C.CBytes(data))
++	msg.blobsize = C.size_t(len(data))
++	C.gometa_process_message(msg)
++}
+diff --git a/gometa_names_test.go b/gometa_names_test.go
+new file mode 100644
+index 0000000..a0fd305
+--- /dev/null
++++ b/gometa_names_test.go
+@@ -0,0 +1,149 @@
++//go:build gometa
++
++package main
++
++import (
++	"errors"
++	"reflect"
++	"testing"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix/table"
++)
++
++const gmPeer4, gmPeer5 = int64(100000000000005), int64(100000000000006)
++
++func gmPeople(tbl *table.LSTable, names map[int64]string) *table.LSTable {
++	for id, name := range names {
++		tbl.LSVerifyContactRowExists = append(tbl.LSVerifyContactRowExists, &table.LSVerifyContactRowExists{ContactId: id, Name: name})
++	}
++	return tbl
++}
++
++func gmGroupTable(name string, ids ...int64) *table.LSTable {
++	tbl := &table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
++		{ThreadKey: gmGroup, ThreadType: table.GROUP_THREAD, ThreadName: name}}}
++	for _, id := range ids {
++		tbl.LSAddParticipantIdToGroupThread = append(tbl.LSAddParticipantIdToGroupThread,
++			&table.LSAddParticipantIdToGroupThread{ThreadKey: gmGroup, ContactId: id})
++	}
++	return tbl
++}
++
++func gmLastTitle(r *gmRecorder) string {
++	if len(r.chats) == 0 {
++		return ""
++	}
++	return r.chats[len(r.chats)-1].name
++}
++
++func TestGometaGroupWithoutANameIsCalledAfterItsMembers(t *testing.T) {
++	h, r := newTestGometa(t)
++	h.parseTable(gmPeople(gmGroupTable("", gmSelf, gmPeer, gmPeer2), map[int64]string{gmPeer: "Anna Bakker", gmPeer2: "Ben de Wit"}))
++	want := []gmChat{{gmGroup, ""}, {gmGroup, "Anna, Ben"}}
++	if !reflect.DeepEqual(r.chats, want) {
++		t.Fatalf("chats %+v, want %+v", r.chats, want)
++	}
++	// The same table again says nothing new.
++	h.parseTable(gmPeople(&table.LSTable{}, map[int64]string{gmPeer: "Anna Bakker"}))
++	if len(r.chats) != 2 {
++		t.Errorf("titled again: %+v", r.chats)
++	}
++}
++
++func TestGometaGroupOfTwoTakesTheFullName(t *testing.T) {
++	h, r := newTestGometa(t)
++	h.parseTable(gmPeople(gmGroupTable("", gmSelf, gmPeer), map[int64]string{gmPeer: "Anna Bakker"}))
++	if got := gmLastTitle(r); got != "Anna Bakker" {
++		t.Errorf("title %q", got)
++	}
++}
++
++func TestGometaBigGroupCountsTheRest(t *testing.T) {
++	h, r := newTestGometa(t)
++	h.parseTable(gmPeople(gmGroupTable("", gmSelf, gmPeer, gmPeer2, gmPeer3, gmPeer4, gmPeer5),
++		map[int64]string{gmPeer: "Anna B", gmPeer3: "Chi", gmPeer4: "Dora D", gmPeer5: "Emil"}))
++	if got := gmLastTitle(r); got != "Anna, Chi, Dora +2" {
++		t.Errorf("title %q", got)
++	}
++}
++
++func TestGometaNamesThatComeLaterTitleTheGroup(t *testing.T) {
++	h, r := newTestGometa(t)
++	h.parseTable(gmGroupTable("", gmSelf, gmPeer, gmPeer2))
++	if want := []gmChat{{gmGroup, ""}}; !reflect.DeepEqual(r.chats, want) {
++		t.Fatalf("no name is known yet: %+v", r.chats)
++	}
++	h.parseTable(gmPeople(&table.LSTable{}, map[int64]string{gmPeer: "Anna", gmPeer2: "Ben"}))
++	if got := gmLastTitle(r); got != "Anna, Ben" {
++		t.Errorf("title %q", got)
++	}
++}
++
++func TestGometaNamedGroupKeepsItsNameTillItIsRemoved(t *testing.T) {
++	h, r := newTestGometa(t)
++	h.parseTable(gmPeople(gmGroupTable("Friends", gmSelf, gmPeer, gmPeer2), map[int64]string{gmPeer: "Anna", gmPeer2: "Ben"}))
++	if want := []gmChat{{gmGroup, "Friends"}}; !reflect.DeepEqual(r.chats, want) {
++		t.Fatalf("chats %+v, want %+v", r.chats, want)
++	}
++	h.parseTable(&table.LSTable{LSSyncUpdateThreadName: []*table.LSSyncUpdateThreadName{{ThreadKey: gmGroup}}})
++	if got := gmLastTitle(r); got != "Anna, Ben" {
++		t.Errorf("title %q", got)
++	}
++}
++
++func TestGometaNicknameDoesNotReplaceAName(t *testing.T) {
++	h, _ := newTestGometa(t)
++	tbl := gmPeople(gmGroupTable("Friends", gmPeer, gmPeer2), map[int64]string{gmPeer: "Anna"})
++	tbl.LSAddParticipantIdToGroupThread[0].Nickname = "Bear"
++	tbl.LSAddParticipantIdToGroupThread[1].Nickname = "Benny"
++	h.parseTable(tbl)
++	if h.contactName[gmPeer] != "Anna" || h.contactName[gmPeer2] != "Benny" {
++		t.Errorf("names %+v", h.contactName)
++	}
++}
++
++func TestGometaProfilePictureIsAskedForOnce(t *testing.T) {
++	h, r := newTestGometa(t)
++	const small, large = "https://cdn.example/a/s100/12_34_n.jpg?oh=1", "https://cdn.example/a/s500/12_34_n.jpg?oh=2"
++	h.parseTable(&table.LSTable{
++		LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: gmPeer, Name: "Anna", ProfilePictureUrl: small, ProfilePictureLargeUrl: large}},
++		LSVerifyContactRowExists: []*table.LSVerifyContactRowExists{
++			{ContactId: gmPeer, Name: "Anna", ProfilePictureUrl: small},
++			{ContactId: gmPeer2, Name: "Ben"},
++			{ContactId: gmPeer3, Name: "Chi", ProfilePictureUrl: "http://cdn.example/x.jpg"},
++			{ContactId: gmSelf, Name: "Me", ProfilePictureUrl: small, IsSelf: true},
++		}})
++	want := []gmPicture{{gmPeer, large, "12_34_n.jpg"}}
++	if !reflect.DeepEqual(r.pictures, want) {
++		t.Fatalf("pictures %+v, want %+v", r.pictures, want)
++	}
++	h.parseTable(&table.LSTable{LSVerifyContactRowExists: []*table.LSVerifyContactRowExists{
++		{ContactId: gmPeer, ProfilePictureUrl: "https://cdn.example/a/99_n.jpg?oh=3"}}})
++	if len(r.pictures) != 2 || r.pictures[1].key != "99_n.jpg" {
++		t.Errorf("a new picture was not asked for: %+v", r.pictures)
++	}
++}
++
++func TestGometaFetchedPictureBecomesTheIcon(t *testing.T) {
++	h, r := newTestGometa(t)
++	png := "\x89PNG\r\n\x1a\n and the rest"
++	r.media["https://cdn.example/p.png"] = []byte(png)
++	r.media["https://cdn.example/page"] = []byte("<html>gone</html>")
++	h.fetchPicture(gmPeer, "https://cdn.example/p.png", "p.png")
++	h.fetchPicture(gmPeer2, "https://cdn.example/page", "page")
++	r.failNext = errors.New("HTTP 403")
++	h.fetchPicture(gmPeer3, "https://cdn.example/p.png", "p.png")
++	if want := []gmPicture{{gmPeer, png, "p.png"}}; !reflect.DeepEqual(r.icons, want) {
++		t.Errorf("icons %+v, want %+v", r.icons, want)
++	}
++}
++
++func TestGometaNewsOfAGroupKeepsFacebooksID(t *testing.T) {
++	h, r := newTestGometa(t)
++	h.threadGroup[gmGroup] = true
++	h.parseTable(&table.LSTable{LSInsertMessage: []*table.LSInsertMessage{
++		{ThreadKey: gmGroup, SenderId: gmPeer, MessageId: "mid.$news", Text: "Anna left the group.", IsAdminMessage: true}}})
++	if want := []string{"mid.$news"}; !reflect.DeepEqual(r.noticeIDs, want) {
++		t.Errorf("ids %q, want %q", r.noticeIDs, want)
++	}
++}
+diff --git a/gometa_receive_test.go b/gometa_receive_test.go
+index d824a49..59460ce 100644
+--- a/gometa_receive_test.go
++++ b/gometa_receive_test.go
+@@ -57,16 +57,19 @@ type gmTask struct {
+ }
+ 
+ type gmRecorder struct {
+-	mu       sync.Mutex
+-	messages []gometaIncoming
+-	edits    []gmEdit
+-	removes  []string
+-	typings  []gmTyping
+-	notices  []gmNotice
+-	lists    map[string][]int64 // the last list put on each group chat
+-	chats    []gmChat
+-	answer   func(socket.Task) *table.LSTable // what a task other than a send answers
+-	taskErr  error                            // what such a task returns
++	mu        sync.Mutex
++	messages  []gometaIncoming
++	edits     []gmEdit
++	removes   []string
++	typings   []gmTyping
++	notices   []gmNotice
++	noticeIDs []string           // Facebook's id of each, "" for our own
++	lists     map[string][]int64 // the last list put on each group chat
++	chats     []gmChat
++	pictures  []gmPicture                      // profile pictures asked for
++	icons     []gmPicture                      // and the ones handed over, link = the bytes
++	answer    func(socket.Task) *table.LSTable // what a task other than a send answers
++	taskErr   error                            // what such a task returns
+ 
+ 	presences []gmPresence
+ 	markReads []gmMarkRead
+@@ -111,6 +114,18 @@ func (r *gmRecorder) failed(text string, fatal bool) {
+ }
+ func (r *gmRecorder) lost(text string) { r.losts = append(r.losts, text) }
+ 
++type gmPicture struct {
++	fbid      int64
++	link, key string
++}
++
++func (r *gmRecorder) picture(fbid int64, link, key string) {
++	r.pictures = append(r.pictures, gmPicture{fbid, link, key})
++}
++func (r *gmRecorder) pictureData(fbid int64, data []byte, key string) {
++	r.icons = append(r.icons, gmPicture{fbid, string(data), key})
++}
++
+ type gmChat struct {
+ 	key  int64
+ 	name string
+@@ -123,7 +138,8 @@ func (r *gmRecorder) members(conv string, fbids []int64) {
+ 	}
+ 	r.lists[conv] = append([]int64{}, fbids...)
+ }
+-func (r *gmRecorder) notice(conv string, isGroup bool, text string, ts int64) {
++func (r *gmRecorder) notice(conv string, isGroup bool, text string, ts int64, id string) {
++	r.noticeIDs = append(r.noticeIDs, id)
+ 	r.notices = append(r.notices, gmNotice{conv, isGroup, text, ts})
+ }
+ func (r *gmRecorder) outboxID(id, text string) { r.outbox = append(r.outbox, [2]string{id, text}) }
+diff --git a/gometa_sink.go b/gometa_sink.go
+index c0cc6c1..26a0753 100644
+--- a/gometa_sink.go
++++ b/gometa_sink.go
+@@ -42,9 +42,11 @@ type gometaSink interface {
+ 	failed(text string, fatal bool)                          // an error the user is shown
+ 	lost(text string)                                        // Facebook unreachable: connect again later
+ 	outboxID(id, text string)                                // the id a message we sent from here is stored under
+-	notice(conv string, isGroup bool, text string, ts int64) // a line in a chat that nobody wrote
++	notice(conv string, isGroup bool, text string, ts int64, id string) // a line in a chat that nobody wrote
+ 	members(conv string, fbids []int64)                      // who is in a group chat besides us
+ 	chat(threadKey int64, name string)                       // a group chat, made or named again
++	picture(fbid int64, link, key string)                    // a contact's profile picture, to fetch if it is new
++	pictureData(fbid int64, data []byte, key string)         // that picture, fetched
+ }
+ 
+ // gometaPurpleSink is the real one: the gometa C bridge for messages, the shared bridge
+@@ -61,11 +63,17 @@ func (s gometaPurpleSink) outboxID(id, text string)       { purple_handle_outbox
+ func (s gometaPurpleSink) chat(threadKey int64, name string) {
+ 	gometaNotifyChat(s.account, threadKey, name)
+ }
++func (s gometaPurpleSink) picture(fbid int64, link, key string) {
++	gometaNotifyPicture(s.account, fbid, link, key)
++}
++func (s gometaPurpleSink) pictureData(fbid int64, data []byte, key string) {
++	gometaNotifyPictureData(s.account, fbid, data, key)
++}
+ func (s gometaPurpleSink) members(conv string, fbids []int64) {
+ 	gometaNotifyMembers(s.account, conv, fbids)
+ }
+-func (s gometaPurpleSink) notice(conv string, isGroup bool, text string, ts int64) {
+-	gometaNotifySystem(s.account, conv, isGroup, text, ts)
++func (s gometaPurpleSink) notice(conv string, isGroup bool, text string, ts int64, id string) {
++	gometaNotifySystem(s.account, conv, isGroup, text, ts, id)
+ }
+ func (s gometaPurpleSink) typing(who string, on bool) {
+ 	if on {
+diff --git a/gometabridge.c b/gometabridge.c
+index 1c13f98..26b8a3c 100644
+--- a/gometabridge.c
++++ b/gometabridge.c
+@@ -10,6 +10,8 @@
+ extern void gometa_go_submit_input(PurpleAccount *account, char *value);
+ // webOS: a group's chat conversation was opened here; Go puts its members on it (gometa_groups.go).
+ extern void gometa_go_chat_joined(PurpleAccount *account, char *chat);
++// webOS: a contact's picture is not the one the buddy has; Go fetches it (gometa_names.go).
++extern void gometa_go_fetch_picture(PurpleAccount *account, char *who, char *link, char *key);
+ 
+ #if !GLIB_CHECK_VERSION(2, 68, 0)
+ #define g_memdup2 g_memdup
+@@ -60,6 +62,7 @@ static void gometa_free_strings(gometa_message_t *m) {
+     free(m->quotedText);
+     free(m->quotedFrom);
+     free(m->quotedId);
++    free(m->blob);
+ }
+ 
+ /* webOS replies: stash the quoted-original (text/from/id) on a conversation right beside webos-msg-id,
+@@ -150,38 +153,52 @@ static void gometa_set_members(PurpleAccount *account, const char *threadKey, co
+     g_strfreev(ids);
+ }
+ 
++// The message's own id, for the transport to store it by: it keeps a message once.
++static void gometa_stash_id(PurpleConversation *conv, const char *msgId) {
++    if (conv && msgId && *msgId) purple_conversation_set_data(conv, "webos-msg-id", g_strdup(msgId));
++}
++
+ static void gometa_group_message(PurpleConnection *pc, const char *threadKey, const char *senderName,
+                                  const char *text, time_t ts, int isOutgoing, const char *msgId,
+                                  const char *quotedText, const char *quotedFrom, const char *quotedId) {
+     int chat_id = (int)g_str_hash(threadKey);
+     gometa_open_group(pc, threadKey);
+-    // webOS reactions: stash the message id on the chat conv so the transport stores it as
+-    // serviceMessageId (read in incoming_message_cb during serv_got_chat_in). RECV only.
+-    if (!isOutgoing && msgId && *msgId) {
+-        PurpleConversation *conv = purple_find_chat(pc, chat_id);
+-        if (conv) purple_conversation_set_data(conv, "webos-msg-id", g_strdup(msgId));
+-    }
+-    if (!isOutgoing) {
+-        gometa_stash_quote(purple_find_chat(pc, chat_id), quotedText, quotedFrom, quotedId);
+-    }
++    // webOS reactions: stash the message id (and any quoted original) on the chat conv so the transport
++    // stores it as serviceMessageId (read in incoming_message_cb during serv_got_chat_in). Our own
++    // message too, sent from another device: the transport keeps it as an Outbox row, once.
++    PurpleConversation *conv = purple_find_chat(pc, chat_id);
++    gometa_stash_id(conv, msgId);
++    gometa_stash_quote(conv, quotedText, quotedFrom, quotedId);
+     const char *from = (senderName && *senderName) ? senderName : "unknown";
+-    serv_got_chat_in(pc, chat_id, from, isOutgoing ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV, text, ts);
++    PurpleMessageFlags flags = PURPLE_MESSAGE_RECV;
++    if (isOutgoing) {
++        // libpurple takes a chat's line for ours only when the sender is our nick there, and marks any
++        // other received: our own messages were stored as somebody else's.
++        PurpleConvChat *chat = conv ? purple_conversation_get_chat_data(conv) : NULL;
++        const char *nick = chat ? purple_conv_chat_get_nick(chat) : NULL;
++        if (nick && *nick) from = nick;
++        flags = (PurpleMessageFlags)(PURPLE_MESSAGE_SEND | PURPLE_MESSAGE_REMOTE_SEND);
++    }
++    serv_got_chat_in(pc, chat_id, from, flags, text, ts);
+ }
+ 
+ // webOS: a line nobody sent - a group's news, which Facebook words itself - kept in the chat as a
+ // system line, as glue/display_message.c writes WhatsApp's: the transport stores it without a
+ // banner (imlibpurpleservice incoming_message_cb, PURPLE_MESSAGE_SYSTEM).
+ static void gometa_system_line(PurpleConnection *pc, PurpleAccount *account, const char *conv,
+-                               int isGroup, const char *text, time_t ts) {
++                               int isGroup, const char *text, time_t ts, const char *msgId) {
+     const PurpleMessageFlags flags = (PurpleMessageFlags)(PURPLE_MESSAGE_RECV | PURPLE_MESSAGE_SYSTEM | PURPLE_MESSAGE_NO_LOG);
+     if (isGroup) {
+         int chat_id = (int)g_str_hash(conv);
+         gometa_open_group(pc, conv);
++        gometa_stash_id(purple_find_chat(pc, chat_id), msgId);
+         serv_got_chat_in(pc, chat_id, "system", flags, text, ts);
+     } else {
+-        if (purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, conv, account) == NULL) {
+-            purple_conversation_new(PURPLE_CONV_TYPE_IM, account, conv);
++        PurpleConversation *im = purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, conv, account);
++        if (im == NULL) {
++            im = purple_conversation_new(PURPLE_CONV_TYPE_IM, account, conv);
+         }
++        gometa_stash_id(im, msgId);
+         serv_got_im(pc, conv, text, flags, ts);
+     }
+ }
+@@ -224,6 +241,22 @@ static gboolean gometa_dispatch(gpointer data) {
+             case gometa_message_type_chat:
+                 gometa_ensure_chat(m->account, m->conv, m->name);
+                 break;
++            case gometa_message_type_picture:
++                // The picture's own name is kept as the icon's checksum: the same one is not fetched again.
++                if (m->who && m->text && m->id) {
++                    PurpleBuddy *b = purple_find_buddy(m->account, m->who);
++                    const char *have = b ? purple_buddy_icons_get_checksum_for_user(b) : NULL;
++                    if (b && g_strcmp0(have, m->id) != 0) {
++                        gometa_go_fetch_picture(m->account, m->who, m->text, m->id);
++                    }
++                }
++                break;
++            case gometa_message_type_picture_data:
++                if (m->who && m->blob && m->blobsize && purple_find_buddy(m->account, m->who)) {
++                    // libpurple keeps the bytes and g_free()s them
++                    purple_buddy_icons_set_for_user(m->account, m->who, g_memdup2(m->blob, m->blobsize), m->blobsize, m->id);
++                }
++                break;
+             case gometa_message_type_presence:
+                 if (m->who && *m->who) {
+                     purple_prpl_got_user_status(m->account, m->who,
+@@ -269,7 +302,7 @@ static gboolean gometa_dispatch(gpointer data) {
+                 break;
+             case gometa_message_type_system:
+                 if (m->conv && *m->conv && m->text && *m->text) {
+-                    gometa_system_line(pc, m->account, m->conv, m->isGroup, m->text, ts);
++                    gometa_system_line(pc, m->account, m->conv, m->isGroup, m->text, ts, m->id);
+                 }
+                 break;
+             default:
+diff --git a/gometabridge.h b/gometabridge.h
+index 0874973..97a72e6 100644
+--- a/gometabridge.h
++++ b/gometabridge.h
+@@ -19,6 +19,8 @@ enum gometa_message_type {
+     gometa_message_type_presence,     // buddy presence: who=fbid, isOutgoing=1 -> available else offline
+     gometa_message_type_system,       // webOS: a line nobody sent (a group's news): conv, text, isGroup
+     gometa_message_type_members,      // webOS: who is in a group besides us: conv, text = "\x1f"-joined fbids
++    gometa_message_type_picture,      // webOS: a contact's picture: who, text = link, id = which picture it is
++    gometa_message_type_picture_data, // webOS: that picture, fetched: who, blob, id
+ };
+ 
+ // What a gometa_message_type_error does to the connection.
+@@ -36,6 +38,8 @@ typedef struct gometa_message {
+     char *quotedText; // webOS replies: replied-to original's text (NULL if not a reply)
+     char *quotedFrom; // webOS replies: replied-to original's author display name
+     char *quotedId;   // webOS replies: replied-to original's message id
++    void *blob;       // webOS: a picture's bytes (malloc'd), blobsize of them
++    size_t blobsize;
+     time_t timestamp;
+     char msgtype;
+     char isGroup;
+-- 
+2.34.1
+
