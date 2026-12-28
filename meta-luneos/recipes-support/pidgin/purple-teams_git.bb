@@ -4,9 +4,13 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=30441c91ba0022ea994b5dae832bd063"
 
 require purple-connectors.inc
 
-# EionRobb's master as of 8673465, which merged #99: the opt-in calling framework, TEAMS_CALLING,
-# with its PurpleMedia engine, on #85's personal/consumer accounts and the fix PRs #92-#98; and #104,
-# which lets the Teams Android app see the video of a call we place. One feature per patch: 0001 is
+# EionRobb's master as of 7de325d. It has #99, the opt-in calling framework, TEAMS_CALLING, with its
+# PurpleMedia engine, on #85's personal/consumer accounts and the fix PRs #92-#98; #104, which lets
+# the Teams Android app see the video of a call we place; #115, which moves a one-to-one chat that
+# was first shown as a group chat to its IM (the old 0007); and #118, which sends a work account's
+# requests to its tenant's own region (the old 0014). It also shows reactions as emoji, reply quotes
+# as a line and history pictures inside their messages, all through Pidgin's conversation window:
+# 0002 and 0003 keep those three going to the webOS Messaging app instead. One feature per patch: 0001 is
 # the history dedup meant for upstream; 0002-0005 adapt the plug-in to imlibpurpletransport, the
 # webOS Messaging app and, through #99's teams_calling_set_*_cb hooks, the webOS Phone app; 0006
 # keeps the picture we send in a video call upright as the phone turns (TURN to the media engine,
@@ -20,17 +24,15 @@ SRC_URI += " \
     file://0004-webOS-Always-report-the-account-as-active-and-Availa.patch \
     file://0005-webOS-Ring-and-drive-Teams-calls-from-the-webOS-Phon.patch \
     file://0006-webOS-Keep-the-picture-we-send-upright-as-the-phone-.patch \
-    file://0007-Show-a-modern-one-to-one-Teams-chat-as-a-1-1-not-a-gr.patch \
     file://0008-webOS-thread-1-1-chats-as-people-and-order-Rooms-by-.patch \
     file://0009-webOS-fetch-work-refresh-token-from-the-LuneOS-token.patch \
     file://0010-webOS-sanitize-CESU-8-emoji-from-Teams-JSON-to-valid.patch \
     file://0011-webOS-show-a-channel-sender-s-name-not-the-raw-orgid.patch \
     file://0012-webOS-don-t-leak-a-Giphy-image-URL-into-the-message-.patch \
     file://0013-webOS-strip-mention-markup-so-its-schema-URL-can-t-l.patch \
-    file://0014-Send-a-work-account-s-requests-to-its-tenant-s-own-r.patch \
 "
 PE = "4"
-SRCREV_upstream = "867346535ffb98d82249bb7f0bc287472a09f286"
+SRCREV_upstream = "7de325d9cb3056d06d796b9f532a7125fd376864"
 
 DEPENDS = "pidgin json-glib glib-2.0 zlib luna-service2"
 
