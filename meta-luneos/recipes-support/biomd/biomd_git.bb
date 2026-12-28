@@ -2,7 +2,7 @@ SUMMARY = "Biometric service provider"
 DESCRIPTION = "biomd is FuriLabs' biometrics daemon: one system service covering \
 both fingerprint and face. The fingerprint backend talks to the Android HAL \
 directly over binder via libgbinder - the fingerprint and Gatekeeper HALs, HIDL \
-or AIDL - so unlike droidian-fpd it needs no \
+or AIDL - so it needs no \
 libhybris and no Android-side biometry shim. The face backend drives libfart: \
 it keeps the enrolled face encrypted and matches the frames a client hands it, \
 capturing nothing itself. It exposes io.FuriOS.Biomd on the system bus, and also \
