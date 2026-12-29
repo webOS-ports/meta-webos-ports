@@ -345,6 +345,21 @@ launch_once() {
     fi
 }
 
+# "waydroid app launch" starts a session of its own when it finds none, and wrun
+# kills it with the launch. Started from here with the unit's session, it won
+# the race for the bus name, the unit's session exited as "already running",
+# and 45 s later the container ran on with no session: nothing served GNSS, and
+# system_server, waiting for it, was killed by its watchdog again and again.
+session_up() {
+    dbus-send --session --print-reply --dest=org.freedesktop.DBus / \
+        org.freedesktop.DBus.NameHasOwner string:id.waydro.Session 2>/dev/null |
+        grep -q "boolean true"
+}
+session_limit=$(($(uptime_s) + 60))
+while ! session_up && [ "$(uptime_s)" -lt "$session_limit" ]; do
+    sleep 1
+done
+
 boot_row_start
 if ! launch_once; then
     log "launch did not take; waiting for Android to finish booting"

@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r61"
+PR = "r62"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -226,6 +226,8 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos.conf.m6t \
     file://zramswap.conf.m6t \
     file://zram-on-m6t.conf \
+    file://waydroid-luneos.conf.hammerhead \
+    file://zramswap.conf.hammerhead \
     file://waydroid-channels.cfg \
 "
 
@@ -275,6 +277,9 @@ WEBOS_SYSTEMD_SERVICE = "waydroid-container.service \
 # with the first Android app and not with the phone: waydroid-luneos-app starts
 # both units when they are not running.
 SYSTEMD_SERVICE:${PN}:m6t-halium = "waydroid-luneos-prepare.service \
+    waydroid-luneos-launchd.service waydroid-luneos-thaw.service"
+# The same on the Nexus 5 (1.8 GB).
+SYSTEMD_SERVICE:${PN}:hammerhead-halium = "waydroid-luneos-prepare.service \
     waydroid-luneos-launchd.service waydroid-luneos-thaw.service"
 
 CLEANBROKEN = "1"
@@ -387,6 +392,16 @@ do_install:append:m6t-halium() {
     install -d ${D}${sysconfdir}/default/zram ${D}${systemd_system_unitdir}/zram-on.service.d
     install -m 0644 ${UNPACKDIR}/zramswap.conf.m6t ${D}${sysconfdir}/default/zram/zramswap.conf
     install -m 0644 ${UNPACKDIR}/zram-on-m6t.conf ${D}${systemd_system_unitdir}/zram-on.service.d/50-m6t.conf
+}
+
+do_install:append:hammerhead-halium() {
+    install -d ${D}${sysconfdir}/default
+    install -m 0644 ${UNPACKDIR}/waydroid-luneos.conf.hammerhead ${D}${sysconfdir}/default/waydroid-luneos
+
+    # Swap for LuneOS and Android together; zram-on-m6t.conf only points zram-on.sh at the file.
+    install -d ${D}${sysconfdir}/default/zram ${D}${systemd_system_unitdir}/zram-on.service.d
+    install -m 0644 ${UNPACKDIR}/zramswap.conf.hammerhead ${D}${sysconfdir}/default/zram/zramswap.conf
+    install -m 0644 ${UNPACKDIR}/zram-on-m6t.conf ${D}${systemd_system_unitdir}/zram-on.service.d/50-hammerhead.conf
 }
 
 # The HALIUM_13 vendor image on the host's Mali driver, through the host
