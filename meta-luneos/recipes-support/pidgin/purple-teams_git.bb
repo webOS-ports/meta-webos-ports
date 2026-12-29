@@ -38,6 +38,7 @@ SRC_URI += " \
     file://0019-Do-not-log-a-critical-for-a-conversation-not-open.patch \
     file://0020-Fetch-the-friend-list-once-at-sign-in.patch \
     file://0021-Fetch-messages-when-the-server-says-it-left-some-out.patch \
+    file://0022-Subscribe-to-presence-again-when-a-token-is-renewed.patch \
     file://teams-token-bridge.service \
 "
 PE = "4"
