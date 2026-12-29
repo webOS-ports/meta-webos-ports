@@ -19,9 +19,9 @@ LIC_FILES_CHKSUM = "file://debian/copyright;md5=3ffb3a436e8a6e265813833a5af29b90
 DEPENDS = "glib-2.0 libgbinder sqlite3 openssl gstreamer1.0 libpam libfart"
 
 PV = "0.1+git"
-PR = "r19"
+PR = "r20"
 # The patches are meant for FuriLabs/biomd; an under-display sensor needs a
-# client that reads the touchscreen and lights it, webos-fingerprint-adapter r7.
+# client that reads the touchscreen and lights it, webos-fingerprint-adapter r8.
 SRCREV = "8714e9ec02471cab01f58552bdf727f986c08b93"
 SRC_URI = " \
     git://github.com/FuriLabs/biomd.git;protocol=https;branch=forky \
