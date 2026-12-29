@@ -61,6 +61,7 @@ class Harness(unittest.TestCase):
             mock.patch.object(vw, "HOLD", os.path.join(self.tmp.name, "hold")),
             mock.patch.object(vw, "HANDOVER", os.path.join(self.tmp.name, "handover")),
             mock.patch.object(vw, "PENDING", os.path.join(self.tmp.name, "pending")),
+            mock.patch.object(vw, "MODEM", os.path.join(self.tmp.name, "modem")),
             mock.patch.object(vw, "RESTART", os.path.join(self.tmp.name, "restart")),
             mock.patch.object(vw, "ENV", os.path.join(self.tmp.name, "ims.env")),
             mock.patch.object(vw, "PROC_COMM", os.path.join(self.tmp.name, "proc-%d-comm")),
@@ -393,6 +394,64 @@ class Restart(Harness):
         self.assertFalse(self.initiated())
 
 
+class Modem(Harness):
+    """Which modem's SIM the tunnel is for, for a phone with two."""
+
+    def modem(self):
+        with open(vw.MODEM) as f:
+            return f.read()
+
+    def test_named_once_the_sim_is_known(self):
+        self.assertEqual(self.modem(), "/ril_0\n")
+        self.assertEqual(os.stat(vw.MODEM).st_mode & 0o777, 0o644)
+        self.assertFalse(os.path.exists(vw.MODEM + ".tmp"))
+
+    def test_not_written_again_while_the_same(self):
+        os.remove(vw.MODEM)
+        self.v.tick()
+        self.assertFalse(os.path.exists(vw.MODEM))
+
+    def test_follows_the_sim_to_another_modem(self):
+        self.sim = ("/ril_1",) + OTHER_SIM[1:]
+        self.v.tick()
+        self.assertEqual(self.modem(), "/ril_1\n")
+
+    def test_named_while_held_and_without_wifi(self):
+        self.sim = ("/ril_1",) + SIM[1:]
+        Hold.hold(self)
+        self.v.tick()
+        self.assertEqual(self.modem(), "/ril_1\n")
+        self.sim, self.wifi = SIM, None
+        self.v.tick()
+        self.assertEqual(self.modem(), "/ril_0\n")
+
+    def test_kept_while_the_sim_is_missing(self):
+        self.sim = None
+        self.v.tick()
+        self.now += vw.SIM_GRACE + 1
+        self.v.tick()
+        self.assertEqual(self.modem(), "/ril_0\n")
+
+    def test_named_before_the_tunnel_is_asked_for(self):
+        seen = []
+        self.v.down("test")
+        self.sim = ("/ril_1",) + SIM[1:]
+        self.now += 3600
+        with mock.patch.object(vw.VoWiFi, "initiate",
+                               lambda s, *a, **k: (seen.append(self.modem()), (True, ""))[1]):
+            self.v.tick()
+        self.assertEqual(seen, ["/ril_1\n"])
+
+    def test_a_failed_write_is_tried_again(self):
+        self.sim = ("/ril_1",) + SIM[1:]
+        with mock.patch.object(vw.os, "replace", mock.Mock(side_effect=OSError("full"))):
+            self.v.tick()
+        self.assertIn("modem: full", self.logs)
+        self.assertEqual(self.modem(), "/ril_0\n")
+        self.v.tick()
+        self.assertEqual(self.modem(), "/ril_1\n")
+
+
 class SimState(unittest.TestCase):
     def calls(self, modems, sims):
         def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
@@ -420,6 +479,37 @@ class SimState(unittest.TestCase):
     def test_no_ofono(self):
         with mock.patch.object(vw, "call", lambda *a, **k: None):
             self.assertIsNone(vw.sim_state())
+
+    TWO = [("/ril_1", {"Powered": True}), ("/ril_0", {"Powered": True})]
+
+    def two(self, voice, sims=None):
+        if sims is None:
+            sims = {"/ril_0": self.SIMPROPS, "/ril_1": self.SIMPROPS}
+
+        def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
+            if method == "GetModems":
+                return (self.TWO,)
+            if method == "GetAll":
+                return voice
+            return (sims[path],) if path in sims else None
+        return mock.patch.object(vw, "call", call)
+
+    def test_two_sims_the_first_by_path_not_as_listed(self):
+        with self.two(None):
+            self.assertEqual(vw.sim_state()[0], "/ril_0")
+
+    def test_two_sims_the_voice_modem(self):
+        with self.two((8, [], [], "auto", "auto", "/ril_0", "/ril_1")):
+            self.assertEqual(vw.sim_state()[0], "/ril_1")
+
+    def test_voice_modem_without_a_sim(self):
+        with self.two((8, [], [], "auto", "auto", "/ril_0", "/ril_1"), {"/ril_0": self.SIMPROPS}):
+            self.assertEqual(vw.sim_state()[0], "/ril_0")
+
+    def test_no_voice_modem_named(self):
+        for answer in ((8, [], [], "auto", "auto", "/ril_1", ""), (8, []), (8, [], [], "", "", "", 7)):
+            with self.two(answer):
+                self.assertEqual(vw.sim_state()[0], "/ril_0")
 
 
 class UsimReady(unittest.TestCase):
