@@ -30,6 +30,17 @@ ANY_OF_DISTRO_FEATURES = "vulkan opengl"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
+# Run from surface-manager-daemon.service on devices whose composer HAL cannot serve a
+# second compositor (deviceinfo_hwc_fresh_start=1), and luneos-fb-kick on Spreadtrum sprdfb
+# panels that stay on the boot logo (deviceinfo_fb_kick=1).
+SRC_URI += "file://luneos-fresh-hwc file://luneos-fb-kick"
+
+# For mainline kernel on tenderloin, surface-manager needs to wait for DRM device
+# due to deferred probe of the display driver
+SRC_URI:append:tenderloin = " \
+    file://surface-manager-wait-for-drm.conf \
+"
+
 inherit webos_systemd
 WEBOS_SYSTEMD_SERVICE = "lsm-ready.path lsm-ready.service lsm-ready.target surface-manager.service surface-manager-daemon.service"
 
@@ -91,7 +102,18 @@ do_install:append() {
 #    install -v -m 644 ${UNPACKDIR}/lsm-ready.service ${D}${SYSTEMD_INSTALL_PATH}/lsm-ready.service
 #    install -v -m 644 ${UNPACKDIR}/surface-manager.service ${D}${SYSTEMD_INSTALL_PATH}/surface-manager.service
 #    install -v -m 644 ${UNPACKDIR}/surface-manager-daemon.service ${D}${SYSTEMD_INSTALL_PATH}/surface-manager-daemon.service
+
+    install -d ${D}${bindir}
+    install -m 0755 ${UNPACKDIR}/luneos-fresh-hwc ${D}${bindir}/luneos-fresh-hwc
+    install -m 0755 ${UNPACKDIR}/luneos-fb-kick ${D}${bindir}/luneos-fb-kick
 }
+
+do_install:append:tenderloin() {
+    install -d ${D}${sysconfdir}/systemd/system/surface-manager.service.d
+    install -m 0644 ${UNPACKDIR}/surface-manager-wait-for-drm.conf ${D}${sysconfdir}/systemd/system/surface-manager.service.d/wait-for-drm.conf
+}
+
+FILES:${PN}:append:tenderloin = " ${sysconfdir}/systemd/system/surface-manager.service.d"
 
 TARGET_CXXFLAGS:append = " ${@bb.utils.contains('IMAGE_FEATURES', 'webos-test', '--coverage -fprofile-dir=/tmp/luna-surfacemanager-gcov -O0', '', d)}"
 TARGET_LDFLAGS:append = " ${@bb.utils.contains('IMAGE_FEATURES', 'webos-test', '--coverage', '', d)}"
