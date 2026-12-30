@@ -40,6 +40,7 @@ SRC_URI += " \
     file://0021-Fetch-messages-when-the-server-says-it-left-some-out.patch \
     file://0022-Subscribe-to-presence-again-when-a-token-is-renewed.patch \
     file://0023-Do-not-queue-a-picture-that-is-there-already.patch \
+    file://0024-Do-not-free-the-values-of-a-conversation-twice.patch \
     file://teams-token-bridge.service \
 "
 PE = "4"
