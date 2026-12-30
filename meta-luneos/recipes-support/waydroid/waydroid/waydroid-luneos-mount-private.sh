@@ -29,6 +29,24 @@ MKPRIV_GUEST=/dev/.waydroid-mkpriv                 # container tmpfs; recreated 
 LXC="lxc-attach -P /var/lib/waydroid/lxc -n waydroid --clear-env --"
 log() { echo "waydroid-mount-private: $*"; }
 
+# POSIX timeout wrapper: LuneOS busybox has no "timeout" applet and there is no
+# timeout(1) binary, so we cap lxc-attach (which blocks on a frozen/not-yet-up
+# container) ourselves - run the command in the background, SIGKILL it after N
+# seconds. The original stdin is preserved (fd 3) so the staging step can still
+# feed the helper binary in; an async command would otherwise get /dev/null.
+cap() {
+    _to=$1; shift
+    exec 3<&0
+    "$@" 0<&3 &
+    _cp=$!
+    exec 3<&-
+    ( sleep "$_to"; kill -9 "$_cp" 2>/dev/null ) 2>/dev/null &
+    _kp=$!
+    wait "$_cp" 2>/dev/null; _rc=$?
+    kill -9 "$_kp" 2>/dev/null; wait "$_kp" 2>/dev/null
+    return $_rc
+}
+
 [ "${WAYDROID_MOUNT_PRIVATE:-0}" = 1 ] || exit 0
 if [ ! -r "$MKPRIV_HOST" ]; then
     log "helper binary $MKPRIV_HOST missing - nothing to do"
@@ -45,7 +63,7 @@ fi
 bc=
 n=0
 while [ "$n" -lt 600 ]; do
-    bc=$(timeout -s KILL 5 $LXC /system/bin/getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+    bc=$(cap 5 $LXC /system/bin/getprop sys.boot_completed 2>/dev/null | tr -d '\r')
     [ "$bc" = 1 ] && break
     sleep 3
     n=$((n + 3))
@@ -57,12 +75,12 @@ fi
 
 # Deliver the static helper into the container's /dev (tmpfs) and privatise each
 # zygote's mount namespace from inside the container (its own nsenter + pids).
-if ! timeout -s KILL 20 $LXC /system/bin/sh -c "cat > $MKPRIV_GUEST && chmod 0755 $MKPRIV_GUEST" < "$MKPRIV_HOST"; then
+if ! cap 20 $LXC /system/bin/sh -c "cat > $MKPRIV_GUEST && chmod 0755 $MKPRIV_GUEST" < "$MKPRIV_HOST"; then
     log "could not stage helper into the container - skipping"
     exit 0
 fi
 
-out=$(timeout -s KILL 30 $LXC /system/bin/sh -c '
+out=$(cap 30 $LXC /system/bin/sh -c '
     rc=0
     for p in $(pidof zygote64) $(pidof zygote); do
         [ -n "$p" ] || continue

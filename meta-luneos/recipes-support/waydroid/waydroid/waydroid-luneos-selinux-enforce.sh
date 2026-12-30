@@ -18,6 +18,20 @@ SL=/dev/.slload
 ENF="$SL/enforce"
 log() { echo "waydroid-selinux-enforce: $*"; }
 
+# POSIX timeout wrapper: LuneOS busybox has no "timeout" applet and there is no
+# timeout(1) binary, so cap lxc-attach (which blocks on a frozen/not-yet-up
+# container) ourselves - run in the background, SIGKILL after N seconds.
+cap() {
+    _to=$1; shift
+    "$@" &
+    _cp=$!
+    ( sleep "$_to"; kill -9 "$_cp" 2>/dev/null ) 2>/dev/null &
+    _kp=$!
+    wait "$_cp" 2>/dev/null; _rc=$?
+    kill -9 "$_kp" 2>/dev/null; wait "$_kp" 2>/dev/null
+    return $_rc
+}
+
 case "${1:-start}" in
     stop)
         [ -w "$ENF" ] && echo 0 > "$ENF" 2>/dev/null
@@ -47,7 +61,7 @@ fi
 bc=
 n=0
 while [ "$n" -lt 600 ]; do
-    bc=$(timeout 5 lxc-attach -P /var/lib/waydroid/lxc -n waydroid --clear-env -- \
+    bc=$(cap 5 lxc-attach -P /var/lib/waydroid/lxc -n waydroid --clear-env -- \
             /system/bin/getprop sys.boot_completed 2>/dev/null | tr -d '\r')
     [ "$bc" = 1 ] && break
     sleep 3
