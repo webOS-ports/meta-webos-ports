@@ -17,8 +17,12 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # and event-monitor needs localeInfo.
 SRC_URI += "file://settingsservice.allow"
 
-# for the added allow file
-PR = "r6"
+# audiod takes its first volumes from the defaults here: 100 % upstream, which
+# is what a phone had after its first flash.
+SRC_URI += "file://0001-Start-the-sound-outputs-at-40-not-at-full-volume.patch"
+
+# for the added allow file and the default volumes
+PR = "r7"
 
 do_install:append() {
     install -d ${D}${webos_sysconfdir}
