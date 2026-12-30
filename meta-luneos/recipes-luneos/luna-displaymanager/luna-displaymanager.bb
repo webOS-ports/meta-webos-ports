@@ -11,7 +11,7 @@ PR = "r12"
 
 # master, which has pull request #14 (unlock over the bus only with
 # authmanager's token).
-SRCREV = "cb307bb328bce253cf945424a5dc78bbe615208b"
+SRCREV = "ad816da724c1a1ab708c88a530ed4e9f6547703c"
 
 WEBOS_SYSTEM_BUS_SKIP_DO_TASKS = ""
 

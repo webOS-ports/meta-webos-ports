@@ -1,6 +1,6 @@
 SUMMARY = "Card shell implementation for the next generation webOS UI"
 LICENSE = "GPL-3.0-only & Apache-2.0"
-LIC_FILES_CHKSUM = "file://COPYING;md5=bc807597ba062cd149d362d22d3061e7"
+LIC_FILES_CHKSUM = "file://COPYING;md5=95eb4c58d1994c30c6929d62ee33999f"
 
 RDEPENDS:${PN} += " \
     qtdeclarative-qmlplugins \
@@ -17,7 +17,7 @@ RDEPENDS:${PN} += " \
 PE = "7"
 PV = "0.6-0+git"
 
-SRCREV = "e203dbb458a0bc82ca88b0e985cc321b9b89a7f3"
+SRCREV = "6f4eab610c12313d2b09430937bb700c7f8589b9"
 PR = "r3"
 
 inherit webos_ports_repo

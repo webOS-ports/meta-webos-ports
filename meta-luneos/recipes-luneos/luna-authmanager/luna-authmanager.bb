@@ -8,7 +8,7 @@ DEPENDS = "glib-2.0 luna-service2 json-c qtbase libxcrypt"
 PE = "3"
 PV = "1.0.0+git"
 PR = "r1"
-SRCREV = "67084ff4ee74339973e7eb8941e4c0952e004d1d"
+SRCREV = "8bc5c7d7cbc0437bc3a97ad54aca1227dd97d377"
 
 WEBOS_SYSTEM_BUS_SKIP_DO_TASKS = ""
 

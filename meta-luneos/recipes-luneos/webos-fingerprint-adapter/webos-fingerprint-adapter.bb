@@ -13,8 +13,7 @@ RRECOMMENDS:${PN} += "biomd"
 
 PV = "0.1.0-1+git"
 PR = "r8"
-# WIP branch; back to master once it is merged
-SRCREV = "0af4e2b123cfe267b800bb1c21f8336fbd66276b"
+SRCREV = "2b6b67838ecce5f23fb3872e80cb22f8da4ed81c"
 
 inherit webos_ports_repo
 inherit webos_filesystem_paths
@@ -24,7 +23,6 @@ inherit webos_system_bus
 inherit webos_systemd
 
 WEBOS_REPO_NAME = "webos-fingerprint-adapter"
-WEBOS_GIT_PARAM_BRANCH = "herrie/sensor-is-illuminated"
 
 LUNEOS_SYSTEMD_SERVICE = "${PN}.service"
 
