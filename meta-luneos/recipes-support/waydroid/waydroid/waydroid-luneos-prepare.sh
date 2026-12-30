@@ -55,6 +55,14 @@ WAYDROID_SELINUX_POLICY="${WAYDROID_SELINUX_POLICY:-}"
 # default; existing mounts are kept so /storage and media stay working.
 WAYDROID_MOUNT_PRIVATE="${WAYDROID_MOUNT_PRIVATE:-0}"
 
+# WAYDROID_HIDE_ROM_PROFILE=1 shadows build.prop in the system overlay so Android
+# reports a production "user" build (not "userdebug") with release-keys and no
+# ro.lineage.version - clearing an on-device profile detector's build-profile and
+# custom-ROM signals. OFF by default. See hide_rom_profile(). A "user" build runs
+# the VINTF build-consistency check that "userdebug" skips, so validate the first
+# boot for the "internal problem" dialog; clearing the flag reverts it.
+WAYDROID_HIDE_ROM_PROFILE="${WAYDROID_HIDE_ROM_PROFILE:-0}"
+
 log() { echo "waydroid-prepare: $*"; }
 
 # Wait for a path, bounded. Ordering alone is not enough: the Halium mounts this
@@ -1395,6 +1403,56 @@ setup_selinux() {
     log "SELinux: loaded policy from ${WAYDROID_SELINUX_POLICY:-image} (permissive; enforce deferred to boot_completed)"
 }
 
+# When WAYDROID_HIDE_ROM_PROFILE=1, present the Android build as a production
+# "user" build and drop the LineageOS version marker, so an on-device profile
+# detector sees neither a "userdebug" build type nor a custom-ROM version.
+# Done by shadowing the two build.prop files that carry those values with edited
+# copies in the system overlay: /system/build.prop (ro.build.type/ro.system.build.type
+# -> user, ro.build.tags/ro.system.build.tags -> release-keys to match the image's
+# already-spoofed fingerprint) and /system/product/etc/build.prop (drop
+# ro.lineage.version). Editing the files init reads at boot keeps the native prop,
+# getprop and the framework Build.* constants all in agreement (no source-mismatch
+# signal). Regenerated from the CURRENT image every run so it survives an OTA, and
+# removed again when the flag is off.
+# Caveat: a "user" build makes Android run VintfObject.verifyBuildAtBoot(), which a
+# "userdebug" build skips; if the container's VINTF manifests are incompatible this
+# raises the "internal problem with your device" dialog. Validate on first boot;
+# clear the flag to revert instantly.
+hide_rom_profile() {
+    cfg=/var/lib/waydroid/waydroid.cfg
+    sysbp=/var/lib/waydroid/overlay/system/build.prop
+    prodbp=/var/lib/waydroid/overlay/system/product/etc/build.prop
+    if [ "${WAYDROID_HIDE_ROM_PROFILE:-0}" != 1 ]; then
+        rm -f "$sysbp" "$prodbp" 2>/dev/null
+        return 0
+    fi
+    [ -f "$cfg" ] || return 0
+    img=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$cfg")/system.img
+    [ -e "$img" ] || { log "hide_rom_profile: no system.img"; return 0; }
+
+    tmp=$(mktemp) || return 1
+    if debugfs -R "cat /system/build.prop" "$img" 2>/dev/null > "$tmp" && [ -s "$tmp" ]; then
+        mkdir -p "${sysbp%/*}"
+        sed -e 's/^ro\.build\.type=.*/ro.build.type=user/' \
+            -e 's/^ro\.system\.build\.type=.*/ro.system.build.type=user/' \
+            -e 's/^ro\.build\.tags=.*/ro.build.tags=release-keys/' \
+            -e 's/^ro\.system\.build\.tags=.*/ro.system.build.tags=release-keys/' \
+            "$tmp" > "$sysbp"
+        log "hide_rom_profile: shadowed /system/build.prop (user build, release-keys)"
+    else
+        log "hide_rom_profile: could not read /system/build.prop; skipped"
+    fi
+
+    if debugfs -R "cat /system/product/etc/build.prop" "$img" 2>/dev/null > "$tmp" && [ -s "$tmp" ]; then
+        mkdir -p "${prodbp%/*}"
+        sed -e '/^ro\.lineage\.version=/d' "$tmp" > "$prodbp"
+        log "hide_rom_profile: shadowed /system/product/etc/build.prop (dropped ro.lineage.version)"
+    else
+        log "hide_rom_profile: could not read /system/product/etc/build.prop; skipped"
+    fi
+    rm -f "$tmp"
+}
+
 rc=0
 # SELinux first: the flag it drops must be in place before
 # refresh_container_config regenerates the LXC config (that is what adds the
@@ -1412,6 +1470,9 @@ limit_cached_apps   || rc=1
 enable_hce          || rc=1
 apply_flagsecure_fix || rc=1
 serve_gnss          || rc=1
+# Before refresh_container_config settles the overlay dirs; writes overlay files
+# (like the shadow_jar fixes), not waydroid_base.prop, so it belongs in this group.
+hide_rom_profile    || rc=1
 
 # refresh_container_config runs "waydroid upgrade -o", which regenerates
 # waydroid_base.prop from scratch. Every append below therefore has to happen
