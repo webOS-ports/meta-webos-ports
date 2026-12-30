@@ -16,6 +16,9 @@ inherit pkgconfig
 # the ring, and a HIDL fd array not checked against its native handle.
 # 0006: an FMQ read the writer lapped returns no torn data, and the
 # counter difference is not truncated on 32-bit (audit minor items).
+# 0007: gbinder_servicemanager_get_service_sync() leaked an idle source for
+# each batch of lookups (mer-hybris/libgbinder#181); about 1 kB a lookup in a
+# daemon that keeps its service manager, measured on the Pixel 9a.
 #
 # Unit tests: with 0001, /local_reply/hidl_string, /local_request/hidl_string,
 # /writer/struct and /writer/hidl_vec/*/null fail on their offset counts -
@@ -28,14 +31,15 @@ SRC_URI = "git://github.com/mer-hybris/libgbinder.git;branch=master;protocol=htt
     file://0004-gbinder-Split-FMQ-copies-at-the-end-of-the-ring-from-the-slot.patch \
     file://0005-gbinder-Check-a-HIDL-fd-array-object-against-its-native-handle.patch \
     file://0006-gbinder-Do-not-return-FMQ-data-that-the-writer-lappe.patch \
+    file://0007-gbinder-Release-the-autorelease-callbacks-once-they-.patch \
 "
 
-PV = "1.1.55+git"
+PV = "1.1.57+git"
 # The pin moved to 2a1a957, which sorts below the previous 6faaa1c in git0+<hash>
 # (version-going-backwards); the epoch keeps package feeds moving forward.
 PE = "1"
 PR = "r1"
-SRCREV = "2a1a957b5a738a4002b722d0993e47fdfd2c4089"
+SRCREV = "2e7b22216ee1004f00421ea33c16dc63218f32e3"
 
 EXTRA_OEMAKE = "KEEP_SYMBOLS=1"
 PARALLEL_MAKE = ""

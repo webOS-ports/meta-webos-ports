@@ -16,11 +16,11 @@ RDEPENDS:${PN} += "${VIRTUAL-RUNTIME_webos-customization}"
 
 VIRTUAL-RUNTIME_webos-customization ?= ""
 
-SRCREV = "38b0375eb7b393cb35694d06674a55108f05d778"
+SRCREV = "b95a291cc23f604db6a2576553a226b12fa09951"
 
 PV = "2.0.0-81"
 
-PR = "r51"
+PR = "r52"
 
 inherit webos_component
 inherit webos_cmake
@@ -29,6 +29,9 @@ inherit webos_system_bus
 #inherit webos_distro_variant_dep
 inherit webos_ports_ose_repo
 
+# Testing webOS-ports/sam#20 (requiredMemory from appinfo.json); back to the
+# default branch once it is merged.
+WEBOS_GIT_PARAM_BRANCH = "herrie/appinfo-required-memory"
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 inherit webos_systemd

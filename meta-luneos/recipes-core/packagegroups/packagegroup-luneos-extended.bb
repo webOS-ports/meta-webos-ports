@@ -194,7 +194,6 @@ LIBHYBRIS_RDEPENDS = " \
     qt6-qpa-hwcomposer-plugin \
     bluebinder \
     halium-torch-bridge \
-    halium-sharedsecret \
     \
     exiv2 \
     libpulse-simple0 \
@@ -215,13 +214,7 @@ LIBHYBRIS_RDEPENDS = " \
 # through libgbinder, webos-fingerprint-adapter bridges its D-Bus API onto the
 # luna-service2 bus for the shell (lockscreen unlock) and the Settings app
 # (enrollment). Only added for machines that actually have a fingerprint
-# sensor.
-#
-# This was droidian-fpd, which reaches the same HAL through libhybris and
-# dlopens libbiometry_fp_api.so - a shim that has to be built into the device's
-# Halium system image, and is not in ours. fpd does not check the dlopen
-# result, so it calls through a NULL pointer and segfaults on every start,
-# leaving the sensor dead. biomd needs nothing from the Android side.
+# sensor. biomd needs nothing from the Android side.
 FINGERPRINT_RDEPENDS = " \
     biomd \
     webos-fingerprint-adapter \
@@ -531,8 +524,10 @@ RDEPENDS:${PN}:append:halium = " luneos-widevine-bridge"
 
 # luneos-keymint-bridge: bring the Halium container's hardware-backed KeyMint
 # into Waydroid's keystore2 in place of the software keymaster. Installs off;
-# enable it per device with "kmbridgectl install && kmbridgectl enable".
-RDEPENDS:${PN}:append:halium = " luneos-keymint-bridge"
+# enable it per device with "kmbridgectl enable --reset-waydroid". Its repository
+# is private: only builds that set LUNEOS_KEYMINT_BRIDGE (see the recipe) have it.
+LUNEOS_KEYMINT_BRIDGE ??= "0"
+RDEPENDS:${PN}:append:halium = "${@' luneos-keymint-bridge' if bb.utils.to_boolean(d.getVar('LUNEOS_KEYMINT_BRIDGE')) else ''}"
 
 # Google's software Widevine CDM, which Netflix and every unlisted site use (the
 # bridge handles only its own site list). LuneOS ships only the installer; the
@@ -553,14 +548,11 @@ RDEPENDS:${PN} += "pdk-installer"
 # PDK runtime.
 RDEPENDS:${PN} += "classic-installer"
 
-# Waydroid needs a kernel of 3.18 or newer (binder, ashmem and the namespaces its
-# LineageOS container uses), and the four Halium machines on a 3.4 vendor kernel
-# (sm-t520 is the fourth, the Exynos 5420 tablet) have none of that. The ":halium" line above would otherwise pull waydroid and its
-# 18.1 system image into them; for mako-halium, which is 32-bit ARM, that fetch
-# does not even work, because the checksums in waydroid-data are the arm64 builds.
-RDEPENDS:${PN}:remove:hammerhead-halium = "waydroid waydroid-sensors"
-RDEPENDS:${PN}:remove:tenderloin-halium = "waydroid waydroid-sensors"
-RDEPENDS:${PN}:remove:mako-halium = "waydroid waydroid-sensors"
+# Waydroid needs binder, ashmem, memfd with sealing, IPC namespaces and ptys in
+# the container. hammerhead-halium, mako-halium and tenderloin-halium have them
+# through backports in their 3.4 kernels (see waydroid-kernel.inc); the 3.4
+# kernels below do not, and the ":halium" line above would otherwise pull
+# waydroid into them. sm-t520, the Exynos 5420 tablet, is the first; it drops
 # bluebinder as well: the tablet's Android Bluetooth HAL aborts with "Unimplemented packet type 12"
 # after opening /dev/ttySAC0, so bluebinder only times out, and bcm-hciattach.service in
 # systemd-machine-units brings the controller up instead, as on hammerhead-halium.

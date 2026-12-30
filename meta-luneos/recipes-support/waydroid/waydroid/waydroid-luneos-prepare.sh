@@ -15,6 +15,67 @@ WAYDROID_IMAGES_DIR="${WAYDROID_IMAGES_DIR:-}"
 WAYDROID_HOST_HAL_LIBS="${WAYDROID_HOST_HAL_LIBS:-}"
 WAYDROID_HOST_GPU="${WAYDROID_HOST_GPU:-}"
 WAYDROID_VENDOR_TYPE="${WAYDROID_VENDOR_TYPE:-}"
+# Remove the host (Halium) binder bind from the container, closing an app's
+# direct path to the host's TEE HALs. Off unless a machine opts in, and only
+# where graphics does not use it. See restrict_host_binder() below.
+WAYDROID_DROP_HOST_BINDER="${WAYDROID_DROP_HOST_BINDER:-0}"
+# How many apps Android keeps in memory while nobody uses them; empty leaves it
+# to Android. See limit_cached_apps() below.
+WAYDROID_MAX_CACHED_APPS="${WAYDROID_MAX_CACHED_APPS:-}"
+# Real FBE (fscrypt) for the Android /data - off unless a machine opts in. See
+# setup_fbe() below for what each of these does.
+WAYDROID_FBE="${WAYDROID_FBE:-0}"
+WAYDROID_FBE_POLICY_VERSION="${WAYDROID_FBE_POLICY_VERSION:-2}"
+WAYDROID_FBE_MKFS_CONSERVATIVE="${WAYDROID_FBE_MKFS_CONSERVATIVE:-0}"
+WAYDROID_FBE_SIZE_MB="${WAYDROID_FBE_SIZE_MB:-4096}"
+WAYDROID_FBE_DATADIR="${WAYDROID_FBE_DATADIR:-/home/root/.local/share/waydroid/data}"
+WAYDROID_FBE_IMAGE="${WAYDROID_FBE_IMAGE:-/var/lib/waydroid/luneos/data.img}"
+# SELinux for the Android container - off unless a machine opts in. See
+# setup_selinux() below. WAYDROID_SELINUX loads the image's policy on the host
+# and gives the container selinuxfs; WAYDROID_SELINUX_ENFORCE additionally flips
+# to enforcing after boot (waydroid-selinux-enforce.service).
+#
+# The policy is NOT device-specific in this recipe: by default setup_selinux
+# reads /vendor/etc/selinux/precompiled_sepolicy straight out of the device's own
+# Waydroid vendor.img (with debugfs, as serve_gnss reads hosthals.xml), so every
+# device that opts in loads exactly the policy its image was built with. The one
+# shared piece is the source - system/sepolicy's and vendor/extra/sepolicy's
+# waydroid_enforcing.te in the lineage tree, compiled into every waydroid image
+# (arm and arm64). WAYDROID_SELINUX_POLICY overrides with an explicit file, for a
+# device whose deployed image predates the fragment (load a rebuilt policy until
+# the image itself is rebuilt).
+WAYDROID_SELINUX="${WAYDROID_SELINUX:-0}"
+WAYDROID_SELINUX_ENFORCE="${WAYDROID_SELINUX_ENFORCE:-0}"
+WAYDROID_SELINUX_POLICY="${WAYDROID_SELINUX_POLICY:-}"
+
+# WAYDROID_MOUNT_PRIVATE=1 makes waydroid-mount-private.service strip shared mount
+# propagation from the zygotes after boot_completed, so apps forked afterwards see
+# a mountinfo with no peer-group ("master:") entries (an on-device detector flags
+# the container's peer-group spread as an "original environment" anomaly). OFF by
+# default; existing mounts are kept so /storage and media stay working.
+WAYDROID_MOUNT_PRIVATE="${WAYDROID_MOUNT_PRIVATE:-0}"
+
+# WAYDROID_HIDE_ROM_PROFILE=1 shadows build.prop in the system overlay so Android
+# reports a production "user" build (not "userdebug") with release-keys and no
+# ro.lineage.version - clearing an on-device profile detector's build-profile and
+# custom-ROM signals. OFF by default. See hide_rom_profile(). A "user" build runs
+# the VINTF build-consistency check that "userdebug" skips, so validate the first
+# boot for the "internal problem" dialog; clearing the flag reverts it.
+WAYDROID_HIDE_ROM_PROFILE="${WAYDROID_HIDE_ROM_PROFILE:-0}"
+
+# WAYDROID_CPUSET pins the whole container to a CPU set (e.g. "6-7" or "0-3"),
+# written into the generated LXC config as lxc.cgroup2.cpuset.cpus. Empty = off.
+# Why: an on-device native-root probe times two back-to-back syscall loops
+# (faccessat vs fchownat) and flags a large sorted-quantile gap as a "KernelSU
+# timing anomaly". On a big.LITTLE SoC the gap is an artifact of the scheduler
+# migrating the two loops onto different-speed clusters between them, not a real
+# per-syscall cost; confining the container to ONE homogeneous cluster removes the
+# migration and the gap (measured on bluejay/Tensor-G1: unpinned 0..9550 random,
+# pinned to the big cluster 6-7 = 0..102, well under the ~7000 threshold). Pick a
+# cluster that is homogeneous on the device - a mixed set (e.g. mid+big) re-opens
+# the gap. The big cluster is fastest but has the fewest cores, so this is a
+# per-device performance trade-off; OFF by default. See pin_cpuset().
+WAYDROID_CPUSET="${WAYDROID_CPUSET:-}"
 
 log() { echo "waydroid-prepare: $*"; }
 
@@ -606,6 +667,59 @@ disable_camera_provider() {
     log "no camera on this device, masking Android's camera provider"
 }
 
+# ----------------------------------------------------- fewer apps kept cached
+#
+# Android 17 keeps up to 1024 unused app processes and leaves it to lmkd to end
+# them when memory runs short. lmkd learns about that from /proc/pressure or a
+# memory cgroup in /dev/memcg. A 3.x kernel has no /proc/pressure, and the
+# container has no /dev/memcg: on the Meizu M6T it never ended a single app.
+#
+# The limit is not a system property but a DeviceConfig value, which only a
+# running system_server can take, so init sets it when Android has started. Every
+# time, because Google Play services may replace the values of that namespace.
+#
+# On its own it does nothing for the first 10 minutes after the user is unlocked:
+# Android then spares cached apps, so as not to slow down a phone's boot. Here
+# Android starts whenever its first app is opened, and may be closed again before
+# those 10 minutes are over, so that time goes to 0.
+#
+# Android remembers both values in its /data: removing the setting here stops
+# setting them, "device_config delete activity_manager <name>" in the container
+# forgets them.
+limit_cached_apps() {
+    out=/var/lib/waydroid/overlay/system/etc/init/zz-luneos-cached-apps.rc
+
+    case $WAYDROID_MAX_CACHED_APPS in
+    "")
+        [ -e "$out" ] || return 0
+        rm -f "$out" || return 1
+        log "no limit on cached apps any more"
+        return 0
+        ;;
+    *[!0-9]*)
+        log "WAYDROID_MAX_CACHED_APPS: '$WAYDROID_MAX_CACHED_APPS' is not a number"
+        return 1
+        ;;
+    esac
+
+    mkdir -p "${out%/*}" || return 1
+    tmp=$out.new
+    {
+        echo '# Written by waydroid-luneos-prepare, see limit_cached_apps() there.'
+        echo 'on property:sys.boot_completed=1'
+        echo "    exec_background - root root -- /system/bin/cmd device_config put activity_manager max_cached_processes $WAYDROID_MAX_CACHED_APPS"
+        echo '    exec_background - root root -- /system/bin/cmd device_config put activity_manager no_kill_cached_processes_post_boot_completed_duration_millis 0'
+    } > "$tmp" || return 1
+    chmod 0644 "$tmp" || return 1
+
+    if [ -f "$out" ] && cmp -s "$tmp" "$out"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    mv -f "$tmp" "$out" || return 1
+    log "Android keeps at most $WAYDROID_MAX_CACHED_APPS cached apps"
+}
+
 # ------------------------------------------- SurfaceFlinger configstore props
 #
 # The container runs its own SurfaceFlinger, and SurfaceFlingerProperties falls
@@ -862,6 +976,82 @@ keep_missing_namespaces() {
     log "container keeps the host's$keep namespace(s), as the kernel lacks some"
 }
 
+# --------------------------------------------- the host binder: an app's way to the TEE
+#
+# Opt-in (WAYDROID_DROP_HOST_BINDER=1 in /etc/default/waydroid-luneos). The
+# container bind-mounts the host (Halium) binder at /dev/host_binder, mode 0666,
+# and with no SELinux any process in Waydroid - an app uid included - can ask the
+# host's servicemanager for its real TEE HALs (KeyMint, RemotelyProvisionedComponent,
+# the identity credential store, the AIDL gatekeeper) and call them, bypassing the
+# keymint-bridge and its caller check entirely. Shown on brax3: an app uid read
+# getHardwareInfo from the real TEE over host_binder. Waydroid's own keystore2 does
+# not need host_binder - it uses the software keymaster, or the bridge over
+# /dev/kmbridge - so removing the bind closes that path with nothing lost there.
+# Confirmed on sargo (HALIUM_12L): with it gone Waydroid still boots to the launcher
+# and renders.
+#
+# Off by default and per device, because of graphics. Where the host composer is
+# HIDL (older Halium) Waydroid draws over host_hwbinder and never touches
+# host_binder, so dropping it is free; where the composer is AIDL (newer Halium,
+# e.g. HALIUM_13) surfaceflinger holds host_binder and dropping it takes the display
+# down. Enable only after checking the screen still works on that device. This does
+# not touch host_hwbinder (graphics needs it), so on a HIDL-keymaster device the HIDL
+# keymaster reached over host_hwbinder stays reachable; on an AIDL-KeyMint device it
+# closes the whole raw-TEE path. Written after refresh_container_config, which
+# regenerates config_nodes, like keep_missing_namespaces above.
+restrict_host_binder() {
+    [ "$WAYDROID_DROP_HOST_BINDER" = 1 ] || return 0
+    cfg=/var/lib/waydroid/lxc/waydroid/config_nodes
+    [ -f "$cfg" ] || return 0
+    grep -q "dev/host_binder" "$cfg" || return 0
+    sed -i '\#/dev/binder dev/host_binder#d' "$cfg" || return 1
+    log "removed the host_binder bind: Waydroid can no longer reach the host's AIDL TEE HALs"
+}
+
+# Pin the container to a CPU set (WAYDROID_CPUSET, e.g. "6-7"), written into the
+# generated LXC config so LXC applies it at container start. Cpuset is
+# hierarchical, so pinning the payload cgroup confines every Android process
+# (zygote-forked apps included) to that cluster. Empty = leave the config alone.
+# Written after refresh_container_config, which regenerates the config, like
+# keep_missing_namespaces and restrict_host_binder above.
+pin_cpuset() {
+    cfg=/var/lib/waydroid/lxc/waydroid/config
+    [ -f "$cfg" ] || return 0
+    sed -i '/^lxc\.cgroup2\.cpuset\.cpus[[:space:]]*=/d' "$cfg" || return 1
+    [ -n "$WAYDROID_CPUSET" ] || return 0
+    echo "lxc.cgroup2.cpuset.cpus = $WAYDROID_CPUSET" >> "$cfg" || return 1
+    log "container pinned to CPUs $WAYDROID_CPUSET (homogeneous cluster clears the syscall-timing anomaly)"
+}
+
+# ----------------------------------------- container hardening: what does not work
+#
+# The container keeps a wide lxc.cap.keep and the device cgroup allows everything,
+# so root in Waydroid is close to root on the host. Three ways to narrow it were
+# tried on 2026-12-27 (sargo, Pixel 3a; brax3, MT6835) and do not work; written
+# here so they are not tried again. keep_missing_namespaces above is where a
+# working one would go - a sed of the generated config, after
+# refresh_container_config.
+#
+#  - Dropping CAP_MKNOD breaks the boot. Android's init makes its early device
+#    nodes with mknod() before ueventd (/dev/kmsg first); without the capability:
+#      waydroid-init: Failed to create /dev/kmsg: Operation not permitted
+#    and the container never starts. The TEE nodes an app might want (qseecom,
+#    smcinvoke, citadel0, block/dm-*) are ueventd's, not in config_nodes, so they
+#    cannot be removed by dropping mknod - they are root-only (crw-------) anyway.
+#    Removing them would mean bind-mounting every needed node plus a device cgroup
+#    allowlist (deny a, then allow each major:minor), which is large and per-device.
+#  - Dropping CAP_SYS_ADMIN breaks the boot too: zygote, vold and apexd mount.
+#  - A user namespace is not available. brax3's kernel has CONFIG_USER_NS off (GKI
+#    KMI); sargo's has it but maps root 1:1 with no lxc.idmap, and id-shifting needs
+#    idmapped mounts (5.12+, not sargo's 4.9) and image/data relabelling Waydroid
+#    does not do.
+#
+# The vector these would have narrowed is secondary: an app does not need any of
+# this to reach the host TEE, as it can call the host KeyMint/RKP HALs straight
+# over /dev/host_binder (see the keymint-bridge README). Closing THAT - keeping the
+# security HALs off the binder Waydroid sees, which only its graphics/media/camera/
+# bluetooth clients use - would be the change worth making.
+
 # ------------------------------------------------------------------- NFC / HCE
 #
 # Opt-in (WAYDROID_HCE=1 in /etc/default/waydroid-luneos). Default off: patches
@@ -1003,7 +1193,300 @@ EOF
     log "Android does not take the host's GNSS HAL"
 }
 
+# ----------------------------------------------------------------- real FBE (fscrypt)
+#
+# Give the Android /data real file-based encryption, so an MDM that reads the
+# DevicePolicyManager encryption state (Intune's compliance check) sees per-user
+# FBE and marks the device compliant. Off by default: LuneOS Waydroid otherwise
+# reports ro.crypto.state "unsupported" because the container's /data is a plain
+# directory on the host filesystem with no ext4 "encrypt" feature, so vold never
+# runs FBE. dm-crypt on the host would not help - the MDM looks at the Android
+# crypto state, not the block device.
+#
+# Only when the machine's /etc/default/waydroid-luneos sets WAYDROID_FBE=1 and
+# the kernel actually offers ext4 fscrypt, this:
+#   - gives the container a /data that is a fresh ext4 image carrying the
+#     "encrypt" feature, loop-mounted over the data dir (the plain dir stays
+#     beneath it, untouched), so Android's fake mount_all emits FILE_ENCRYPTED
+#     and init takes the FBE path (installkey -> vold -> init_user0);
+#   - sets ro.crypto.state=encrypted and ro.crypto.type=file from a vendor .rc
+#     at "on post-fs" - deliberately NOT a build prop: ro.crypto.type seen at
+#     early init (before post-fs) makes init abort the whole boot;
+#   - on a kernel with only v1 fscrypt (no FS_IOC_ADD_ENCRYPTION_KEY - the 3.18
+#     Halium kernels) forces vold to v1 policies with ro.crypto.volume.flags=v1.
+#     v2 is the default and the CTS requirement, but Intune checks the
+#     encryption state, not the policy version, and v1 is the path vold keeps
+#     for exactly these kernels.
+#
+# Works on kernels with the v2 fscrypt keyring ioctl (FS_IOC_ADD_ENCRYPTION_KEY):
+# validated in prototype on bluejay (6.1) and mindphone (4.14, v2+Adiantum). It
+# does NOT work on a v1-only kernel (the 3.18 Halium kernels, e.g. m6t): there
+# "vdc cryptfs enablefilecrypto" exits 25 (enablefilecrypto_failed) and init
+# reboots, with or without the v1 flag - the SDK-37 image's vold cannot finish
+# key setup without the v2 ioctl, so the 3.18 fleet needs a kernel backport, not
+# this. WAYDROID_FBE_POLICY_VERSION and the v1 flag are kept for a future kernel
+# that offers v1 through a real fstab fileencryption flag.
+#
+# NOTE (follow-up, not yet done here): the prototype that proved this also needed
+# a keystore2/keymint-readiness gate in the container's init.rc, inserted before
+# "installkey", to avoid an intermittent enablefilecrypto race. setup_fbe does
+# not deliver that gate yet, so enable a device here only once the gate is added
+# and the whole path is validated through a built image.
+#
+# The image is empty, so turning FBE on starts a FRESH Android profile: the
+# device re-runs first-time setup and must re-enrol any MDM. There is no
+# in-place migration of an existing plain /data. Reversible: with WAYDROID_FBE
+# unset the vendor .rc is removed and the image unmounted on the next prepare,
+# and the container is back to a plain /data.
+setup_fbe() {
+    _rc_dir=/var/lib/waydroid/overlay/vendor/etc/init
+    _rc_out=$_rc_dir/luneos-fbe.rc
+    _dd=$WAYDROID_FBE_DATADIR
+    _img=$WAYDROID_FBE_IMAGE
+
+    _is_mounted() { awk -v d="$1" '$2==d{f=1} END{exit !f}' /proc/mounts; }
+    _img_loops() { losetup -j "$_img" 2>/dev/null | cut -d: -f1; }
+
+    # Opted out: undo. Remove the vendor .rc; unmount the image if it is ours.
+    if [ "$WAYDROID_FBE" != 1 ]; then
+        _changed=0
+        [ -f "$_rc_out" ] && rm -f "$_rc_out" && _changed=1
+        if _is_mounted "$_dd" && [ -n "$(_img_loops)" ]; then
+            umount "$_dd" 2>/dev/null && _changed=1
+            for _l in $(_img_loops); do losetup -d "$_l" 2>/dev/null; done
+        fi
+        [ "$_changed" = 1 ] && log "FBE off: /data back to a plain directory"
+        return 0
+    fi
+
+    # The kernel must offer fscrypt for an ext4 "encrypt" image to mount and for
+    # vold to set a policy. /sys/fs/ext4/features/encryption is the cheapest
+    # probe; absent means no fscrypt, so leave /data plain rather than wedge boot.
+    if [ ! -e /sys/fs/ext4/features/encryption ]; then
+        log "FBE requested but this kernel has no ext4 fscrypt - leaving /data plain"
+        return 0
+    fi
+
+    # The encrypt /data image, created once (sparse). On a kernel whose ext4
+    # cannot mount the modern default feature set (the 3.18 Halium kernels reject
+    # orphan_file/metadata_csum_seed with "bad superblock"),
+    # WAYDROID_FBE_MKFS_CONSERVATIVE=1 pins a feature set those kernels accept.
+    if [ ! -f "$_img" ]; then
+        mkdir -p "${_img%/*}" || return 1
+        dd if=/dev/zero of="$_img" bs=1048576 seek="$WAYDROID_FBE_SIZE_MB" count=0 2>/dev/null \
+            || { log "FBE: could not create $_img"; return 1; }
+        if [ "$WAYDROID_FBE_MKFS_CONSERVATIVE" = 1 ]; then
+            _feats='-O none -O has_journal,ext_attr,resize_inode,dir_index,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,encrypt'
+        else
+            _feats='-O encrypt'
+        fi
+        if ! mkfs.ext4 -F $_feats -b 4096 -m 0 -L waydroid-fbe "$_img" >/dev/null 2>&1; then
+            log "FBE: mkfs of $_img failed"; rm -f "$_img"; return 1
+        fi
+        log "FBE: created encrypt /data image $_img (${WAYDROID_FBE_SIZE_MB}MB, policy v$WAYDROID_FBE_POLICY_VERSION)"
+    fi
+
+    # Mount it over the container's /data dir if not already. The plain dir
+    # beneath stays intact; the container sees the empty encrypt filesystem.
+    mkdir -p "$_dd" || return 1
+    if ! { _is_mounted "$_dd" && [ -n "$(_img_loops)" ]; }; then
+        _loop=$(losetup -f --show "$_img") || { log "FBE: losetup $_img failed"; return 1; }
+        if ! mount -t ext4 "$_loop" "$_dd"; then
+            log "FBE: mounting $_img over $_dd failed (feature mismatch? set WAYDROID_FBE_MKFS_CONSERVATIVE=1)"
+            losetup -d "$_loop" 2>/dev/null; return 1
+        fi
+        # Android owns /data; vold re-chmods, but init expects system:system 0771.
+        chown system:system "$_dd" 2>/dev/null
+        chmod 0771 "$_dd" 2>/dev/null
+        log "FBE: /data is the encrypt image ($_loop)"
+    fi
+
+    # The crypto state/type (and the v1 flag when asked) for the container's
+    # init, from the vendor overlay. "on post-fs", i.e. before vold at
+    # post-fs-data. Mode 0644: init skips any .rc that is group/other-writable.
+    mkdir -p "$_rc_dir" || return 1
+    _tmp=$_rc_out.new
+    {
+        echo '# Written by waydroid-luneos-prepare (setup_fbe): tells the container its'
+        echo '# /data is file-based-encrypted so vold runs FBE. See setup_fbe() there.'
+        echo 'on post-fs'
+        echo '    setprop ro.crypto.state encrypted'
+        echo '    setprop ro.crypto.type file'
+        [ "$WAYDROID_FBE_POLICY_VERSION" = 1 ] && echo '    setprop ro.crypto.volume.flags v1'
+    } > "$_tmp" || { rm -f "$_tmp"; return 1; }
+    if [ -f "$_rc_out" ] && cmp -s "$_tmp" "$_rc_out"; then
+        rm -f "$_tmp"
+    else
+        chmod 0644 "$_tmp"
+        mv -f "$_tmp" "$_rc_out" || { rm -f "$_tmp"; return 1; }
+        log "FBE: wrote $_rc_out (policy v$WAYDROID_FBE_POLICY_VERSION)"
+    fi
+}
+
+# ----------------------------------------------------------------- SELinux
+#
+# Load the Android image's SELinux policy on the host and let the container see
+# selinuxfs, so Android's app domains can be genuinely enforced (for the KeyMint
+# bridge - apps must not reach the raw HAL - and for on-device detectors). Off
+# by default: without WAYDROID_SELINUX=1 the container runs with SELinux
+# "Disabled", exactly as before.
+#
+# LuneOS has no libselinux and loads no policy of its own, so the host stays the
+# unlabelled kernel domain. This mounts a PRIVATE selinuxfs on the host
+# (/dev/.slload), writes the policy to its "load" node in ONE dd (the node
+# rejects a chunked write - busybox "cat > load" fails EINVAL), and drops the
+# flag file the patched lxc.py keys the container's /sys/fs/selinux mount on
+# (0053-lxc-...). The container's own init does not load a policy (its Waydroid
+# SELinux stubs are conditional on selinuxfs); the policy loaded here is what
+# labels every container process, so it is loaded BEFORE the container starts -
+# this whole script runs ahead of waydroid-container.service.
+#
+# enforce is left at 0 (permissive) here: the container must boot permissive
+# because a fresh process forked before boot_completed aborts on the invisible
+# binder MLS/credentials path. waydroid-selinux-enforce.service flips enforce to
+# 1 after boot_completed when WAYDROID_SELINUX_ENFORCE=1, and back to 0 whenever
+# the container stops, so a container restart always boots permissive again.
+#
+# The design (all non-app domains permissive, app sandboxes enforced) and the
+# policy both live in the image, built from system/sepolicy's and vendor/extra/
+# sepolicy's waydroid_enforcing.te. By default the policy is read from the
+# device's own vendor.img, so this is device-agnostic; WAYDROID_SELINUX_POLICY
+# overrides with an explicit file. Reversible: with WAYDROID_SELINUX unset the
+# flag is removed and the private selinuxfs unmounted on the next prepare (the
+# loaded policy itself only clears on reboot).
+setup_selinux() {
+    _sl=/dev/.slload
+    _pol=
+
+    _slmounted() { awk -v d="$_sl" '$2==d && $3=="selinuxfs"{f=1} END{exit !f}' /proc/mounts; }
+
+    # Opted out: undo. Drop the flag so the container goes back to no selinuxfs,
+    # and unmount our private view. The kernel's loaded policy itself only clears
+    # on reboot; nothing enforces while enforce stays 0.
+    if [ "$WAYDROID_SELINUX" != 1 ]; then
+        _changed=0
+        [ -e /run/waydroid-selinux ] && rm -f /run/waydroid-selinux && _changed=1
+        if _slmounted; then umount "$_sl" 2>/dev/null && _changed=1; fi
+        rm -f /run/waydroid-selinux-policy
+        [ "$_changed" = 1 ] && log "SELinux off: container back to SELinux-disabled"
+        return 0
+    fi
+
+    # The kernel must offer selinuxfs; without it there is nothing to load into.
+    if ! grep -qw selinuxfs /proc/filesystems; then
+        log "SELinux requested but this kernel has no selinuxfs - leaving it off"
+        rm -f /run/waydroid-selinux
+        return 0
+    fi
+
+    # Pick the policy. An explicit WAYDROID_SELINUX_POLICY wins (a device whose
+    # deployed image predates the enforcing fragment points this at a rebuilt
+    # policy). Otherwise read the image's own baked policy out of vendor.img with
+    # debugfs - no per-device blob, and it always matches the running image.
+    if [ -n "$WAYDROID_SELINUX_POLICY" ] && [ -r "$WAYDROID_SELINUX_POLICY" ]; then
+        _pol=$WAYDROID_SELINUX_POLICY
+    else
+        if [ -n "$WAYDROID_SELINUX_POLICY" ]; then
+            log "SELinux: WAYDROID_SELINUX_POLICY=$WAYDROID_SELINUX_POLICY not readable; trying the image"
+        fi
+        _cfg=/var/lib/waydroid/waydroid.cfg
+        _images=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$_cfg" 2>/dev/null)
+        _vimg=${_images:-/var/lib/waydroid/images}/vendor.img
+        _pol=/run/waydroid-selinux-policy
+        if [ ! -f "$_vimg" ] || ! command -v debugfs >/dev/null 2>&1; then
+            log "SELinux: no WAYDROID_SELINUX_POLICY and cannot read $_vimg - leaving it off"
+            rm -f /run/waydroid-selinux "$_pol"
+            return 0
+        fi
+        if ! debugfs -R "cat /etc/selinux/precompiled_sepolicy" "$_vimg" > "$_pol" 2>/dev/null \
+                || [ ! -s "$_pol" ]; then
+            log "SELinux: $_vimg has no /vendor/etc/selinux/precompiled_sepolicy - leaving it off"
+            rm -f /run/waydroid-selinux "$_pol"
+            return 0
+        fi
+    fi
+
+    # The flag the container's lxc.py keys its selinuxfs mount on. MUST exist
+    # before refresh_container_config regenerates the LXC config, hence this runs
+    # in the first block, ahead of refresh_container_config.
+    : > /run/waydroid-selinux
+
+    # A private selinuxfs on the host to load the policy and toggle enforce,
+    # without giving the LuneOS host a policy of its own.
+    if ! _slmounted; then
+        mkdir -p "$_sl" || return 1
+        if ! mount -t selinuxfs selinuxfs "$_sl"; then
+            log "SELinux: could not mount selinuxfs at $_sl"
+            return 1
+        fi
+    fi
+
+    # Load the policy in ONE write - the load node rejects a chunked write.
+    if ! dd if="$_pol" of="$_sl/load" bs=4M 2>/dev/null; then
+        log "SELinux: failed to load policy ($_pol)"
+        return 1
+    fi
+
+    # Permissive until the container has booted; the enforce service flips it.
+    echo 0 > "$_sl/enforce" 2>/dev/null
+    log "SELinux: loaded policy from ${WAYDROID_SELINUX_POLICY:-image} (permissive; enforce deferred to boot_completed)"
+}
+
+# When WAYDROID_HIDE_ROM_PROFILE=1, present the Android build as a production
+# "user" build and drop the LineageOS version marker, so an on-device profile
+# detector sees neither a "userdebug" build type nor a custom-ROM version.
+# Done by shadowing the two build.prop files that carry those values with edited
+# copies in the system overlay: /system/build.prop (ro.build.type/ro.system.build.type
+# -> user, ro.build.tags/ro.system.build.tags -> release-keys to match the image's
+# already-spoofed fingerprint) and /system/product/etc/build.prop (drop
+# ro.lineage.version). Editing the files init reads at boot keeps the native prop,
+# getprop and the framework Build.* constants all in agreement (no source-mismatch
+# signal). Regenerated from the CURRENT image every run so it survives an OTA, and
+# removed again when the flag is off.
+# Caveat: a "user" build makes Android run VintfObject.verifyBuildAtBoot(), which a
+# "userdebug" build skips; if the container's VINTF manifests are incompatible this
+# raises the "internal problem with your device" dialog. Validate on first boot;
+# clear the flag to revert instantly.
+hide_rom_profile() {
+    cfg=/var/lib/waydroid/waydroid.cfg
+    sysbp=/var/lib/waydroid/overlay/system/build.prop
+    prodbp=/var/lib/waydroid/overlay/system/product/etc/build.prop
+    if [ "${WAYDROID_HIDE_ROM_PROFILE:-0}" != 1 ]; then
+        rm -f "$sysbp" "$prodbp" 2>/dev/null
+        return 0
+    fi
+    [ -f "$cfg" ] || return 0
+    img=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$cfg")/system.img
+    [ -e "$img" ] || { log "hide_rom_profile: no system.img"; return 0; }
+
+    tmp=$(mktemp) || return 1
+    if debugfs -R "cat /system/build.prop" "$img" 2>/dev/null > "$tmp" && [ -s "$tmp" ]; then
+        mkdir -p "${sysbp%/*}"
+        sed -e 's/^ro\.build\.type=.*/ro.build.type=user/' \
+            -e 's/^ro\.system\.build\.type=.*/ro.system.build.type=user/' \
+            -e 's/^ro\.build\.tags=.*/ro.build.tags=release-keys/' \
+            -e 's/^ro\.system\.build\.tags=.*/ro.system.build.tags=release-keys/' \
+            "$tmp" > "$sysbp"
+        log "hide_rom_profile: shadowed /system/build.prop (user build, release-keys)"
+    else
+        log "hide_rom_profile: could not read /system/build.prop; skipped"
+    fi
+
+    if debugfs -R "cat /system/product/etc/build.prop" "$img" 2>/dev/null > "$tmp" && [ -s "$tmp" ]; then
+        mkdir -p "${prodbp%/*}"
+        sed -e '/^ro\.lineage\.version=/d' "$tmp" > "$prodbp"
+        log "hide_rom_profile: shadowed /system/product/etc/build.prop (dropped ro.lineage.version)"
+    else
+        log "hide_rom_profile: could not read /system/product/etc/build.prop; skipped"
+    fi
+    rm -f "$tmp"
+}
+
 rc=0
+# SELinux first: the flag it drops must be in place before
+# refresh_container_config regenerates the LXC config (that is what adds the
+# container's selinuxfs mount), and the policy before the container starts.
+setup_selinux       || rc=1
 alloc_binder_nodes  || rc=1
 bind_images         || rc=1
 copy_host_hal_libs  || rc=1
@@ -1012,9 +1495,13 @@ apply_notification_fix || rc=1
 apply_keyboard_layout || rc=1
 disable_external_camera || rc=1
 disable_camera_provider || rc=1
+limit_cached_apps   || rc=1
 enable_hce          || rc=1
 apply_flagsecure_fix || rc=1
 serve_gnss          || rc=1
+# Before refresh_container_config settles the overlay dirs; writes overlay files
+# (like the shadow_jar fixes), not waydroid_base.prop, so it belongs in this group.
+hide_rom_profile    || rc=1
 
 # refresh_container_config runs "waydroid upgrade -o", which regenerates
 # waydroid_base.prop from scratch. Every append below therefore has to happen
@@ -1026,6 +1513,11 @@ serve_gnss          || rc=1
 setup_host_gpu || rc=1
 refresh_container_config || rc=1
 keep_missing_namespaces || rc=1
+restrict_host_binder || rc=1
+pin_cpuset || rc=1
+# After the config refresh so the overlay dirs are settled; before the container
+# starts (this whole script runs ahead of waydroid-container.service).
+setup_fbe           || rc=1
 
 set_no_ril          || rc=1
 set_no_background_subsurface || rc=1

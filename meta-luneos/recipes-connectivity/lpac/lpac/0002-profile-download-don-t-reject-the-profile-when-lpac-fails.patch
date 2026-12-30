@@ -1,0 +1,127 @@
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Tue, 29 Dec 2026 08:00:00 +0100
+Subject: [PATCH] profile download: don't reject the profile when lpac fails
+
+Whatever went wrong in a download, the session was cancelled as "end user
+rejection". An SM-DP+ takes the profile out of use on that reason, and the
+activation code is refused from then on.
+
+Seen with a Vodafone NL code on a Pixel 9a: its SM-DP+ wants a confirmation
+code, the activation code does not say so (it has no fifth field), so none
+was given and es10b_prepare_download failed without a word of why. The
+cancel that followed cost the code: every later try, with the confirmation
+code as well, ended in es9p_authenticate_client "MatchingID is refused".
+
+Now only the user's own no (the preview answered with no, or SIGINT) is an
+end user rejection. A failed es10b_load_bound_profile_package is cancelled as
+loadBppExecutionError, and anything else as postponed, after which the same
+code can be tried again.
+
+A missing confirmation code is also found before es10b_prepare_download, from
+ccRequiredFlag in smdpSigned2, and reported as "confirmation_code"
+"required", the same error the activation code's own flag gives.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+diff --git a/src/applet/profile/download.c b/src/applet/profile/download.c
+index 62f4f2e..be2638f 100644
+--- a/src/applet/profile/download.c
++++ b/src/applet/profile/download.c
+@@ -1,6 +1,8 @@
+ #include "download.h"
+ #include "main.h"
+ 
++#include <euicc/base64.h>
++#include <euicc/derutil.h>
+ #include <euicc/es10a.h>
+ #include <euicc/es10b.h>
+ #include <euicc/es8p.h>
+@@ -65,8 +67,53 @@ static cJSON *build_download_result_json(const struct es10b_load_bound_profile_p
+     return jdata;
+ }
+ 
++/*
++ * Whether the SM-DP+ asks for a confirmation code: ccRequiredFlag in its
++ * smdpSigned2. An activation code need not say so. -1 if it can't be read.
++ */
++static int confirmation_code_required(const char *b64_smdpSigned2) {
++    int fret = -1;
++    uint8_t *smdpSigned2;
++    int smdpSigned2_len;
++    struct euicc_derutil_node n_smdpSigned2, n_ccRequiredFlag;
++
++    if (b64_smdpSigned2 == NULL) {
++        return -1;
++    }
++
++    smdpSigned2 = malloc(euicc_base64_decode_len(b64_smdpSigned2));
++    if (smdpSigned2 == NULL) {
++        return -1;
++    }
++
++    if ((smdpSigned2_len = euicc_base64_decode(smdpSigned2, b64_smdpSigned2)) < 0) {
++        goto exit;
++    }
++
++    if (euicc_derutil_unpack_find_tag(&n_smdpSigned2, 0x30, smdpSigned2, smdpSigned2_len) < 0) {
++        goto exit;
++    }
++
++    if (euicc_derutil_unpack_find_tag(&n_ccRequiredFlag, 0x01, n_smdpSigned2.value, n_smdpSigned2.length) < 0) {
++        goto exit;
++    }
++
++    fret = euicc_derutil_convert_bin2long(n_ccRequiredFlag.value, n_ccRequiredFlag.length) ? 1 : 0;
++
++exit:
++    free(smdpSigned2);
++    return fret;
++}
++
+ static int applet_main(int argc, char **argv) {
+     int fret;
++    /*
++     * What the SM-DP+ is told when the download is given up. After "end user
++     * rejection" it takes the profile out of use, and the activation code is
++     * refused from then on ("MatchingID is refused"); after "postponed" the
++     * same code can be tried again. So only the user's own no is a rejection.
++     */
++    enum es10b_cancel_session_reason cancel_reason = ES10B_CANCEL_SESSION_REASON_POSTPONED;
+     const char *error_function_name = NULL;
+     _cleanup_free_ char *error_detail = NULL;
+ 
+@@ -254,6 +301,13 @@ static int applet_main(int argc, char **argv) {
+     }
+ 
+     CANCELPOINT();
++    if (confirmation_code_required(euicc_ctx.http._internal.prepare_download_param->b64_smdpSigned2) == 1
++        && (confirmation_code == NULL || strlen(confirmation_code) == 0)) {
++        error_function_name = "confirmation_code";
++        error_detail = strdup("required");
++        goto err;
++    }
++
+     jprint_progress("es10b_prepare_download", smdp);
+     if (es10b_prepare_download(&euicc_ctx, confirmation_code)) {
+         error_function_name = "es10b_prepare_download";
+@@ -280,6 +334,7 @@ static int applet_main(int argc, char **argv) {
+                  euicc_errorreason2str(download_result.errorReason));
+         error_function_name = "es10b_load_bound_profile_package";
+         error_detail = strdup(buffer);
++        cancel_reason = ES10B_CANCEL_SESSION_REASON_LOADBPPEXECUTIONERROR;
+ 
+         goto err;
+     }
+@@ -292,7 +347,10 @@ static int applet_main(int argc, char **argv) {
+ err:
+     fret = -1;
+     jprint_progress("es10b_cancel_session", smdp);
+-    es10b_cancel_session(&euicc_ctx, ES10B_CANCEL_SESSION_REASON_ENDUSERREJECTION);
++    if (cancelled) {
++        cancel_reason = ES10B_CANCEL_SESSION_REASON_ENDUSERREJECTION;
++    }
++    es10b_cancel_session(&euicc_ctx, cancel_reason);
+     jprint_progress("es9p_cancel_session", smdp);
+     es9p_cancel_session(&euicc_ctx);
+     if (!cancelled) {

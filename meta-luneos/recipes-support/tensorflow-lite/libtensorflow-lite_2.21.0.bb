@@ -42,6 +42,7 @@ SRC_URI = " \
     file://001-Set-CMAKE-SYSTEM-PROCESSOR.patch \
     file://001-flatbuffers.cmake.patch \
     file://002-link-abseil-log-and-check.patch \
+    file://003-nnapi-build-on-Linux-and-load-through-libhybris.patch \
 "
 
 SRC_URI:append:riscv32 = " \
@@ -61,6 +62,8 @@ DEPENDS = " \
     protobuf-native \
     flatbuffers-native \
 "
+# NNAPI reaches the Android side through libhybris.
+DEPENDS:append:halium = " libhybris"
 
 TF_CXX_FLAGS = "-DTF_MAJOR_VERSION=${TF_MAJOR} -DTF_MINOR_VERSION=${TF_MINOR} -DTF_PATCH_VERSION=${TF_PATCH} -DTF_VERSION_SUFFIX=''"
 OECMAKE_SOURCEPATH = "${S}/tensorflow/lite"
@@ -97,6 +100,7 @@ EXTRA_OECMAKE:append = " -DCMAKE_SKIP_BUILD_RPATH=ON"
 # In the case of arm 32bit, it will be turned off because the build will be
 # an error depending on the combination of target CPUs.
 EXTRA_OECMAKE:append:arm = " -DTFLITE_ENABLE_RUY=ON"
+EXTRA_OECMAKE:append:halium = " -DTFLITE_NNAPI_HYBRIS=ON"
 EXTRA_OECMAKE:append:aarch64 = " -DTFLITE_ENABLE_XNNPACK=ON"
 EXTRA_OECMAKE:append:riscv32 = " -DTFLITE_ENABLE_XNNPACK=ON"
 EXTRA_OECMAKE:append:riscv64 = " -DTFLITE_ENABLE_XNNPACK=ON"

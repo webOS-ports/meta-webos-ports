@@ -11,7 +11,11 @@ inherit webos_application
 inherit webos_app
 
 PV = "0.0.1+git"
-SRCREV = "2593ac06a1231d8d07078321added6aa204356c3"
+# Temporary override: build the contacts list-fill + GAL auto-search fix from its
+# WIP branch. Revert to webOS-ports/master once the PR is merged and move SRCREV
+# to the merge commit.
+WEBOS_GIT_PARAM_BRANCH = "herrie/contacts-gal-autosearch-list-fill"
+SRCREV = "7032d3f5320e446da2133149310253b2699cc3d4"
 
 # For compatibility reasons we have to name the app internally as the old palm contacts
 # app. Maybe possible to switch that later.

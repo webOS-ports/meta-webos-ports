@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Mon, 28 Dec 2026 07:39:23 +0100
+Subject: [PATCH] fingerprint: support under-display sensors with a HIDL 2.3
+ HAL
+
+Version 2.3 of the HAL tells whether the sensor is under the display,
+and wants onFingerDown and onFingerUp for a finger on it.
+
+It does not tell where the sensor is, so SensorLocation stays
+(-1, -1, 0) and the client has to know it for the device.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Submitted [https://github.com/FuriLabs/biomd/pull/6]
+---
+ include/fingerprint_binder_hidl.h |  30 +++++++++
+ src/fingerprint_binder_hidl.c     | 104 ++++++++++++++++++++++++++++++
+ src/fingerprint_hidl_backend.c    |  22 +++----
+ 3 files changed, 143 insertions(+), 13 deletions(-)
+
+diff --git a/include/fingerprint_binder_hidl.h b/include/fingerprint_binder_hidl.h
+index 1950393..0626f52 100644
+--- a/include/fingerprint_binder_hidl.h
++++ b/include/fingerprint_binder_hidl.h
+@@ -8,6 +8,7 @@
+ 
+ #include <glib.h>
+ #include <gio/gio.h>
++#include "biomd_enums.h"
+ #include "fingerprint_hidl_backend.h"
+ 
+ typedef struct _BiomFingerprintHidl BiomFingerprintHidl;
+@@ -125,6 +126,35 @@ fingerprint_hidl_cancel_operation(BiomFingerprintHidl *hidl);
+ gboolean
+ fingerprint_hidl_remove_fingerprint(BiomFingerprintHidl *hidl, guint32 finger_id);
+ 
++/**
++ * What kind of sensor it is
++ * @param hidl The HIDL instance
++ * @return SENSOR_UNKNOWN if it is not under the display
++ */
++FingerprintSensorType
++fingerprint_hidl_get_sensor_type(const BiomFingerprintHidl *hidl);
++
++/**
++ * Pass on a finger put on an under-display sensor
++ * @param hidl The HIDL instance
++ * @param x Centre of the touch in display pixels
++ * @param y Centre of the touch in display pixels
++ * @param minor Short axis of the touch in display pixels
++ * @param major Long axis of the touch in display pixels
++ * @return TRUE on success, FALSE on failure
++ */
++gboolean
++fingerprint_hidl_finger_down(BiomFingerprintHidl *hidl, gint32 x, gint32 y,
++                             gfloat minor, gfloat major);
++
++/**
++ * Pass on that the finger has left an under-display sensor
++ * @param hidl The HIDL instance
++ * @return TRUE on success, FALSE on failure
++ */
++gboolean
++fingerprint_hidl_finger_up(BiomFingerprintHidl *hidl);
++
+ /**
+  * Clean up HIDL resources
+  * @param hidl The HIDL instance to clean up
+diff --git a/src/fingerprint_binder_hidl.c b/src/fingerprint_binder_hidl.c
+index eb1ec79..a896ee6 100644
+--- a/src/fingerprint_binder_hidl.c
++++ b/src/fingerprint_binder_hidl.c
+@@ -10,9 +10,12 @@
+ 
+ #define FP_IFACE_PREFIX                  "android.hardware.biometrics.fingerprint@"
+ #define FP_IFACE(x)                      FP_IFACE_PREFIX "2.1::" x
++#define FP_IFACE_2_3(x)                  FP_IFACE_PREFIX "2.3::" x
+ #define FP                               FP_IFACE("IBiometricsFingerprint")
+ #define FP_CLIENT_CALLBACK               FP_IFACE("IBiometricsFingerprintClientCallback")
+ #define FP_SERVICE                       FP "/default"
++#define FP_2_3                           FP_IFACE_2_3("IBiometricsFingerprint")
++#define FP_2_3_SERVICE                   FP_2_3 "/default"
+ 
+ #define HWBINDER_DEVICE                  "/dev/hwbinder"
+ 
+@@ -28,6 +31,10 @@ enum FingerprintFunctions {
+     FP_REMOVE = 8,
+     FP_SET_ACTIVE_GROUP = 9,
+     FP_AUTHENTICATE = 10,
++    /* android.hardware.biometrics.fingerprint@2.3::IBiometricsFingerprint */
++    FP_IS_UDFPS = 11,
++    FP_ON_FINGER_DOWN = 12,
++    FP_ON_FINGER_UP = 13,
+ };
+ 
+ enum FingerprintCallbacks {
+@@ -58,6 +65,7 @@ typedef enum {
+ 
+ struct _BiomFingerprintHidl {
+     GBinderClient* fingerprint_client;
++    GBinderClient* udfps_client; /* @2.3, only for an under-display sensor */
+     GBinderRemoteObject* fingerprint_remote;
+     GBinderLocalObject* fingerprint_callback;
+     Gatekeeper* gatekeeper;
+@@ -453,6 +461,59 @@ fingerprint_hidl_authenticate(BiomFingerprintHidl* self, guint64 operation_id, g
+     gbinder_remote_reply_unref(reply);
+ }
+ 
++/* a call of @2.3::IBiometricsFingerprint, takes over the request */
++static gboolean
++fingerprint_hidl_udfps_call(GBinderClient* client, guint32 code, GBinderLocalRequest* req,
++                            gboolean* result, const char* what)
++{
++    GBinderRemoteReply* reply;
++    GBinderReader reader;
++    int status = GBINDER_STATUS_FAILED;
++    gint32 hidl_status = GBINDER_STATUS_FAILED;
++    gboolean success = FALSE;
++
++    reply = gbinder_client_transact_sync_reply(client, code, req, &status);
++    if (reply && status == GBINDER_STATUS_OK) {
++        gbinder_remote_reply_init_reader(reply, &reader);
++        success = gbinder_reader_read_int32(&reader, &hidl_status) &&
++                  hidl_status == GBINDER_STATUS_OK &&
++                  (!result || gbinder_reader_read_bool(&reader, result));
++    }
++
++    if (!success)
++        g_warning("%s failed: %d, %d", what, status, hidl_status);
++
++    gbinder_local_request_unref(req);
++    gbinder_remote_reply_unref(reply);
++
++    return success;
++}
++
++static void
++fingerprint_hidl_init_udfps(BiomFingerprintHidl* self)
++{
++    GBinderRemoteObject* remote;
++    GBinderLocalRequest* req;
++    GBinderWriter writer;
++    gboolean is_udfps = FALSE;
++
++    remote = gbinder_servicemanager_get_service_sync(self->sm, FP_2_3_SERVICE, NULL);
++    if (!remote)
++        return;
++
++    self->udfps_client = gbinder_client_new(remote, FP_2_3);
++    if (!self->udfps_client)
++        return;
++
++    /* isUdfps(uint32_t sensorId) generates (bool isUdfps); */
++    req = gbinder_client_new_request(self->udfps_client);
++    gbinder_local_request_init_writer(req, &writer);
++    gbinder_writer_append_int32(&writer, 0);
++    if (!fingerprint_hidl_udfps_call(self->udfps_client, FP_IS_UDFPS, req,
++                                     &is_udfps, "isUdfps") || !is_udfps)
++        g_clear_pointer(&self->udfps_client, gbinder_client_unref);
++}
++
+ static int
+ fingerprint_hidl_callback_handle_enroll_result(BiomFingerprintHidl* self, GBinderReader* reader)
+ {
+@@ -709,6 +770,7 @@ fingerprint_hidl_init(const FingerprintHidlCallbacks* callbacks, gpointer user_d
+ 
+     self->available = TRUE;
+ 
++    fingerprint_hidl_init_udfps(self);
+     self->device_id = fingerprint_hidl_set_notify(self);
+     g_debug("Fingerprint HIDL initialization complete, device ID: %" G_GUINT64_FORMAT, self->device_id);
+ 
+@@ -723,6 +785,8 @@ fingerprint_hidl_cleanup(BiomFingerprintHidl* self)
+ 
+     g_debug("Cleaning up fingerprint HIDL interface");
+ 
++    g_clear_pointer(&self->udfps_client, gbinder_client_unref);
++
+     if (self->fingerprint_client) {
+         gbinder_client_unref(self->fingerprint_client);
+         self->fingerprint_client = NULL;
+@@ -845,3 +909,43 @@ fingerprint_hidl_remove_fingerprint(BiomFingerprintHidl* self, guint32 finger_id
+     fingerprint_hidl_remove(self, 0 /* gid */, finger_id);
+     return TRUE;
+ }
++
++FingerprintSensorType
++fingerprint_hidl_get_sensor_type(const BiomFingerprintHidl* self)
++{
++    /* the HAL does not tell which kind, Android takes it for optical too */
++    return (self && self->udfps_client) ? SENSOR_UNDER_SCREEN_OPTICAL : SENSOR_UNKNOWN;
++}
++
++gboolean
++fingerprint_hidl_finger_down(BiomFingerprintHidl* self, gint32 x, gint32 y,
++                             gfloat minor, gfloat major)
++{
++    GBinderLocalRequest* req;
++    GBinderWriter writer;
++
++    if (!self || !self->udfps_client || x < 0 || y < 0)
++        return FALSE;
++
++    /* onFingerDown(uint32_t x, uint32_t y, float minor, float major); */
++    req = gbinder_client_new_request(self->udfps_client);
++    gbinder_local_request_init_writer(req, &writer);
++    gbinder_writer_append_int32(&writer, (guint32)x);
++    gbinder_writer_append_int32(&writer, (guint32)y);
++    gbinder_writer_append_float(&writer, minor);
++    gbinder_writer_append_float(&writer, major);
++    return fingerprint_hidl_udfps_call(self->udfps_client, FP_ON_FINGER_DOWN, req,
++                                       NULL, "onFingerDown");
++}
++
++gboolean
++fingerprint_hidl_finger_up(BiomFingerprintHidl* self)
++{
++    if (!self || !self->udfps_client)
++        return FALSE;
++
++    /* onFingerUp(); */
++    return fingerprint_hidl_udfps_call(self->udfps_client, FP_ON_FINGER_UP,
++                                       gbinder_client_new_request(self->udfps_client),
++                                       NULL, "onFingerUp");
++}
+diff --git a/src/fingerprint_hidl_backend.c b/src/fingerprint_hidl_backend.c
+index 0029cc0..ccc90fc 100644
+--- a/src/fingerprint_hidl_backend.c
++++ b/src/fingerprint_hidl_backend.c
+@@ -102,14 +102,14 @@ hidl_remove_fingerprint(FingerprintBackend *self, guint32 finger_id)
+     return data && data->hidl && fingerprint_hidl_remove_fingerprint(data->hidl, finger_id);
+ }
+ 
+-/* under-display sensors are not supported with HIDL */
+ static FingerprintSensorType
+ hidl_get_sensor_type(FingerprintBackend *self)
+ {
+-    (void) self;
+-    return SENSOR_UNKNOWN;
++    FingerprintHidlData *data = (FingerprintHidlData *)self->impl_data;
++    return (data && data->hidl) ? fingerprint_hidl_get_sensor_type(data->hidl) : SENSOR_UNKNOWN;
+ }
+ 
++/* HIDL does not tell, the client has to know it for the device */
+ static gboolean
+ hidl_get_sensor_location(FingerprintBackend *self, gint32 *x, gint32 *y, gint32 *radius)
+ {
+@@ -123,26 +123,22 @@ hidl_get_sensor_location(FingerprintBackend *self, gint32 *x, gint32 *y, gint32
+ static gboolean
+ hidl_finger_down(FingerprintBackend *self, gint32 x, gint32 y, gfloat minor, gfloat major)
+ {
+-    (void) self;
+-    (void) x;
+-    (void) y;
+-    (void) minor;
+-    (void) major;
+-    return FALSE;
++    FingerprintHidlData *data = (FingerprintHidlData *)self->impl_data;
++    return data && data->hidl && fingerprint_hidl_finger_down(data->hidl, x, y, minor, major);
+ }
+ 
++/* HIDL has no such call, the HAL starts on onFingerDown */
+ static gboolean
+ hidl_sensor_is_illuminated(FingerprintBackend *self)
+ {
+-    (void) self;
+-    return FALSE;
++    return hidl_get_sensor_type(self) == SENSOR_UNDER_SCREEN_OPTICAL;
+ }
+ 
+ static gboolean
+ hidl_finger_up(FingerprintBackend *self)
+ {
+-    (void) self;
+-    return FALSE;
++    FingerprintHidlData *data = (FingerprintHidlData *)self->impl_data;
++    return data && data->hidl && fingerprint_hidl_finger_up(data->hidl);
+ }
+ 
+ static void

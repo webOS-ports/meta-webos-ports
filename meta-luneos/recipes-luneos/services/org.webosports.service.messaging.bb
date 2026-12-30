@@ -10,7 +10,13 @@ inherit webos_filesystem_paths
 
 PE = "4"
 PV = "0.1.0+git"
-SRCREV = "3344f0e6240dd7b74d63ee92769dea38e62d55b8"
+# Temporary override: Teams rooms-ordering (lastMessageTimestamp + backfill),
+# webOS-ports/org.webosports.messaging PR for herrie/threader-channel-time-max
+# (adds, on top of herrie/teams-room-order, taking the max when carrying a
+# channel's time to its imchannel). Drop the branch override and move SRCREV to
+# the merge commit once merged.
+WEBOS_GIT_PARAM_BRANCH = "herrie/threader-channel-time-max"
+SRCREV = "8c91596d86aba7b63cf8f32dda6ab2845ec0e2b0"
 
 WEBOS_REPO_NAME = "org.webosports.messaging"
 

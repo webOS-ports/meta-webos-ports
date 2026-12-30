@@ -1,0 +1,164 @@
+From ecc02683132dbd11c2bdcb2f13a409cfcf05c4b5 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 26 Dec 2026 18:43:40 +0100
+Subject: [PATCH] webOS: thread 1:1 chats as people and order Rooms by server
+ last-activity
+
+Two webOS Servers/Rooms fixes that depend on data the conversation list already
+carries but the plug-in dropped.
+
+1:1 chats as person conversations (not Rooms). teams_get_friend_list_teams_cb
+only treated a chat as a 1:1 when the server set isOneOnOne, which it does not do
+for every de-facto 1:1; the rest became blist chats and surfaced in the Rooms
+tab, never in the main conversations list, so a person could not be found there.
+Classify by MEMBER COUNT instead: a non-meeting chat with exactly one participant
+besides ourselves is a 1:1, modelled as a buddy exactly like the
+discord/telegram/whatsapp DMs, so its messages route through the IM path and it
+threads as a person conversation. A stale blist chat left by an earlier sync for
+such an id is removed so it stops showing as a Room.
+
+Rooms ordered by recency. teams_got_all_convs already parses each conversation's
+lastMessage.composetime -- the one server-side last-activity time available for
+every chat, including the ~95% whose history we never pull locally -- but only
+used it to decide whether to fetch history. Stamp it onto the blist chat node as
+the "last_activity" int setting so the host (imlibpurpleservice
+enumerateServersChannels) can order the Rooms list by it instead of by the
+meaningless sync "position". Only group chats are blist chats (1:1s are buddies),
+so a NULL lookup is expected and skipped.
+
+teams_find_chat() is promoted to teams_contacts.h so teams_messages.c can reach it.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Inappropriate [webOS specific]
+---
+ teams_contacts.c | 58 +++++++++++++++++++++++++++---------------------
+ teams_contacts.h |  2 ++
+ teams_messages.c | 15 +++++++++++++
+ 3 files changed, 50 insertions(+), 25 deletions(-)
+
+diff --git a/teams_contacts.c b/teams_contacts.c
+index 770af67..252a7bd 100644
+--- a/teams_contacts.c
++++ b/teams_contacts.c
+@@ -2819,49 +2819,57 @@ teams_get_friend_list_teams_cb(TeamsAccount *sa, JsonNode *node, gpointer user_d
+ 			}
+ 		}
+ 		
+-		if (is_one_on_one) {
+-			JsonArray *members = json_object_get_array_member(chat, "members");
+-			guint members_len = json_array_get_length(members);
+-			if (members_len < 1) continue;
+-			JsonObject *member = json_array_get_object_element(members, 0);
+-			const gchar *mri = json_object_get_string_member(member, "mri");
+-			if (mri == NULL) continue;
+-			const gchar *buddyid = teams_strip_user_prefix(mri);
+-			
+-			if (teams_is_user_self(sa, buddyid)) {
+-				// There were two in the bed and the little one said....
+-				if (members_len < 2) {
+-					// ... goodnight!
+-					continue;
+-				}
+-				member = json_array_get_object_element(members, 1);
+-				if (member == NULL) {
+-					continue;
+-				}
+-				mri = json_object_get_string_member(member, "mri");
+-				if (mri == NULL) continue;
+-				buddyid = teams_strip_user_prefix(mri);
++		// webOS: the reliable 1:1 signal is the MEMBER COUNT, not the server's isOneOnOne flag
++		// (which it does not set for every de-facto 1:1) and never the title (a comma in a name
++		// is not a group). Count the participants besides ourselves: a non-meeting chat with
++		// exactly one other member is a 1:1. Model those as buddies, like the discord/telegram/
++		// whatsapp DMs, so they thread as a person conversation and appear in the main
++		// conversations list instead of being buried in the Rooms tab.
++		JsonArray *dm_members = json_object_get_array_member(chat, "members");
++		guint dm_members_len = dm_members ? json_array_get_length(dm_members) : 0;
++		guint dm_other_count = 0, dm_i;
++		const gchar *dm_other_mri = NULL;
++		for (dm_i = 0; dm_i < dm_members_len; dm_i++) {
++			JsonObject *dm_m = json_array_get_object_element(dm_members, dm_i);
++			const gchar *dm_mmri = dm_m ? json_object_get_string_member(dm_m, "mri") : NULL;
++			const gchar *dm_mid = dm_mmri ? teams_strip_user_prefix(dm_mmri) : NULL;
++			if (dm_mid != NULL && *dm_mid != '\0' && !teams_is_user_self(sa, dm_mid)) {
++				dm_other_count++;
++				if (dm_other_mri == NULL)
++					dm_other_mri = dm_mid;
+ 			}
++		}
++
++		gboolean treat_as_dm = is_one_on_one || (!TEAMS_CHAT_IS_MEETING(id) && dm_other_count == 1);
+ 
++		if (treat_as_dm) {
++			const gchar *buddyid = dm_other_mri;
+ 			if (!buddyid || !*buddyid) continue;
+ 
+ 			users_to_fetch = g_slist_prepend(users_to_fetch, g_strdup(buddyid));
+ 			users_to_subscribe = g_slist_prepend(users_to_subscribe, g_strdup(buddyid));
+-			
++
+ 			//Create an array of one to one mappings for IMs
+ 			if (!g_hash_table_contains(sa->buddy_to_chat_lookup, buddyid)) {
+ 				// If we already have a buddy -> chat mapping, then it's probably more valid than the new one we're trying to add
+ 				g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(buddyid), g_strdup(id));
+ 			}
+ 			g_hash_table_insert(sa->chat_to_buddy_lookup, g_strdup(id), g_strdup(buddyid));
+-			
++
+ 			buddy = purple_blist_find_buddy(sa->account, buddyid);
+ 			if (!buddy)
+ 			{
+ 				buddy = purple_buddy_new(sa->account, buddyid, NULL);
+ 				purple_blist_add_buddy(buddy, NULL, group, NULL);
+ 			}
+-			
++
++			// If an earlier sync (or an older build) had added this 1:1 as a blist chat it would
++			// still surface as a Room. Remove it now that it is a person conversation; its
++			// messages route through the IM path via the chat_to_buddy_lookup entry above.
++			PurpleChat *stale = teams_find_chat(sa->account, id);
++			if (stale != NULL)
++				purple_blist_remove_chat(stale);
++
+ 		} else {
+ 			const gchar *title = json_object_get_string_member(chat, "title");
+ 			PurpleChat *purple_chat = teams_find_chat(sa->account, id);
+diff --git a/teams_contacts.h b/teams_contacts.h
+index 4412326..c5c8931 100644
+--- a/teams_contacts.h
++++ b/teams_contacts.h
+@@ -61,6 +61,8 @@ void teams_received_contacts(TeamsAccount *sa, PurpleXmlNode *contacts);
+ void teams_get_friend_profiles(TeamsAccount *sa, GSList *contacts);
+ void teams_get_friend_profile(TeamsAccount *sa, const gchar *who);
+ 
++PurpleChat *teams_find_chat(PurpleAccount *account, const char *id);
++
+ gboolean teams_get_friend_list(TeamsAccount *sa);
+ void teams_get_mt_beta_contacts(TeamsAccount *sa);
+ #ifdef ENABLE_TEAMS_PERSONAL
+diff --git a/teams_messages.c b/teams_messages.c
+index 41185e3..017998d 100644
+--- a/teams_messages.c
++++ b/teams_messages.c
+@@ -2987,6 +2987,21 @@ teams_got_all_convs(TeamsAccount *sa, JsonNode *node, gpointer user_data)
+ 			// Check if it's a one-to-one before we fetch history
+ 			process_conversation_resource(sa, conversation);
+ 			
++			// webOS Servers/Rooms ordering: the conversations list is the only place that
++			// carries a server-side last-activity time for EVERY chat, including the many whose
++			// history we never pull locally. Stamp it onto the blist chat node so the host
++			// (imlibpurpleservice enumerateServersChannels) can order the Rooms list by recency
++			// instead of by the meaningless sync "position". Only group chats are blist chats --
++			// 1:1s are buddies and order by their messages' threads -- so a NULL here is fine.
++			if (composetimestamp > 0) {
++				PurpleChat *bchat = teams_find_chat(sa->account, id);
++				if (bchat != NULL) {
++					PurpleBlistNode *bnode = PURPLE_BLIST_NODE(bchat);
++					if (composetimestamp > purple_blist_node_get_int(bnode, "last_activity"))
++						purple_blist_node_set_int(bnode, "last_activity", composetimestamp);
++				}
++			}
++			
+ 			// >=: the cursor is in whole seconds, so another message can share its second.
+ 			// The history request starts at the cursor's second, and the dedup in
+ 			// process_message_resource() drops what was already shown.

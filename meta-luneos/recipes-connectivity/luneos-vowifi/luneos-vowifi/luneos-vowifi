@@ -25,6 +25,12 @@
 # - While held down with Wi-Fi and a SIM there (and no back-off running),
 #   /run/luneos-vowifi/pending exists: luneos-imsd, with the ePDG first,
 #   then de-registers over LTE, deactivates the LTE IMS PDN and lets go.
+# - /run/luneos-vowifi/modem names the oFono modem whose SIM the tunnel is
+#   (to be) made for, from the first tick with a ready SIM on. There is one
+#   tunnel, whatever the number of SIMs: on a dual-SIM phone only that
+#   modem's IMS may use it, hold it down or ask for a handover. Both slots
+#   of a Pixel 6a took it for theirs, and the one with IMS on LTE held it
+#   down under the one registering over it (29 Dec 2026).
 # - A failed attempt backs off (1 min doubling to 1 h). An ePDG that rejects
 #   with a back-off timer (TS 24.302 BACKOFF_TIMER) is honoured.
 #
@@ -79,6 +85,7 @@ ACCESS = PRIVATE + "/access.env"
 RUN_GROUP = "radio"
 HOLD = RUN + "/hold"
 PENDING = RUN + "/pending"
+MODEM = RUN + "/modem"
 RESTART = RUN + "/restart"
 PROC_COMM = "/proc/%d/comm"
 HANDOVER = RUN + "/handover"
@@ -153,8 +160,28 @@ def call(dest, path, iface, method, sig=None, args=None, timeout=10000):
         return None
 
 
+def voice_modem():
+    """The modem oFono makes calls on by default, on a phone with two SIMs.
+
+    org.nemomobile.ofono.ModemManager is the binder and RIL plugins' slot
+    manager; GetAll answers (version, available, enabled, data SIM, voice
+    SIM, data modem, voice modem, ...). None where there is no such thing.
+    """
+    r = call("org.ofono", "/", "org.nemomobile.ofono.ModemManager", "GetAll")
+    try:
+        path = r[6]
+    except (TypeError, IndexError):
+        return None
+    return path if isinstance(path, str) and path else None
+
+
 def sim_state():
-    """(modem path, imsi, mcc, mnc) of the first modem with a ready SIM.
+    """(modem path, imsi, mcc, mnc) of the modem the tunnel is for.
+
+    With SIMs ready in more than one: the one calls are made on by
+    default, else the first by path. Not the first that oFono lists: on a
+    Pixel 6a that was /ril_1 after one start of ofonod and /ril_0 after
+    another (29 Dec 2026).
 
     A powered modem will do, online or not: in airplane mode the radio is
     off (Online false) but the SIM still answers, and EAP-AKA through oFono
@@ -163,7 +190,8 @@ def sim_state():
     r = call("org.ofono", "/", "org.ofono.Manager", "GetModems", "(a(oa{sv}))")
     if not r:
         return None
-    for path, props in r[0]:
+    voice = voice_modem()
+    for path, props in sorted(r[0], key=lambda m: (m[0] != voice, m[0])):
         if not props.get("Powered"):
             continue
         sim = call("org.ofono", path, "org.ofono.SimManager", "GetProperties", "(a{sv})")
@@ -504,6 +532,7 @@ class VoWiFi:
         self.wake_in = None         # wake_in(seconds): have tick() run again then
         self.wake_for = None        # the next_try/MIN_INTERVAL deadline a wake is set for
         self.pending = None         # PENDING as last written; None: not yet
+        self.modem = None           # MODEM as last written; None: not yet
         self.restart_wait = RESTART_WAIT
         self.restarted_at = None    # the last restart luneos-imsd asked for
         self.xfrm_dev = None        # modem mode: the Wi-Fi ipsec42 is on
@@ -527,6 +556,28 @@ class VoWiFi:
             log("pending: %s" % e)
             return
         self.pending = on
+
+    def set_modem(self, path):
+        """Tell the IMS clients which modem's SIM the tunnel is for.
+
+        Kept while the SIM is missing: the tunnel may still be up for it,
+        and a file that comes and goes would have each slot take the
+        tunnel for its own in between.
+        """
+        if path == self.modem:
+            return
+        try:
+            make_run()
+            tmp = MODEM + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(path + "\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, MODEM)
+        except OSError as e:
+            log("modem: %s" % e)
+            return
+        log("the tunnel is for the SIM in %s" % path)
+        self.modem = path
 
     def tunnel_established(self):
         p = run("swanctl", "--list-sas", "--ike", CONN, quiet=True)
@@ -608,6 +659,9 @@ class VoWiFi:
 
     def tick(self):
         sim, wifi = sim_state(), wifi_state()
+        if sim:
+            # before anything is decided: a slot that holds must know first
+            self.set_modem(sim[0])
         if not wifi:
             # nothing to keep: the tunnel cannot outlive the Wi-Fi it runs over
             self.sim_lost_at = None

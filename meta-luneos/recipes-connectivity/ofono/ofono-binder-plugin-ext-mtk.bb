@@ -16,15 +16,16 @@ inherit pkgconfig
 COMPATIBLE_MACHINE = "^halium$"
 
 # luneos: the stack proposed to FuriLabs (their #4 to #11) on top of their
-# forky branch, which has the UBports work of #3 since they rebuilt it. It is
-# the same commit as pr/08-hidl-1x-2x-readme, the branch of FuriLabs #11, but
-# that one is rebased whenever the pull requests are. When luneos is rebased
-# too, bump SRCREV with it: a commit on no branch can't be fetched.
+# forky branch, which has the UBports work of #3 since they rebuilt it, plus
+# what isn't proposed yet: the Wi-Fi IPv6 address and its gateway for the
+# modem, and setWfcConfig. pr/08-hidl-1x-2x-readme, the branch of FuriLabs
+# #11, is rebased whenever the pull requests are. When luneos is rebased too,
+# bump SRCREV with it: a commit on no branch can't be fetched.
 SRC_URI = "git://github.com/Herrie82/ofono-binder-plugin-ext-mtk.git;branch=luneos;protocol=https"
-SRCREV = "e01c34a5785f85b8b5251fd156d1e2893eea2785"
+SRCREV = "33886cd25afdf3ae8a312246780bff29f5c674d0"
 
 PV = "1.2.3+git"
-PR = "r4"
+PR = "r5"
 
 CFLAGS += "--sysroot=${RECIPE_SYSROOT} "
 LDFLAGS += "--sysroot=${RECIPE_SYSROOT} "

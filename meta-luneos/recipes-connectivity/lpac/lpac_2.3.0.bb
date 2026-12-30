@@ -12,6 +12,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 
 SRC_URI = "git://github.com/estkme-group/lpac.git;branch=main;protocol=https \
            file://0001-driver-apdu-add-ofono-backend.patch \
+           file://0002-profile-download-don-t-reject-the-profile-when-lpac-fails.patch \
 "
 
 PV = "2.3.0"

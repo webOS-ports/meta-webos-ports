@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 12 Nov 2026 12:18:02 +0100
+Subject: [PATCH] [gbinder] Release the autorelease callbacks once they have
+ fired.
+
+gbinder_servicemanager_get_service_sync() and gbinder_config_get()
+schedule an idle callback to release what they return. The callbacks
+cleared the pointer to themselves but never dropped the reference
+returned by gbinder_idle_callback_schedule_new(). With the default
+GLib event loop that leaks a GSource for each get_service_sync() batch
+in long running clients, and one for each configuration reload.
+
+Drop the reference in the callbacks, the way
+gbinder_idle_callback_invoke_later() already does.
+
+The tests use a new event loop integration which counts live callbacks.
+The existing LeakSanitizer runs didn't report this leak.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Submitted [https://github.com/mer-hybris/libgbinder/pull/181]
+---
+ src/gbinder_config.c                           |   3 +
+ src/gbinder_servicemanager.c                   |   2 +
+ unit/common/test_common.h                      |  14 ++
+ unit/common/test_main.c                        | 193 +++++++++++++++++++++++++
+ unit/unit_config/unit_config.c                 |  44 ++++++
+ unit/unit_servicemanager/unit_servicemanager.c |  52 +++++++
+ 6 files changed, 308 insertions(+)
+
+diff --git a/src/gbinder_config.c b/src/gbinder_config.c
+index a7f4cae..d507cf9 100644
+--- a/src/gbinder_config.c
++++ b/src/gbinder_config.c
+@@ -381,6 +381,9 @@ gbinder_config_autorelease_cb(
+     gpointer data)
+ {
+     GASSERT(gbinder_config_keyfile == data);
++    /* The callback has fired, drop the reference held by us */
++    gbinder_idle_callback_unref(gbinder_config_autorelease);
++    gbinder_config_autorelease = NULL;
+     gbinder_config_keyfile = NULL;
+     g_key_file_unref(data);
+ }
+diff --git a/src/gbinder_servicemanager.c b/src/gbinder_servicemanager.c
+index 4c6c774..bf29de8 100644
+--- a/src/gbinder_servicemanager.c
++++ b/src/gbinder_servicemanager.c
+@@ -449,6 +449,8 @@ gbinder_servicemanager_autorelease_cb(
+     GBinderServiceManagerPriv* priv = self->priv;
+     GSList* list = priv->autorelease;
+ 
++    /* The callback has fired, drop the reference held by priv */
++    gbinder_idle_callback_unref(priv->autorelease_cb);
+     priv->autorelease_cb = NULL;
+     priv->autorelease = NULL;
+     g_slist_free_full(list, g_object_unref);
+diff --git a/unit/common/test_common.h b/unit/common/test_common.h
+index 990c70e..3bf9cdb 100644
+--- a/unit/common/test_common.h
++++ b/unit/common/test_common.h
+@@ -97,6 +97,20 @@ test_run_in_context_param(
+     GTestDataFunc func,
+     gconstpointer param);
+ 
++/*
++ * Event loop integration which counts live callbacks, i.e. the ones
++ * created and not unreferenced yet. A scheduled callback holds a
++ * reference until it has been invoked or cancelled, just like the
++ * default GLib implementation does.
++ */
++void
++test_eventloop_counting_set(
++    void);
++
++int
++test_eventloop_counting_callbacks(
++    void);
++
+ #define TEST_TIMEOUT_SEC (20)
+ 
+ /* Helper macros */
+diff --git a/unit/common/test_main.c b/unit/common/test_main.c
+index f94a875..6d532b7 100644
+--- a/unit/common/test_main.c
++++ b/unit/common/test_main.c
+@@ -32,6 +32,7 @@
+ #include "test_common.h"
+ 
+ #include "gbinder_config.h"
++#include "gbinder_eventloop.h"
+ #include "gbinder_rpc_protocol.h"
+ 
+ #include <gutil_log.h>
+@@ -179,6 +180,198 @@ test_run(
+     }
+ }
+ 
++/*==========================================================================*
++ * Event loop integration counting live callbacks
++ *==========================================================================*/
++
++typedef struct test_counting_timeout {
++    GBinderEventLoopTimeout timeout;
++    GSourceFunc func;
++    gpointer data;
++    guint id;
++} TestCountingTimeout;
++
++typedef struct test_counting_callback {
++    GBinderEventLoopCallback cb;
++    gint refcount;
++    guint id;
++    GBinderEventLoopCallbackFunc func;
++    gpointer data;
++    GDestroyNotify finalize;
++} TestCountingCallback;
++
++static const GBinderEventLoopIntegration test_counting_eventloop;
++static gint test_counting_callbacks = 0;
++G_LOCK_DEFINE_STATIC(test_counting);
++
++static
++gboolean
++test_counting_timeout_proc(
++    gpointer user_data)
++{
++    TestCountingTimeout* t = user_data;
++
++    return t->func(t->data);
++}
++
++static
++GBinderEventLoopTimeout*
++test_counting_timeout_add(
++    guint interval,
++    GSourceFunc func,
++    gpointer data)
++{
++    TestCountingTimeout* t = g_new0(TestCountingTimeout, 1);
++
++    t->timeout.eventloop = &test_counting_eventloop;
++    t->func = func;
++    t->data = data;
++    t->id = g_timeout_add_full(G_PRIORITY_DEFAULT, interval,
++        test_counting_timeout_proc, t, g_free);
++    return &t->timeout;
++}
++
++static
++void
++test_counting_timeout_remove(
++    GBinderEventLoopTimeout* timeout)
++{
++    g_source_remove(((TestCountingTimeout*)timeout)->id);
++}
++
++static
++GBinderEventLoopCallback*
++test_counting_callback_new(
++    GBinderEventLoopCallbackFunc func,
++    gpointer data,
++    GDestroyNotify finalize)
++{
++    TestCountingCallback* c = g_new0(TestCountingCallback, 1);
++
++    c->cb.eventloop = &test_counting_eventloop;
++    c->refcount = 1;
++    c->func = func;
++    c->data = data;
++    c->finalize = finalize;
++    g_atomic_int_inc(&test_counting_callbacks);
++    return &c->cb;
++}
++
++static
++void
++test_counting_callback_ref(
++    GBinderEventLoopCallback* cb)
++{
++    g_atomic_int_inc(&((TestCountingCallback*)cb)->refcount);
++}
++
++static
++void
++test_counting_callback_unref(
++    GBinderEventLoopCallback* cb)
++{
++    TestCountingCallback* c = (TestCountingCallback*)cb;
++
++    if (g_atomic_int_dec_and_test(&c->refcount)) {
++        /* Pending callbacks hold a reference, so this one isn't pending */
++        if (c->finalize) {
++            c->finalize(c->data);
++        }
++        g_free(c);
++        g_atomic_int_add(&test_counting_callbacks, -1);
++    }
++}
++
++static
++gboolean
++test_counting_callback_proc(
++    gpointer user_data)
++{
++    TestCountingCallback* c = user_data;
++
++    G_LOCK(test_counting);
++    c->id = 0;
++    G_UNLOCK(test_counting);
++    c->func(c->data);
++    return G_SOURCE_REMOVE;
++}
++
++static
++void
++test_counting_callback_pending_done(
++    gpointer user_data)
++{
++    /* GLib calls this after the dispatch (if any) has completed */
++    test_counting_callback_unref(user_data);
++}
++
++static
++void
++test_counting_callback_schedule(
++    GBinderEventLoopCallback* cb)
++{
++    TestCountingCallback* c = (TestCountingCallback*)cb;
++
++    G_LOCK(test_counting);
++    if (!c->id) {
++        test_counting_callback_ref(cb);
++        c->id = g_idle_add_full(G_PRIORITY_DEFAULT,
++            test_counting_callback_proc, c,
++            test_counting_callback_pending_done);
++    }
++    G_UNLOCK(test_counting);
++}
++
++static
++void
++test_counting_callback_cancel(
++    GBinderEventLoopCallback* cb)
++{
++    TestCountingCallback* c = (TestCountingCallback*)cb;
++    guint id;
++
++    G_LOCK(test_counting);
++    id = c->id;
++    c->id = 0;
++    G_UNLOCK(test_counting);
++    if (id) {
++        /* The pending reference goes with the source */
++        g_source_remove(id);
++    }
++}
++
++static
++void
++test_counting_cleanup(
++    void)
++{
++}
++
++static const GBinderEventLoopIntegration test_counting_eventloop = {
++    test_counting_timeout_add,
++    test_counting_timeout_remove,
++    test_counting_callback_new,
++    test_counting_callback_ref,
++    test_counting_callback_unref,
++    test_counting_callback_schedule,
++    test_counting_callback_cancel,
++    test_counting_cleanup
++};
++
++void
++test_eventloop_counting_set(
++    void)
++{
++    gbinder_eventloop_set(&test_counting_eventloop);
++}
++
++int
++test_eventloop_counting_callbacks(
++    void)
++{
++    return g_atomic_int_get(&test_counting_callbacks);
++}
++
+ void
+ test_init(
+     TestOpt* opt,
+diff --git a/unit/unit_config/unit_config.c b/unit/unit_config/unit_config.c
+index 9f526b7..e593a93 100644
+--- a/unit/unit_config/unit_config.c
++++ b/unit/unit_config/unit_config.c
+@@ -33,6 +33,7 @@
+ #include "test_common.h"
+ 
+ #include "gbinder_config.h"
++#include "gbinder_eventloop.h"
+ 
+ #include <gutil_strv.h>
+ #include <gutil_log.h>
+@@ -409,6 +410,48 @@ test_autorelease(
+     g_free(dir);
+ }
+ 
++/*==========================================================================*
++ * autorelease_reload
++ *==========================================================================*/
++
++static
++void
++test_autorelease_reload(
++    void)
++{
++    const char* default_file = gbinder_config_file;
++    char* dir = g_dir_make_tmp(TMP_DIR_TEMPLATE, NULL);
++    char* file = g_build_filename(dir, "test.conf", NULL);
++    GMainLoop* loop = g_main_loop_new(NULL, FALSE);
++    static const char config[] = "[Protocol]";
++    int i;
++
++    test_eventloop_counting_set();
++    gbinder_config_exit(); /* Reset the state */
++    g_assert(g_file_set_contents(file, config, -1, NULL));
++    gbinder_config_file = file;
++
++    /* Each load is released when idle, and so is its callback */
++    for (i = 0; i < 2; i++) {
++        g_assert(gbinder_config_get());
++        test_quit_later_n(loop, 2);
++        test_run(&test_opt, loop);
++        g_assert_cmpint(test_eventloop_counting_callbacks(), == ,0);
++    }
++    g_main_loop_unref(loop);
++
++    /* Reset the state again */
++    gbinder_config_exit();
++    gbinder_config_file = default_file;
++    gbinder_eventloop_set(NULL);
++
++    remove(file);
++    g_free(file);
++
++    remove(dir);
++    g_free(dir);
++}
++
+ /*==========================================================================*
+  * Presets
+  *==========================================================================*/
+@@ -570,6 +613,7 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("dirs"), test_dirs);
+     g_test_add_func(TEST_("bad_config"), test_bad_config);
+     g_test_add_func(TEST_("autorelease"), test_autorelease);
++    g_test_add_func(TEST_("autorelease_reload"), test_autorelease_reload);
+     for (i = 0; i < G_N_ELEMENTS(test_presets_data); i++) {
+         const TestPresetsData* test = test_presets_data + i;
+         char* path;
+diff --git a/unit/unit_servicemanager/unit_servicemanager.c b/unit/unit_servicemanager/unit_servicemanager.c
+index 00711e2..38b3d5d 100644
+--- a/unit/unit_servicemanager/unit_servicemanager.c
++++ b/unit/unit_servicemanager/unit_servicemanager.c
+@@ -32,6 +32,7 @@
+ #include "test_binder.h"
+ 
+ #include "gbinder_driver.h"
++#include "gbinder_eventloop.h"
+ #include "gbinder_client_p.h"
+ #include "gbinder_config.h"
+ #include "gbinder_remote_object_p.h"
+@@ -1227,6 +1228,56 @@ test_get(
+     g_main_loop_unref(loop);
+ }
+ 
++/*==========================================================================*
++ * autorelease
++ *==========================================================================*/
++
++static
++void
++test_autorelease(
++    void)
++{
++    const char* dev = GBINDER_DEFAULT_BINDER;
++    GMainLoop* loop = g_main_loop_new(NULL, FALSE);
++    GBinderIpc* ipc;
++    GBinderServiceManager* sm;
++    GBinderLocalObject* obj;
++    int status = -1;
++    TestConfig config;
++
++    /* Every callback must be gone by the end of the test */
++    test_eventloop_counting_set();
++    test_config_init(&config, TMP_DIR_TEMPLATE);
++    ipc = gbinder_ipc_new(dev, NULL);
++    test_setup_ping(ipc);
++    sm = gbinder_servicemanager_new(dev);
++    obj = gbinder_servicemanager_new_local_object(sm, "foo.bar",
++       test_transact_func, NULL);
++    g_assert(gbinder_servicemanager_add_service_sync(sm, "foo", obj) ==
++        GBINDER_STATUS_OK);
++    gbinder_local_object_unref(obj);
++
++    /* The object returned by get_service_sync is released when idle */
++    g_assert(gbinder_servicemanager_get_service_sync(sm, "foo", &status));
++    g_assert_cmpint(status, == ,GBINDER_STATUS_OK);
++    test_quit_later_n(loop, 2);
++    test_run(&test_opt, loop);
++
++    /* And again, after the previous batch has been released */
++    g_assert(gbinder_servicemanager_get_service_sync(sm, "foo", &status));
++    g_assert_cmpint(status, == ,GBINDER_STATUS_OK);
++    test_quit_later_n(loop, 2);
++    test_run(&test_opt, loop);
++
++    gbinder_servicemanager_unref(sm);
++    gbinder_ipc_unref(ipc);
++    test_binder_exit_wait(&test_opt, loop);
++    g_assert_cmpint(test_eventloop_counting_callbacks(), == ,0);
++    gbinder_eventloop_set(NULL);
++    test_config_cleanup(&config);
++    g_main_loop_unref(loop);
++}
++
+ /*==========================================================================*
+  * add
+  *==========================================================================*/
+@@ -1306,6 +1357,7 @@ int main(int argc, char* argv[])
+     g_test_add_func(TEST_("notify"), test_notify);
+     g_test_add_func(TEST_("list"), test_list);
+     g_test_add_func(TEST_("get"), test_get);
++    g_test_add_func(TEST_("autorelease"), test_autorelease);
+     g_test_add_func(TEST_("add"), test_add);
+     test_init(&test_opt, argc, argv);
+     return g_test_run();

@@ -8,7 +8,13 @@ DEPENDS = "jemalloc db8 boost curl libpalmsocket libsandbox pmloglib icu json-c 
 
 PV = "2.0.0-99+git"
 PR = "r1"
-SRCREV = "c3a2ed924c5999060b77eef344338aca9e2f86d1"
+# herrie/eas tip: the single consolidated EAS branch (all mail/PIM/GAL/send/delete/
+# move/attachment/meeting fixes). c3a2ed9 (webOS-OSE merge) is 14 commits behind it
+# and stubs those features. Build from the feature branch until it is merged to
+# webOS-ports/webOS-OSE, at which point SRCREV moves to that merge and the branch
+# override below is dropped.
+WEBOS_GIT_PARAM_BRANCH = "herrie/eas"
+SRCREV = "986d461af2e3bac90dcf8a40c56e83e1e9bf0187"
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/mojomail:"
 

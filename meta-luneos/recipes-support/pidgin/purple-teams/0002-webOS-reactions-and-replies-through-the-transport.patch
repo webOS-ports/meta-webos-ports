@@ -48,21 +48,35 @@ The conversation data keys belong to the webOS transport, so this is
 webOS-only. Making received replies and sending replies work in Pidgin
 would need a different UI hook.
 
+Upstream has since begun to write reactions and reply quotes into the
+conversation as text, for Pidgin. Its code stays as it is; ahead of it,
+teams_ui_takes_data() (libpurple UI "adapter", imlibpurpleservice) takes
+the webOS path: the quote is left for teams_stash_webos_quote(), and
+teams_webos_reactions() hands the reactions on as a set. A message that is
+new to the app and already has a reaction is shown, and its reactions
+follow three seconds later, since the app attaches them to a stored
+message; before, such a message was not shown at all.
+
+The strings kept on the conversation for the transport (webos-msg-id,
+webos-quoted-*) go through teams_webos_stash(), which frees one that no
+write took over; and a message that quotes nothing clears a quote left
+there, so it is not handed the quote of the message before.
+
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
 Upstream-Status: Inappropriate [webOS specific]
 ---
- libteams.c         |  14 ++
+ libteams.c         |  14 +
  libteams.h         |  12 +
  teams_connection.c |   4 +-
- teams_messages.c   | 605 ++++++++++++++++++++++++++++++++++++++++-----
+ teams_messages.c   | 641 ++++++++++++++++++++++++++++++++++++++++++++-
  teams_messages.h   |   5 +
- 5 files changed, 578 insertions(+), 62 deletions(-)
+ 5 files changed, 663 insertions(+), 13 deletions(-)
 
 diff --git a/libteams.c b/libteams.c
-index ef8d407..14f34bb 100644
+index 63b2d8b..f0724ba 100644
 --- a/libteams.c
 +++ b/libteams.c
-@@ -494,6 +494,7 @@ static gulong conversation_updated_title_signal = 0;
+@@ -496,6 +496,7 @@ static gulong conversation_updated_title_signal = 0;
  static gulong chat_conversation_typing_signal = 0;
  static gulong im_conversation_created_signal = 0;
  static gulong im_conversation_deleting_signal = 0;
@@ -70,7 +84,7 @@ index ef8d407..14f34bb 100644
  
  static void
  teams_conversation_updated_title(PurpleConversation *conv, PurpleConversationUpdateType type)
-@@ -719,6 +720,7 @@ teams_login(PurpleAccount *account)
+@@ -721,6 +722,7 @@ teams_login(PurpleAccount *account)
  	sa->cookie_jar = purple_http_cookie_jar_new();
  	sa->sent_messages_hash = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
  	sa->received_messages_hash = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -78,7 +92,7 @@ index ef8d407..14f34bb 100644
  	sa->buddy_to_chat_lookup = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
  	sa->chat_to_buddy_lookup = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
  	sa->calendar_reminder_timeouts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-@@ -788,6 +790,17 @@ teams_login(PurpleAccount *account)
+@@ -790,6 +792,17 @@ teams_login(PurpleAccount *account)
  	if (!im_conversation_deleting_signal) {
  		im_conversation_deleting_signal = purple_signal_connect(purple_conversations_get_handle(), "deleting-conversation", purple_connection_get_protocol(pc), PURPLE_CALLBACK(teams_im_conversation_deleting), NULL);
  	}
@@ -96,7 +110,7 @@ index ef8d407..14f34bb 100644
  	// Setup callbacks for the preferences.
  	// handle = purple_proxy_get_handle();
  	// purple_prefs_connect_callback(handle, "/purple/proxy/type", proxy_pref_cb, NULL);
-@@ -881,6 +894,7 @@ teams_close(PurpleConnection *pc)
+@@ -883,6 +896,7 @@ teams_close(PurpleConnection *pc)
  	
  	g_hash_table_destroy(sa->sent_messages_hash);
  	g_hash_table_destroy(sa->received_messages_hash);
@@ -105,7 +119,7 @@ index ef8d407..14f34bb 100644
  	g_hash_table_destroy(sa->chat_to_buddy_lookup);
  	g_hash_table_destroy(sa->calendar_reminder_timeouts);
 diff --git a/libteams.h b/libteams.h
-index f436d06..0e714ab 100644
+index d6c7acf..4538e86 100644
 --- a/libteams.h
 +++ b/libteams.h
 @@ -142,6 +142,15 @@
@@ -135,10 +149,10 @@ index f436d06..0e714ab 100644
  	gboolean poll_in_flight; /* a poll's conversations fetch is outstanding; skip overlapping ticks */
  	guint watchdog_timeout;
 diff --git a/teams_connection.c b/teams_connection.c
-index 7be6ab3..5379260 100644
+index acf4b45..e803fea 100644
 --- a/teams_connection.c
 +++ b/teams_connection.c
-@@ -111,7 +111,9 @@ TeamsConnection *teams_post_or_get_with_error(TeamsAccount *sa, TeamsMethod meth
+@@ -235,7 +235,9 @@ TeamsConnection *teams_post_or_get_with_error(TeamsAccount *sa, TeamsMethod meth
  	purple_http_request_set_timeout(request, 120);
  	purple_http_request_set_max_len(request, -1);
  	
@@ -150,11 +164,39 @@ index 7be6ab3..5379260 100644
  			purple_http_request_header_set(request, "Content-Type", "application/json"); // hax
  		} else {
 diff --git a/teams_messages.c b/teams_messages.c
-index ddb4eaf..d7bcfc5 100644
+index 0e520b2..9af7787 100644
 --- a/teams_messages.c
 +++ b/teams_messages.c
-@@ -463,6 +463,314 @@ teams_parse_media_call_recording_content(const gchar *content)
- 	return html;
+@@ -28,6 +28,15 @@
+ #include "teams_quote.h"
+ #include "util.h"
+ 
++/* webOS: imlibpurpleservice (its libpurple UI is "adapter") hands reactions, reply quotes and
++ * pictures to the Messaging app as data. What is written into the conversation as text or as a
++ * picture from libpurple's image store, for Pidgin to show, is left out for it. */
++static gboolean
++teams_ui_takes_data(void)
++{
++	return purple_strequal(purple_core_get_ui(), "adapter");
++}
++
+ /* The emoji for the reactions the Teams clients offer by default. Any other
+  * key is shown as ":key:", as before. */
+ static gchar *
+@@ -604,6 +613,11 @@ teams_quote_name_for(const gchar *mri, gpointer user_data)
+ static gchar *
+ teams_format_quotes(TeamsAccount *sa, PurpleChatConversation *chatconv, JsonObject *resource, const gchar *from, gchar *html)
+ {
++	/* webOS: the quote stays as Teams sent it, teams_stash_webos_quote() hands it on */
++	if (teams_ui_takes_data()) {
++		return html;
++	}
++
+ 	TeamsQuoteNames names = { sa, chatconv, from, NULL };
+ 	const gchar *sender_name = NULL;
+ 
+@@ -621,6 +635,379 @@ teams_format_quotes(TeamsAccount *sa, PurpleChatConversation *chatconv, JsonObje
+ 	return formatted;
  }
  
 +/* ------------------------------------------------------------------------------------
@@ -235,6 +277,16 @@ index ddb4eaf..d7bcfc5 100644
 +	return result;
 +}
 +
++/* webOS: keeps a string on the conversation for the transport, which takes it over, and frees
++ * it, when it writes the message. One that no write followed (a message that was not shown
++ * after all) is still there: it is freed here, not leaked. A NULL value only clears. */
++static void
++teams_webos_stash(PurpleConversation *conv, const gchar *key, const gchar *value)
++{
++	g_free(purple_conversation_get_data(conv, key));
++	purple_conversation_set_data(conv, key, g_strdup(value));
++}
++
 +/* Stash resource["id"] on the conversation as "webos-msg-id" right before a serv_got_*
 + * call. The webOS transport reads this in incoming_message_cb and records it as the
 + * message's serviceMessageId, which is the key a later reaction (set) targets. Mirrors
@@ -247,7 +299,7 @@ index ddb4eaf..d7bcfc5 100644
 +		return;
 +	sid = json_object_get_string_member(resource, "id");
 +	if (sid && *sid) {
-+		purple_conversation_set_data(conv, "webos-msg-id", g_strdup(sid));
++		teams_webos_stash(conv, "webos-msg-id", sid);
 +		purple_debug_info("teams", "webos: stashed msg-id %s on conv '%s'\n",
 +				sid, purple_conversation_get_name(conv));
 +	}
@@ -261,7 +313,13 @@ index ddb4eaf..d7bcfc5 100644
 +static void
 +teams_stash_webos_quote(PurpleConversation *conv, gchar **html)
 +{
-+	if (conv == NULL || html == NULL || *html == NULL)
++	if (conv == NULL)
++		return;
++	/* a quote that no write took belongs to an earlier message, not to this one */
++	teams_webos_stash(conv, "webos-quoted-text", NULL);
++	teams_webos_stash(conv, "webos-quoted-from", NULL);
++	teams_webos_stash(conv, "webos-quoted-id", NULL);
++	if (html == NULL || *html == NULL)
 +		return;
 +	/* Teams personal wraps a reply as: <blockquote itemscope itemtype="http://schema.skype.com/Reply"
 +	 * itemid="<quoted msg id>"><strong itemprop="mri" itemid="<mri>">Author</strong>
@@ -288,11 +346,11 @@ index ddb4eaf..d7bcfc5 100644
 +				if (*p == '\n' || *p == '\r')
 +					*p = ' ';
 +			}
-+			purple_conversation_set_data(conv, "webos-quoted-text", g_strdup(qtext));
++			teams_webos_stash(conv, "webos-quoted-text", qtext);
 +			if (qfrom && *qfrom)
-+				purple_conversation_set_data(conv, "webos-quoted-from", g_strdup(qfrom));
++				teams_webos_stash(conv, "webos-quoted-from", qfrom);
 +			if (itemid && *itemid)
-+				purple_conversation_set_data(conv, "webos-quoted-id", g_strdup(itemid));
++				teams_webos_stash(conv, "webos-quoted-id", itemid);
 +		}
 +		g_free(qfrom);
 +		g_free(qtext);
@@ -465,10 +523,59 @@ index ddb4eaf..d7bcfc5 100644
 +	g_free(msgid);
 +}
 +
++/* webOS: a message's reactions, handed to the Messaging app a moment after the message */
++typedef struct {
++	TeamsAccount *sa;
++	gchar *msgid;
++	JsonArray *emotions;
++} TeamsLaterReactions;
++
++#define TEAMS_LATER_REACTIONS_SECONDS 3
++
++static gboolean
++teams_later_reactions_cb(gpointer user_data)
++{
++	TeamsLaterReactions *later = user_data;
++
++	/* the account may have gone meanwhile */
++	if (teams_account_is_live(later->sa)) {
++		teams_emit_reaction_set(later->sa, later->msgid, later->emotions);
++	}
++	json_array_unref(later->emotions);
++	g_free(later->msgid);
++	g_free(later);
++	return G_SOURCE_REMOVE;
++}
++
++/* webOS: hands the reactions of a message to the Messaging app, as data. Returns whether the
++ * message itself is to be shown as well: show_message, unless this is a live update, where only
++ * the reaction is news. The app attaches reactions to a message it has stored, so those of a
++ * message that is shown now are handed on TEAMS_LATER_REACTIONS_SECONDS after it. */
++static gboolean
++teams_webos_reactions(TeamsAccount *sa, JsonObject *resource, JsonObject *properties, gboolean show_message)
++{
++	JsonArray *emotions = json_object_get_array_member(properties, "emotions");
++	const gchar *msgid = json_object_has_member(resource, "id") ? json_object_get_string_member(resource, "id") : NULL;
++
++	if (teams_processing_message_update || !show_message) {
++		teams_emit_reaction_set(sa, msgid, emotions);
++		return FALSE;
++	}
++	if (msgid != NULL && *msgid && emotions != NULL) {
++		TeamsLaterReactions *later = g_new0(TeamsLaterReactions, 1);
++
++		later->sa = sa;
++		later->msgid = g_strdup(msgid);
++		later->emotions = json_array_ref(emotions);
++		g_timeout_add_seconds(TEAMS_LATER_REACTIONS_SECONDS, teams_later_reactions_cb, later);
++	}
++	return TRUE;
++}
++
  static void
  process_message_resource(TeamsAccount *sa, JsonObject *resource)
  {
-@@ -500,6 +808,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+@@ -660,6 +1047,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
  	}
  	if (json_object_has_member(resource, "properties")) {
  		properties = json_object_get_object_member(resource, "properties");
@@ -476,7 +583,7 @@ index ddb4eaf..d7bcfc5 100644
  		if (properties != NULL && json_object_has_member(properties, "edittime")) {
  			skypeeditedid = json_object_get_string_member(properties, "edittime");
  		}
-@@ -573,10 +882,40 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+@@ -733,10 +1121,40 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
  		}
  	}
  
@@ -518,7 +625,7 @@ index ddb4eaf..d7bcfc5 100644
  		g_strfreev(messagetype_parts);
  		return;
  	}
-@@ -718,9 +1057,14 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+@@ -880,9 +1298,14 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
  		GString *chat_last_timestamp = make_last_timestamp_setting(convname);
  		purple_account_set_int(sa->account, chat_last_timestamp->str, composetimestamp);
  		g_string_free(chat_last_timestamp, TRUE);
@@ -535,45 +642,25 @@ index ddb4eaf..d7bcfc5 100644
  		if (g_str_equal(messagetype_parts[0], "Control") && (g_str_equal(messagetype_parts[1], "ClearTyping") || g_str_equal(messagetype_parts[1], "Typing"))) {
  			PurpleChatUserFlags cbflags;
  			PurpleChatUser *cb;
-@@ -867,29 +1211,16 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+@@ -1034,6 +1457,17 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+ 					return;
  				}
  				
++				/* webOS: the Messaging app gets the reactions as data, and the message only when it
++				 * did not have it yet: see teams_webos_reactions() */
++				if (teams_ui_takes_data() && json_object_has_member(properties, "emotions")) {
++					if (teams_webos_reactions(sa, resource, properties, new_to_app && html != NULL && *html)) {
++						html = teams_process_files_in_properties(properties, &html);
++						html = teams_process_cards_in_properties(properties, &html);
++					} else {
++						g_free(html);
++						html = NULL;
++					}
++				} else
  				if (json_object_has_member(properties, "emotions")) {
-+					// webOS reactions: emit the aggregated reaction set (keyed by the message
-+					// service id) instead of flattening it into a chat text message.
  					JsonArray *emotions = json_object_get_array_member(properties, "emotions");
--					guint i, len = json_array_get_length(emotions);
--					GString *emotion_text = g_string_new("");
--					
--					for(i = 0; i < len; i++) {
--						JsonObject *emotion = json_array_get_object_element(emotions, i);
--						const gchar *emotion_name = json_object_get_string_member(emotion, "key");
--						JsonArray *emotion_users = json_object_get_array_member(emotion, "users");
--						guint emotion_users_count = json_array_get_length(emotion_users);
--						//TODO include a portion of the original string (in html)
--						//TODO list names of users   "users":[{"mri":"8:orgid:..."},{"mri":"..."}]
--						//for (j = 0; j < emotion_users_count; j++) {
--						g_string_append_printf(emotion_text, _("%u users reacted with a :%s:\n"), emotion_users_count, emotion_name);
--					}
--					
-+					const gchar *msgid = json_object_has_member(resource, "id")
-+						? json_object_get_string_member(resource, "id") : NULL;
-+					teams_emit_reaction_set(sa, msgid, emotions);
-+
- 					g_free(html);
--					if (emotion_text->str && *emotion_text->str) {
--						html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
--					} else {
--						html = NULL;
--					}
--					g_string_free(emotion_text, TRUE);
--					
-+					html = NULL; /* don't also render the reaction as a chat message */
-+
- 				} else {
- 					html = teams_process_files_in_properties(properties, &html);
- 					html = teams_process_cards_in_properties(properties, &html);
-@@ -899,7 +1230,10 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+ 					guint i, len = json_array_get_length(emotions);
+@@ -1073,7 +1507,10 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
  			
  			if (html != NULL && *html) {
  				teams_find_incoming_img(sa, conv, composetimestamp, from, &html);
@@ -582,55 +669,28 @@ index ddb4eaf..d7bcfc5 100644
 +				// above) and strip it from the visible body so only the reply text shows.
 +				teams_stash_webos_quote(conv, &html);
 +				teams_cache_quote_meta(sa, resource, html);
- 				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, (teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV) | (is_whisper ? PURPLE_MESSAGE_WHISPER : 0), html, composetimestamp);
+ 				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, flags, html, composetimestamp);
  				
  				g_free(html);
-@@ -1214,36 +1548,16 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+@@ -1387,6 +1824,17 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+ 					html = g_strconcat("<b>", _("User deleted their message"), "</b>", NULL);
  				}
  				
++				/* webOS: the Messaging app gets the reactions as data, and the message only when it
++				 * did not have it yet: see teams_webos_reactions() */
++				if (teams_ui_takes_data() && json_object_has_member(properties, "emotions")) {
++					if (teams_webos_reactions(sa, resource, properties, new_to_app && html != NULL && *html)) {
++						html = teams_process_files_in_properties(properties, &html);
++						html = teams_process_cards_in_properties(properties, &html);
++					} else {
++						g_free(html);
++						html = NULL;
++					}
++				} else
  				if (json_object_has_member(properties, "emotions")) {
-+					// webOS reactions: emit the aggregated reaction set (keyed by the message
-+					// service id) instead of flattening it into an IM text message.
  					JsonArray *emotions = json_object_get_array_member(properties, "emotions");
--					guint i, len = json_array_get_length(emotions);
--					GString *emotion_text = g_string_new("");
--					
--					for(i = 0; i < len; i++) {
--						JsonObject *emotion = json_array_get_object_element(emotions, i);
--						const gchar *emotion_name = json_object_get_string_member(emotion, "key");
--						JsonArray *emotion_users = json_object_get_array_member(emotion, "users");
--						guint j, emotion_users_count = json_array_get_length(emotion_users);
--						
--						for (j = 0; j < emotion_users_count; j++) {
--							JsonObject *emotion_user = json_array_get_object_element(emotion_users, j);
--							const gchar *mri = json_object_get_string_member(emotion_user, "mri");
--							const gchar *buddyid = teams_strip_user_prefix(mri);
--							
--							if (!teams_is_user_self(sa, buddyid)) {
--								//TODO include a portion of the original string (in html)
--								g_string_append_printf(emotion_text, _("Reacted with a :%s:\n"), emotion_name);
--							}
--						}
--					}
--					
-+					const gchar *msgid = json_object_has_member(resource, "id")
-+						? json_object_get_string_member(resource, "id") : NULL;
-+					teams_emit_reaction_set(sa, msgid, emotions);
-+
- 					g_free(html);
--					if (emotion_text->str && *emotion_text->str) {
--						html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
--					} else {
--						html = NULL;
--					}
--					g_string_free(emotion_text, TRUE);
--				
-+					html = NULL; /* don't also render the reaction as an IM message */
-+
- 				} else {
- 					html = teams_process_files_in_properties(properties, &html);
- 					html = teams_process_cards_in_properties(properties, &html);
-@@ -1298,20 +1612,43 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
+ 					guint i, len = json_array_get_length(emotions);
+@@ -1478,20 +1926,43 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
  					imconv = purple_im_conversation_new(sa->account, modified_convbuddyname);
  				}
  				conv = PURPLE_CONVERSATION(imconv);
@@ -677,7 +737,7 @@ index ddb4eaf..d7bcfc5 100644
  					purple_serv_got_im(sa->pc, from, html, PURPLE_MESSAGE_RECV | (is_whisper ? PURPLE_MESSAGE_WHISPER : 0), composetimestamp);
  				}
  				g_free(html);
-@@ -3129,8 +3466,112 @@ teams_send_message(TeamsAccount *sa, const gchar *convname, const gchar *message
+@@ -3444,8 +3915,112 @@ teams_send_message(TeamsAccount *sa, const gchar *convname, const gchar *message
  }
  
  
@@ -791,7 +851,7 @@ index ddb4eaf..d7bcfc5 100644
  #if PURPLE_VERSION_CHECK(3, 0, 0)
  PurpleMessage *msg)
  {
-@@ -3154,8 +3595,26 @@ const gchar *message, PurpleMessageFlags flags)
+@@ -3469,8 +4044,26 @@ const gchar *message, PurpleMessageFlags flags)
  			return -1;
  		}
  
@@ -811,15 +871,15 @@ index ddb4eaf..d7bcfc5 100644
 +		purple_conversation_set_data(PURPLE_CONVERSATION(chatconv), "webos-reply-to", NULL);
 +		g_free(reply_to);
 +	}
- 
++
 +	teams_send_message(sa, chatname, outgoing ? outgoing : message);
 +	g_free(outgoing);
-+
+ 
 +	// local echo shows the clean reply body (the transport ignores this SEND echo anyway)
  	purple_serv_got_chat_in(pc, id, sa->username, PURPLE_MESSAGE_SEND, message, time(NULL));
  
  	return 1;
-@@ -3176,6 +3635,18 @@ const gchar *who, const gchar *message, PurpleMessageFlags flags)
+@@ -3491,6 +4084,18 @@ const gchar *who, const gchar *message, PurpleMessageFlags flags)
  	TeamsAccount *sa = purple_connection_get_protocol_data(pc);
  	const gchar *convname;
  
@@ -838,7 +898,7 @@ index ddb4eaf..d7bcfc5 100644
  	if (teams_is_user_self(sa, who)) {
  		// Fake internal app for self-messages
  		who = "48:notes";
-@@ -3197,11 +3668,23 @@ const gchar *who, const gchar *message, PurpleMessageFlags flags)
+@@ -3512,11 +4117,23 @@ const gchar *who, const gchar *message, PurpleMessageFlags flags)
  
  	if (!convname) {
  		teams_initiate_chat(sa, who, TRUE, message);
