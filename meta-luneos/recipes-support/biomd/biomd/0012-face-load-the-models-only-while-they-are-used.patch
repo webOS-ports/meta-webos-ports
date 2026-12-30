@@ -1,0 +1,459 @@
+From a82ed74c2b12dcd8a823ba4652e2c0c6322228f0 Mon Sep 17 00:00:00 2001
+From: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 03:40:01 +0400
+Subject: [PATCH] face: load the models only while they are used
+
+The face models are loaded at start and stay in memory, about 85 MB on
+a Galaxy Tab S2, also when no face is enrolled and with a device that
+is only used for its fingerprint sensor.
+
+Load them when an enrollment or a recognition starts, in the worker
+thread, and drop them when no frame came for 30 seconds. Whether a face
+is enrolled is known from the saved data. A half-finished enrollment
+keeps them, as it is only in there.
+
+handle_lock is for face_tensorflow_fart_remove_face_data(), which
+replaced the handle while the worker could be using it.
+
+Signed-off-by: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ src/face_tensorflow_fart.c | 205 ++++++++++++++++++++++++++-----------
+ 1 file changed, 148 insertions(+), 57 deletions(-)
+
+diff --git a/src/face_tensorflow_fart.c b/src/face_tensorflow_fart.c
+index 501af58..8320c72 100644
+--- a/src/face_tensorflow_fart.c
++++ b/src/face_tensorflow_fart.c
+@@ -7,6 +7,7 @@
+ 
+ #include <unistd.h>
+ #include <fcntl.h>
++#include <malloc.h>
+ 
+ #include <glib/gstdio.h>
+ 
+@@ -24,6 +25,9 @@
+ #define FACE_NONCE_SIZE 12
+ #define FACE_TAG_SIZE 16
+ 
++/* How long the models stay in memory after the last frame. */
++#define FACE_MODELS_IDLE_US (30 * G_USEC_PER_SEC)
++
+ typedef struct {
+     gint fd;
+     gint width;
+@@ -45,6 +49,10 @@ struct _BiomFaceTensorflowFart {
+ 
+     FaceTfFartMode mode;
+ 
++    /* The models and the enrolled face, about 85 MB. Loaded by the worker when
++     * an operation starts and dropped when no frame came for a while; NULL in
++     * between. handle_lock guards it. */
++    GMutex handle_lock;
+     FaceAnalysisRecognition *fart_handle;
+ 
+     GThread *worker;
+@@ -531,12 +539,12 @@ publish_state_idle(gpointer user_data)
+ }
+ 
+ static void
+-publish_state_async(BiomFaceTensorflowFart *self, guint32 state, guint32 enroll_progress)
++publish_state_async(BiomFaceTensorflowFart *self, guint32 state, gboolean enrolled, guint32 enroll_progress)
+ {
+     PublishCtx *ctx = g_new0(PublishCtx, 1);
+     ctx->self = self;
+     ctx->state = state;
+-    ctx->enrolled = (self->fart_handle != NULL) ? (fart_is_enrolled(self->fart_handle) ? TRUE : FALSE) : FALSE;
++    ctx->enrolled = enrolled;
+ 
+     if (enroll_progress > 100)
+         enroll_progress = 100;
+@@ -559,6 +567,73 @@ frame_job_free(FrameJob *job)
+     g_free(job);
+ }
+ 
++/* The decrypted enrollment, "" if there is none, NULL on an error. */
++static gchar *
++load_enrollment_json(BiomFaceTensorflowFart *self)
++{
++    guint8 key[FACE_KEY_SIZE];
++
++    if (!load_or_create_key(self->key_path, key)) {
++        g_warning("Failed to load/create encrypted face data key");
++        return NULL;
++    }
++
++    gchar *json = decrypt_json_from_file(self->data_path, key);
++    secure_memzero(key, sizeof(key));
++
++    if (!json)
++        g_warning("Failed to decrypt/load encrypted face data");
++
++    return json;
++}
++
++/* With handle_lock held. */
++static gboolean
++ensure_models_loaded(BiomFaceTensorflowFart *self)
++{
++    if (self->fart_handle)
++        return TRUE;
++
++    gchar *json = load_enrollment_json(self);
++    if (!json)
++        return FALSE;
++
++    self->fart_handle = fart_create(self->detection_model,
++                                    self->recognition_model,
++                                    self->anti_spoof_model,
++                                    NULL,
++                                    json);
++
++    secure_memzero(json, strlen(json));
++    g_free(json);
++
++    if (!self->fart_handle) {
++        g_warning("Failed to create libfart handle in JSON/in-memory mode");
++        return FALSE;
++    }
++
++    g_debug("Loaded the face models");
++    return TRUE;
++}
++
++static void
++unload_idle_models(BiomFaceTensorflowFart *self)
++{
++    /* A half-finished enrollment lives in the handle only. */
++    if (self->mode == TF_FART_MODE_ENROLL &&
++        self->enroll_progress_cached > 0 && self->enroll_progress_cached < 100)
++        return;
++
++    g_mutex_lock(&self->handle_lock);
++    if (self->fart_handle) {
++        fart_destroy(self->fart_handle);
++        self->fart_handle = NULL;
++        malloc_trim(0);
++        g_debug("Unloaded the idle face models");
++    }
++    g_mutex_unlock(&self->handle_lock);
++}
++
+ static gpointer
+ worker_thread_main(gpointer user_data)
+ {
+@@ -567,9 +642,14 @@ worker_thread_main(gpointer user_data)
+     g_debug("face worker thread started");
+ 
+     while (TRUE) {
+-        FrameJob *job = (FrameJob *)g_async_queue_pop(self->queue);
+-        if (!job)
++        /* Only this thread loads the models, so without them there is nothing to wait for. */
++        FrameJob *job = self->fart_handle
++            ? (FrameJob *)g_async_queue_timeout_pop(self->queue, FACE_MODELS_IDLE_US)
++            : (FrameJob *)g_async_queue_pop(self->queue);
++        if (!job) {
++            unload_idle_models(self);
+             continue;
++        }
+ 
+         if (job->fd == -1 && job->width == 0 && job->height == 0 && job->channels == 0) {
+             g_debug("face worker thread got poison pill, exiting");
+@@ -577,9 +657,18 @@ worker_thread_main(gpointer user_data)
+             break;
+         }
+ 
+-        if (!self->running || !self->available || !self->fart_handle) {
+-            g_debug("face worker thread dropping frame (running=%d available=%d handle=%p)",
+-                    self->running, self->available, self->fart_handle);
++        if (!self->running || !self->available) {
++            g_debug("face worker thread dropping frame (running=%d available=%d)",
++                    self->running, self->available);
++            frame_job_free(job);
++            continue;
++        }
++
++        if (job->fd == -1) {
++            /* From preload_models(): have them ready for the first frame. */
++            g_mutex_lock(&self->handle_lock);
++            ensure_models_loaded(self);
++            g_mutex_unlock(&self->handle_lock);
+             frame_job_free(job);
+             continue;
+         }
+@@ -587,7 +676,7 @@ worker_thread_main(gpointer user_data)
+         if (job->fd < 0 || job->width <= 0 || job->height <= 0 || job->channels <= 0) {
+             g_debug("face worker thread invalid job params fd=%d w=%d h=%d c=%d",
+                     job->fd, job->width, job->height, job->channels);
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
+             frame_job_free(job);
+             continue;
+         }
+@@ -595,7 +684,7 @@ worker_thread_main(gpointer user_data)
+         if (job->format != (guint32)FACE_FRAME_FORMAT_BGR) {
+             g_debug("face worker thread rejecting non-BGR format=%u (%s)",
+                     job->format, format_to_string(job->format));
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
+             frame_job_free(job);
+             continue;
+         }
+@@ -607,7 +696,7 @@ worker_thread_main(gpointer user_data)
+             if (fd_size < expected) {
+                 g_debug("face worker thread fd_size too small: fd_size=%zu expected=%zu (w=%d h=%d c=%d)",
+                         fd_size, expected, job->width, job->height, job->channels);
+-                publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enroll_progress_cached);
++                publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
+                 frame_job_free(job);
+                 continue;
+             }
+@@ -621,7 +710,7 @@ worker_thread_main(gpointer user_data)
+         guint8 *buf = (guint8 *)g_malloc(expected);
+         if (!buf) {
+             g_debug("face worker thread g_malloc(%zu) failed", expected);
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
+             frame_job_free(job);
+             continue;
+         }
+@@ -629,7 +718,7 @@ worker_thread_main(gpointer user_data)
+         if (lseek(job->fd, 0, SEEK_SET) < 0) {
+             g_debug("face worker thread lseek(fd=%d) failed: %s", job->fd, g_strerror(errno));
+             g_free(buf);
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
+             frame_job_free(job);
+             continue;
+         }
+@@ -640,7 +729,7 @@ worker_thread_main(gpointer user_data)
+             g_debug("face worker thread read_exact failed (%zu bytes) after %.2f ms",
+                     expected, (double)(t_read1 - t_read0) / 1000000.0);
+             g_free(buf);
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
+             frame_job_free(job);
+             continue;
+         }
+@@ -660,10 +749,15 @@ worker_thread_main(gpointer user_data)
+ 
+         guint32 state = (guint32)RECOGNITION_FAIL;
+         guint32 progress_to_publish = self->enroll_progress_cached;
++        gboolean enrolled_now = self->enrolled_cached;
+ 
+         gint64 t_inf0 = now_monotonic_ns();
+ 
+-        if (job->mode == TF_FART_MODE_ENROLL) {
++        g_mutex_lock(&self->handle_lock);
++
++        if (!ensure_models_loaded(self)) {
++            g_debug("face worker thread has no models, returning FAIL");
++        } else if (job->mode == TF_FART_MODE_ENROLL) {
+             int prog = 0;
+             EnrollmentState s = fart_enroll(self->fart_handle,
+                                             buf,
+@@ -707,6 +801,13 @@ worker_thread_main(gpointer user_data)
+             state = (guint32)RECOGNITION_FAIL;
+         }
+ 
++        if (self->fart_handle)
++            enrolled_now = fart_is_enrolled(self->fart_handle) ? TRUE : FALSE;
++        /* Not on disk: gone as soon as the models are unloaded. */
++        if (state == (guint32)ENROLLMENT_SAVE_FAILED)
++            enrolled_now = FALSE;
++        g_mutex_unlock(&self->handle_lock);
++
+         gint64 t_inf1 = now_monotonic_ns();
+ 
+         g_debug("face worker thread inference_ms=%.2f state=%u progress=%u",
+@@ -715,7 +816,7 @@ worker_thread_main(gpointer user_data)
+         secure_memzero(buf, expected);
+         g_free(buf);
+ 
+-        publish_state_async(self, state, progress_to_publish);
++        publish_state_async(self, state, enrolled_now, progress_to_publish);
+         frame_job_free(job);
+     }
+ 
+@@ -767,6 +868,7 @@ face_tensorflow_fart_init(const gchar *detection_model,
+     self->mode = TF_FART_MODE_NONE;
+ 
+     g_mutex_init(&self->state_lock);
++    g_mutex_init(&self->handle_lock);
+     self->last_state = (guint32)RECOGNITION_FAIL;
+     self->enrolled_cached = FALSE;
+     self->enroll_progress_cached = 0;
+@@ -778,42 +880,30 @@ face_tensorflow_fart_init(const gchar *detection_model,
+         return NULL;
+     }
+ 
+-    guint8 key[FACE_KEY_SIZE];
+-    if (!load_or_create_key(self->key_path, key)) {
+-        g_warning("Failed to load/create encrypted face data key");
++    if (g_access(self->detection_model, R_OK) != 0 ||
++        g_access(self->recognition_model, R_OK) != 0 ||
++        (self->anti_spoof_model && g_access(self->anti_spoof_model, R_OK) != 0)) {
++        g_warning("Face models are not readable");
+         self->available = FALSE;
+         face_tensorflow_fart_cleanup(self);
+         return NULL;
+     }
+ 
+-    gchar *enrollment_json = decrypt_json_from_file(self->data_path, key);
+-    secure_memzero(key, sizeof(key));
+-
++    /* The models wait until an operation starts. Whether a face is enrolled
++     * is known without them: an empty enrollment is never saved. */
++    gchar *enrollment_json = load_enrollment_json(self);
+     if (!enrollment_json) {
+-        g_warning("Failed to decrypt/load encrypted face data");
+         self->available = FALSE;
+         face_tensorflow_fart_cleanup(self);
+         return NULL;
+     }
+ 
+-    self->fart_handle = fart_create(self->detection_model,
+-                                    self->recognition_model,
+-                                    self->anti_spoof_model,
+-                                    NULL,
+-                                    enrollment_json);
+-
++    const gboolean enrolled = enrollment_json[0] != '\0';
+     secure_memzero(enrollment_json, strlen(enrollment_json));
+     g_free(enrollment_json);
+ 
+-    if (!self->fart_handle) {
+-        g_warning("Failed to create libfart handle in JSON/in-memory mode");
+-        self->available = FALSE;
+-        face_tensorflow_fart_cleanup(self);
+-        return NULL;
+-    }
+-
+     self->available = TRUE;
+-    self->enrolled_cached = fart_is_enrolled(self->fart_handle) ? TRUE : FALSE;
++    self->enrolled_cached = enrolled;
+ 
+     self->worker = g_thread_new("face-tf-fart-worker", worker_thread_main, self);
+     if (!self->worker) {
+@@ -877,6 +967,7 @@ face_tensorflow_fart_cleanup(BiomFaceTensorflowFart *self)
+     g_free(self->key_path);
+ 
+     g_mutex_clear(&self->state_lock);
++    g_mutex_clear(&self->handle_lock);
+ 
+     g_free(self);
+ }
+@@ -884,13 +975,13 @@ face_tensorflow_fart_cleanup(BiomFaceTensorflowFart *self)
+ gboolean
+ face_tensorflow_fart_is_available(BiomFaceTensorflowFart *self)
+ {
+-    return self && self->available && self->fart_handle != NULL;
++    return self && self->available;
+ }
+ 
+ gboolean
+ face_tensorflow_fart_setup(BiomFaceTensorflowFart *self)
+ {
+-    if (!self || !self->available || !self->fart_handle) {
++    if (!self || !self->available) {
+         g_warning("TensorFlow FART not available for setup");
+         return FALSE;
+     }
+@@ -899,10 +990,19 @@ face_tensorflow_fart_setup(BiomFaceTensorflowFart *self)
+     return TRUE;
+ }
+ 
++static void
++preload_models(BiomFaceTensorflowFart *self)
++{
++    FrameJob *job = g_new0(FrameJob, 1);
++    job->fd = -1;
++    job->width = -1; /* all zeroes is the poison pill */
++    g_async_queue_push(self->queue, job);
++}
++
+ gboolean
+ face_tensorflow_fart_start_enroll(BiomFaceTensorflowFart *self)
+ {
+-    if (!self || !self->available || !self->fart_handle) {
++    if (!self || !self->available) {
+         g_warning("TensorFlow FART not available for enrollment");
+         return FALSE;
+     }
+@@ -914,6 +1014,7 @@ face_tensorflow_fart_start_enroll(BiomFaceTensorflowFart *self)
+     self->enroll_progress_cached = 0;
+     g_mutex_unlock(&self->state_lock);
+ 
++    preload_models(self);
+     g_debug("TensorFlow FART enrollment started");
+     return TRUE;
+ }
+@@ -921,7 +1022,7 @@ face_tensorflow_fart_start_enroll(BiomFaceTensorflowFart *self)
+ gboolean
+ face_tensorflow_fart_start_recognize(BiomFaceTensorflowFart *self)
+ {
+-    if (!self || !self->available || !self->fart_handle) {
++    if (!self || !self->available) {
+         g_warning("TensorFlow FART not available for recognition");
+         return FALSE;
+     }
+@@ -932,6 +1033,7 @@ face_tensorflow_fart_start_recognize(BiomFaceTensorflowFart *self)
+     self->last_state = (guint32)RECOGNITION_FAIL;
+     g_mutex_unlock(&self->state_lock);
+ 
++    preload_models(self);
+     g_debug("TensorFlow FART recognition started");
+     return TRUE;
+ }
+@@ -967,7 +1069,7 @@ face_tensorflow_fart_submit_frame(BiomFaceTensorflowFart *self,
+         return FALSE;
+     }
+ 
+-    if (!self->available || !self->fart_handle) {
++    if (!self->available) {
+         g_warning("TensorFlow FART not available in submit_frame");
+         return FALSE;
+     }
+@@ -1067,32 +1169,21 @@ face_tensorflow_fart_remove_face_data(BiomFaceTensorflowFart *self)
+         }
+     }
+ 
++    /* It holds the removed face; the next operation loads the models without it. */
++    g_mutex_lock(&self->handle_lock);
+     if (self->fart_handle) {
+         fart_destroy(self->fart_handle);
+         self->fart_handle = NULL;
+     }
+-
+-    self->fart_handle = fart_create(self->detection_model,
+-                                    self->recognition_model,
+-                                    self->anti_spoof_model,
+-                                    NULL,
+-                                    "");
+-
+-    if (!self->fart_handle) {
+-        g_warning("Failed to recreate libfart handle after removing encrypted face data");
+-        self->available = FALSE;
+-        return FALSE;
+-    }
+-
+-    self->available = TRUE;
++    g_mutex_unlock(&self->handle_lock);
+ 
+     g_mutex_lock(&self->state_lock);
+-    self->enrolled_cached = fart_is_enrolled(self->fart_handle) ? TRUE : FALSE;
++    self->enrolled_cached = FALSE;
+     self->enroll_progress_cached = 0;
+     self->last_state = (guint32)RECOGNITION_FAIL;
+     g_mutex_unlock(&self->state_lock);
+ 
+-    publish_state_async(self, (guint32)RECOGNITION_FAIL, 0);
++    publish_state_async(self, (guint32)RECOGNITION_FAIL, FALSE, 0);
+ 
+     return removed_ok;
+ }
+-- 
+2.34.1
+
