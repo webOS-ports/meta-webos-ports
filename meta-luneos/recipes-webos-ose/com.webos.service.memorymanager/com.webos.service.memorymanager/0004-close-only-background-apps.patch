@@ -1,0 +1,663 @@
+From 2443f0be16d1af40002dec14087fd63775b05e27 Mon Sep 17 00:00:00 2001
+From: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:04:36 +0400
+Subject: [PATCH 4/5] Close only apps in the background, one at a time
+
+At "critical", and to make room for an app that starts, the first app of
+the list was closed, whatever it was:
+
+- That could be the app in the foreground, if no other one was left. Now
+  only apps in the background are closed.
+- It could be an app that plays music or records. Ask PulseAudio which
+  processes do. Web apps play through WebAppMgr, so while that plays all
+  web apps are left alone.
+- requireMemory asked for an app to be closed every 200 ms, up to 20
+  times, without waiting for the memory of the first. Wait until the app
+  is gone, two seconds at most, before the next one is closed.
+- When nothing is left to close, let the new app start if there is room
+  for it. The levels keep a reserve, refusing it frees nothing.
+
+Signed-off-by: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ src/memorymanager/CMakeLists.txt         |   5 +
+ src/memorymanager/MemoryManager.cpp      |  36 +++--
+ src/memorymanager/audio/AudioStreams.cpp | 190 +++++++++++++++++++++++
+ src/memorymanager/audio/AudioStreams.h   |  67 ++++++++
+ src/memorymanager/base/Runtime.cpp       |  86 ++++++++--
+ src/memorymanager/base/Runtime.h         |  18 ++-
+ src/memorymanager/sam/SAM.cpp            |  10 +-
+ 7 files changed, 385 insertions(+), 27 deletions(-)
+ create mode 100644 src/memorymanager/audio/AudioStreams.cpp
+ create mode 100644 src/memorymanager/audio/AudioStreams.h
+
+diff --git a/src/memorymanager/CMakeLists.txt b/src/memorymanager/CMakeLists.txt
+index 8a2ff62..9ab8b30 100644
+--- a/src/memorymanager/CMakeLists.txt
++++ b/src/memorymanager/CMakeLists.txt
+@@ -40,6 +40,10 @@ pkg_check_modules(PMLOG REQUIRED PmLogLib)
+ include_directories(${PMLOG_INCLUDE_DIRS})
+ webos_add_compiler_flags(ALL ${PMLOG_CFLAGS_OTHER})
+ 
++pkg_check_modules(PULSE REQUIRED libpulse libpulse-mainloop-glib)
++include_directories(${PULSE_INCLUDE_DIRS})
++webos_add_compiler_flags(ALL ${PULSE_CFLAGS_OTHER})
++
+ find_package(Boost REQUIRED COMPONENTS regex system filesystem)
+ include_directories(${Boost_INCLUDE_DIRS})
+ webos_add_compiler_flags(ALL ${Boost_CFLAGS_OTHER})
+@@ -82,6 +86,7 @@ set(LIBS
+     ${LUNASERVICE2_LDFLAGS}
+     ${LUNASERVICE2CPP_LDFLAGS}
+     ${PMLOG_LDFLAGS}
++    ${PULSE_LDFLAGS}
+     ${Boost_LIBRARIES}
+     ${PBNJSON_C_LDFLAGS}
+     ${PBNJSON_CPP_LDFLAGS}
+diff --git a/src/memorymanager/MemoryManager.cpp b/src/memorymanager/MemoryManager.cpp
+index 0d0fc88..9c9eaae 100644
+--- a/src/memorymanager/MemoryManager.cpp
++++ b/src/memorymanager/MemoryManager.cpp
+@@ -21,6 +21,7 @@
+ #include <thread>
+ 
+ #include "MMBus.h"
++#include "audio/AudioStreams.h"
+ #include "setting/SettingManager.h"
+ #include "util/Logger.h"
+ #include "util/Proc.h"
+@@ -95,17 +96,15 @@ void MemoryLevelCritical::action(string& errorText)
+ {
+     MemoryManager* mm = MemoryManager::getInstance();
+     auto sessions = mm->getSessionMonitor().getSessions();
+-    int allAppCount = 0;
++    bool reclaiming = false;
+ 
+     for (auto it = sessions.cbegin(); it != sessions.cend(); ++it) {
+-        it->second->m_runtime->reclaimMemory(true);
+-        allAppCount += it->second->m_runtime->countApp();
+-    }
+-
+-    if (allAppCount == 0) {
+-        errorText = "Failed to reclaim required memory. All apps were closed";
++        if (it->second->m_runtime->reclaimMemory())
++            reclaiming = true;
+     }
+ 
++    if (!reclaiming)
++        errorText = "Failed to reclaim required memory. No app is left that may be closed";
+ }
+ 
+ #ifdef SUPPORT_LEGACY_API
+@@ -126,6 +125,8 @@ void MemoryManager::run()
+     m_sessionMonitor = new SessionMonitor();
+     Logger::normal("SessionMonitor Initialized", getClassName());
+ 
++    AudioStreams::getInstance()->start(m_mainLoop);
++
+     Logger::normal("Start mainLoop", getClassName());
+     g_main_loop_run(m_mainLoop);
+ }
+@@ -231,15 +232,14 @@ bool MemoryManager::onMemoryPressured(MMBusComWebosMemoryManager1 *object, guint
+     if (var == type_psi) { // we will handle PSI only
+         MemoryManager* self = MemoryManager::getInstance();
+         auto sessions = self->getSessionMonitor().getSessions();
+-        int allAppCount = 0;
++        bool reclaiming = false;
+ 
+         auto it = sessions.cbegin();
+         if (it != sessions.cend()) {
+-            it->second->m_runtime->reclaimMemory(true);
+-            allAppCount += it->second->m_runtime->countApp();
+-            Logger::normal("reclaimMemory called by PSI : allApp" + std::to_string(allAppCount));
++            reclaiming = it->second->m_runtime->reclaimMemory();
++            Logger::normal("reclaimMemory called by PSI");
+         }
+-        if (allAppCount == 0) {
++        if (!reclaiming) {
+             Logger::normal("Failed to reclaim required memory. No more app to be closed");
+         }
+     } else if (var == type_swap) {// we will ignore TYPE_SWAP now
+@@ -279,8 +279,14 @@ bool MemoryManager::onRequireMemory(const int requiredMemory, string& errorText)
+ 
+     level = new MemoryLevelCritical;
+     for (i = 0; i < m_retryCount; ++i) {
++        errorText = "";
+         level->action(errorText);
+-        /* TODO : wait progess... */
++        /* Nothing left to close. The levels keep a reserve, so the app may still
++         * open as long as there is room for it: refusing it does not help. */
++        if (!errorText.empty()) {
++            ret = available >= requested;
++            break;
++        }
+         this_thread::sleep_for(chrono::milliseconds(200));
+ 
+         /* Get Meminfo */
+@@ -296,6 +302,10 @@ bool MemoryManager::onRequireMemory(const int requiredMemory, string& errorText)
+         }
+     }
+     delete level;
++    if (ret)
++        errorText = "";
++    else if (errorText.empty())
++        errorText = "Failed to reclaim required memory in time";
+     return ret;
+ }
+ 
+diff --git a/src/memorymanager/audio/AudioStreams.cpp b/src/memorymanager/audio/AudioStreams.cpp
+new file mode 100644
+index 0000000..214a77d
+--- /dev/null
++++ b/src/memorymanager/audio/AudioStreams.cpp
+@@ -0,0 +1,190 @@
++// Copyright (c) 2026 webOS Ports
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#include "audio/AudioStreams.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++static const guint RECONNECT_SECONDS = 10;
++
++AudioStreams* AudioStreams::getInstance()
++{
++    static AudioStreams instance;
++    return &instance;
++}
++
++AudioStreams::AudioStreams()
++    : m_mainloop(nullptr),
++      m_context(nullptr),
++      m_reconnectTimer(0),
++      m_refreshing(false),
++      m_refreshAgain(false)
++{
++}
++
++void AudioStreams::start(GMainLoop* loop)
++{
++    m_mainloop = pa_glib_mainloop_new(g_main_loop_get_context(loop));
++    onConnect(this);
++}
++
++void AudioStreams::reconnectLater()
++{
++    // A failed connect is reported by its result and by onState(): one timer for both.
++    if (m_reconnectTimer == 0)
++        m_reconnectTimer = g_timeout_add_seconds(RECONNECT_SECONDS, onConnect, this);
++}
++
++gboolean AudioStreams::onConnect(gpointer data)
++{
++    AudioStreams* self = static_cast<AudioStreams*>(data);
++
++    self->m_reconnectTimer = 0;
++
++    if (self->m_context) {
++        pa_context_set_state_callback(self->m_context, nullptr, nullptr);
++        pa_context_disconnect(self->m_context);
++        pa_context_unref(self->m_context);
++    }
++    self->m_context = pa_context_new(pa_glib_mainloop_get_api(self->m_mainloop), "memorymanager");
++    pa_context_set_state_callback(self->m_context, onState, self);
++    if (pa_context_connect(self->m_context, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0)
++        self->reconnectLater();
++    return G_SOURCE_REMOVE;
++}
++
++void AudioStreams::onState(pa_context* context, void* data)
++{
++    AudioStreams* self = static_cast<AudioStreams*>(data);
++
++    switch (pa_context_get_state(context)) {
++    case PA_CONTEXT_READY: {
++        pa_context_set_subscribe_callback(context, onEvent, self);
++        pa_operation* op = pa_context_subscribe(context,
++            static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_SINK_INPUT |
++                                                PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT),
++            nullptr, nullptr);
++        if (op)
++            pa_operation_unref(op);
++        self->m_refreshing = false;
++        self->refresh();
++        break;
++    }
++    case PA_CONTEXT_FAILED:
++    case PA_CONTEXT_TERMINATED:
++        self->m_active.clear();
++        self->reconnectLater();
++        break;
++    default:
++        break;
++    }
++}
++
++void AudioStreams::onEvent(pa_context*, pa_subscription_event_type_t, uint32_t, void* data)
++{
++    static_cast<AudioStreams*>(data)->refresh();
++}
++
++void AudioStreams::refresh()
++{
++    if (m_refreshing) {
++        m_refreshAgain = true;
++        return;
++    }
++    m_refreshAgain = false;
++    m_found.clear();
++    pa_operation* op = pa_context_get_sink_input_info_list(m_context, onSinkInput, this);
++    if (op) {
++        m_refreshing = true;
++        pa_operation_unref(op);
++    }
++}
++
++void AudioStreams::onSinkInput(pa_context* context, const pa_sink_input_info* info, int eol, void* data)
++{
++    AudioStreams* self = static_cast<AudioStreams*>(data);
++
++    if (eol == 0) {
++        if (!info->corked)
++            self->add(info->proplist);
++        return;
++    }
++    pa_operation* op = pa_context_get_source_output_info_list(context, onSourceOutput, self);
++    if (op)
++        pa_operation_unref(op);
++    else
++        self->m_refreshing = false;
++}
++
++void AudioStreams::onSourceOutput(pa_context*, const pa_source_output_info* info, int eol, void* data)
++{
++    AudioStreams* self = static_cast<AudioStreams*>(data);
++
++    if (eol == 0) {
++        if (!info->corked)
++            self->add(info->proplist);
++        return;
++    }
++    self->m_active.swap(self->m_found);
++    self->m_refreshing = false;
++    if (self->m_refreshAgain)
++        self->refresh();
++}
++
++void AudioStreams::add(const pa_proplist* properties)
++{
++    const char* pid = pa_proplist_gets(properties, PA_PROP_APPLICATION_PROCESS_ID);
++    const char* binary = pa_proplist_gets(properties, PA_PROP_APPLICATION_PROCESS_BINARY);
++
++    if (pid && atoi(pid) > 0)
++        m_found[atoi(pid)] = binary ? binary : "";
++}
++
++bool AudioStreams::isSameOrChild(int pid, const int ancestor)
++{
++    // An app may play from a process it started itself.
++    for (int depth = 0; pid > 1 && depth < 16; ++depth) {
++        if (pid == ancestor)
++            return true;
++
++        const string path = "/proc/" + to_string(pid) + "/status";
++        FILE* file = fopen(path.c_str(), "r");
++        if (!file)
++            return false;
++        char line[128];
++        int parent = 0;
++        while (fgets(line, sizeof(line), file)) {
++            if (sscanf(line, "PPid: %d", &parent) == 1)
++                break;
++        }
++        fclose(file);
++        pid = parent;
++    }
++    return false;
++}
++
++bool AudioStreams::isActive(const int appPid, const string& appType) const
++{
++    for (const auto& stream : m_active) {
++        if (appType == "web" && stream.second.find("WebAppMgr") != string::npos)
++            return true;
++        if (appPid > 1 && isSameOrChild(stream.first, appPid))
++            return true;
++    }
++    return false;
++}
+diff --git a/src/memorymanager/audio/AudioStreams.h b/src/memorymanager/audio/AudioStreams.h
+new file mode 100644
+index 0000000..850a249
+--- /dev/null
++++ b/src/memorymanager/audio/AudioStreams.h
+@@ -0,0 +1,67 @@
++// Copyright (c) 2026 webOS Ports
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#ifndef AUDIO_AUDIOSTREAMS_H_
++#define AUDIO_AUDIOSTREAMS_H_
++
++#include <map>
++#include <string>
++
++#include <glib.h>
++#include <pulse/pulseaudio.h>
++#include <pulse/glib-mainloop.h>
++
++using namespace std;
++
++// Which processes play or record right now, as PulseAudio tells it.
++// A paused player is corked, and does not count.
++class AudioStreams {
++public:
++    static AudioStreams* getInstance();
++
++    void start(GMainLoop* loop);
++
++    // Web apps play through WebAppMgr, so which of them it is cannot be told:
++    // while it plays, this is true for all of them.
++    bool isActive(const int appPid, const string& appType) const;
++
++private:
++    AudioStreams();
++
++    static gboolean onConnect(gpointer data);
++    static void onState(pa_context* context, void* data);
++    static void onEvent(pa_context* context, pa_subscription_event_type_t type,
++                        uint32_t index, void* data);
++    static void onSinkInput(pa_context* context, const pa_sink_input_info* info,
++                            int eol, void* data);
++    static void onSourceOutput(pa_context* context, const pa_source_output_info* info,
++                               int eol, void* data);
++
++    void refresh();
++    void reconnectLater();
++    void add(const pa_proplist* properties);
++    static bool isSameOrChild(int pid, const int ancestor);
++
++    pa_glib_mainloop* m_mainloop;
++    pa_context* m_context;
++    guint m_reconnectTimer;
++    bool m_refreshing;
++    bool m_refreshAgain;
++    map<int, string> m_found;    // being collected
++    map<int, string> m_active;   // pid and binary name
++};
++
++#endif /* AUDIO_AUDIOSTREAMS_H_ */
+diff --git a/src/memorymanager/base/Runtime.cpp b/src/memorymanager/base/Runtime.cpp
+index b65ab96..dd2b79d 100644
+--- a/src/memorymanager/base/Runtime.cpp
++++ b/src/memorymanager/base/Runtime.cpp
+@@ -20,7 +20,11 @@
+ #include <chrono>
+ #include <thread>
+ 
++#include <errno.h>
++#include <signal.h>
++
+ #include "MemoryManager.h"
++#include "audio/AudioStreams.h"
+ #include "base/Runtime.h"
+ #include "sam/SAM.h"
+ 
+@@ -32,6 +36,13 @@
+ const string Runtime::WAM_SERVICE_ID = "webapp-mgr.service";
+ const string Runtime::SAM_SERVICE_ID = "sam.service";
+ 
++// How long an app gets to close before the next one is asked, and before it is
++// asked again itself. SAM ends an app that does not close by itself.
++static const gint64 CLOSE_WAIT_US = 2 * G_USEC_PER_SEC;
++static const gint64 CLOSE_RETRY_US = 15 * G_USEC_PER_SEC;
++// Its buffers in the compositor are freed a little after the process.
++static const gint64 SETTLE_US = G_USEC_PER_SEC / 2;
++
+ long BaseProcess::getPssValue(const int pid)
+ {
+     map<string, string> smaps;
+@@ -85,6 +96,34 @@ void Application::setPid(const int pid)
+ void Application::setStatus(const string& status)
+ {
+     m_status = status;
++    if (status == "foreground" || status == "launch")
++        m_closeRequested = 0;
++}
++
++bool Application::isInBackground() const
++{
++    return m_status == "background" || m_status == "pause" || m_status == "preload";
++}
++
++bool Application::isAudioActive() const
++{
++    return AudioStreams::getInstance()->isActive(m_pid, m_type);
++}
++
++void Application::setCloseRequested()
++{
++    m_closeRequested = g_get_monotonic_time();
++}
++
++bool Application::isCloseRequested() const
++{
++    return m_closeRequested != 0 &&
++           g_get_monotonic_time() - m_closeRequested < CLOSE_RETRY_US;
++}
++
++bool Application::isGone() const
++{
++    return m_pid > 0 && kill(m_pid, 0) < 0 && errno == ESRCH;
+ }
+ 
+ void Application::setType(const string& type)
+@@ -111,6 +150,7 @@ Application::Application(const string& instanceId, const string& appId,
+ {
+     setClassName("Application");
+     m_pssKb = 0;
++    m_closeRequested = 0;
+ }
+ 
+ template<typename T, typename U>
+@@ -203,20 +243,35 @@ void Runtime::updateMemStat()
+         it->updateMemStat();
+ }
+ 
+-bool Runtime::reclaimMemory(bool critical)
++bool Runtime::reclaimMemory()
+ {
+-    if (m_applications.empty())
+-        return false;
++    // Memory comes back when the app is gone, not when it is asked to close.
++    // Without waiting for that, several apps would be closed where one is enough.
++    const gint64 sinceClose = g_get_monotonic_time() - m_lastClose;
++    if (m_lastClose != 0 && sinceClose < CLOSE_WAIT_US) {
++        if (sinceClose < SETTLE_US)
++            return true;
++        for (const auto& app : m_applications) {
++            if (app.isCloseRequested() && !app.isGone())
++                return true;
++        }
++    }
+ 
+-    auto it = m_applications.front();
++    for (auto& app : m_applications) {
++        if (!app.isInBackground() || app.isCloseRequested() || app.isAudioActive())
++            continue;
+ 
+-    if (it.getStatus() == "foreground" && !critical)
+-        return false;
++        // The list may change while SAM is called.
++        const string appId = app.getAppId();
++        const string instanceId = app.getInstanceId();
++        app.setCloseRequested();
++        m_lastClose = g_get_monotonic_time();
+ 
+-    if (m_session.m_sam->close(it.getAppId(), it.getInstanceId())) {
+-        MemoryManager* mm = MemoryManager::getInstance();
+-        mm->handleRuntimeChange(it.getAppId(), it.getInstanceId(),
+-                                RuntimeChange::APP_CLOSE);
++        if (m_session.m_sam->close(appId, instanceId)) {
++            Logger::normal("Close " + appId + " to free memory", getClassName());
++            MemoryManager::getInstance()->handleRuntimeChange(appId, instanceId,
++                                                              RuntimeChange::APP_CLOSE);
++        }
+         return true;
+     }
+ 
+@@ -303,6 +358,15 @@ void Runtime::printService()
+         (*it)->print();
+ }
+ 
++void Runtime::updateAppPid(const string& appId, const string& instanceId, const int pid)
++{
++    // A web app gets another renderer when its own one ended.
++    for (auto& app : m_applications) {
++        if (app.getAppId() == appId && app.getInstanceId() == instanceId)
++            app.setPid(pid);
++    }
++}
++
+ void Runtime::addApp(Application& app)
+ {
+     list<Application>::reverse_iterator insertPos = findFirstForeground();
+@@ -417,7 +481,7 @@ void Runtime::setAppDefaultStatus(const string& foregroundAppId)
+     }
+ }
+ 
+-Runtime::Runtime(Session &session):m_session(session)
++Runtime::Runtime(Session &session):m_session(session), m_lastClose(0)
+ {
+     setClassName("Runtime");
+ }
+diff --git a/src/memorymanager/base/Runtime.h b/src/memorymanager/base/Runtime.h
+index 890e560..f6c28e8 100644
+--- a/src/memorymanager/base/Runtime.h
++++ b/src/memorymanager/base/Runtime.h
+@@ -20,6 +20,8 @@
+ #include <iostream>
+ #include <list>
+ 
++#include <glib.h>
++
+ #include <session/Session.h>
+ 
+ #include "interface/IClassName.h"
+@@ -54,6 +56,15 @@ public:
+     const string& getAppId() const { return m_appId; }
+     const string& getStatus() const { return m_status; }
+ 
++    // Only what the user does not see and that is not about to be shown.
++    bool isInBackground() const;
++    // Plays or records, also in the background.
++    bool isAudioActive() const;
++
++    void setCloseRequested();
++    bool isCloseRequested() const;  // and it still has time to do so
++    bool isGone() const;
++
+     bool operator==(const Application& compare);
+ 
+     virtual void updateMemStat() override final;
+@@ -69,6 +80,7 @@ private:
+     string m_status;            // status or event of application (FG, BG, ...)
+     int m_pid;                  // Linux PID
+     unsigned long m_pssKb;      // PSS in KB size
++    gint64 m_closeRequested;    // when it was asked to close, 0 if not
+ };
+ 
+ class Service : public BaseProcess,
+@@ -110,7 +122,9 @@ public:
+     virtual ~Runtime();
+ 
+     void updateMemStat();
+-    bool reclaimMemory(bool critical);
++    // Closes the app that is in the background for longest, one at a time.
++    // Returns false if there is nothing left that may be closed.
++    bool reclaimMemory();
+ 
+     /* Reserved Pid List Management */
+     void clearReservedPid();
+@@ -127,6 +141,7 @@ public:
+     /* Application List Management */
+     bool updateApp(const string& appId, const string& instanceId,
+                    const string& event);
++    void updateAppPid(const string& appId, const string& instanceId, const int pid);
+     void addApp(Application& app);
+     int countApp();
+     list<Application>::reverse_iterator findFirstForeground();
+@@ -144,6 +159,7 @@ private:
+     list<int> m_reservedPids;
+     list<Service*> m_services;
+     list<Application> m_applications;
++    gint64 m_lastClose;         // when an app was last asked to close
+ };
+ 
+ #endif /* BASE_RUNTIME_H_ */
+diff --git a/src/memorymanager/sam/SAM.cpp b/src/memorymanager/sam/SAM.cpp
+index 8d4183b..7259d5f 100644
+--- a/src/memorymanager/sam/SAM.cpp
++++ b/src/memorymanager/sam/SAM.cpp
+@@ -150,8 +150,9 @@ bool SAM::onRunning(LSHandle *sh, LSMessage *msg, void *ctxt)
+         if (!webPid.empty())
+             pid = std::move(webPid);
+ 
+-        /* If pid not found, keep it in wait list (m_appsWaitToRun) */
+-        if (pid.empty() || stoi(pid) < 0)
++        /* If pid not found, keep it in wait list (m_appsWaitToRun). It is 0 while
++         * the renderer of a web app is still starting. */
++        if (pid.empty() || stoi(pid) <= 0)
+             continue;
+ 
+         /* To remove duplicated pid from Service list later */
+@@ -162,6 +163,8 @@ bool SAM::onRunning(LSHandle *sh, LSMessage *msg, void *ctxt)
+         if (windowType == "system_ui" || SettingManager::isKeepAliveApp(appId))
+             continue;
+ 
++        p->m_session.m_runtime->updateAppPid(appId, instanceId, stoi(pid));
++
+         /* Move complete app instance to Runtime */
+         auto it = p->m_appsWaitToRun.begin();
+         for (; it != p->m_appsWaitToRun.end(); ++it) {
+@@ -230,6 +233,9 @@ void SAM::initAppWaitToRun()
+         if (!webPid.empty())
+             pid = std::move(webPid);
+ 
++        if (pid.empty())
++            pid = "-1";
++
+         /* To remove duplicated pid from Service list later */
+         m_session.m_runtime->addReservedPid(stoi(pid));
+ 
+-- 
+2.34.1
+

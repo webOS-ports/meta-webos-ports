@@ -9,10 +9,10 @@ LIC_FILES_CHKSUM = " \
     file://oss-pkg-info.yaml;md5=2bdfe040dcf81b4038370ae96036c519 \
 "
 
-DEPENDS = "glib-2.0 glib-2.0-native luna-service2 libpbnjson pmloglib python3-packaging-native"
+DEPENDS = "glib-2.0 glib-2.0-native luna-service2 libpbnjson pmloglib pulseaudio python3-packaging-native"
 
 WEBOS_VERSION = "1.0.0-65_701456ce1ba2d761b244dd106f496a5e059ee6d6"
-PR = "r15"
+PR = "r16"
 
 inherit webos_component
 inherit webos_cmake
@@ -26,6 +26,9 @@ SRC_URI = " \
     ${WEBOSOSE_GIT_REPO_COMPLETE} \
     file://0001-com.webos.service.memorymanager-Fix-outbound-permiss.patch \
     file://0002-memorymanager-scale-the-memory-levels-with-the-device-s-RAM.patch \
+    file://0003-track-apps-safely.patch \
+    file://0004-close-only-background-apps.patch \
+    file://0005-read-available-memory-again.patch \
 "
 
 inherit webos_systemd

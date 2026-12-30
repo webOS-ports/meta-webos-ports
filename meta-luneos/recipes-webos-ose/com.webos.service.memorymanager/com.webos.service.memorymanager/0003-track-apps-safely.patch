@@ -1,0 +1,203 @@
+From d475e50a23f5aa30fdc6e14d2040f26c100cdef3 Mon Sep 17 00:00:00 2001
+From: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 03:40:01 +0400
+Subject: [PATCH 3/5] Track apps safely and leave the system UI and open cards
+ alone
+
+Until now SAM's running list never reached the memory manager on
+LuneOS, so its app list was empty and none of this ran:
+
+- updateApp() read the entry it had just removed when an app stopped.
+- updateApp() moved an app before the first foreground app also when
+  there is none, which is undefined.
+- An app that stopped before it was in the running list stayed in the
+  waiting list for good.
+- The launcher and the system UI are in the running list as well, and
+  would be the first to be closed: they never come to the foreground.
+  So are the apps LunaAppManager keeps running ([KeepAlive] in
+  luna.conf): calls, also those of the Synergy connectors, only ring
+  while the Phone app runs.
+- At the "low" level a background app was closed on every reading.
+  Cards are the user's open work, so close them at "critical" only.
+  The level change is still announced, and WebAppMgr drops its caches.
+
+Signed-off-by: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ src/memorymanager/MemoryManager.cpp          | 14 ++----------
+ src/memorymanager/base/Runtime.cpp           |  9 +++++---
+ src/memorymanager/sam/SAM.cpp                | 14 ++++++++++++
+ src/memorymanager/setting/SettingManager.cpp | 24 ++++++++++++++++++++
+ src/memorymanager/setting/SettingManager.h   |  3 +++
+ 5 files changed, 49 insertions(+), 15 deletions(-)
+
+diff --git a/src/memorymanager/MemoryManager.cpp b/src/memorymanager/MemoryManager.cpp
+index 395f507..0d0fc88 100644
+--- a/src/memorymanager/MemoryManager.cpp
++++ b/src/memorymanager/MemoryManager.cpp
+@@ -69,18 +69,8 @@ bool MemoryLevelLow::keepLevel(long memAvail)
+ 
+ void MemoryLevelLow::action(string& errorText)
+ {
+-    MemoryManager* mm = MemoryManager::getInstance();
+-    auto sessions = mm->getSessionMonitor().getSessions();
+-    int allAppCount = 0;
+-
+-    for (auto it = sessions.cbegin(); it != sessions.cend(); ++it) {
+-        it->second->m_runtime->reclaimMemory(false);
+-        allAppCount += it->second->m_runtime->countApp();
+-    }
+-
+-    if (allAppCount == 0) {
+-        errorText = "Failed to reclaim required memory. All apps were closed";
+-    }
++    // The level change itself is announced, and WebAppMgr drops its caches on it.
++    // Cards are the user's open work: they are only closed when memory is critical.
+ }
+ 
+ MemoryLevelCritical::MemoryLevelCritical()
+diff --git a/src/memorymanager/base/Runtime.cpp b/src/memorymanager/base/Runtime.cpp
+index cf664a2..b65ab96 100644
+--- a/src/memorymanager/base/Runtime.cpp
++++ b/src/memorymanager/base/Runtime.cpp
+@@ -341,14 +341,17 @@ bool Runtime::updateApp(const string& appId, const string& instanceId,
+     enum RuntimeChange change;
+ 
+     if (event == "stop") {
+-        m_applications.remove(*it);
++        m_applications.erase(it);
+         change = RuntimeChange::APP_REMOVE;
+     } else {
+         if (event == "foreground") {
+             m_applications.splice(m_applications.end(), m_applications, it);
+         } else {
+             list<Application>::reverse_iterator rit = findFirstForeground();
+-            m_applications.splice(--rit.base(), m_applications, it);
++            if (rit != m_applications.rend())
++                m_applications.splice(--rit.base(), m_applications, it);
++            else
++                m_applications.splice(m_applications.end(), m_applications, it);
+         }
+ 
+         it->setStatus(event);
+@@ -356,7 +359,7 @@ bool Runtime::updateApp(const string& appId, const string& instanceId,
+     }
+ 
+     MemoryManager* mm = MemoryManager::getInstance();
+-    mm->handleRuntimeChange(it->getAppId(), it->getInstanceId(), change);
++    mm->handleRuntimeChange(appId, instanceId, change);
+     return true;
+ }
+ 
+diff --git a/src/memorymanager/sam/SAM.cpp b/src/memorymanager/sam/SAM.cpp
+index 5e4ea14..8d4183b 100644
+--- a/src/memorymanager/sam/SAM.cpp
++++ b/src/memorymanager/sam/SAM.cpp
+@@ -14,6 +14,7 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#include "setting/SettingManager.h"
+ #include "sam/SAM.h"
+ #include "MemoryManager.h"
+ 
+@@ -104,6 +105,12 @@ bool SAM::onGetAppLifeEvents(LSHandle *sh, LSMessage *msg, void *ctxt)
+             break;
+     }
+ 
++    if (event == "stop") {
++        if (it != p->m_appsWaitToRun.end())
++            p->m_appsWaitToRun.erase(it);
++        return true;
++    }
++
+     if (it == p->m_appsWaitToRun.end()) {
+         Application* app = new Application(instanceId, appId, "", event, -1);
+         p->m_appsWaitToRun.push_back(*app);
+@@ -131,12 +138,14 @@ bool SAM::onRunning(LSHandle *sh, LSMessage *msg, void *ctxt)
+     p->m_session.m_runtime->clearReservedPid();
+     for (JValue item : payload["running"].items()) {
+         string appId = "", instanceId = "", pid = "", webPid = "", appType = "";
++        string windowType = "";
+ 
+         JValueUtil::getValue(item, "id", appId);
+         JValueUtil::getValue(item, "instanceId", instanceId);
+         JValueUtil::getValue(item, "processid", pid);
+         JValueUtil::getValue(item, "webprocessid", webPid);
+         JValueUtil::getValue(item, "appType", appType);
++        JValueUtil::getValue(item, "defaultWindowType", windowType);
+ 
+         if (!webPid.empty())
+             pid = std::move(webPid);
+@@ -148,6 +157,11 @@ bool SAM::onRunning(LSHandle *sh, LSMessage *msg, void *ctxt)
+         /* To remove duplicated pid from Service list later */
+         p->m_session.m_runtime->addReservedPid(stoi(pid));
+ 
++        /* Not for closing: the launcher, the system UI, and what has to keep running.
++         * Calls, also those of the Synergy connectors, only ring while the Phone app runs. */
++        if (windowType == "system_ui" || SettingManager::isKeepAliveApp(appId))
++            continue;
++
+         /* Move complete app instance to Runtime */
+         auto it = p->m_appsWaitToRun.begin();
+         for (; it != p->m_appsWaitToRun.end(); ++it) {
+diff --git a/src/memorymanager/setting/SettingManager.cpp b/src/memorymanager/setting/SettingManager.cpp
+index 0d15f7b..b813b5e 100644
+--- a/src/memorymanager/setting/SettingManager.cpp
++++ b/src/memorymanager/setting/SettingManager.cpp
+@@ -17,6 +17,7 @@
+ #include "SettingManager.h"
+ 
+ #include <cstdio>
++#include <set>
+ #include "util/Logger.h"
+ 
+ #include <glib.h>
+@@ -34,6 +35,29 @@ int SettingManager::m_memoryLevelLowExit;
+ int SettingManager::m_memoryLevelCriticalEnter;
+ int SettingManager::m_memoryLevelCriticalExit;
+ 
++bool SettingManager::isKeepAliveApp(const string& appId)
++{
++    // luna-platform.conf is read last, and a list in it replaces luna.conf's.
++    static const set<string> apps = [] {
++        set<string> found;
++        for (const char* path : { "/etc/palm/luna.conf", "/etc/palm/luna-platform.conf" }) {
++            GKeyFile* file = g_key_file_new();
++            if (g_key_file_load_from_file(file, path, G_KEY_FILE_NONE, NULL)) {
++                gchar** list = g_key_file_get_string_list(file, "KeepAlive", "Applications", NULL, NULL);
++                if (list) {
++                    found.clear();
++                    for (gchar** app = list; *app; ++app)
++                        found.insert(*app);
++                    g_strfreev(list);
++                }
++            }
++            g_key_file_free(file);
++        }
++        return found;
++    }();
++    return apps.count(appId) != 0;
++}
++
+ void SettingManager::initEnv()
+ {
+     char* ls2EnableSession = getenv("LS2_ENABLE_SESSION");
+diff --git a/src/memorymanager/setting/SettingManager.h b/src/memorymanager/setting/SettingManager.h
+index 7d0c094..188d37c 100644
+--- a/src/memorymanager/setting/SettingManager.h
++++ b/src/memorymanager/setting/SettingManager.h
+@@ -31,6 +31,9 @@ public:
+     static bool getSessionEnabled();
+     static bool getSingleAppPolicy();
+ 
++    // Whether LunaAppManager keeps this app running ([KeepAlive] in luna.conf).
++    static bool isKeepAliveApp(const string& appId);
++
+     static int getMemoryLevelLowEnter();
+     static int getMemoryLevelLowExit();
+     static int getMemoryLevelCriticalEnter();
+-- 
+2.34.1
+
