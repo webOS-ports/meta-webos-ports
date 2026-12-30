@@ -39,6 +39,7 @@ SRC_URI += " \
     file://0020-Fetch-the-friend-list-once-at-sign-in.patch \
     file://0021-Fetch-messages-when-the-server-says-it-left-some-out.patch \
     file://0022-Subscribe-to-presence-again-when-a-token-is-renewed.patch \
+    file://0023-Do-not-queue-a-picture-that-is-there-already.patch \
     file://teams-token-bridge.service \
 "
 PE = "4"
