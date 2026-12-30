@@ -223,6 +223,9 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-thaw.service \
     file://waydroid-luneos-selinux-enforce.sh \
     file://waydroid-selinux-enforce.service \
+    file://waydroid-luneos-mount-private.sh \
+    file://waydroid-mount-private.service \
+    file://mkpriv.c \
     file://waydroid-luneos-session.service \
     file://waydroid-luneos.conf.mindphone \
     file://waydroid-luneos.conf.brax3-iode \
@@ -275,7 +278,7 @@ inherit webos_systemd
 WEBOS_SYSTEMD_SERVICE = "waydroid-container.service \
     waydroid-luneos-prepare.service waydroid-luneos-session.service \
     waydroid-luneos-launchd.service waydroid-luneos-thaw.service \
-    waydroid-selinux-enforce.service"
+    waydroid-selinux-enforce.service waydroid-mount-private.service"
 
 # Android fills the memory of the M6T (1.75 GB) by itself, so there it starts
 # with the first Android app and not with the phone: waydroid-luneos-app starts
@@ -297,6 +300,16 @@ CLEANBROKEN = "1"
 # that nothing can honour only invites someone to believe it.
 EXTRA_OEMAKE = "SYSD_DIR=${systemd_system_unitdir} WAYDROID_VERSION=${SPV}"
 
+# waydroid-luneos-mkpriv is a tiny helper that runs INSIDE the Android container
+# (nsenter into the zygotes' mount namespaces, to drop shared mount propagation).
+# The container has no glibc, so it must be fully static - no dynamic deps. -no-pie
+# because the webOS security CFLAGS default to -pie, which -static rejects.
+do_compile:append() {
+    ${CC} -O2 -static -no-pie -o ${B}/waydroid-luneos-mkpriv ${UNPACKDIR}/mkpriv.c
+}
+# A static ELF has no .dynamic/GNU_HASH; silence the related QA checks for it.
+INSANE_SKIP:${PN} += "ldflags textrel"
+
 do_install() {
     # oe_runmake, not make: EXTRA_OEMAKE carries WAYDROID_VERSION, which is what
     # replaces __VERSION__ in the launcher entry. Called as plain make it never
@@ -314,7 +327,7 @@ do_install() {
     # (luneos-device-config's generators/39-waydroid).
     for unit in waydroid-container waydroid-luneos-prepare waydroid-luneos-init \
                 waydroid-luneos-session waydroid-luneos-launchd waydroid-luneos-thaw \
-                waydroid-selinux-enforce; do
+                waydroid-selinux-enforce waydroid-mount-private; do
         install -d ${D}${systemd_system_unitdir}/$unit.service.d
         install -m 0644 ${UNPACKDIR}/luneos-waydroid-enabled.conf \
             ${D}${systemd_system_unitdir}/$unit.service.d/50-luneos-waydroid-enabled.conf
@@ -339,6 +352,8 @@ do_install() {
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-launchd ${D}${libexecdir}/waydroid-luneos-launchd
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-thaw ${D}${libexecdir}/waydroid-luneos-thaw
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-selinux-enforce.sh ${D}${libexecdir}/waydroid-luneos-selinux-enforce
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-mount-private.sh ${D}${libexecdir}/waydroid-luneos-mount-private
+    install -m 0755 ${B}/waydroid-luneos-mkpriv ${D}${libexecdir}/waydroid-luneos-mkpriv
 
     # Prebuilt framework jar for the NetworkStats bpf-null fix, applied into the
     # Waydroid system overlay by waydroid-luneos-prepare. Named after the
@@ -375,6 +390,7 @@ do_install() {
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-launchd.service ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-thaw.service ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-selinux-enforce.service ${D}${systemd_system_unitdir}
+    install -m 0644 ${UNPACKDIR}/waydroid-mount-private.service ${D}${systemd_system_unitdir}
     # Not in WEBOS_SYSTEMD_SERVICE: that would have it enabled, and it is
     # started on demand only. See the unit.
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-init.service ${D}${systemd_system_unitdir}

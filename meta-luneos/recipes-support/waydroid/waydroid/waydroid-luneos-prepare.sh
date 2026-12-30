@@ -48,6 +48,13 @@ WAYDROID_SELINUX="${WAYDROID_SELINUX:-0}"
 WAYDROID_SELINUX_ENFORCE="${WAYDROID_SELINUX_ENFORCE:-0}"
 WAYDROID_SELINUX_POLICY="${WAYDROID_SELINUX_POLICY:-}"
 
+# WAYDROID_MOUNT_PRIVATE=1 makes waydroid-mount-private.service strip shared mount
+# propagation from the zygotes after boot_completed, so apps forked afterwards see
+# a mountinfo with no peer-group ("master:") entries (an on-device detector flags
+# the container's peer-group spread as an "original environment" anomaly). OFF by
+# default; existing mounts are kept so /storage and media stay working.
+WAYDROID_MOUNT_PRIVATE="${WAYDROID_MOUNT_PRIVATE:-0}"
+
 log() { echo "waydroid-prepare: $*"; }
 
 # Wait for a path, bounded. Ordering alone is not enough: the Halium mounts this
