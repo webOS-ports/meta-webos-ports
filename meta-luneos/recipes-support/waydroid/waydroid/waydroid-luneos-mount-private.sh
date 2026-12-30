@@ -35,18 +35,23 @@ if [ ! -r "$MKPRIV_HOST" ]; then
     exit 0
 fi
 
-# Wait (bounded) for boot_completed. lxc-attach blocks on a FROZEN container, so
-# cap each probe with timeout; a frozen/not-yet-up container then costs one tick.
+# Wait (bounded) for boot_completed. This service starts alongside the session,
+# but on LuneOS the container/Android come up a little after - and boot_completed
+# only once the compositor surface is live - so we must keep polling THROUGH
+# container startup, not bail when it is not up yet. lxc-attach blocks on a frozen
+# or not-yet-up container, so each probe is timeout-capped (one tick, empty) and
+# we retry. The session tie (PartOf=) makes systemd kill this loop if the session
+# stops; the cap only guards against the container never booting at all.
 bc=
 n=0
-while [ "$n" -lt 180 ]; do
+while [ "$n" -lt 600 ]; do
     bc=$(timeout -s KILL 5 $LXC /system/bin/getprop sys.boot_completed 2>/dev/null | tr -d '\r')
     [ "$bc" = 1 ] && break
-    sleep 1
-    n=$((n + 1))
+    sleep 3
+    n=$((n + 3))
 done
 if [ "$bc" != 1 ]; then
-    log "container did not reach boot_completed in ${n}s - skipping"
+    log "container did not reach boot_completed (waited ${n}s) - skipping"
     exit 0
 fi
 

@@ -63,6 +63,20 @@ WAYDROID_MOUNT_PRIVATE="${WAYDROID_MOUNT_PRIVATE:-0}"
 # boot for the "internal problem" dialog; clearing the flag reverts it.
 WAYDROID_HIDE_ROM_PROFILE="${WAYDROID_HIDE_ROM_PROFILE:-0}"
 
+# WAYDROID_CPUSET pins the whole container to a CPU set (e.g. "6-7" or "0-3"),
+# written into the generated LXC config as lxc.cgroup2.cpuset.cpus. Empty = off.
+# Why: an on-device native-root probe times two back-to-back syscall loops
+# (faccessat vs fchownat) and flags a large sorted-quantile gap as a "KernelSU
+# timing anomaly". On a big.LITTLE SoC the gap is an artifact of the scheduler
+# migrating the two loops onto different-speed clusters between them, not a real
+# per-syscall cost; confining the container to ONE homogeneous cluster removes the
+# migration and the gap (measured on bluejay/Tensor-G1: unpinned 0..9550 random,
+# pinned to the big cluster 6-7 = 0..102, well under the ~7000 threshold). Pick a
+# cluster that is homogeneous on the device - a mixed set (e.g. mid+big) re-opens
+# the gap. The big cluster is fastest but has the fewest cores, so this is a
+# per-device performance trade-off; OFF by default. See pin_cpuset().
+WAYDROID_CPUSET="${WAYDROID_CPUSET:-}"
+
 log() { echo "waydroid-prepare: $*"; }
 
 # Wait for a path, bounded. Ordering alone is not enough: the Halium mounts this
@@ -994,6 +1008,21 @@ restrict_host_binder() {
     log "removed the host_binder bind: Waydroid can no longer reach the host's AIDL TEE HALs"
 }
 
+# Pin the container to a CPU set (WAYDROID_CPUSET, e.g. "6-7"), written into the
+# generated LXC config so LXC applies it at container start. Cpuset is
+# hierarchical, so pinning the payload cgroup confines every Android process
+# (zygote-forked apps included) to that cluster. Empty = leave the config alone.
+# Written after refresh_container_config, which regenerates the config, like
+# keep_missing_namespaces and restrict_host_binder above.
+pin_cpuset() {
+    cfg=/var/lib/waydroid/lxc/waydroid/config
+    [ -f "$cfg" ] || return 0
+    sed -i '/^lxc\.cgroup2\.cpuset\.cpus[[:space:]]*=/d' "$cfg" || return 1
+    [ -n "$WAYDROID_CPUSET" ] || return 0
+    echo "lxc.cgroup2.cpuset.cpus = $WAYDROID_CPUSET" >> "$cfg" || return 1
+    log "container pinned to CPUs $WAYDROID_CPUSET (homogeneous cluster clears the syscall-timing anomaly)"
+}
+
 # ----------------------------------------- container hardening: what does not work
 #
 # The container keeps a wide lxc.cap.keep and the device cgroup allows everything,
@@ -1485,6 +1514,7 @@ setup_host_gpu || rc=1
 refresh_container_config || rc=1
 keep_missing_namespaces || rc=1
 restrict_host_binder || rc=1
+pin_cpuset || rc=1
 # After the config refresh so the overlay dirs are settled; before the container
 # starts (this whole script runs ahead of waydroid-container.service).
 setup_fbe           || rc=1

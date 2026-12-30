@@ -36,22 +36,26 @@ if [ ! -w "$ENF" ]; then
     exit 0
 fi
 
-# Wait (bounded) for the container to report boot_completed. lxc-attach blocks
-# on a FROZEN container, so cap each probe with timeout - a frozen or not-yet-up
-# container then just costs one tick, and we keep polling until it is thawed and
-# booted (or the budget runs out, leaving it permissive).
+# Wait (bounded) for boot_completed. This service starts alongside the session,
+# but on LuneOS the container/Android come up a little after - and boot_completed
+# only once the compositor surface is live - so we must keep polling THROUGH
+# container startup, not bail when it is not up yet. lxc-attach blocks on a frozen
+# or not-yet-up container, so each probe is timeout-capped (one tick, empty) and
+# we retry. The session tie (PartOf=) makes systemd stop this (running ExecStop ->
+# permissive) if the session stops; the cap only guards against a never-booting
+# container.
 bc=
 n=0
-while [ "$n" -lt 180 ]; do
+while [ "$n" -lt 600 ]; do
     bc=$(timeout 5 lxc-attach -P /var/lib/waydroid/lxc -n waydroid --clear-env -- \
             /system/bin/getprop sys.boot_completed 2>/dev/null | tr -d '\r')
     [ "$bc" = 1 ] && break
-    sleep 1
-    n=$((n + 1))
+    sleep 3
+    n=$((n + 3))
 done
 
 if [ "$bc" != 1 ]; then
-    log "container did not reach boot_completed in ${n}s - staying permissive"
+    log "container did not reach boot_completed (waited ${n}s) - staying permissive"
     exit 0
 fi
 
