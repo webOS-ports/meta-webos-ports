@@ -16,7 +16,7 @@ PV = "${SPV}"
 # Bumped whenever the shipped patches or helper scripts change: they alter what
 # the package contains without moving SRCREV or PV, so without this an already
 # installed waydroid stays at the previous build. Reset at the 1.6.3 move.
-PR = "r62"
+PR = "r63"
 
 # Pre-installed images, for machines whose system/vendor pairing is frozen.
 #
@@ -195,6 +195,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0049-lxc-bind-the-LuneOS-KeyMint-bridge-socket-directory.patch \
     file://0050-images-bind-the-host-s-EGL-only-where-the-image-has.patch \
     file://0051-appinfo-ask-SAM-for-30-MB-when-an-Android-app-launch.patch \
+    file://0053-lxc-mount-selinuxfs-when-the-host-has-loaded-a-policy.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://org.lineageos.platform-notification-fix.jar;unpack=0 \
     file://services-flagsecure-fix.jar;unpack=0 \
@@ -220,6 +221,8 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://waydroid-luneos-launchd.service \
     file://waydroid-luneos-thaw \
     file://waydroid-luneos-thaw.service \
+    file://waydroid-luneos-selinux-enforce.sh \
+    file://waydroid-selinux-enforce.service \
     file://waydroid-luneos-session.service \
     file://waydroid-luneos.conf.mindphone \
     file://waydroid-luneos.conf.brax3-iode \
@@ -271,7 +274,8 @@ inherit webos_systemd
 # SRC_URI entry per unit name, so deleting it fails the build at fetch time.
 WEBOS_SYSTEMD_SERVICE = "waydroid-container.service \
     waydroid-luneos-prepare.service waydroid-luneos-session.service \
-    waydroid-luneos-launchd.service waydroid-luneos-thaw.service"
+    waydroid-luneos-launchd.service waydroid-luneos-thaw.service \
+    waydroid-selinux-enforce.service"
 
 # Android fills the memory of the M6T (1.75 GB) by itself, so there it starts
 # with the first Android app and not with the phone: waydroid-luneos-app starts
@@ -309,7 +313,8 @@ do_install() {
     # Skip every Waydroid unit on a device whose deviceinfo turns Waydroid off
     # (luneos-device-config's generators/39-waydroid).
     for unit in waydroid-container waydroid-luneos-prepare waydroid-luneos-init \
-                waydroid-luneos-session waydroid-luneos-launchd waydroid-luneos-thaw; do
+                waydroid-luneos-session waydroid-luneos-launchd waydroid-luneos-thaw \
+                waydroid-selinux-enforce; do
         install -d ${D}${systemd_system_unitdir}/$unit.service.d
         install -m 0644 ${UNPACKDIR}/luneos-waydroid-enabled.conf \
             ${D}${systemd_system_unitdir}/$unit.service.d/50-luneos-waydroid-enabled.conf
@@ -333,6 +338,7 @@ do_install() {
     ln -sf ../Waydroid/icon.png ${D}${webos_applicationsdir}/org.webosports.app.waydroid-register/icon.png
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-launchd ${D}${libexecdir}/waydroid-luneos-launchd
     install -m 0755 ${UNPACKDIR}/waydroid-luneos-thaw ${D}${libexecdir}/waydroid-luneos-thaw
+    install -m 0755 ${UNPACKDIR}/waydroid-luneos-selinux-enforce.sh ${D}${libexecdir}/waydroid-luneos-selinux-enforce
 
     # Prebuilt framework jar for the NetworkStats bpf-null fix, applied into the
     # Waydroid system overlay by waydroid-luneos-prepare. Named after the
@@ -368,6 +374,7 @@ do_install() {
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-session.service ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-launchd.service ${D}${systemd_system_unitdir}
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-thaw.service ${D}${systemd_system_unitdir}
+    install -m 0644 ${UNPACKDIR}/waydroid-selinux-enforce.service ${D}${systemd_system_unitdir}
     # Not in WEBOS_SYSTEMD_SERVICE: that would have it enabled, and it is
     # started on demand only. See the unit.
     install -m 0644 ${UNPACKDIR}/waydroid-luneos-init.service ${D}${systemd_system_unitdir}

@@ -30,6 +30,23 @@ WAYDROID_FBE_MKFS_CONSERVATIVE="${WAYDROID_FBE_MKFS_CONSERVATIVE:-0}"
 WAYDROID_FBE_SIZE_MB="${WAYDROID_FBE_SIZE_MB:-4096}"
 WAYDROID_FBE_DATADIR="${WAYDROID_FBE_DATADIR:-/home/root/.local/share/waydroid/data}"
 WAYDROID_FBE_IMAGE="${WAYDROID_FBE_IMAGE:-/var/lib/waydroid/luneos/data.img}"
+# SELinux for the Android container - off unless a machine opts in. See
+# setup_selinux() below. WAYDROID_SELINUX loads the image's policy on the host
+# and gives the container selinuxfs; WAYDROID_SELINUX_ENFORCE additionally flips
+# to enforcing after boot (waydroid-selinux-enforce.service).
+#
+# The policy is NOT device-specific in this recipe: by default setup_selinux
+# reads /vendor/etc/selinux/precompiled_sepolicy straight out of the device's own
+# Waydroid vendor.img (with debugfs, as serve_gnss reads hosthals.xml), so every
+# device that opts in loads exactly the policy its image was built with. The one
+# shared piece is the source - system/sepolicy's and vendor/extra/sepolicy's
+# waydroid_enforcing.te in the lineage tree, compiled into every waydroid image
+# (arm and arm64). WAYDROID_SELINUX_POLICY overrides with an explicit file, for a
+# device whose deployed image predates the fragment (load a rebuilt policy until
+# the image itself is rebuilt).
+WAYDROID_SELINUX="${WAYDROID_SELINUX:-0}"
+WAYDROID_SELINUX_ENFORCE="${WAYDROID_SELINUX_ENFORCE:-0}"
+WAYDROID_SELINUX_POLICY="${WAYDROID_SELINUX_POLICY:-}"
 
 log() { echo "waydroid-prepare: $*"; }
 
@@ -1262,7 +1279,120 @@ setup_fbe() {
     fi
 }
 
+# ----------------------------------------------------------------- SELinux
+#
+# Load the Android image's SELinux policy on the host and let the container see
+# selinuxfs, so Android's app domains can be genuinely enforced (for the KeyMint
+# bridge - apps must not reach the raw HAL - and for on-device detectors). Off
+# by default: without WAYDROID_SELINUX=1 the container runs with SELinux
+# "Disabled", exactly as before.
+#
+# LuneOS has no libselinux and loads no policy of its own, so the host stays the
+# unlabelled kernel domain. This mounts a PRIVATE selinuxfs on the host
+# (/dev/.slload), writes the policy to its "load" node in ONE dd (the node
+# rejects a chunked write - busybox "cat > load" fails EINVAL), and drops the
+# flag file the patched lxc.py keys the container's /sys/fs/selinux mount on
+# (0053-lxc-...). The container's own init does not load a policy (its Waydroid
+# SELinux stubs are conditional on selinuxfs); the policy loaded here is what
+# labels every container process, so it is loaded BEFORE the container starts -
+# this whole script runs ahead of waydroid-container.service.
+#
+# enforce is left at 0 (permissive) here: the container must boot permissive
+# because a fresh process forked before boot_completed aborts on the invisible
+# binder MLS/credentials path. waydroid-selinux-enforce.service flips enforce to
+# 1 after boot_completed when WAYDROID_SELINUX_ENFORCE=1, and back to 0 whenever
+# the container stops, so a container restart always boots permissive again.
+#
+# The design (all non-app domains permissive, app sandboxes enforced) and the
+# policy both live in the image, built from system/sepolicy's and vendor/extra/
+# sepolicy's waydroid_enforcing.te. By default the policy is read from the
+# device's own vendor.img, so this is device-agnostic; WAYDROID_SELINUX_POLICY
+# overrides with an explicit file. Reversible: with WAYDROID_SELINUX unset the
+# flag is removed and the private selinuxfs unmounted on the next prepare (the
+# loaded policy itself only clears on reboot).
+setup_selinux() {
+    _sl=/dev/.slload
+    _pol=
+
+    _slmounted() { awk -v d="$_sl" '$2==d && $3=="selinuxfs"{f=1} END{exit !f}' /proc/mounts; }
+
+    # Opted out: undo. Drop the flag so the container goes back to no selinuxfs,
+    # and unmount our private view. The kernel's loaded policy itself only clears
+    # on reboot; nothing enforces while enforce stays 0.
+    if [ "$WAYDROID_SELINUX" != 1 ]; then
+        _changed=0
+        [ -e /run/waydroid-selinux ] && rm -f /run/waydroid-selinux && _changed=1
+        if _slmounted; then umount "$_sl" 2>/dev/null && _changed=1; fi
+        rm -f /run/waydroid-selinux-policy
+        [ "$_changed" = 1 ] && log "SELinux off: container back to SELinux-disabled"
+        return 0
+    fi
+
+    # The kernel must offer selinuxfs; without it there is nothing to load into.
+    if ! grep -qw selinuxfs /proc/filesystems; then
+        log "SELinux requested but this kernel has no selinuxfs - leaving it off"
+        rm -f /run/waydroid-selinux
+        return 0
+    fi
+
+    # Pick the policy. An explicit WAYDROID_SELINUX_POLICY wins (a device whose
+    # deployed image predates the enforcing fragment points this at a rebuilt
+    # policy). Otherwise read the image's own baked policy out of vendor.img with
+    # debugfs - no per-device blob, and it always matches the running image.
+    if [ -n "$WAYDROID_SELINUX_POLICY" ] && [ -r "$WAYDROID_SELINUX_POLICY" ]; then
+        _pol=$WAYDROID_SELINUX_POLICY
+    else
+        if [ -n "$WAYDROID_SELINUX_POLICY" ]; then
+            log "SELinux: WAYDROID_SELINUX_POLICY=$WAYDROID_SELINUX_POLICY not readable; trying the image"
+        fi
+        _cfg=/var/lib/waydroid/waydroid.cfg
+        _images=$(sed -n 's/^images_path[[:space:]]*=[[:space:]]*//p' "$_cfg" 2>/dev/null)
+        _vimg=${_images:-/var/lib/waydroid/images}/vendor.img
+        _pol=/run/waydroid-selinux-policy
+        if [ ! -f "$_vimg" ] || ! command -v debugfs >/dev/null 2>&1; then
+            log "SELinux: no WAYDROID_SELINUX_POLICY and cannot read $_vimg - leaving it off"
+            rm -f /run/waydroid-selinux "$_pol"
+            return 0
+        fi
+        if ! debugfs -R "cat /etc/selinux/precompiled_sepolicy" "$_vimg" > "$_pol" 2>/dev/null \
+                || [ ! -s "$_pol" ]; then
+            log "SELinux: $_vimg has no /vendor/etc/selinux/precompiled_sepolicy - leaving it off"
+            rm -f /run/waydroid-selinux "$_pol"
+            return 0
+        fi
+    fi
+
+    # The flag the container's lxc.py keys its selinuxfs mount on. MUST exist
+    # before refresh_container_config regenerates the LXC config, hence this runs
+    # in the first block, ahead of refresh_container_config.
+    : > /run/waydroid-selinux
+
+    # A private selinuxfs on the host to load the policy and toggle enforce,
+    # without giving the LuneOS host a policy of its own.
+    if ! _slmounted; then
+        mkdir -p "$_sl" || return 1
+        if ! mount -t selinuxfs selinuxfs "$_sl"; then
+            log "SELinux: could not mount selinuxfs at $_sl"
+            return 1
+        fi
+    fi
+
+    # Load the policy in ONE write - the load node rejects a chunked write.
+    if ! dd if="$_pol" of="$_sl/load" bs=4M 2>/dev/null; then
+        log "SELinux: failed to load policy ($_pol)"
+        return 1
+    fi
+
+    # Permissive until the container has booted; the enforce service flips it.
+    echo 0 > "$_sl/enforce" 2>/dev/null
+    log "SELinux: loaded policy from ${WAYDROID_SELINUX_POLICY:-image} (permissive; enforce deferred to boot_completed)"
+}
+
 rc=0
+# SELinux first: the flag it drops must be in place before
+# refresh_container_config regenerates the LXC config (that is what adds the
+# container's selinuxfs mount), and the policy before the container starts.
+setup_selinux       || rc=1
 alloc_binder_nodes  || rc=1
 bind_images         || rc=1
 copy_host_hal_libs  || rc=1
