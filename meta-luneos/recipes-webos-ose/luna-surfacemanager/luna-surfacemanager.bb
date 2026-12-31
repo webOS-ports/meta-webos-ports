@@ -19,7 +19,7 @@ SRCREV = "8f123c542baa106b6f175c61c5522faebdc153a7"
 
 PV = "2.0.0-424"
 
-PR = "r99"
+PR = "r100"
 
 inherit webos_qmake6
 inherit pkgconfig
