@@ -17,15 +17,18 @@ inherit webos_app
 
 PE = "6"
 PV = "0.1.1-0+git"
-PR = "r2"
+PR = "r3"
 
-# The branch of pull request #118 (the call pages show the name a call carries),
-# one commit on master, which has pull requests #91 (post-dial pause), #92 (video
-# calls), #106 (count a call's duration in seconds), #107 (supplementary services
-# read only when asked), #108 (VoLTE for calls over IMS) and #117 (dial on oFono's
-# default voice modem). Back to master, with the merge as SRCREV, once #118 is in.
+# The branch of pull request #119 (the video question goes with its call, the
+# "call ended" banner has the call's name and its service's icon, a way back to a
+# call from another app), four commits on master, which has pull requests #91
+# (post-dial pause), #92 (video calls), #106 (count a call's duration in seconds),
+# #107 (supplementary services read only when asked), #108 (VoLTE for calls over
+# IMS), #117 (dial on oFono's default voice modem) and #118 (the call pages show
+# the name a call carries). Back to master, with the merge as SRCREV, once #119
+# is in.
 WEBOS_GIT_PARAM_BRANCH = "herrie/call-display-name"
-SRCREV = "fba9ace5445d0a9b48690e7d7832f116ba45588c"
+SRCREV = "1f36bc411ec48bcd8da5eee72177275c693af11f"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
