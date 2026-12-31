@@ -29,6 +29,7 @@ SRC_URI = " \
     git://github.com/FuriLabs/biomd.git;protocol=https;branch=forky \
     file://biomd-hal-wait.sh \
     file://10-hal-wait.conf \
+    file://20-oom-score-adjust.conf \
     file://0001-fingerprint-read-and-write-AIDL-parcelables-with-libgbinder-s-helpers.patch \
     file://0002-fingerprint-enrol-with-a-token-for-the-HAL-s-challenge-on-AIDL.patch \
     file://0003-fingerprint-log-the-AIDL-HAL-s-version-and-full-sensor-properties.patch \
@@ -41,7 +42,7 @@ SRC_URI = " \
     file://0010-fingerprint-light-an-optical-under-display-sensor-with-the-panel-s-local-HBM.patch \
     file://0011-fingerprint-print-the-HIDL-HAL-s-64-bit-values-correctly-on-32-bit.patch \
     file://0012-face-load-the-models-only-while-they-are-used.patch \
-    file://0013-service-let-the-kernel-kill-apps-before-biomd.patch \
+    file://0013-face-keep-what-is-said-about-the-enrolled-face-true.patch \
 "
 
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
@@ -86,6 +87,10 @@ do_install() {
     install -D -m 0755 ${UNPACKDIR}/biomd-hal-wait.sh ${D}${libexecdir}/biomd-hal-wait.sh
     install -D -m 0644 ${UNPACKDIR}/10-hal-wait.conf \
         ${D}${systemd_system_unitdir}/biomd.service.d/10-hal-wait.conf
+
+    # LuneOS's rank for the kernel's out-of-memory killer, see the file.
+    install -D -m 0644 ${UNPACKDIR}/20-oom-score-adjust.conf \
+        ${D}${systemd_system_unitdir}/biomd.service.d/20-oom-score-adjust.conf
 }
 
 SYSTEMD_SERVICE:${PN} = "biomd.service"
@@ -118,6 +123,7 @@ FILES:${PN} += " \
     ${datadir}/dbus-1/system.d/io.FuriOS.Biomd.conf \
     ${libexecdir}/biomd-hal-wait.sh \
     ${systemd_system_unitdir}/biomd.service.d/10-hal-wait.conf \
+    ${systemd_system_unitdir}/biomd.service.d/20-oom-score-adjust.conf \
 "
 RDEPENDS:${PN} += "libgbinder-tools"
 # libfart has no SONAME, so the shlibs scan does not turn the link into a
