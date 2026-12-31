@@ -41,6 +41,7 @@ SRC_URI += " \
     file://0022-Subscribe-to-presence-again-when-a-token-is-renewed.patch \
     file://0023-Do-not-queue-a-picture-that-is-there-already.patch \
     file://0024-Do-not-free-the-values-of-a-conversation-twice.patch \
+    file://0025-Join-a-meeting.patch \
     file://teams-token-bridge.service \
 "
 PE = "4"
@@ -62,9 +63,10 @@ CFLAGS:append = " -fvisibility=hidden"
 # (consumer). webOS uses the consumer one; both are installed, as upstream does.
 #
 # TEAMS_CALLING builds #99's calling framework (teams_calling.c) and, with 0005, the webOS front
-# end on its hooks (teams_call_luna.c, teams_call_video.c), into libteams-personal.so only, so one
-# plug-in registers com.palm.teams.call; it links luna-service2. Each call's audio and video run in
-# teams_media (teams-media_git.bb), which the plug-in spawns from TEAMS_MEDIA_BIN.
+# end on its hooks (teams_call_luna.c, teams_call_video.c). With 0025 both plug-ins have it: the
+# personal one for 1:1 calls and meetings, the work one for joining a meeting only. The one whose
+# account signs in registers com.palm.teams.call; they link luna-service2. Each call's audio and
+# video run in teams_media (teams-media_git.bb), which the plug-in spawns from TEAMS_MEDIA_BIN.
 #
 # TEAMS_PURPLEMEDIA=0 leaves out the in-process engine on libpurple's PurpleMedia (Farstream),
 # which upstream's Makefile builds by default: in-process, a stuck camera or a crashing codec would
