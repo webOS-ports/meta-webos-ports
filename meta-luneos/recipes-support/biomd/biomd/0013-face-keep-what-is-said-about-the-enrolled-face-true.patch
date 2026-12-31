@@ -1,0 +1,1345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Thu, 31 Dec 2026 17:11:14 +0100
+Subject: [PATCH] face: keep what is said about the enrolled face true
+
+With the models loaded only while they are used, whether a face is
+enrolled is no longer read from them, and it could be wrong:
+
+- A face that was removed while the last frame of its enrollment was
+  worked on was saved after the file was removed. It unlocked again
+  from the next load on, and RemoveFaceData refused to remove it, as
+  no face was said to be enrolled. The file is now removed with
+  handle_lock held, which the worker holds while it saves.
+- A file that could not be removed was said to be removed. It is
+  still a face that unlocks, and it is said to be enrolled.
+- A face that could not be saved stayed in the handle: it unlocked
+  until the models were unloaded and was gone after that. The handle
+  is dropped at once, and what is saved counts.
+- A frame that failed before it reached the models published the
+  enrolled state it had read before, which could be after a removal.
+  It publishes none now.
+
+Also:
+
+- Models that do not load were loaded again for every frame. They
+  are tried once for an operation and then every 10 seconds.
+- A recognition with no face enrolled is answered without the models.
+- The worker read mode, the cached progress and running without the
+  lock. running is atomic now.
+- face_tensorflow_fart_cleanup() takes back what the worker published
+  and the main loop did not run yet; it ran with the instance freed.
+
+What loading the models when they are needed costs is logged, to be
+measured on a device: how long a load and an unload took with the
+resident memory before and after it, and how long after the start of
+an operation its first frame was answered.
+
+tests/test_face_tensorflow_fart.c runs the backend against a libfart
+that is made up in the test, for which the data folder and the times
+can be set when the file is built.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Upstream-Status: Pending
+---
+ Makefile                          |  23 +-
+ src/face_tensorflow_fart.c        | 260 +++++++++--
+ tests/test_face_tensorflow_fart.c | 696 ++++++++++++++++++++++++++++++
+ 3 files changed, 931 insertions(+), 48 deletions(-)
+ create mode 100644 tests/test_face_tensorflow_fart.c
+
+diff --git a/Makefile b/Makefile
+index 22598c1..9d25199 100644
+--- a/Makefile
++++ b/Makefile
+@@ -84,8 +84,29 @@ $(TARGET_FPRINTD):
+ $(TARGET_PAM):
+ 	$(CC) $(CFLAGS_PAM) $(SOURCES_PAM) -o $(TARGET_PAM) $(LDFLAGS_PAM)
+ 
++TESTS =
++
++# The face backend against a made-up libfart: it needs libfart's headers only.
++ifneq ($(WITH_FACE),0)
++TEST_FACE_TENSORFLOW_FART = tests/test_face_tensorflow_fart
++TESTS += $(TEST_FACE_TENSORFLOW_FART)
++
++$(TEST_FACE_TENSORFLOW_FART): tests/test_face_tensorflow_fart.c src/face_tensorflow_fart.c include/face_tensorflow_fart.h
++	$(CC) $(ENV_CFLAGS) `pkg-config --cflags glib-2.0 libcrypto` -Iinclude \
++		-o $@ tests/test_face_tensorflow_fart.c $(ENV_LDFLAGS) `pkg-config --libs glib-2.0 libcrypto`
++endif
++
++# 77 is a test that could not run here.
++check: $(TESTS)
++	@for t in $(TESTS); do \
++		echo ./$$t; ./$$t; r=$$?; \
++		[ $$r -eq 0 ] || [ $$r -eq 77 ] || exit $$r; \
++	done
++
++.PHONY: check
++
+ clean:
+-	rm -f $(TARGET) $(TARGET_SESSION) $(TARGET_FPRINTD) $(TARGET_PAM)
++	rm -f $(TARGET) $(TARGET_SESSION) $(TARGET_FPRINTD) $(TARGET_PAM) $(TESTS)
+ 
+ install: all
+ 	install -d $(DESTDIR)$(PREFIX)/sbin
+diff --git a/src/face_tensorflow_fart.c b/src/face_tensorflow_fart.c
+index 8320c72..91c0d93 100644
+--- a/src/face_tensorflow_fart.c
++++ b/src/face_tensorflow_fart.c
+@@ -5,6 +5,7 @@
+ 
+ #include "face_tensorflow_fart.h"
+ 
++#include <stdio.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <malloc.h>
+@@ -15,7 +16,10 @@
+ 
+ #include <fart/fart.h>
+ 
++/* A test builds this file with its own folder and shorter times. */
++#ifndef BIOMD_FACE_DATA_DIR
+ #define BIOMD_FACE_DATA_DIR  "/var/lib/biomd"
++#endif
+ #define BIOMD_FACE_DATA_FILE "face.dat"
+ #define BIOMD_FACE_KEY_FILE  "face.key"
+ 
+@@ -26,7 +30,18 @@
+ #define FACE_TAG_SIZE 16
+ 
+ /* How long the models stay in memory after the last frame. */
+-#define FACE_MODELS_IDLE_US (30 * G_USEC_PER_SEC)
++#ifndef FACE_MODELS_IDLE_US
++#define FACE_MODELS_IDLE_US (30 * (guint64)G_USEC_PER_SEC)
++#endif
++
++/* How long the frames of an operation fail before loading the models is tried
++ * again, after it failed. */
++#ifndef FACE_MODELS_RETRY_US
++#define FACE_MODELS_RETRY_US (10 * (gint64)G_USEC_PER_SEC)
++#endif
++
++/* For publish_state_async(): leave enrolled_cached as it is. */
++#define FACE_ENROLLED_KEEP (-1)
+ 
+ typedef struct {
+     gint fd;
+@@ -51,18 +66,27 @@ struct _BiomFaceTensorflowFart {
+ 
+     /* The models and the enrolled face, about 85 MB. Loaded by the worker when
+      * an operation starts and dropped when no frame came for a while; NULL in
+-     * between. handle_lock guards it. */
++     * between. handle_lock guards it, load_retry_at and the saved face data. */
+     GMutex handle_lock;
+     FaceAnalysisRecognition *fart_handle;
++    /* Monotonic time before which a failed load is not tried again, or 0. */
++    gint64 load_retry_at;
+ 
+     GThread *worker;
+     GAsyncQueue *queue;
+-    gboolean running;
++    gint running; /* atomic: cleared while the worker runs */
+ 
++    /* Also for mode where the worker reads it. It may be taken with
++     * handle_lock held, never the other way round. */
+     GMutex state_lock;
+     guint32 last_state;
+     gboolean enrolled_cached;
+     guint32 enroll_progress_cached;
++    /* PublishCtx that wait for the main loop. */
++    GQueue publish_queue;
++    /* Monotonic time at which the operation started whose first frame has
++     * no answer yet, or 0: for the time that answer took. state_lock. */
++    gint64 op_started_at;
+ };
+ 
+ static void
+@@ -513,21 +537,26 @@ persist_enrollment_json(BiomFaceTensorflowFart *self)
+ }
+ 
+ typedef struct {
+-    BiomFaceTensorflowFart *self;
+     guint32 state;
+-    gboolean enrolled;
++    gint enrolled; /* TRUE, FALSE or FACE_ENROLLED_KEEP */
+     guint32 enroll_progress;
+ } PublishCtx;
+ 
+ static gboolean
+ publish_state_idle(gpointer user_data)
+ {
+-    PublishCtx *ctx = (PublishCtx *)user_data;
+-    BiomFaceTensorflowFart *self = ctx->self;
++    BiomFaceTensorflowFart *self = (BiomFaceTensorflowFart *)user_data;
+ 
+     g_mutex_lock(&self->state_lock);
++    PublishCtx *ctx = (PublishCtx *)g_queue_pop_head(&self->publish_queue);
++    if (!ctx) {
++        g_mutex_unlock(&self->state_lock);
++        return G_SOURCE_REMOVE;
++    }
++
+     self->last_state = ctx->state;
+-    self->enrolled_cached = ctx->enrolled;
++    if (ctx->enrolled != FACE_ENROLLED_KEEP)
++        self->enrolled_cached = ctx->enrolled ? TRUE : FALSE;
+     self->enroll_progress_cached = ctx->enroll_progress;
+     g_mutex_unlock(&self->state_lock);
+ 
+@@ -538,11 +567,13 @@ publish_state_idle(gpointer user_data)
+     return G_SOURCE_REMOVE;
+ }
+ 
++/* enrolled is what the caller knows about it: a frame that failed before it
++ * reached the models knows nothing and passes FACE_ENROLLED_KEEP, as its
++ * answer may come after the one of face_tensorflow_fart_remove_face_data(). */
+ static void
+-publish_state_async(BiomFaceTensorflowFart *self, guint32 state, gboolean enrolled, guint32 enroll_progress)
++publish_state_async(BiomFaceTensorflowFart *self, guint32 state, gint enrolled, guint32 enroll_progress)
+ {
+     PublishCtx *ctx = g_new0(PublishCtx, 1);
+-    ctx->self = self;
+     ctx->state = state;
+     ctx->enrolled = enrolled;
+ 
+@@ -554,7 +585,13 @@ publish_state_async(BiomFaceTensorflowFart *self, guint32 state, gboolean enroll
+     g_debug("publish_state_async: scheduling state=%u enrolled_now=%d progress=%u",
+             state, ctx->enrolled, ctx->enroll_progress);
+ 
+-    g_idle_add(publish_state_idle, ctx);
++    /* Queued in self and found by it, so that face_tensorflow_fart_cleanup()
++     * can take back what the main loop did not run yet. */
++    g_mutex_lock(&self->state_lock);
++    g_queue_push_tail(&self->publish_queue, ctx);
++    g_mutex_unlock(&self->state_lock);
++
++    g_idle_add(publish_state_idle, self);
+ }
+ 
+ static void
+@@ -567,6 +604,44 @@ frame_job_free(FrameJob *job)
+     g_free(job);
+ }
+ 
++/* Resident memory of the service in MB, for the log. 0 if it is not known. */
++static guint
++resident_mb(void)
++{
++    gchar *statm = NULL;
++    unsigned long size = 0;
++    unsigned long resident = 0;
++
++    if (!g_file_get_contents("/proc/self/statm", &statm, NULL, NULL))
++        return 0;
++
++    if (sscanf(statm, "%lu %lu", &size, &resident) != 2)
++        resident = 0;
++    g_free(statm);
++
++    return (guint)(((guint64)resident * (guint64)sysconf(_SC_PAGESIZE)) >> 20);
++}
++
++static guint32
++cached_progress(BiomFaceTensorflowFart *self)
++{
++    g_mutex_lock(&self->state_lock);
++    const guint32 progress = self->enroll_progress_cached;
++    g_mutex_unlock(&self->state_lock);
++
++    return progress;
++}
++
++static gboolean
++cached_enrolled(BiomFaceTensorflowFart *self)
++{
++    g_mutex_lock(&self->state_lock);
++    const gboolean enrolled = self->enrolled_cached;
++    g_mutex_unlock(&self->state_lock);
++
++    return enrolled;
++}
++
+ /* The decrypted enrollment, "" if there is none, NULL on an error. */
+ static gchar *
+ load_enrollment_json(BiomFaceTensorflowFart *self)
+@@ -587,6 +662,21 @@ load_enrollment_json(BiomFaceTensorflowFart *self)
+     return json;
+ }
+ 
++/* Whether a face is saved. With handle_lock held. */
++static gboolean
++enrollment_is_saved(BiomFaceTensorflowFart *self)
++{
++    gchar *json = load_enrollment_json(self);
++    if (!json)
++        return FALSE;
++
++    const gboolean saved = json[0] != '\0';
++    secure_memzero(json, strlen(json));
++    g_free(json);
++
++    return saved;
++}
++
+ /* With handle_lock held. */
+ static gboolean
+ ensure_models_loaded(BiomFaceTensorflowFart *self)
+@@ -594,6 +684,15 @@ ensure_models_loaded(BiomFaceTensorflowFart *self)
+     if (self->fart_handle)
+         return TRUE;
+ 
++    /* Loading them takes long and much memory, and the frames keep coming. */
++    if (self->load_retry_at != 0 && g_get_monotonic_time() < self->load_retry_at)
++        return FALSE;
++
++    const gint64 t_load = g_get_monotonic_time();
++    const guint mb_before = resident_mb();
++
++    self->load_retry_at = t_load + FACE_MODELS_RETRY_US;
++
+     gchar *json = load_enrollment_json(self);
+     if (!json)
+         return FALSE;
+@@ -612,7 +711,10 @@ ensure_models_loaded(BiomFaceTensorflowFart *self)
+         return FALSE;
+     }
+ 
+-    g_debug("Loaded the face models");
++    self->load_retry_at = 0;
++    /* What an operation that starts without them waits for. */
++    g_message("Loaded the face models in %" G_GINT64_FORMAT " ms, resident %u -> %u MB",
++              (g_get_monotonic_time() - t_load) / 1000, mb_before, resident_mb());
+     return TRUE;
+ }
+ 
+@@ -620,16 +722,24 @@ static void
+ unload_idle_models(BiomFaceTensorflowFart *self)
+ {
+     /* A half-finished enrollment lives in the handle only. */
+-    if (self->mode == TF_FART_MODE_ENROLL &&
+-        self->enroll_progress_cached > 0 && self->enroll_progress_cached < 100)
++    g_mutex_lock(&self->state_lock);
++    const gboolean enrolling = self->mode == TF_FART_MODE_ENROLL &&
++        self->enroll_progress_cached > 0 && self->enroll_progress_cached < 100;
++    g_mutex_unlock(&self->state_lock);
++
++    if (enrolling)
+         return;
+ 
+     g_mutex_lock(&self->handle_lock);
+     if (self->fart_handle) {
++        const gint64 t_unload = g_get_monotonic_time();
++        const guint mb_before = resident_mb();
++
+         fart_destroy(self->fart_handle);
+         self->fart_handle = NULL;
+         malloc_trim(0);
+-        g_debug("Unloaded the idle face models");
++        g_message("Unloaded the idle face models in %" G_GINT64_FORMAT " ms, resident %u -> %u MB",
++                  (g_get_monotonic_time() - t_unload) / 1000, mb_before, resident_mb());
+     }
+     g_mutex_unlock(&self->handle_lock);
+ }
+@@ -642,8 +752,12 @@ worker_thread_main(gpointer user_data)
+     g_debug("face worker thread started");
+ 
+     while (TRUE) {
++        g_mutex_lock(&self->handle_lock);
++        const gboolean loaded = self->fart_handle != NULL;
++        g_mutex_unlock(&self->handle_lock);
++
+         /* Only this thread loads the models, so without them there is nothing to wait for. */
+-        FrameJob *job = self->fart_handle
++        FrameJob *job = loaded
+             ? (FrameJob *)g_async_queue_timeout_pop(self->queue, FACE_MODELS_IDLE_US)
+             : (FrameJob *)g_async_queue_pop(self->queue);
+         if (!job) {
+@@ -657,16 +771,20 @@ worker_thread_main(gpointer user_data)
+             break;
+         }
+ 
+-        if (!self->running || !self->available) {
++        const gboolean running = g_atomic_int_get(&self->running) != 0;
++
++        if (!running || !self->available) {
+             g_debug("face worker thread dropping frame (running=%d available=%d)",
+-                    self->running, self->available);
++                    running, self->available);
+             frame_job_free(job);
+             continue;
+         }
+ 
+         if (job->fd == -1) {
+-            /* From preload_models(): have them ready for the first frame. */
++            /* From preload_models(): have them ready for the first frame. A
++             * new operation tries again at once after a failed load. */
+             g_mutex_lock(&self->handle_lock);
++            self->load_retry_at = 0;
+             ensure_models_loaded(self);
+             g_mutex_unlock(&self->handle_lock);
+             frame_job_free(job);
+@@ -676,7 +794,7 @@ worker_thread_main(gpointer user_data)
+         if (job->fd < 0 || job->width <= 0 || job->height <= 0 || job->channels <= 0) {
+             g_debug("face worker thread invalid job params fd=%d w=%d h=%d c=%d",
+                     job->fd, job->width, job->height, job->channels);
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, FACE_ENROLLED_KEEP, cached_progress(self));
+             frame_job_free(job);
+             continue;
+         }
+@@ -684,7 +802,7 @@ worker_thread_main(gpointer user_data)
+         if (job->format != (guint32)FACE_FRAME_FORMAT_BGR) {
+             g_debug("face worker thread rejecting non-BGR format=%u (%s)",
+                     job->format, format_to_string(job->format));
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, FACE_ENROLLED_KEEP, cached_progress(self));
+             frame_job_free(job);
+             continue;
+         }
+@@ -696,7 +814,7 @@ worker_thread_main(gpointer user_data)
+             if (fd_size < expected) {
+                 g_debug("face worker thread fd_size too small: fd_size=%zu expected=%zu (w=%d h=%d c=%d)",
+                         fd_size, expected, job->width, job->height, job->channels);
+-                publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
++                publish_state_async(self, (guint32)RECOGNITION_FAIL, FACE_ENROLLED_KEEP, cached_progress(self));
+                 frame_job_free(job);
+                 continue;
+             }
+@@ -710,7 +828,7 @@ worker_thread_main(gpointer user_data)
+         guint8 *buf = (guint8 *)g_malloc(expected);
+         if (!buf) {
+             g_debug("face worker thread g_malloc(%zu) failed", expected);
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, FACE_ENROLLED_KEEP, cached_progress(self));
+             frame_job_free(job);
+             continue;
+         }
+@@ -718,7 +836,7 @@ worker_thread_main(gpointer user_data)
+         if (lseek(job->fd, 0, SEEK_SET) < 0) {
+             g_debug("face worker thread lseek(fd=%d) failed: %s", job->fd, g_strerror(errno));
+             g_free(buf);
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, FACE_ENROLLED_KEEP, cached_progress(self));
+             frame_job_free(job);
+             continue;
+         }
+@@ -729,7 +847,7 @@ worker_thread_main(gpointer user_data)
+             g_debug("face worker thread read_exact failed (%zu bytes) after %.2f ms",
+                     expected, (double)(t_read1 - t_read0) / 1000000.0);
+             g_free(buf);
+-            publish_state_async(self, (guint32)RECOGNITION_FAIL, self->enrolled_cached, self->enroll_progress_cached);
++            publish_state_async(self, (guint32)RECOGNITION_FAIL, FACE_ENROLLED_KEEP, cached_progress(self));
+             frame_job_free(job);
+             continue;
+         }
+@@ -748,14 +866,19 @@ worker_thread_main(gpointer user_data)
+                 s0);
+ 
+         guint32 state = (guint32)RECOGNITION_FAIL;
+-        guint32 progress_to_publish = self->enroll_progress_cached;
+-        gboolean enrolled_now = self->enrolled_cached;
++        guint32 progress_to_publish = cached_progress(self);
++        gint enrolled_now = FACE_ENROLLED_KEEP;
++        const gboolean enrolled_before = cached_enrolled(self);
+ 
+         gint64 t_inf0 = now_monotonic_ns();
+ 
+         g_mutex_lock(&self->handle_lock);
+ 
+-        if (!ensure_models_loaded(self)) {
++        if (job->mode == TF_FART_MODE_RECOGNIZE && !self->fart_handle && !enrolled_before) {
++            /* Known without the models. */
++            state = (guint32)RECOGNITION_NOT_ENROLLED;
++            g_debug("face worker thread recognize requested but not enrolled -> %u", state);
++        } else if (!ensure_models_loaded(self)) {
+             g_debug("face worker thread has no models, returning FAIL");
+         } else if (job->mode == TF_FART_MODE_ENROLL) {
+             int prog = 0;
+@@ -801,11 +924,20 @@ worker_thread_main(gpointer user_data)
+             state = (guint32)RECOGNITION_FAIL;
+         }
+ 
+-        if (self->fart_handle)
++        if (state == (guint32)ENROLLMENT_SAVE_FAILED && self->fart_handle) {
++            /* The new face is in the handle only: it would unlock until the
++             * models are unloaded and be gone after that. What counts is what
++             * is saved, which may be an earlier face. */
++            fart_destroy(self->fart_handle);
++            self->fart_handle = NULL;
++            enrolled_now = enrollment_is_saved(self) ? TRUE : FALSE;
++        } else if (self->fart_handle) {
+             enrolled_now = fart_is_enrolled(self->fart_handle) ? TRUE : FALSE;
+-        /* Not on disk: gone as soon as the models are unloaded. */
+-        if (state == (guint32)ENROLLMENT_SAVE_FAILED)
+-            enrolled_now = FALSE;
++        }
++
++        /* With the lock held, so that face_tensorflow_fart_remove_face_data()
++         * publishes after a frame that ran before it, and not before. */
++        publish_state_async(self, state, enrolled_now, progress_to_publish);
+         g_mutex_unlock(&self->handle_lock);
+ 
+         gint64 t_inf1 = now_monotonic_ns();
+@@ -813,10 +945,21 @@ worker_thread_main(gpointer user_data)
+         g_debug("face worker thread inference_ms=%.2f state=%u progress=%u",
+                 (double)(t_inf1 - t_inf0) / 1000000.0, state, progress_to_publish);
+ 
++        g_mutex_lock(&self->state_lock);
++        const gint64 op_started_at = self->op_started_at;
++        self->op_started_at = 0;
++        g_mutex_unlock(&self->state_lock);
++
++        /* How long the user waited, with the models loaded on the way or not. */
++        if (op_started_at != 0)
++            g_message("First %s frame answered %" G_GINT64_FORMAT " ms after the operation started"
++                      " (state %u, this frame %.0f ms)",
++                      mode_to_string(job->mode), (g_get_monotonic_time() - op_started_at) / 1000,
++                      state, (double)(t_inf1 - t_inf0) / 1000000.0);
++
+         secure_memzero(buf, expected);
+         g_free(buf);
+ 
+-        publish_state_async(self, state, enrolled_now, progress_to_publish);
+         frame_job_free(job);
+     }
+ 
+@@ -864,11 +1007,12 @@ face_tensorflow_fart_init(const gchar *detection_model,
+     self->key_path = g_build_filename(BIOMD_FACE_DATA_DIR, BIOMD_FACE_KEY_FILE, NULL);
+ 
+     self->queue = g_async_queue_new();
+-    self->running = TRUE;
++    g_atomic_int_set(&self->running, 1);
+     self->mode = TF_FART_MODE_NONE;
+ 
+     g_mutex_init(&self->state_lock);
+     g_mutex_init(&self->handle_lock);
++    g_queue_init(&self->publish_queue);
+     self->last_state = (guint32)RECOGNITION_FAIL;
+     self->enrolled_cached = FALSE;
+     self->enroll_progress_cached = 0;
+@@ -929,7 +1073,7 @@ face_tensorflow_fart_cleanup(BiomFaceTensorflowFart *self)
+ 
+     g_debug("Cleaning up TensorFlow FART");
+ 
+-    self->running = FALSE;
++    g_atomic_int_set(&self->running, 0);
+ 
+     if (self->queue) {
+         FrameJob *poison = g_new0(FrameJob, 1);
+@@ -949,6 +1093,12 @@ face_tensorflow_fart_cleanup(BiomFaceTensorflowFart *self)
+ 
+     drain_queue(self);
+ 
++    /* The worker is gone: what it published and the main loop did not run
++     * yet would run with self freed. */
++    while (g_idle_remove_by_data(self))
++        ;
++    g_queue_clear_full(&self->publish_queue, g_free);
++
+     if (self->queue) {
+         g_async_queue_unref(self->queue);
+         self->queue = NULL;
+@@ -1007,9 +1157,9 @@ face_tensorflow_fart_start_enroll(BiomFaceTensorflowFart *self)
+         return FALSE;
+     }
+ 
+-    self->mode = TF_FART_MODE_ENROLL;
+-
+     g_mutex_lock(&self->state_lock);
++    self->mode = TF_FART_MODE_ENROLL;
++    self->op_started_at = g_get_monotonic_time();
+     self->last_state = (guint32)ENROLLMENT_IN_PROGRESS;
+     self->enroll_progress_cached = 0;
+     g_mutex_unlock(&self->state_lock);
+@@ -1027,13 +1177,16 @@ face_tensorflow_fart_start_recognize(BiomFaceTensorflowFart *self)
+         return FALSE;
+     }
+ 
+-    self->mode = TF_FART_MODE_RECOGNIZE;
+-
+     g_mutex_lock(&self->state_lock);
++    self->mode = TF_FART_MODE_RECOGNIZE;
++    self->op_started_at = g_get_monotonic_time();
+     self->last_state = (guint32)RECOGNITION_FAIL;
++    const gboolean enrolled = self->enrolled_cached;
+     g_mutex_unlock(&self->state_lock);
+ 
+-    preload_models(self);
++    /* Without a face the frames are answered without the models. */
++    if (enrolled)
++        preload_models(self);
+     g_debug("TensorFlow FART recognition started");
+     return TRUE;
+ }
+@@ -1044,13 +1197,14 @@ face_tensorflow_fart_cancel(BiomFaceTensorflowFart *self)
+     if (!self)
+         return FALSE;
+ 
+-    self->mode = TF_FART_MODE_NONE;
+-    drain_queue(self);
+-
+     g_mutex_lock(&self->state_lock);
++    self->mode = TF_FART_MODE_NONE;
++    self->op_started_at = 0;
+     self->last_state = (guint32)RECOGNITION_FAIL;
+     g_mutex_unlock(&self->state_lock);
+ 
++    drain_queue(self);
++
+     g_debug("TensorFlow FART operation cancelled");
+     return TRUE;
+ }
+@@ -1154,11 +1308,19 @@ face_tensorflow_fart_remove_face_data(BiomFaceTensorflowFart *self)
+     if (!self)
+         return FALSE;
+ 
++    g_mutex_lock(&self->state_lock);
+     self->mode = TF_FART_MODE_NONE;
++    self->op_started_at = 0;
++    g_mutex_unlock(&self->state_lock);
++
+     drain_queue(self);
+ 
+     gboolean removed_ok = TRUE;
+ 
++    /* The worker saves a finished enrollment with this lock held: a frame it
++     * is busy with is saved before the file is removed, not after. */
++    g_mutex_lock(&self->handle_lock);
++
+     if (self->data_path && g_file_test(self->data_path, G_FILE_TEST_EXISTS)) {
+         if (g_remove(self->data_path) != 0) {
+             g_warning("Failed to remove encrypted face data file '%s': %s",
+@@ -1170,20 +1332,24 @@ face_tensorflow_fart_remove_face_data(BiomFaceTensorflowFart *self)
+     }
+ 
+     /* It holds the removed face; the next operation loads the models without it. */
+-    g_mutex_lock(&self->handle_lock);
+     if (self->fart_handle) {
+         fart_destroy(self->fart_handle);
+         self->fart_handle = NULL;
+     }
++    self->load_retry_at = 0;
++
++    /* A file that could not be removed is a face that still unlocks, and one
++     * that RemoveFaceData can be asked to remove again. */
++    const gboolean enrolled = !removed_ok;
++
++    publish_state_async(self, (guint32)RECOGNITION_FAIL, enrolled, 0);
+     g_mutex_unlock(&self->handle_lock);
+ 
+     g_mutex_lock(&self->state_lock);
+-    self->enrolled_cached = FALSE;
++    self->enrolled_cached = enrolled;
+     self->enroll_progress_cached = 0;
+     self->last_state = (guint32)RECOGNITION_FAIL;
+     g_mutex_unlock(&self->state_lock);
+ 
+-    publish_state_async(self, (guint32)RECOGNITION_FAIL, FALSE, 0);
+-
+     return removed_ok;
+ }
+diff --git a/tests/test_face_tensorflow_fart.c b/tests/test_face_tensorflow_fart.c
+new file mode 100644
+index 0000000..c76f08f
+--- /dev/null
++++ b/tests/test_face_tensorflow_fart.c
+@@ -0,0 +1,696 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
++ *
++ * face_tensorflow_fart against a libfart that is made up here: when the
++ * models are loaded and dropped, and what is said about the enrolled face
++ * after a save or a removal that failed. The face data is root's, so this
++ * runs as root, or as root of a user namespace of its own.
++ */
++
++#define _GNU_SOURCE
++
++#include <glib.h>
++#include <glib/gstdio.h>
++
++#include <fcntl.h>
++#include <sched.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <fart/fart.h>
++
++static gchar *test_data_dir;
++static gint remove_fails;
++
++static int
++remove_or_fail(const gchar *path)
++{
++    if (g_atomic_int_get(&remove_fails)) {
++        errno = EROFS;
++        return -1;
++    }
++
++    return remove(path);
++}
++
++#define BIOMD_FACE_DATA_DIR test_data_dir
++#define FACE_MODELS_IDLE_US (150 * 1000)
++#define FACE_MODELS_RETRY_US (400 * 1000)
++#undef g_remove
++#define g_remove remove_or_fail
++
++#include "../src/face_tensorflow_fart.c"
++
++/* --- libfart --- */
++
++struct FaceAnalysisRecognition {
++    int enrolled;
++    int progress;
++};
++
++static gint fart_creates;       /* fart_create() calls, failed ones too */
++static gint fart_live;          /* handles that exist */
++static gint fart_create_fails;
++static gint fart_export_fails;
++
++/* The frame that finishes an enrollment waits in fart_enroll() for the gate. */
++static GMutex gate_lock;
++static GCond gate_cond;
++static gboolean gate_closed;
++static gboolean gate_reached;
++
++FaceAnalysisRecognition *
++fart_create(const char *detection_model, const char *recognition_model,
++            const char *anti_spoof_model, const char *data_dir, const char *enrollment_json)
++{
++    g_assert_nonnull(detection_model);
++    g_assert_nonnull(recognition_model);
++    (void)anti_spoof_model;
++    g_assert_null(data_dir);
++    g_assert_nonnull(enrollment_json);
++
++    g_atomic_int_inc(&fart_creates);
++    if (g_atomic_int_get(&fart_create_fails))
++        return NULL;
++
++    FaceAnalysisRecognition *handle = g_new0(FaceAnalysisRecognition, 1);
++    handle->enrolled = enrollment_json[0] != '\0';
++    g_atomic_int_inc(&fart_live);
++    return handle;
++}
++
++void
++fart_destroy(FaceAnalysisRecognition *handle)
++{
++    g_assert_nonnull(handle);
++    g_free(handle);
++    g_atomic_int_add(&fart_live, -1);
++}
++
++/* Two frames make an enrollment. */
++EnrollmentState
++fart_enroll(FaceAnalysisRecognition *handle, const unsigned char *image_data,
++            int width, int height, int channels, int *out_progress)
++{
++    g_assert_nonnull(image_data);
++    g_assert_cmpint(width * height * channels, >, 0);
++
++    handle->progress += 50;
++    *out_progress = handle->progress;
++    if (handle->progress < 100)
++        return ENROLLMENT_IN_PROGRESS;
++
++    g_mutex_lock(&gate_lock);
++    gate_reached = TRUE;
++    g_cond_broadcast(&gate_cond);
++    while (gate_closed)
++        g_cond_wait(&gate_cond, &gate_lock);
++    g_mutex_unlock(&gate_lock);
++
++    handle->enrolled = 1;
++    handle->progress = 0;
++    return ENROLLMENT_COMPLETE;
++}
++
++RecognitionState
++fart_recognize(FaceAnalysisRecognition *handle, const unsigned char *image_data,
++               int width, int height, int channels)
++{
++    g_assert_nonnull(image_data);
++    g_assert_cmpint(width * height * channels, >, 0);
++    return handle->enrolled ? RECOGNITION_RECOGNIZED : RECOGNITION_NOT_ENROLLED;
++}
++
++int
++fart_is_enrolled(FaceAnalysisRecognition *handle)
++{
++    return handle->enrolled;
++}
++
++char *
++fart_export_enrollment_json(FaceAnalysisRecognition *handle)
++{
++    if (g_atomic_int_get(&fart_export_fails))
++        return NULL;
++
++    return strdup(handle->enrolled ? "{\"face\":[1,2,3]}" : "");
++}
++
++void
++fart_free_string(char *str)
++{
++    free(str);
++}
++
++/* --- fixture --- */
++
++#define FRAME_W 4
++#define FRAME_H 4
++#define FRAME_C 3
++
++typedef struct {
++    gchar *model;
++    gchar *frame;
++    gint frame_fd;
++    BiomFaceTensorflowFart *tf;
++} Fixture;
++
++static void
++fixture_open(Fixture *f)
++{
++    f->tf = face_tensorflow_fart_init(f->model, f->model, f->model);
++    g_assert_nonnull(f->tf);
++}
++
++static void
++fixture_set_up(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    test_data_dir = g_dir_make_tmp("biomd-face-XXXXXX", NULL);
++    g_assert_nonnull(test_data_dir);
++
++    f->model = g_build_filename(test_data_dir, "model.tflite", NULL);
++    g_assert_true(g_file_set_contents(f->model, "model", -1, NULL));
++
++    guint8 pixels[FRAME_W * FRAME_H * FRAME_C];
++    memset(pixels, 0x55, sizeof(pixels));
++    f->frame = g_build_filename(test_data_dir, "frame.bgr", NULL);
++    g_assert_true(g_file_set_contents(f->frame, (const gchar *)pixels, sizeof(pixels), NULL));
++    f->frame_fd = open(f->frame, O_RDONLY | O_CLOEXEC);
++    g_assert_cmpint(f->frame_fd, >=, 0);
++
++    g_atomic_int_set(&fart_creates, 0);
++    g_atomic_int_set(&fart_live, 0);
++    g_atomic_int_set(&fart_create_fails, 0);
++    g_atomic_int_set(&fart_export_fails, 0);
++    g_atomic_int_set(&remove_fails, 0);
++    gate_closed = FALSE;
++    gate_reached = FALSE;
++
++    fixture_open(f);
++}
++
++static void
++settle(void)
++{
++    while (g_main_context_iteration(NULL, FALSE))
++        ;
++}
++
++static void
++fixture_tear_down(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    if (f->tf)
++        face_tensorflow_fart_cleanup(f->tf);
++    /* What the worker published for the instance that is gone now. */
++    g_assert_cmpint(g_atomic_int_get(&fart_live), ==, 0);
++
++    close(f->frame_fd);
++
++    gchar *data_path = g_build_filename(test_data_dir, BIOMD_FACE_DATA_FILE, NULL);
++    gchar *key_path = g_build_filename(test_data_dir, BIOMD_FACE_KEY_FILE, NULL);
++    remove(data_path);
++    remove(key_path);
++    remove(f->model);
++    remove(f->frame);
++    g_assert_cmpint(rmdir(test_data_dir), ==, 0);
++    g_free(data_path);
++    g_free(key_path);
++    g_free(f->model);
++    g_free(f->frame);
++    g_clear_pointer(&test_data_dir, g_free);
++}
++
++static gboolean
++data_file_exists(void)
++{
++    gchar *path = g_build_filename(test_data_dir, BIOMD_FACE_DATA_FILE, NULL);
++    const gboolean exists = g_file_test(path, G_FILE_TEST_EXISTS);
++    g_free(path);
++    return exists;
++}
++
++static guint32
++last_state(Fixture *f)
++{
++    g_mutex_lock(&f->tf->state_lock);
++    const guint32 state = f->tf->last_state;
++    g_mutex_unlock(&f->tf->state_lock);
++    return state;
++}
++
++/* Runs the main loop, where the worker's answers arrive, until the condition holds. */
++#define wait_until(cond)                                                     \
++    G_STMT_START {                                                           \
++        const gint64 deadline_ = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;\
++        while (!(cond)) {                                                    \
++            g_assert_cmpint(g_get_monotonic_time(), <, deadline_);           \
++            if (!g_main_context_iteration(NULL, FALSE))                      \
++                g_usleep(1000);                                              \
++        }                                                                    \
++    } G_STMT_END
++
++/* The worker took every job and is waiting for the next one. */
++static void
++wait_idle_worker(Fixture *f)
++{
++    wait_until(g_async_queue_length(f->tf->queue) < 0);
++    settle();
++}
++
++static void
++submit(Fixture *f)
++{
++    guint32 state = 0;
++
++    g_assert_true(face_tensorflow_fart_submit_frame(f->tf, f->frame_fd, FRAME_W, FRAME_H, FRAME_C,
++                                                    (guint32)FACE_FRAME_FORMAT_BGR, &state));
++}
++
++static void
++submit_and_wait_for(Fixture *f, guint32 state)
++{
++    submit(f);
++    wait_until(last_state(f) == state);
++}
++
++static void
++enroll(Fixture *f)
++{
++    g_assert_true(face_tensorflow_fart_start_enroll(f->tf));
++    submit_and_wait_for(f, (guint32)ENROLLMENT_IN_PROGRESS);
++    wait_until(face_tensorflow_fart_get_enrollment_progress(f->tf) == 50);
++    submit_and_wait_for(f, (guint32)ENROLLMENT_COMPLETE);
++    g_assert_true(face_tensorflow_fart_is_enrolled(f->tf));
++    g_assert_true(data_file_exists());
++}
++
++/* --- tests --- */
++
++static void
++test_init_loads_nothing(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    g_assert_true(face_tensorflow_fart_is_available(f->tf));
++    g_assert_true(face_tensorflow_fart_setup(f->tf));
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++    g_usleep(2 * FACE_MODELS_IDLE_US);
++    g_assert_cmpint(g_atomic_int_get(&fart_creates), ==, 0);
++}
++
++static void
++test_init_needs_the_models(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Face models are not readable");
++    g_assert_null(face_tensorflow_fart_init("/nonexistent/model.tflite", f->model, NULL));
++    g_test_assert_expected_messages();
++
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Face models are not readable");
++    g_assert_null(face_tensorflow_fart_init(f->model, f->model, "/nonexistent/model.tflite"));
++    g_test_assert_expected_messages();
++}
++
++static void
++test_enroll_unload_recognize(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    /* The times a device is measured by. */
++    g_test_expect_message(NULL, G_LOG_LEVEL_MESSAGE, "Loaded the face models in * ms, resident * MB");
++    g_test_expect_message(NULL, G_LOG_LEVEL_MESSAGE, "First ENROLL frame answered * ms after the operation started*");
++    g_test_expect_message(NULL, G_LOG_LEVEL_MESSAGE, "Unloaded the idle face models in * ms, resident * MB");
++    g_test_expect_message(NULL, G_LOG_LEVEL_MESSAGE, "Loaded the face models in * ms, resident * MB");
++    g_test_expect_message(NULL, G_LOG_LEVEL_MESSAGE, "First RECOGNIZE frame answered * ms after the operation started*");
++    g_test_expect_message(NULL, G_LOG_LEVEL_MESSAGE, "Unloaded the idle face models in * ms, resident * MB");
++
++    /* Loaded for the operation, before its first frame. */
++    g_assert_true(face_tensorflow_fart_start_enroll(f->tf));
++    wait_until(g_atomic_int_get(&fart_live) == 1);
++    g_assert_cmpint(g_atomic_int_get(&fart_creates), ==, 1);
++
++    enroll(f);
++    g_assert_cmpint(g_atomic_int_get(&fart_creates), ==, 1);
++
++    /* Dropped when no frame comes, and the face is still known. */
++    wait_until(g_atomic_int_get(&fart_live) == 0);
++    g_assert_true(face_tensorflow_fart_is_enrolled(f->tf));
++
++    /* Loaded again, with the saved face. */
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++    g_assert_cmpuint(face_tensorflow_fart_get_mode(f->tf), ==, TF_FART_MODE_RECOGNIZE);
++    wait_until(g_atomic_int_get(&fart_live) == 1);
++    submit_and_wait_for(f, (guint32)RECOGNITION_RECOGNIZED);
++    g_assert_cmpint(g_atomic_int_get(&fart_creates), ==, 2);
++
++    g_assert_true(face_tensorflow_fart_cancel(f->tf));
++    wait_until(g_atomic_int_get(&fart_live) == 0);
++    /* The worker says so after it dropped them. */
++    wait_idle_worker(f);
++    g_test_assert_expected_messages();
++}
++
++static void
++test_reopen(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    enroll(f);
++
++    /* Closed with the models loaded and opened again in the same process. */
++    face_tensorflow_fart_cleanup(f->tf);
++    g_assert_cmpint(g_atomic_int_get(&fart_live), ==, 0);
++    settle();
++    fixture_open(f);
++
++    /* The saved face is known without the models. */
++    g_assert_true(face_tensorflow_fart_is_enrolled(f->tf));
++    g_assert_cmpint(g_atomic_int_get(&fart_creates), ==, 1);
++
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++    submit_and_wait_for(f, (guint32)RECOGNITION_RECOGNIZED);
++
++    /* Closed with an answer of the worker that the main loop did not run yet. */
++    submit(f);
++    while (g_async_queue_length(f->tf->queue) >= 0)
++        g_usleep(1000);
++    face_tensorflow_fart_cleanup(f->tf);
++    settle();
++    fixture_open(f);
++
++    /* Closed in the middle of an operation, with frames waiting. */
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++    submit(f);
++    submit(f);
++    face_tensorflow_fart_cleanup(f->tf);
++    f->tf = NULL;
++    settle();
++}
++
++static void
++test_half_enrollment_keeps_the_models(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    g_assert_true(face_tensorflow_fart_start_enroll(f->tf));
++    submit_and_wait_for(f, (guint32)ENROLLMENT_IN_PROGRESS);
++    wait_until(face_tensorflow_fart_get_enrollment_progress(f->tf) == 50);
++
++    /* It is in the handle only. */
++    g_usleep(3 * FACE_MODELS_IDLE_US);
++    g_assert_cmpint(g_atomic_int_get(&fart_live), ==, 1);
++
++    /* Given up: nothing to keep. */
++    g_assert_true(face_tensorflow_fart_cancel(f->tf));
++    wait_until(g_atomic_int_get(&fart_live) == 0);
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++    g_assert_false(data_file_exists());
++}
++
++static void
++test_recognize_without_a_face_loads_nothing(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++    submit_and_wait_for(f, (guint32)RECOGNITION_NOT_ENROLLED);
++    wait_idle_worker(f);
++    g_assert_cmpint(g_atomic_int_get(&fart_creates), ==, 0);
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++}
++
++static void
++test_bad_frame_says_nothing_about_the_face(Fixture *f, gconstpointer data)
++{
++    (void)data;
++    guint32 state = 0;
++
++    enroll(f);
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++
++    /* Not BGR, and one that is larger than its file. */
++    g_assert_true(face_tensorflow_fart_submit_frame(f->tf, f->frame_fd, FRAME_W, FRAME_H, FRAME_C,
++                                                    (guint32)FACE_FRAME_FORMAT_GRAY, &state));
++    g_assert_true(face_tensorflow_fart_submit_frame(f->tf, f->frame_fd, 64, 64, FRAME_C,
++                                                    (guint32)FACE_FRAME_FORMAT_BGR, &state));
++    wait_idle_worker(f);
++    g_assert_cmpuint(last_state(f), ==, RECOGNITION_FAIL);
++    g_assert_true(face_tensorflow_fart_is_enrolled(f->tf));
++
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Invalid frame parameters*");
++    g_assert_false(face_tensorflow_fart_submit_frame(f->tf, -1, FRAME_W, FRAME_H, FRAME_C,
++                                                     (guint32)FACE_FRAME_FORMAT_BGR, &state));
++    g_test_assert_expected_messages();
++}
++
++static void
++test_remove(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    enroll(f);
++    g_assert_cmpint(g_atomic_int_get(&fart_live), ==, 1);
++
++    g_assert_true(face_tensorflow_fart_remove_face_data(f->tf));
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++    g_assert_false(data_file_exists());
++    g_assert_cmpint(g_atomic_int_get(&fart_live), ==, 0);
++    settle();
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++    submit_and_wait_for(f, (guint32)RECOGNITION_NOT_ENROLLED);
++
++    /* Nothing to remove is not an error. */
++    g_assert_true(face_tensorflow_fart_remove_face_data(f->tf));
++}
++
++static gpointer
++open_the_gate_soon(gpointer data)
++{
++    (void)data;
++
++    /* By now the main thread waits in face_tensorflow_fart_remove_face_data(). */
++    g_usleep(100 * 1000);
++    g_mutex_lock(&gate_lock);
++    gate_closed = FALSE;
++    g_cond_broadcast(&gate_cond);
++    g_mutex_unlock(&gate_lock);
++    return NULL;
++}
++
++static void
++test_remove_while_the_enrollment_finishes(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    g_assert_true(face_tensorflow_fart_start_enroll(f->tf));
++    submit_and_wait_for(f, (guint32)ENROLLMENT_IN_PROGRESS);
++    wait_until(face_tensorflow_fart_get_enrollment_progress(f->tf) == 50);
++
++    g_mutex_lock(&gate_lock);
++    gate_closed = TRUE;
++    gate_reached = FALSE;
++    g_mutex_unlock(&gate_lock);
++
++    /* The worker is in the frame that completes it and has not saved yet. */
++    submit(f);
++    g_mutex_lock(&gate_lock);
++    while (!gate_reached)
++        g_cond_wait(&gate_cond, &gate_lock);
++    g_mutex_unlock(&gate_lock);
++
++    GThread *opener = g_thread_new("gate", open_the_gate_soon, NULL);
++    g_assert_true(face_tensorflow_fart_remove_face_data(f->tf));
++    g_thread_join(opener);
++
++    /* Removed is removed: the face that was saved meanwhile is gone too. */
++    wait_idle_worker(f);
++    g_assert_false(data_file_exists());
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++    g_assert_cmpint(g_atomic_int_get(&fart_live), ==, 0);
++
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++    submit_and_wait_for(f, (guint32)RECOGNITION_NOT_ENROLLED);
++}
++
++static void
++test_remove_that_fails(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    enroll(f);
++
++    g_atomic_int_set(&remove_fails, 1);
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Failed to remove encrypted face data file*");
++    g_assert_false(face_tensorflow_fart_remove_face_data(f->tf));
++    g_test_assert_expected_messages();
++    g_atomic_int_set(&remove_fails, 0);
++
++    /* The face is still there, so it is said to be, and it can be removed again. */
++    g_assert_true(face_tensorflow_fart_is_enrolled(f->tf));
++    settle();
++    g_assert_true(face_tensorflow_fart_is_enrolled(f->tf));
++    g_assert_true(data_file_exists());
++
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++    submit_and_wait_for(f, (guint32)RECOGNITION_RECOGNIZED);
++
++    g_assert_true(face_tensorflow_fart_remove_face_data(f->tf));
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++    g_assert_false(data_file_exists());
++}
++
++static void
++test_save_that_fails(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    g_assert_true(face_tensorflow_fart_start_enroll(f->tf));
++    submit_and_wait_for(f, (guint32)ENROLLMENT_IN_PROGRESS);
++    wait_until(face_tensorflow_fart_get_enrollment_progress(f->tf) == 50);
++    wait_idle_worker(f);
++
++    g_atomic_int_set(&fart_export_fails, 1);
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Failed to export enrollment JSON from libfart");
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Enrollment completed but encrypted save failed");
++    submit_and_wait_for(f, (guint32)ENROLLMENT_SAVE_FAILED);
++    g_test_assert_expected_messages();
++    g_atomic_int_set(&fart_export_fails, 0);
++
++    /* The face that was not saved does not unlock for a while either. */
++    g_assert_cmpint(g_atomic_int_get(&fart_live), ==, 0);
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++    g_assert_false(data_file_exists());
++
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++    submit_and_wait_for(f, (guint32)RECOGNITION_NOT_ENROLLED);
++    wait_idle_worker(f);
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++}
++
++static void
++test_save_that_fails_keeps_the_earlier_face(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    enroll(f);
++
++    g_assert_true(face_tensorflow_fart_start_enroll(f->tf));
++    submit_and_wait_for(f, (guint32)ENROLLMENT_IN_PROGRESS);
++    wait_until(face_tensorflow_fart_get_enrollment_progress(f->tf) == 50);
++    wait_idle_worker(f);
++
++    g_atomic_int_set(&fart_export_fails, 1);
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Failed to export enrollment JSON from libfart");
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Enrollment completed but encrypted save failed");
++    submit_and_wait_for(f, (guint32)ENROLLMENT_SAVE_FAILED);
++    g_test_assert_expected_messages();
++    g_atomic_int_set(&fart_export_fails, 0);
++
++    /* What is saved is the first one. */
++    g_assert_true(face_tensorflow_fart_is_enrolled(f->tf));
++    g_assert_true(face_tensorflow_fart_start_recognize(f->tf));
++    submit_and_wait_for(f, (guint32)RECOGNITION_RECOGNIZED);
++}
++
++static void
++test_models_that_do_not_load(Fixture *f, gconstpointer data)
++{
++    (void)data;
++
++    g_atomic_int_set(&fart_create_fails, 1);
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Failed to create libfart handle*");
++
++    /* Tried once for the operation, not for each of its frames. */
++    g_assert_true(face_tensorflow_fart_start_enroll(f->tf));
++    submit(f);
++    submit(f);
++    submit(f);
++    wait_idle_worker(f);
++    g_test_assert_expected_messages();
++    g_assert_cmpint(g_atomic_int_get(&fart_creates), ==, 1);
++    g_assert_cmpuint(last_state(f), ==, RECOGNITION_FAIL);
++    g_assert_false(face_tensorflow_fart_is_enrolled(f->tf));
++
++    /* Again after a while. */
++    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "Failed to create libfart handle*");
++    g_usleep(FACE_MODELS_RETRY_US + 50 * 1000);
++    submit(f);
++    submit(f);
++    wait_idle_worker(f);
++    g_test_assert_expected_messages();
++    g_assert_cmpint(g_atomic_int_get(&fart_creates), ==, 2);
++
++    /* And at once for a new operation. */
++    g_atomic_int_set(&fart_create_fails, 0);
++    g_assert_true(face_tensorflow_fart_start_enroll(f->tf));
++    wait_until(g_atomic_int_get(&fart_live) == 1);
++    g_assert_cmpint(g_atomic_int_get(&fart_creates), ==, 3);
++    submit_and_wait_for(f, (guint32)ENROLLMENT_IN_PROGRESS);
++    wait_until(face_tensorflow_fart_get_enrollment_progress(f->tf) == 50);
++    g_assert_true(face_tensorflow_fart_cancel(f->tf));
++}
++
++/* The face data has to be root's. */
++static gboolean
++become_root(void)
++{
++    if (geteuid() == 0)
++        return TRUE;
++
++    const uid_t uid = geteuid();
++    const gid_t gid = getegid();
++
++    if (unshare(CLONE_NEWUSER) != 0)
++        return FALSE;
++
++    gchar *uid_map = g_strdup_printf("0 %u 1\n", (unsigned)uid);
++    gchar *gid_map = g_strdup_printf("0 %u 1\n", (unsigned)gid);
++    const gboolean ok = g_file_set_contents_full("/proc/self/setgroups", "deny", -1,
++                                                 G_FILE_SET_CONTENTS_NONE, 0644, NULL) &&
++        g_file_set_contents_full("/proc/self/uid_map", uid_map, -1, G_FILE_SET_CONTENTS_NONE, 0644, NULL) &&
++        g_file_set_contents_full("/proc/self/gid_map", gid_map, -1, G_FILE_SET_CONTENTS_NONE, 0644, NULL);
++
++    g_free(uid_map);
++    g_free(gid_map);
++    return ok && geteuid() == 0;
++}
++
++#define ADD(name, func) \
++    g_test_add("/face-tensorflow-fart/" name, Fixture, NULL, fixture_set_up, func, fixture_tear_down)
++
++int
++main(int argc, char **argv)
++{
++    if (!become_root()) {
++        fprintf(stderr, "test_face_tensorflow_fart: needs root or a user namespace, skipped\n");
++        return 77;
++    }
++
++    g_test_init(&argc, &argv, NULL);
++
++    ADD("init-loads-nothing", test_init_loads_nothing);
++    ADD("init-needs-the-models", test_init_needs_the_models);
++    ADD("enroll-unload-recognize", test_enroll_unload_recognize);
++    ADD("reopen", test_reopen);
++    ADD("half-enrollment-keeps-the-models", test_half_enrollment_keeps_the_models);
++    ADD("recognize-without-a-face-loads-nothing", test_recognize_without_a_face_loads_nothing);
++    ADD("bad-frame-says-nothing-about-the-face", test_bad_frame_says_nothing_about_the_face);
++    ADD("remove", test_remove);
++    ADD("remove-while-the-enrollment-finishes", test_remove_while_the_enrollment_finishes);
++    ADD("remove-that-fails", test_remove_that_fails);
++    ADD("save-that-fails", test_save_that_fails);
++    ADD("save-that-fails-keeps-the-earlier-face", test_save_that_fails_keeps_the_earlier_face);
++    ADD("models-that-do-not-load", test_models_that_do_not_load);
++
++    return g_test_run();
++}
