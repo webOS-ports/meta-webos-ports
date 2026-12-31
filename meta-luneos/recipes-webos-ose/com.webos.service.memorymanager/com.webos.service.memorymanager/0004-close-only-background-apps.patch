@@ -1,4 +1,4 @@
-From 2443f0be16d1af40002dec14087fd63775b05e27 Mon Sep 17 00:00:00 2001
+From 4ded769cb413d75cdecff18e1d87c8b86ffa6530 Mon Sep 17 00:00:00 2001
 From: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 12:04:36 +0400
 Subject: [PATCH 4/5] Close only apps in the background, one at a time
@@ -10,25 +10,30 @@ the list was closed, whatever it was:
   only apps in the background are closed.
 - It could be an app that plays music or records. Ask PulseAudio which
   processes do. Web apps play through WebAppMgr, so while that plays all
-  web apps are left alone.
+  web apps are left alone. While PulseAudio restarts the last answer is
+  kept, for half a minute at most.
 - requireMemory asked for an app to be closed every 200 ms, up to 20
   times, without waiting for the memory of the first. Wait until the app
-  is gone, two seconds at most, before the next one is closed.
+  is gone, two seconds at most, and half a second more for its memory to
+  come back, before the next one is closed.
 - When nothing is left to close, let the new app start if there is room
-  for it. The levels keep a reserve, refusing it frees nothing.
+  for it. The levels keep a reserve, refusing it frees nothing. Should
+  memory run out after all, the kernel chooses what to end, by the
+  oom_score_adj that SAM gives the apps (webOS-ports/sam#21).
 
-Signed-off-by: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
 Upstream-Status: Pending
 ---
  src/memorymanager/CMakeLists.txt         |   5 +
- src/memorymanager/MemoryManager.cpp      |  36 +++--
- src/memorymanager/audio/AudioStreams.cpp | 190 +++++++++++++++++++++++
- src/memorymanager/audio/AudioStreams.h   |  67 ++++++++
- src/memorymanager/base/Runtime.cpp       |  86 ++++++++--
- src/memorymanager/base/Runtime.h         |  18 ++-
+ src/memorymanager/MemoryManager.cpp      |  36 ++--
+ src/memorymanager/audio/AudioStreams.cpp | 218 +++++++++++++++++++++++
+ src/memorymanager/audio/AudioStreams.h   |  70 ++++++++
+ src/memorymanager/base/Runtime.cpp       |  97 ++++++++--
+ src/memorymanager/base/Runtime.h         |  24 ++-
  src/memorymanager/sam/SAM.cpp            |  10 +-
- 7 files changed, 385 insertions(+), 27 deletions(-)
+ 7 files changed, 434 insertions(+), 26 deletions(-)
  create mode 100644 src/memorymanager/audio/AudioStreams.cpp
  create mode 100644 src/memorymanager/audio/AudioStreams.h
 
@@ -148,10 +153,10 @@ index 0d0fc88..9c9eaae 100644
  
 diff --git a/src/memorymanager/audio/AudioStreams.cpp b/src/memorymanager/audio/AudioStreams.cpp
 new file mode 100644
-index 0000000..214a77d
+index 0000000..f69982b
 --- /dev/null
 +++ b/src/memorymanager/audio/AudioStreams.cpp
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,218 @@
 +// Copyright (c) 2026 webOS Ports
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -174,6 +179,10 @@ index 0000000..214a77d
 +#include <cstdlib>
 +#include <cstring>
 +
++// PulseAudio starts after the memory manager, and it is restarted now and then.
++// Try again soon for half a minute, then only every ten seconds.
++static const guint QUICK_RECONNECT_SECONDS = 2;
++static const int QUICK_RETRIES = 15;
 +static const guint RECONNECT_SECONDS = 10;
 +
 +AudioStreams* AudioStreams::getInstance()
@@ -186,6 +195,8 @@ index 0000000..214a77d
 +    : m_mainloop(nullptr),
 +      m_context(nullptr),
 +      m_reconnectTimer(0),
++      m_ready(false),
++      m_quickRetries(QUICK_RETRIES),
 +      m_refreshing(false),
 +      m_refreshAgain(false)
 +{
@@ -200,8 +211,23 @@ index 0000000..214a77d
 +void AudioStreams::reconnectLater()
 +{
 +    // A failed connect is reported by its result and by onState(): one timer for both.
-+    if (m_reconnectTimer == 0)
-+        m_reconnectTimer = g_timeout_add_seconds(RECONNECT_SECONDS, onConnect, this);
++    if (m_reconnectTimer != 0)
++        return;
++
++    if (m_ready) {
++        m_ready = false;
++        m_quickRetries = QUICK_RETRIES;
++    }
++
++    guint seconds = RECONNECT_SECONDS;
++    if (m_quickRetries > 0) {
++        // What played a moment ago most likely still does: keep the list for now.
++        --m_quickRetries;
++        seconds = QUICK_RECONNECT_SECONDS;
++    } else {
++        m_active.clear();
++    }
++    m_reconnectTimer = g_timeout_add_seconds(seconds, onConnect, this);
 +}
 +
 +gboolean AudioStreams::onConnect(gpointer data)
@@ -235,13 +261,13 @@ index 0000000..214a77d
 +            nullptr, nullptr);
 +        if (op)
 +            pa_operation_unref(op);
++        self->m_ready = true;
 +        self->m_refreshing = false;
 +        self->refresh();
 +        break;
 +    }
 +    case PA_CONTEXT_FAILED:
 +    case PA_CONTEXT_TERMINATED:
-+        self->m_active.clear();
 +        self->reconnectLater();
 +        break;
 +    default:
@@ -278,6 +304,11 @@ index 0000000..214a77d
 +            self->add(info->proplist);
 +        return;
 +    }
++    if (eol < 0) {
++        // The connection broke: this list is not complete.
++        self->m_refreshing = false;
++        return;
++    }
 +    pa_operation* op = pa_context_get_source_output_info_list(context, onSourceOutput, self);
 +    if (op)
 +        pa_operation_unref(op);
@@ -294,8 +325,10 @@ index 0000000..214a77d
 +            self->add(info->proplist);
 +        return;
 +    }
-+    self->m_active.swap(self->m_found);
 +    self->m_refreshing = false;
++    if (eol < 0)
++        return;     // the connection broke: this list is not complete
++    self->m_active.swap(self->m_found);
 +    if (self->m_refreshAgain)
 +        self->refresh();
 +}
@@ -344,10 +377,10 @@ index 0000000..214a77d
 +}
 diff --git a/src/memorymanager/audio/AudioStreams.h b/src/memorymanager/audio/AudioStreams.h
 new file mode 100644
-index 0000000..850a249
+index 0000000..c111bea
 --- /dev/null
 +++ b/src/memorymanager/audio/AudioStreams.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,70 @@
 +// Copyright (c) 2026 webOS Ports
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -378,6 +411,7 @@ index 0000000..850a249
 +
 +// Which processes play or record right now, as PulseAudio tells it.
 +// A paused player is corked, and does not count.
++// While PulseAudio restarts the last answer stands, for half a minute at most.
 +class AudioStreams {
 +public:
 +    static AudioStreams* getInstance();
@@ -408,6 +442,8 @@ index 0000000..850a249
 +    pa_glib_mainloop* m_mainloop;
 +    pa_context* m_context;
 +    guint m_reconnectTimer;
++    bool m_ready;               // connected, and the list is PulseAudio's own
++    int m_quickRetries;         // how often to still try again soon
 +    bool m_refreshing;
 +    bool m_refreshAgain;
 +    map<int, string> m_found;    // being collected
@@ -416,7 +452,7 @@ index 0000000..850a249
 +
 +#endif /* AUDIO_AUDIOSTREAMS_H_ */
 diff --git a/src/memorymanager/base/Runtime.cpp b/src/memorymanager/base/Runtime.cpp
-index b65ab96..dd2b79d 100644
+index b65ab96..425530d 100644
 --- a/src/memorymanager/base/Runtime.cpp
 +++ b/src/memorymanager/base/Runtime.cpp
 @@ -20,7 +20,11 @@
@@ -431,7 +467,7 @@ index b65ab96..dd2b79d 100644
  #include "base/Runtime.h"
  #include "sam/SAM.h"
  
-@@ -32,6 +36,13 @@
+@@ -32,6 +36,14 @@
  const string Runtime::WAM_SERVICE_ID = "webapp-mgr.service";
  const string Runtime::SAM_SERVICE_ID = "sam.service";
  
@@ -439,13 +475,14 @@ index b65ab96..dd2b79d 100644
 +// asked again itself. SAM ends an app that does not close by itself.
 +static const gint64 CLOSE_WAIT_US = 2 * G_USEC_PER_SEC;
 +static const gint64 CLOSE_RETRY_US = 15 * G_USEC_PER_SEC;
-+// Its buffers in the compositor are freed a little after the process.
++// Its buffers in the compositor are freed a little after the process: how long
++// to wait once the process is gone.
 +static const gint64 SETTLE_US = G_USEC_PER_SEC / 2;
 +
  long BaseProcess::getPssValue(const int pid)
  {
      map<string, string> smaps;
-@@ -85,6 +96,34 @@ void Application::setPid(const int pid)
+@@ -85,6 +97,29 @@ void Application::setPid(const int pid)
  void Application::setStatus(const string& status)
  {
      m_status = status;
@@ -472,15 +509,10 @@ index b65ab96..dd2b79d 100644
 +{
 +    return m_closeRequested != 0 &&
 +           g_get_monotonic_time() - m_closeRequested < CLOSE_RETRY_US;
-+}
-+
-+bool Application::isGone() const
-+{
-+    return m_pid > 0 && kill(m_pid, 0) < 0 && errno == ESRCH;
  }
  
  void Application::setType(const string& type)
-@@ -111,6 +150,7 @@ Application::Application(const string& instanceId, const string& appId,
+@@ -111,6 +146,7 @@ Application::Application(const string& instanceId, const string& appId,
  {
      setClassName("Application");
      m_pssKb = 0;
@@ -488,7 +520,7 @@ index b65ab96..dd2b79d 100644
  }
  
  template<typename T, typename U>
-@@ -203,20 +243,35 @@ void Runtime::updateMemStat()
+@@ -203,23 +239,54 @@ void Runtime::updateMemStat()
          it->updateMemStat();
  }
  
@@ -499,42 +531,60 @@ index b65ab96..dd2b79d 100644
 -        return false;
 +    // Memory comes back when the app is gone, not when it is asked to close.
 +    // Without waiting for that, several apps would be closed where one is enough.
-+    const gint64 sinceClose = g_get_monotonic_time() - m_lastClose;
-+    if (m_lastClose != 0 && sinceClose < CLOSE_WAIT_US) {
-+        if (sinceClose < SETTLE_US)
-+            return true;
-+        for (const auto& app : m_applications) {
-+            if (app.isCloseRequested() && !app.isGone())
-+                return true;
-+        }
-+    }
- 
--    auto it = m_applications.front();
++    if (isClosing())
++        return true;
++
 +    for (auto& app : m_applications) {
 +        if (!app.isInBackground() || app.isCloseRequested() || app.isAudioActive())
 +            continue;
  
--    if (it.getStatus() == "foreground" && !critical)
--        return false;
+-    auto it = m_applications.front();
 +        // The list may change while SAM is called.
 +        const string appId = app.getAppId();
 +        const string instanceId = app.getInstanceId();
 +        app.setCloseRequested();
 +        m_lastClose = g_get_monotonic_time();
- 
--    if (m_session.m_sam->close(it.getAppId(), it.getInstanceId())) {
--        MemoryManager* mm = MemoryManager::getInstance();
--        mm->handleRuntimeChange(it.getAppId(), it.getInstanceId(),
--                                RuntimeChange::APP_CLOSE);
++        m_closingPid = app.getPid();
++        m_goneSince = 0;
++
 +        if (m_session.m_sam->close(appId, instanceId)) {
 +            Logger::normal("Close " + appId + " to free memory", getClassName());
 +            MemoryManager::getInstance()->handleRuntimeChange(appId, instanceId,
 +                                                              RuntimeChange::APP_CLOSE);
 +        }
++        return true;
++    }
+ 
+-    if (it.getStatus() == "foreground" && !critical)
++    return false;
++}
++
++bool Runtime::isClosing()
++{
++    if (m_lastClose == 0)
+         return false;
+ 
+-    if (m_session.m_sam->close(it.getAppId(), it.getInstanceId())) {
+-        MemoryManager* mm = MemoryManager::getInstance();
+-        mm->handleRuntimeChange(it.getAppId(), it.getInstanceId(),
+-                                RuntimeChange::APP_CLOSE);
++    const gint64 now = g_get_monotonic_time();
++
++    if (m_closingPid > 0 && kill(m_closingPid, 0) < 0 && errno == ESRCH) {
++        if (m_goneSince == 0)
++            m_goneSince = now;
++        if (now - m_goneSince < SETTLE_US)
++            return true;
++    } else if (now - m_lastClose < CLOSE_WAIT_US) {
          return true;
      }
  
-@@ -303,6 +358,15 @@ void Runtime::printService()
++    // Gone and settled, or it takes too long: the next one may be asked.
++    m_lastClose = 0;
+     return false;
+ }
+ 
+@@ -303,6 +370,15 @@ void Runtime::printService()
          (*it)->print();
  }
  
@@ -550,17 +600,18 @@ index b65ab96..dd2b79d 100644
  void Runtime::addApp(Application& app)
  {
      list<Application>::reverse_iterator insertPos = findFirstForeground();
-@@ -417,7 +481,7 @@ void Runtime::setAppDefaultStatus(const string& foregroundAppId)
+@@ -417,7 +493,8 @@ void Runtime::setAppDefaultStatus(const string& foregroundAppId)
      }
  }
  
 -Runtime::Runtime(Session &session):m_session(session)
-+Runtime::Runtime(Session &session):m_session(session), m_lastClose(0)
++Runtime::Runtime(Session &session)
++    : m_session(session), m_lastClose(0), m_closingPid(0), m_goneSince(0)
  {
      setClassName("Runtime");
  }
 diff --git a/src/memorymanager/base/Runtime.h b/src/memorymanager/base/Runtime.h
-index 890e560..f6c28e8 100644
+index 890e560..4c182e8 100644
 --- a/src/memorymanager/base/Runtime.h
 +++ b/src/memorymanager/base/Runtime.h
 @@ -20,6 +20,8 @@
@@ -572,7 +623,13 @@ index 890e560..f6c28e8 100644
  #include <session/Session.h>
  
  #include "interface/IClassName.h"
-@@ -54,6 +56,15 @@ public:
+@@ -49,11 +51,20 @@ public:
+     void setStatus(const string& status);
+     void setType(const string& type);
+     void setPid(const int pid);
++    int getPid() const { return m_pid; }
+ 
+     const string& getInstanceId() const { return m_instanceId; }
      const string& getAppId() const { return m_appId; }
      const string& getStatus() const { return m_status; }
  
@@ -583,7 +640,6 @@ index 890e560..f6c28e8 100644
 +
 +    void setCloseRequested();
 +    bool isCloseRequested() const;  // and it still has time to do so
-+    bool isGone() const;
 +
      bool operator==(const Application& compare);
  
@@ -615,16 +671,22 @@ index 890e560..f6c28e8 100644
      void addApp(Application& app);
      int countApp();
      list<Application>::reverse_iterator findFirstForeground();
-@@ -144,6 +159,7 @@ private:
+@@ -144,6 +159,13 @@ private:
      list<int> m_reservedPids;
      list<Service*> m_services;
      list<Application> m_applications;
-+    gint64 m_lastClose;         // when an app was last asked to close
++    // Whether the app that was asked to close still has to go, or its memory
++    // to come back.
++    bool isClosing();
++
++    gint64 m_lastClose;         // when an app was last asked to close, 0 if done with
++    int m_closingPid;           // its process
++    gint64 m_goneSince;         // when that was first found gone, 0 if not yet
  };
  
  #endif /* BASE_RUNTIME_H_ */
 diff --git a/src/memorymanager/sam/SAM.cpp b/src/memorymanager/sam/SAM.cpp
-index 8d4183b..7259d5f 100644
+index 6535018..9d1fc21 100644
 --- a/src/memorymanager/sam/SAM.cpp
 +++ b/src/memorymanager/sam/SAM.cpp
 @@ -150,8 +150,9 @@ bool SAM::onRunning(LSHandle *sh, LSMessage *msg, void *ctxt)
