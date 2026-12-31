@@ -1,4 +1,4 @@
-From 4ded769cb413d75cdecff18e1d87c8b86ffa6530 Mon Sep 17 00:00:00 2001
+From 86ad4057f859ea453c6f940c4a2f26d858fe18db Mon Sep 17 00:00:00 2001
 From: MAGQ1 <153867619+MAGQ1@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 12:04:36 +0400
 Subject: [PATCH 4/5] Close only apps in the background, one at a time
@@ -15,9 +15,10 @@ the list was closed, whatever it was:
 - requireMemory asked for an app to be closed every 200 ms, up to 20
   times, without waiting for the memory of the first. Wait until the app
   is gone, two seconds at most, and half a second more for its memory to
-  come back, before the next one is closed.
-- When nothing is left to close, let the new app start if there is room
-  for it. The levels keep a reserve, refusing it frees nothing. Should
+  come back, before the next one is closed. A renderer that has ended but
+  is still a zombie counts as gone.
+- When nothing is left to close, or the time for it is up, let the new
+  app start if there is room for it. The levels keep a reserve, refusing it frees nothing. Should
   memory run out after all, the kernel chooses what to end, by the
   oom_score_adj that SAM gives the apps (webOS-ports/sam#21).
 
@@ -27,13 +28,13 @@ Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
 Upstream-Status: Pending
 ---
  src/memorymanager/CMakeLists.txt         |   5 +
- src/memorymanager/MemoryManager.cpp      |  36 ++--
+ src/memorymanager/MemoryManager.cpp      |  39 ++--
  src/memorymanager/audio/AudioStreams.cpp | 218 +++++++++++++++++++++++
  src/memorymanager/audio/AudioStreams.h   |  70 ++++++++
- src/memorymanager/base/Runtime.cpp       |  97 ++++++++--
+ src/memorymanager/base/Runtime.cpp       | 113 ++++++++++--
  src/memorymanager/base/Runtime.h         |  24 ++-
  src/memorymanager/sam/SAM.cpp            |  10 +-
- 7 files changed, 434 insertions(+), 26 deletions(-)
+ 7 files changed, 453 insertions(+), 26 deletions(-)
  create mode 100644 src/memorymanager/audio/AudioStreams.cpp
  create mode 100644 src/memorymanager/audio/AudioStreams.h
 
@@ -61,7 +62,7 @@ index 8a2ff62..9ab8b30 100644
      ${PBNJSON_C_LDFLAGS}
      ${PBNJSON_CPP_LDFLAGS}
 diff --git a/src/memorymanager/MemoryManager.cpp b/src/memorymanager/MemoryManager.cpp
-index 0d0fc88..9c9eaae 100644
+index 0d0fc88..2980405 100644
 --- a/src/memorymanager/MemoryManager.cpp
 +++ b/src/memorymanager/MemoryManager.cpp
 @@ -21,6 +21,7 @@
@@ -140,10 +141,13 @@ index 0d0fc88..9c9eaae 100644
          this_thread::sleep_for(chrono::milliseconds(200));
  
          /* Get Meminfo */
-@@ -296,6 +302,10 @@ bool MemoryManager::onRequireMemory(const int requiredMemory, string& errorText)
+@@ -296,6 +302,13 @@ bool MemoryManager::onRequireMemory(const int requiredMemory, string& errorText)
          }
      }
      delete level;
++    /* Out of time: the same goes for that. */
++    if (!ret && errorText.empty())
++        ret = available >= requested;
 +    if (ret)
 +        errorText = "";
 +    else if (errorText.empty())
@@ -452,22 +456,21 @@ index 0000000..c111bea
 +
 +#endif /* AUDIO_AUDIOSTREAMS_H_ */
 diff --git a/src/memorymanager/base/Runtime.cpp b/src/memorymanager/base/Runtime.cpp
-index b65ab96..425530d 100644
+index b65ab96..c7775f3 100644
 --- a/src/memorymanager/base/Runtime.cpp
 +++ b/src/memorymanager/base/Runtime.cpp
-@@ -20,7 +20,11 @@
+@@ -20,7 +20,10 @@
  #include <chrono>
  #include <thread>
  
-+#include <errno.h>
-+#include <signal.h>
++#include <fstream>
 +
  #include "MemoryManager.h"
 +#include "audio/AudioStreams.h"
  #include "base/Runtime.h"
  #include "sam/SAM.h"
  
-@@ -32,6 +36,14 @@
+@@ -32,6 +35,14 @@
  const string Runtime::WAM_SERVICE_ID = "webapp-mgr.service";
  const string Runtime::SAM_SERVICE_ID = "sam.service";
  
@@ -482,7 +485,7 @@ index b65ab96..425530d 100644
  long BaseProcess::getPssValue(const int pid)
  {
      map<string, string> smaps;
-@@ -85,6 +97,29 @@ void Application::setPid(const int pid)
+@@ -85,6 +96,29 @@ void Application::setPid(const int pid)
  void Application::setStatus(const string& status)
  {
      m_status = status;
@@ -512,7 +515,7 @@ index b65ab96..425530d 100644
  }
  
  void Application::setType(const string& type)
-@@ -111,6 +146,7 @@ Application::Application(const string& instanceId, const string& appId,
+@@ -111,6 +145,7 @@ Application::Application(const string& instanceId, const string& appId,
  {
      setClassName("Application");
      m_pssKb = 0;
@@ -520,7 +523,7 @@ index b65ab96..425530d 100644
  }
  
  template<typename T, typename U>
-@@ -203,23 +239,54 @@ void Runtime::updateMemStat()
+@@ -203,23 +238,71 @@ void Runtime::updateMemStat()
          it->updateMemStat();
  }
  
@@ -554,23 +557,40 @@ index b65ab96..425530d 100644
 +        }
 +        return true;
 +    }
++
++    return false;
++}
++
++// A web app's renderer stays a zombie until WebAppMgr collects it, seconds later
++// at times. Its memory is free by then, but kill(pid, 0) still finds it.
++static bool hasEnded(const int pid)
++{
++    ifstream file("/proc/" + to_string(pid) + "/stat");
++    string line;
++    if (!getline(file, line))
++        return true;
  
 -    if (it.getStatus() == "foreground" && !critical)
-+    return false;
++    // The name, in brackets, may hold anything: the state follows the last one.
++    const size_t end = line.rfind(')');
++    if (end == string::npos || end + 2 >= line.size())
+         return false;
++    const char state = line[end + 2];
++    return state == 'Z' || state == 'X';
 +}
 +
 +bool Runtime::isClosing()
 +{
 +    if (m_lastClose == 0)
-         return false;
++        return false;
++
++    const gint64 now = g_get_monotonic_time();
  
 -    if (m_session.m_sam->close(it.getAppId(), it.getInstanceId())) {
 -        MemoryManager* mm = MemoryManager::getInstance();
 -        mm->handleRuntimeChange(it.getAppId(), it.getInstanceId(),
 -                                RuntimeChange::APP_CLOSE);
-+    const gint64 now = g_get_monotonic_time();
-+
-+    if (m_closingPid > 0 && kill(m_closingPid, 0) < 0 && errno == ESRCH) {
++    if (m_closingPid > 0 && hasEnded(m_closingPid)) {
 +        if (m_goneSince == 0)
 +            m_goneSince = now;
 +        if (now - m_goneSince < SETTLE_US)
@@ -584,7 +604,7 @@ index b65ab96..425530d 100644
      return false;
  }
  
-@@ -303,6 +370,15 @@ void Runtime::printService()
+@@ -303,6 +386,15 @@ void Runtime::printService()
          (*it)->print();
  }
  
@@ -600,7 +620,7 @@ index b65ab96..425530d 100644
  void Runtime::addApp(Application& app)
  {
      list<Application>::reverse_iterator insertPos = findFirstForeground();
-@@ -417,7 +493,8 @@ void Runtime::setAppDefaultStatus(const string& foregroundAppId)
+@@ -417,7 +509,8 @@ void Runtime::setAppDefaultStatus(const string& foregroundAppId)
      }
  }
  
