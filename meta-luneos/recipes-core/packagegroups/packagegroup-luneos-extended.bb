@@ -150,6 +150,7 @@ RDEPENDS:${PN} = " \
   luna-displaymanager \
   luna-haptics \
   luna-next-cardshell \
+  luneos-circlesearchd \
   luna-sysmgr-conf \
   luneos-system-sounds \
   luneos-components \
