@@ -104,6 +104,8 @@ RDEPENDS:${PN} = " \
 # neither). packagegroup-luneos-extended adds each one with the stack it belongs to, which is decided by
 # MACHINE_FEATURES: nfc, fingerprint, esim, a front camera for face unlock, and phone (a modem) for
 # cell broadcast and the cellular network settings.
+# The unified Settings app goes by the same list: its src/qml/SettingsModel.js marks these six "optional" and
+# leaves out the ones that are not installed. A package added or dropped here needs the mark changed there.
 PACKAGES =+ "${PN}-nfc ${PN}-fingerprint ${PN}-esim ${PN}-faceunlock ${PN}-cellbroadcast ${PN}-networksettings"
 FILES:${PN}-nfc = "${webos_applicationsdir}/org.webosports.app.settings.nfc"
 FILES:${PN}-fingerprint = "${webos_applicationsdir}/org.webosports.app.settings.fingerprint"
