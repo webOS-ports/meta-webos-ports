@@ -13,7 +13,6 @@ VIRTUAL-RUNTIME_webappmanager ?= "wam"
 VIRTUAL-RUNTIME_initscripts ?= "initscripts"
 VIRTUAL-RUNTIME_webos-compositor ?= "luna-surfacemanager"
 VIRTUAL-RUNTIME_appinstalld ?= "appinstalld2"
-VIRTUAL-RUNTIME_event-monitor-network ?= "event-monitor-network"
 VIRTUAL-RUNTIME_surface-manager ?= "luna-surfacemanager-base"
 VIRTUAL-RUNTIME_surface-manager-conf ?= "luna-surfacemanager-conf"
 VIRTUAL-RUNTIME_surface-manager-extension ?= ""
@@ -188,7 +187,6 @@ RDEPENDS:${PN} = " \
     com.webos.service.peripheralmanager \
     com.webos.service.power2 \
     ${VIRTUAL-RUNTIME_appinstalld} \
-    ${VIRTUAL-RUNTIME_event-monitor-network} \
     ${VIRTUAL-RUNTIME_com.webos.app.browser} \
     ${VIRTUAL-RUNTIME_com.webos.app.notification} \
     ${VIRTUAL-RUNTIME_com.webos.app.volume} \
