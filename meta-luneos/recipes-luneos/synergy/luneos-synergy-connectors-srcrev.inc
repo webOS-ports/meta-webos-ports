@@ -11,7 +11,7 @@
 # branch only while LuneOS needs that pull request before it is merged. Set it back to main, with
 # LSC_SRCREV on the merge, once it is in.
 #
-# Now: pull request #64 (teams_media asks a meeting for a participant's video), one commit on main
+# Now: pull request #64 (teams_media asks a meeting for a participant's video), two commits on main
 # 5b9c6e4, for purple-teams' meeting join.
 LSC_BRANCH = "herrie/teams-meeting-video"
-LSC_SRCREV = "b89039c6b778bfc8a82567dbe4558d1bfb03b8b3"
+LSC_SRCREV = "fdd04327c6ed16263e2deeede3bbbab0dbbe675b"
