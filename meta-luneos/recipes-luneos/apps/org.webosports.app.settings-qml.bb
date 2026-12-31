@@ -45,13 +45,15 @@ REMOVE_ANDROID_PROPERTY_SERVICE_CMD = "sed -i 's/\"android-property-service.oper
 REMOVE_FINGERPRINT_APP_CMD:halium = ""
 REMOVE_FINGERPRINT_APP_CMD = "rm -rf ${D}/${webos_applicationsdir}/org.webosports.app.settings.fingerprint"
 
-REMOVE_FACEUNLOCK_APP_CMD:aarch64 = ""
-REMOVE_FACEUNLOCK_APP_CMD = "rm -rf ${D}/${webos_applicationsdir}/org.webosports.app.settings.faceunlock"
+# The face unlock panel is not removed anywhere: its stack (luneos-faced, biomd, libfart, TensorFlow Lite)
+# builds for every architecture, and which machine gets it is decided by a front camera, not by the
+# architecture. The panel is in ${PN}-faceunlock, which packagegroup-luneos-extended adds with luneos-faced.
+# It used to be kept for aarch64 only, which left 32-bit phones with a front camera (the Nexus 5) with
+# face unlock and no panel to enrol a face in. Its groups are in WEBOS_LS2_CONF_VALIDATE_SKIP_GROUP.
 
 do_install:append() {
     ${REMOVE_ANDROID_PROPERTY_SERVICE_CMD}
     ${REMOVE_FINGERPRINT_APP_CMD}
-    ${REMOVE_FACEUNLOCK_APP_CMD}
 
     install -d ${D}${webos_sysconfdir}/db/kinds
     install -d ${D}${webos_sysconfdir}/db/permissions
@@ -114,13 +116,11 @@ FILES:${PN}-faceunlock = "${webos_applicationsdir}/org.webosports.app.settings.f
 FILES:${PN}-cellbroadcast = "${webos_applicationsdir}/org.webosports.app.settings.cellbroadcast"
 # "Network Settings" is the cellular page: mobile data, roaming, APNs and the SIMs.
 FILES:${PN}-networksettings = "${webos_applicationsdir}/org.webosports.app.settings.networksettings"
-# The fingerprint and face unlock apps are still removed on the architectures where their stacks do not
-# exist (see the REMOVE_* commands above); the package is then empty, and an empty package that a package
-# group asks for must still exist.
+# The fingerprint app is still removed where its stack does not exist (see REMOVE_FINGERPRINT_APP_CMD
+# above); the package is then empty, and an empty package that a package group asks for must still exist.
 ALLOW_EMPTY:${PN}-nfc = "1"
 ALLOW_EMPTY:${PN}-fingerprint = "1"
 ALLOW_EMPTY:${PN}-esim = "1"
-ALLOW_EMPTY:${PN}-faceunlock = "1"
 ALLOW_EMPTY:${PN}-cellbroadcast = "1"
 ALLOW_EMPTY:${PN}-networksettings = "1"
 RDEPENDS:${PN}-nfc = "${PN}"
