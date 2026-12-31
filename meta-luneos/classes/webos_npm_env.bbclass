@@ -50,7 +50,10 @@ WEBOS_NODE_BIN ??= "${STAGING_BINDIR_NATIVE}/node"
 # relaunches First Use on every boot with no gesture bar.
 WEBOS_NODE_VERSION = "22.23.1"
 WEBOS_NODE_SRC_URI = "https://nodejs.org/dist/v${WEBOS_NODE_VERSION}/node-v${WEBOS_NODE_VERSION}.tar.xz;name=node"
-WEBOS_NODE_GYP = "node-gyp --arch '${TARGET_ARCH}' --nodedir '${UNPACKDIR}/node-v${WEBOS_NODE_VERSION}'"
+# node-gyp is the one that npm carries in nodejs-native, so it always fits the node it runs on. A recipe
+# that uses it depends on nodejs-native. (There used to be a node-gyp-native recipe for it, with a
+# node-gyp-packages-native cache of its dependencies from 2014 that no node-gyp since could use.)
+WEBOS_NODE_GYP = "${STAGING_LIBDIR_NATIVE}/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js --arch '${TARGET_ARCH}' --nodedir '${UNPACKDIR}/node-v${WEBOS_NODE_VERSION}'"
 SRC_URI[node.sha256sum] = "b27385d6845089bdb91285d94b06c2a5cf1c37f8173a3c4e10824cc1ffadeaba"
 
 do_compile:prepend() {

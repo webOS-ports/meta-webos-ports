@@ -3,7 +3,7 @@
 # calls it, is applied for class-target only - but do_create_v8_qemu_wrapper
 # still ran for nodejs-native, and qemu_wrapper_cmdline put the target's tune
 # (DEFAULTTUNE, TUNE_PKGARCH, QEMU_EXTRAOPTIONS) into its signature. That made
-# nodejs-native, and node-gyp-native, enact-dev-native and the rest built on
+# nodejs-native, and enact-dev-native and the rest built on
 # it, specific to the target architecture: every architecture built its own.
 python __anonymous () {
     if bb.data.inherits_class('native', d):

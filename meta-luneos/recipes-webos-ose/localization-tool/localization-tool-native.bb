@@ -10,7 +10,7 @@ PR = "r10"
 
 inherit webos_npm_env
 inherit native
-DEPENDS = "nodejs-native node-gyp-packages-native"
+DEPENDS = "nodejs-native"
 
 SRC_URI = "git://github.com/iLib-js/ilib-loctool-webos-dist.git;branch=main;protocol=https"
 

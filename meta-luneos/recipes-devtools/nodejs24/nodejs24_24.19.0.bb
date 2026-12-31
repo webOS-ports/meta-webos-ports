@@ -3,7 +3,7 @@
 # update_node_binaries) and check_version.js compares the major version, but
 # meta-oe on wrynose carries 22.23.1 and everything else here builds against
 # that: enact-dev-native, webos_enactjs_{env,app}.bbclass, enyo-1.0,
-# node-gyp-native, jsdoc-to-ts-native, localization-tool-native, upm, mraa.
+# the nodejs-module-webos-* modules, jsdoc-to-ts-native, localization-tool-native, upm, mraa.
 # Adding 24.19.0 under its own name keeps them on 22 while webruntime gets 24.
 # Only the native variant is built - nothing ships node on target.
 #
