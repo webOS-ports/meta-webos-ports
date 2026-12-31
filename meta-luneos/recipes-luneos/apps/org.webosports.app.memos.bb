@@ -10,6 +10,6 @@ inherit webos_filesystem_paths
 inherit webos_app
 
 PV = "1.0.8+git"
-SRCREV = "d3672b2101d057c863e9bb87f9dbbe78b250eea4"
+SRCREV = "8ff6b357071ee4162cf234c712ec841294601193"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
