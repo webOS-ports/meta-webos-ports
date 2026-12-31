@@ -195,6 +195,7 @@ SRC_URI = "git://github.com/waydroid/waydroid.git;branch=main;protocol=https \
     file://0049-lxc-bind-the-LuneOS-KeyMint-bridge-socket-directory.patch \
     file://0050-images-bind-the-host-s-EGL-only-where-the-image-has.patch \
     file://0051-appinfo-ask-SAM-for-30-MB-when-an-Android-app-launch.patch \
+    file://0052-lxc-the-host-s-identity-for-attestation-and-the-fing.patch \
     file://0053-lxc-mount-selinuxfs-when-the-host-has-loaded-a-policy.patch \
     file://service-connectivity-netstats-fix.jar;unpack=0 \
     file://org.lineageos.platform-notification-fix.jar;unpack=0 \
