@@ -26,7 +26,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=89aea4e17d99a7cacdbeed46a0096b10"
 # Over ssh, with the key GitHub knows you by: bitbake cannot ask for the user
 # name and token that https needs for a private repository.
 SRC_URI = "git://git@github.com/webOS-ports/luneos-keymint-bridge.git;protocol=ssh;branch=herrie/readme-reboot-midop-biomd"
-SRCREV = "9512f9e6a26fe4c36039c8846271c0aea736ad7a"
+SRCREV = "451bab3c2d31b8672aa477a5a6a59030749318b7"
 PV = "0.1+git${SRCPV}"
 
 # The bridge drives the Android container and Waydroid at runtime, so it only
