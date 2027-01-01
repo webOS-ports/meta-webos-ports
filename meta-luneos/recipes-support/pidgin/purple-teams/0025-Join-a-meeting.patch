@@ -83,11 +83,27 @@ nobody's camera stopped it and one for a smaller picture brought
 offer is still sent twice; whether that is needed any more was not
 tried.
 
-Known gap: one camera is shown, the first the roster names. A second
-video section with a request of its own brought a second stream in one
-trial (the same camera twice), which the engine cannot show yet. The
-roster at the join names our own account's endpoints only; others are
-known from the changes that follow.
+Up to four cameras are shown, where the engine says it shows that many
+(its VSLOTS line; one without it has the one picture as before). Our
+offer inside the call adds a video section for each further picture,
+after the sections the call has; the meeting's later offers name them
+and our answers keep them. Each camera the roster says is on gets a
+section and a request of its own, at 640x360 for one or two pictures
+and 320x180 for three or four, and the engine is told which SSRCs are
+which section's (a=x-ssrc-range in the meeting's answer), so a picture
+keeps its place. Seen on 1 January 2027 with a laptop's and a phone's
+camera: two streams, two pictures. The added sections are a=sendrecv
+though we only receive on them: the same offer with a=recvonly was
+refused and the call ended (InvalidReinviteOfferMediaDescriptions).
+
+The roster in the answer to the join is read as well. It is the whole
+one; the frames that follow say only what changed, so a camera that
+was on before we came was not shown until it was switched off and on.
+
+Known gaps: more than four cameras were not tried; the fifth has no
+picture until one of the four goes off, and is then known only from
+its next change. Three and four pictures were not seen on a device,
+only in the tests.
 
 A short link (/meet/<code>) names no thread and is not joined.
 
@@ -98,19 +114,19 @@ Upstream-Status: Pending
  .gitignore                   |    1 +
  Makefile                     |   28 +-
  teams_call_luna.c            |   10 +-
- teams_call_meeting.c         |  334 ++++++++++++
- teams_call_meeting.h         |   71 +++
+ teams_call_meeting.c         |  396 +++++++++++
+ teams_call_meeting.h         |   85 +++
  teams_call_sdp.c             |    9 +
  teams_call_sdp.h             |    4 +
- teams_calling.c              |  430 +++++++++++++--
- teams_calling.h              |   17 +
+ teams_calling.c              |  629 +++++++++++++++--
+ teams_calling.h              |   22 +
  teams_trouter.c              |    2 +-
- tests/calling_harness.c      |  533 ++++++++++++++++++
+ tests/calling_harness.c      |  533 +++++++++++++++
  tests/calling_harness.h      |   58 ++
- tests/test_call_meeting.c    |  280 ++++++++++
+ tests/test_call_meeting.c    |  408 +++++++++++
  tests/test_call_sdp.c        |    4 +
- tests/test_calling_meeting.c | 1002 ++++++++++++++++++++++++++++++++++
- 15 files changed, 2735 insertions(+), 48 deletions(-)
+ tests/test_calling_meeting.c | 1244 ++++++++++++++++++++++++++++++++++
+ 15 files changed, 3369 insertions(+), 64 deletions(-)
  create mode 100644 teams_call_meeting.c
  create mode 100644 teams_call_meeting.h
  create mode 100644 tests/calling_harness.c
@@ -238,10 +254,10 @@ index cc75055..4ac4558 100644
  /* --------------------------------------------------------------- call audio */
 diff --git a/teams_call_meeting.c b/teams_call_meeting.c
 new file mode 100644
-index 0000000..321d7e2
+index 0000000..90604e4
 --- /dev/null
 +++ b/teams_call_meeting.c
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,396 @@
 +/*
 + * Teams Plugin for libpurple/Pidgin - joining a meeting: the pieces that need only GLib.
 + * See teams_call_meeting.h.
@@ -488,16 +504,17 @@ index 0000000..321d7e2
 +	return 0;
 +}
 +
-+guint32
-+teams_meeting_roster_video_source(JsonObject *roster, const gchar *ours, guint32 current)
++guint
++teams_meeting_roster_video_sources(JsonObject *roster, const gchar *ours, guint32 *slots, guint n)
 +{
 +	JsonObject *participants;
 +	GList *pids, *p;
-+	guint32 other = 0;
++	guint32 senders[16];
++	guint nsenders = 0, changed = 0, i, k;
 +
-+	if (!roster || !json_object_has_member(roster, "participants") ||
++	if (!slots || !n || !roster || !json_object_has_member(roster, "participants") ||
 +	    !JSON_NODE_HOLDS_OBJECT(json_object_get_member(roster, "participants")))
-+		return current;
++		return 0;
 +	participants = json_object_get_object_member(roster, "participants");
 +	pids = json_object_get_members(participants);
 +	for (p = pids; p; p = p->next) {
@@ -524,35 +541,96 @@ index 0000000..321d7e2
 +			if (ours && pid && !g_ascii_strcasecmp(pid, ours)) continue;   /* our own endpoint */
 +			id = endpoint_video(endpoint, &sends);
 +			if (!id) continue;
-+			if (id == current && !sends) current = 0;      /* the one we watch stopped */
-+			else if (sends && !other) other = id;
++			if (!sends) {                                   /* one we watch stopped */
++				for (i = 0; i < n; i++)
++					if (slots[i] == id) { slots[i] = 0; changed |= 1u << i; }
++			} else if (nsenders < G_N_ELEMENTS(senders)) {
++				senders[nsenders++] = id;
++			}
 +		}
 +		g_list_free(eids);
 +	}
 +	g_list_free(pids);
-+	return current ? current : other;
++	/* the slots that are free now, those just left too, go to the senders that have none */
++	for (k = 0; k < nsenders; k++) {
++		for (i = 0; i < n && slots[i] != senders[k]; i++) ;
++		if (i < n) continue;
++		for (i = 0; i < n && slots[i]; i++) ;
++		if (i < n) { slots[i] = senders[k]; changed |= 1u << i; }
++	}
++	return changed;
 +}
 +
-+guint32
-+teams_meeting_sdp_video_stream(const gchar *sdp)
++guint
++teams_meeting_picture_max_fs(guint pictures)
 +{
-+	const gchar *p = sdp;
-+	gboolean in_video = FALSE;
++	return pictures <= 2 ? 920 : 240;
++}
++
++/* The value of attribute attr ("a=...:", its length alen) in the m=video section with the mid
++ * `mid` (NULL: the first one) that is not declined; NULL when the section or the line is not
++ * there. Points into sdp, and ends at the line's end. A section's mid and the line come in either
++ * order: the section is judged where it ends. */
++static const gchar *
++video_section_attr(const gchar *sdp, const gchar *mid, const gchar *attr, gsize alen, gsize *vlen)
++{
++	const gchar *p = sdp, *val = NULL;
++	gboolean in_video = FALSE, is_it = FALSE;
++	gsize midlen = mid ? strlen(mid) : 0, len_val = 0;
 +
 +	while (p && *p) {
 +		const gchar *eol = strchr(p, '\n');
 +		gsize len = eol ? (gsize) (eol - p) : strlen(p);
++		while (len && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
 +		if (len >= 2 && p[0] == 'm' && p[1] == '=') {
-+			/* "m=video <port> ...": a declined section has port 0 and no id that counts */
++			if (in_video && is_it) break;
++			/* "m=video <port> ...": a declined section has port 0 and nothing that counts */
 +			in_video = len > 8 && !strncmp(p, "m=video ", 8) && g_ascii_strtoull(p + 8, NULL, 10) != 0;
-+		} else if (in_video && len > 20 && !strncmp(p, "a=x-source-streamid:", 20)) {
-+			gchar *end = NULL;
-+			guint64 v = g_ascii_strtoull(p + 20, &end, 10);
-+			if (end != p + 20 && v > 0 && v < G_MAXUINT32) return (guint32) v;
++			is_it = in_video && !mid;
++			val = NULL;
++		} else if (in_video && len > alen && !strncmp(p, attr, alen)) {
++			if (!val) { val = p + alen; len_val = len - alen; }
++		} else if (in_video && mid && len == 6 + midlen && !strncmp(p, "a=mid:", 6) && !strncmp(p + 6, mid, midlen)) {
++			is_it = TRUE;
 +		}
 +		p = eol ? eol + 1 : NULL;
 +	}
-+	return 0;
++	if (!in_video || !is_it || !val) return NULL;
++	*vlen = len_val;
++	return val;
++}
++
++guint32
++teams_meeting_sdp_video_stream(const gchar *sdp, const gchar *mid)
++{
++	gsize n = 0;
++	const gchar *v = video_section_attr(sdp, mid, "a=x-source-streamid:", 20, &n);
++	gchar *end = NULL;
++	guint64 id;
++
++	if (!v || !g_ascii_isdigit(*v)) return 0;
++	id = g_ascii_strtoull(v, &end, 10);
++	return end == v + n && id > 0 && id < G_MAXUINT32 ? (guint32) id : 0;
++}
++
++gboolean
++teams_meeting_sdp_video_ssrcs(const gchar *sdp, const gchar *mid, guint32 *lo, guint32 *hi)
++{
++	gsize n = 0;
++	const gchar *v = video_section_attr(sdp, mid, "a=x-ssrc-range:", 15, &n), *second;
++	gchar *end = NULL;
++	guint64 a, b;
++
++	if (!v || !lo || !hi || !g_ascii_isdigit(*v)) return FALSE;
++	a = g_ascii_strtoull(v, &end, 10);
++	if (end >= v + n || *end != '-' || !g_ascii_isdigit(end[1])) return FALSE;
++	second = end + 1;
++	b = g_ascii_strtoull(second, &end, 10);
++	if (end != v + n) return FALSE;                 /* something after the second number */
++	if (a < 1 || b > G_MAXUINT32 || a > b) return FALSE;
++	*lo = (guint32) a;
++	*hi = (guint32) b;
++	return TRUE;
 +}
 +
 +gchar *
@@ -578,10 +656,10 @@ index 0000000..321d7e2
 +}
 diff --git a/teams_call_meeting.h b/teams_call_meeting.h
 new file mode 100644
-index 0000000..1c0c643
+index 0000000..a226a84
 --- /dev/null
 +++ b/teams_call_meeting.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,85 @@
 +/*
 + * Teams Plugin for libpurple/Pidgin - joining a meeting: the pieces that need only GLib.
 + *
@@ -633,16 +711,30 @@ index 0000000..1c0c643
 + * account's meeting: "sendrecv" with the camera on, "recvonly" with it off). sourceId is what a
 + * video source request names.
 + *
-+ * current is the source asked for so far, 0 for none, and ours the participantId of our own
-+ * endpoint, which is never chosen. Returns the source to ask for now: current while the frame
-+ * does not say it stopped, else another endpoint's that sends, else 0. A frame is a delta: an
-+ * endpoint it does not mention is as it was. */
-+guint32 teams_meeting_roster_video_source(JsonObject *roster, const gchar *ours, guint32 current);
++ * slots are the sources asked for so far, one a picture, 0 for a free one, and ours the
++ * participantId of our own endpoint, which is never chosen. A source the frame says stopped
++ * leaves its slot; one that sends and has none takes the first free slot. Returns the slots that
++ * changed, bit i for slots[i]. A frame is a delta: an endpoint it does not mention is as it was,
++ * so a camera that found no free slot is not remembered for when one becomes free. */
++guint teams_meeting_roster_video_sources(JsonObject *roster, const gchar *ours, guint32 *slots, guint n);
 +
-+/* The id the meeting gave our video section: "a=x-source-streamid:" of the first m=video section
-+ * of an answer of the meeting's that it did not decline (port 0). 0: none. A source request names
-+ * the section that is to carry the source by this id, and the roster lists our camera under it. */
-+guint32 teams_meeting_sdp_video_stream(const gchar *sdp);
++/* The pictures a call shows at most, one video section each. */
++#define TEAMS_MEETING_PICTURES 4
++
++/* The largest picture to ask for, in macroblocks, when `pictures` are shown together: 920 (the
++ * 640x360 the engine gives one picture, and each of two) or 240 (the 320x180 of a grid's). */
++guint teams_meeting_picture_max_fs(guint pictures);
++
++/* The id the meeting gave a video section of ours: "a=x-source-streamid:" of the m=video section
++ * with the mid `mid` (NULL: the first one) in an answer of the meeting's, unless it declined the
++ * section (port 0). 0: none. A source request names the section that is to carry the source by
++ * this id, and the roster lists our camera under the first section's. */
++guint32 teams_meeting_sdp_video_stream(const gchar *sdp, const gchar *mid);
++
++/* The SSRCs the meeting sends that section's video under: its "a=x-ssrc-range:<lo>-<hi>", the
++ * section chosen as above. TRUE and *lo, *hi (1 to 2^32-1, lo <= hi) when it names one. With
++ * several sections, this is what tells whose picture an incoming stream is. */
++gboolean teams_meeting_sdp_video_ssrcs(const gchar *sdp, const gchar *mid, guint32 *lo, guint32 *hi);
 +
 +/* What is POSTed to a meeting call's applyChannelParameters link to have a camera sent to us:
 + * roster source `source` (0: nobody's, which stops what was sent) into our video section, which
@@ -689,7 +781,7 @@ index 19877e1..2812bfa 100644
  gboolean teams_sdp_video_declined(const char *sdp);
  
 diff --git a/teams_calling.c b/teams_calling.c
-index 23a340f..1a671a3 100644
+index 23a340f..632868d 100644
 --- a/teams_calling.c
 +++ b/teams_calling.c
 @@ -15,6 +15,7 @@
@@ -700,7 +792,7 @@ index 23a340f..1a671a3 100644
  #include "teams_connection.h"
  #include "teams_util.h"
  #ifdef TEAMS_PURPLEMEDIA
-@@ -161,6 +162,11 @@ typedef struct {
+@@ -161,7 +162,14 @@ typedef struct {
  	const char  *video_offer;  /* the last offer's m=video direction (teams_sdp_video_direction) */
  	const char  *video_answer; /* our last answer's m=video direction */
  	gboolean     video_declined; /* the offer being answered has its m=video at port 0 */
@@ -710,9 +802,12 @@ index 23a340f..1a671a3 100644
 +	gboolean     meeting_video_twice;     /* and once more */
 +	gboolean     video_absent;   /* the offer being answered has no m=video: the answer has none either */
  	gboolean     video_first;  /* that offer has m=video before m=audio; our SDP keeps its order */
++	guint        video_slots;  /* the far side's pictures the engine shows at once (VSLOTS); 0 or 1: one */
++	gchar       *xmid[3];      /* a meeting: the mids of the video sections we added for more pictures */
  	gboolean     camera_wanted;  /* the user has our camera on (teams_calling_set_camera) */
  	gboolean     camera_sent;    /* the engine has been told VIDEO 1 */
-@@ -266,6 +272,7 @@ typedef struct {
+ 	int          vsend_w, vsend_h, vsend_kbps;  /* what the last offer lets us send */
+@@ -266,6 +274,7 @@ typedef struct {
  static guint g_call_serial;
  
  static void end_call(TeamsAccount *sa, const char *cause, gboolean notify_remote);
@@ -720,7 +815,7 @@ index 23a340f..1a671a3 100644
  static void accept_resp_cb(PurpleHttpConnection *hc, PurpleHttpResponse *resp, gpointer u);
  
  static CallRef *
-@@ -357,7 +364,24 @@ flightproxy_post_cb(TeamsAccount *sa, const gchar *url, const gchar *body,
+@@ -357,7 +366,24 @@ flightproxy_post_cb(TeamsAccount *sa, const gchar *url, const gchar *body,
  	flightproxy_post_full(sa, url, body, cb, user, FALSE);
  }
  
@@ -746,7 +841,7 @@ index 23a340f..1a671a3 100644
  
  /* A calling-backend URL as the web client sends it: through flightproxy's cp/<host>/<path> when it
   * names a backend host directly ("https://conv-x.conv.skype.com/conv/C?q" ->
-@@ -367,7 +391,7 @@ static gchar *
+@@ -367,7 +393,7 @@ static gchar *
  teams_calling_via_flightproxy(const gchar *url)
  {
  	if (!url) return NULL;
@@ -755,7 +850,7 @@ index 23a340f..1a671a3 100644
  		return g_strdup(url);
  	return g_strconcat(TEAMS_FLIGHTPROXY_CP, url + strlen("https://"), NULL);
  }
-@@ -379,8 +403,8 @@ url_host_for_log(const gchar *url)
+@@ -379,8 +405,8 @@ url_host_for_log(const gchar *url)
  	const gchar *h = url ? strstr(url, "://") : NULL, *e;
  	if (!h) return g_strdup("?");
  	h += 3;
@@ -766,7 +861,7 @@ index 23a340f..1a671a3 100644
  		e = strchr(in, '/');
  		return g_strdup_printf("flightproxy cp/%.*s", (int) (e ? e - in : (gssize) strlen(in)), in);
  	}
-@@ -670,6 +694,16 @@ sdp_gcm_key(const char *sdp)
+@@ -670,6 +696,16 @@ sdp_gcm_key(const char *sdp)
  	return ret;
  }
  
@@ -783,7 +878,48 @@ index 23a340f..1a671a3 100644
  /* The offer's Opus payload type (a=rtpmap:<pt> opus/48000...), 102 if it names none. */
  static int
  sdp_opus_pt(const char *sdp)
-@@ -886,6 +920,7 @@ media_video_offer(TeamsMediaProc *mp, const char *sdp)
+@@ -836,14 +872,16 @@ append_udp_candidates(GString *a, const GString *cands)
+  * first format) with its mid. CAPTURED LIVE (a call from the Teams Android app): its
+  * renegotiation offers add "m=x-data ... a=mid:data_2" (SCTP data), and an answer has to carry as
+  * many m-lines as the offer, in its order; ours had only audio and video. The web client accepts
+- * that stream with SCTP, which this engine does not have. NULL when there are none. g_free() it. */
++ * that stream with SCTP, which this engine does not have. A video section after the first is
++ * declined too, unless it is one we added for a further picture: that one is the line "@V<n>",
++ * which build_sdp writes out in full. NULL when there are none. g_free() it. */
+ static gchar *
+-sdp_declined_mlines(const gchar *offer)
++sdp_declined_mlines(TeamsMediaProc *mp, const gchar *offer)
+ {
+ 	gchar **lines;
+ 	GString *out;
+-	gboolean in_declined = FALSE;
+-	int i;
++	gboolean in_declined = FALSE, in_more_video = FALSE;
++	int i, videos = 0;
+ 	if (!offer) return NULL;
+ 	lines = g_strsplit(offer, "\n", -1);
+ 	out = g_string_new(NULL);
+@@ -852,11 +890,19 @@ sdp_declined_mlines(const gchar *offer)
+ 		if (g_str_has_prefix(l, "m=")) {
+ 			gchar **f = g_strsplit(l + 2, " ", -1);
+ 			in_declined = g_strv_length(f) >= 4 && strcmp(f[0], "audio") && strcmp(f[0], "video");
++			/* a video section after the first: one of ours (meeting_video_sections), or declined */
++			in_more_video = g_strv_length(f) >= 4 && !strcmp(f[0], "video") && ++videos > 1;
+ 			if (in_declined)
+ 				g_string_append_printf(out, "m=%s 0 %s %s\r\n", f[0], f[2], f[3]);
+ 			g_strfreev(f);
+ 		} else if (in_declined && g_str_has_prefix(l, "a=mid:")) {
+ 			g_string_append_printf(out, "%s\r\n", l);
++		} else if (in_more_video && g_str_has_prefix(l, "a=mid:")) {
++			int k;
++			for (k = 0; mp && k < 3 && g_strcmp0(mp->xmid[k], l + 6); k++) ;
++			if (mp && k < 3) g_string_append_printf(out, "@V%d\r\n", k + 1);
++			else g_string_append_printf(out, "m=video 0 RTP/SAVP 107\r\n%s\r\n", l);
++			in_more_video = FALSE;
+ 		}
+ 	}
+ 	g_strfreev(lines);
+@@ -886,6 +932,7 @@ media_video_offer(TeamsMediaProc *mp, const char *sdp)
  {
  	mp->video_offer = teams_sdp_video_direction(sdp);
  	mp->video_declined = teams_sdp_video_declined(sdp);
@@ -791,7 +927,7 @@ index 23a340f..1a671a3 100644
  	if (!teams_video_send_params(sdp, &mp->vsend_w, &mp->vsend_h, &mp->vsend_kbps))
  		teams_call_log("video: the offer's limits leave our camera nothing it can send");
  	teams_call_log("video: offer %s, engine %s, camera %s", mp->video_offer ? mp->video_offer : "none",
-@@ -939,13 +974,20 @@ teams_calling_set_camera(TeamsAccount *sa, gboolean on)
+@@ -939,13 +986,20 @@ teams_calling_set_camera(TeamsAccount *sa, gboolean on)
  		/* The call's media is negotiated once our answer went out, or, in a call we placed, the
  		 * far side's answer is applied; before that the first answer carries the camera. */
  		gboolean negotiated = mp->video_answer || (mp->is_caller && mp->call->answer_applied);
@@ -813,7 +949,19 @@ index 23a340f..1a671a3 100644
  		}
  	}
  	if (mp->video_answer) media_video_apply(mp);
-@@ -1002,7 +1044,15 @@ append_video_mline(GString *a, TeamsMediaProc *mp, int port, const char *ip, con
+@@ -984,8 +1038,10 @@ teams_calling_set_device_turns(TeamsAccount *sa, int turns)
+  * REMB and PLI it sends; transport-cc it does not, and a sender that expects it lowers its rate. */
+ static void
+ append_video_mline(GString *a, TeamsMediaProc *mp, int port, const char *ip, const char *mid,
+-                   const char *dir)
++                   const char *dir, guint slot)
+ {
++	/* a further picture's section (slot 1 and up) has the next hundred of our SSRCs */
++	guint32 base = mp->our_vssrc <= G_MAXUINT32 - 100 * slot ? mp->our_vssrc + 100 * slot : mp->our_vssrc;
+ 	gboolean own = media_engine_unbundled(mp);
+ 	g_string_append_printf(a, "m=video %d RTP/SAVP %s\r\n", port, own ? "107" : "107 99");
+ 	g_string_append_printf(a, "c=IN IP4 %s\r\n", ip);
+@@ -1002,7 +1058,14 @@ append_video_mline(GString *a, TeamsMediaProc *mp, int port, const char *ip, con
  	g_string_append(a, "a=rtcp-fb:107 nack pli\r\n");
  	g_string_append_printf(a, "a=mid:%s\r\n", mid);
  	g_string_append_printf(a, "a=%s\r\n", dir);
@@ -823,14 +971,13 @@ index 23a340f..1a671a3 100644
 +	 * The meeting declines the section (port 0) unless this line says just that: with the Teams
 +	 * apps' "send:src,x-pli recv:src,x-pli" or the web client's x-signaling-fb it was declined. */
 +	if (mp->our_vssrc && mp->call && mp->call->meeting) {
-+		g_string_append_printf(a, "a=x-ssrc-range:%u-%u\r\n", mp->our_vssrc,
-+		                       mp->our_vssrc <= G_MAXUINT32 - 99 ? mp->our_vssrc + 99 : mp->our_vssrc);
++		g_string_append_printf(a, "a=x-ssrc-range:%u-%u\r\n", base, base <= G_MAXUINT32 - 99 ? base + 99 : base);
 +		g_string_append(a, "a=rtcp-fb:* x-message app send:src recv:src\r\n");
 +	} else if (mp->our_vssrc && teams_video_dir_we_send(dir))
  		g_string_append_printf(a, "a=x-ssrc-range:%u-%u\r\n", mp->our_vssrc, mp->our_vssrc);
  	g_string_append_printf(a, "a=ice-ufrag:%s\r\n", own ? mp->our_vufrag : mp->our_ufrag);
  	g_string_append_printf(a, "a=ice-pwd:%s\r\n", own ? mp->our_vpwd : mp->our_pwd);
-@@ -1055,19 +1105,19 @@ build_sdp(TeamsMediaProc *mp, const char *vdir)
+@@ -1055,19 +1118,19 @@ build_sdp(TeamsMediaProc *mp, const char *vdir)
  	g_string_append(a, "a=msid-semantic: WMS *\r\n");
  	if (!media_engine_unbundled(mp)) {
  		/* a declined m-line is left out of the BUNDLE group (RFC 8843) */
@@ -854,7 +1001,7 @@ index 23a340f..1a671a3 100644
  	g_string_append_printf(a, "a=mid:%s\r\n", amid);
  	g_string_append(a, "a=sendrecv\r\n");
  	if (mp->our_ssrc) g_string_append_printf(a, "a=x-ssrc-range:%u-%u\r\n", mp->our_ssrc, mp->our_ssrc);
-@@ -1086,7 +1136,11 @@ build_sdp(TeamsMediaProc *mp, const char *vdir)
+@@ -1086,21 +1149,52 @@ build_sdp(TeamsMediaProc *mp, const char *vdir)
  	g_string_append(a, "a=label:main-audio\r\n");
  
  	v = g_string_new("");
@@ -866,8 +1013,88 @@ index 23a340f..1a671a3 100644
 +	} else if (vdir && media_engine_unbundled(mp) && mp->video_ok && mp->our_vssrc && mp->our_vufrag && mp->our_vpwd) {
  		int vport;
  		gchar *vip = host_address_of(mp->our_vcands, &vport);
- 		append_video_mline(v, mp, vport, vip ? vip : (our_ip ? our_ip : "127.0.0.1"), vmid, vdir);
-@@ -1189,6 +1243,101 @@ out:
+-		append_video_mline(v, mp, vport, vip ? vip : (our_ip ? our_ip : "127.0.0.1"), vmid, vdir);
++		append_video_mline(v, mp, vport, vip ? vip : (our_ip ? our_ip : "127.0.0.1"), vmid, vdir, 0);
+ 		g_free(vip);
+ 	} else if (vdir && !media_engine_unbundled(mp)) {
+-		append_video_mline(v, mp, our_port, our_ip ? our_ip : "127.0.0.1", vmid, vdir);
++		append_video_mline(v, mp, our_port, our_ip ? our_ip : "127.0.0.1", vmid, vdir, 0);
+ 	} else {   /* no video: declined, as RFC 3264 has it */
+ 		g_string_append_printf(v, "m=video 0 RTP/SAVP 107\r\na=mid:%s\r\n", vmid);
+ 	}
+ 	if (mp->video_first) g_string_insert_len(a, (gssize) audio_at, v->str, (gssize) v->len);
+ 	else g_string_append_len(a, v->str, (gssize) v->len);
+ 	g_string_free(v, TRUE);
+-	/* A declined m-line is left out of the BUNDLE group above (RFC 8843). */
+-	if (mp->declined_mlines) g_string_append(a, mp->declined_mlines);
++	/* A declined m-line is left out of the BUNDLE group above (RFC 8843). The sections of further
++	 * pictures ("@V<n>", see sdp_declined_mlines) are written out here, and join the group, while
++	 * the call's video section itself is taken; else they are declined with it. */
++	if (mp->declined_mlines) {
++		gchar **tl = g_strsplit(mp->declined_mlines, "\r\n", -1);
++		gboolean more = vdir && !mp->video_absent && !media_engine_unbundled(mp);
++		GString *mids = g_string_new(NULL);
++		int i;
++		for (i = 0; tl[i]; i++) {
++			int k = tl[i][0] == '@' && tl[i][1] == 'V' ? tl[i][2] - '0' : 0;
++			if (!tl[i][0]) continue;
++			if (k >= 1 && k <= 3 && mp->xmid[k - 1]) {
++				if (more) {
++					append_video_mline(a, mp, our_port, our_ip ? our_ip : "127.0.0.1", mp->xmid[k - 1], "sendrecv", (guint) k);
++					g_string_append_printf(mids, " %s", mp->xmid[k - 1]);
++				} else {
++					g_string_append_printf(a, "m=video 0 RTP/SAVP 107\r\na=mid:%s\r\n", mp->xmid[k - 1]);
++				}
++			} else if (tl[i][0] != '@') {
++				g_string_append_printf(a, "%s\r\n", tl[i]);
++			}
++		}
++		if (mids->len) {
++			const char *g = strstr(a->str, "a=group:BUNDLE "), *ge = g ? strstr(g, "\r\n") : NULL;
++			if (ge) g_string_insert(a, ge - a->str, mids->str);
++		}
++		g_string_free(mids, TRUE);
++		g_strfreev(tl);
++	}
+ 
+ 	g_free(our_ip);
+ 	return a;
+@@ -1125,7 +1219,7 @@ media_send_answer(TeamsMediaProc *mp)
+ 	mp->answered = TRUE;
+ 
+ 	g_free(mp->declined_mlines);
+-	mp->declined_mlines = sdp_declined_mlines(call->sdp_offer);
++	mp->declined_mlines = sdp_declined_mlines(mp, call->sdp_offer);
+ 	media_take_mids(mp, call->sdp_offer);
+ 	media_video_offer(mp, call->sdp_offer);
+ 	a = build_answer_sdp(mp);
+@@ -1149,6 +1243,8 @@ typedef struct {
+ 	gchar  *participant_id;
+ } DialRef;
+ 
++static void meeting_join_roster(TeamsAccount *sa, TeamsCall *call);
++
+ static void
+ cpconv_resp_cb(PurpleHttpConnection *hc, PurpleHttpResponse *resp, gpointer u)
+ {
+@@ -1176,6 +1272,16 @@ cpconv_resp_cb(PurpleHttpConnection *hc, PurpleHttpResponse *resp, gpointer u)
+ 		call->conversation_controller = g_strdup(controller);
+ 		g_free(call->link_leave);
+ 		call->link_leave = leave ? g_strdup(leave) : teams_calling_leave_link(controller);
++		/* A meeting's answer has who is in it, and whose camera is on. The roster frames that
++		 * follow say only what changed since (we ask for "Delta"), so a camera that was on
++		 * before we came is named here and nowhere else. SEEN (1 January 2027): a guest's camera
++		 * was not shown until it was switched off and on again. Taken once the call is up. */
++		if (call->meeting && json_object_has_member(root, "roster") &&
++		    JSON_NODE_HOLDS_OBJECT(json_object_get_member(root, "roster"))) {
++			if (call->join_roster) json_object_unref(call->join_roster);
++			call->join_roster = json_object_ref(json_object_get_object_member(root, "roster"));
++			if (call->state == TEAMS_CALL_ACTIVE) meeting_join_roster(sa, call);
++		}
+ 	} else if (teams_account_is_live(sa)) {
+ 		gchar *link = leave ? g_strdup(leave) : teams_calling_leave_link(controller);
+ 		teams_call_log("dial: the call was hung up while it was being placed - leaving it");
+@@ -1189,6 +1295,101 @@ out:
  	g_free(dref);
  }
  
@@ -969,7 +1196,7 @@ index 23a340f..1a671a3 100644
  /* CALLER: build the OFFER SDP from our media params + POST the cpconv create request to place the
   * call (mirrors the teams.live.com web client's api/v2/cpconv flow). FIRST-ATTEMPT. */
  static void
-@@ -1200,12 +1349,15 @@ media_send_offer(TeamsMediaProc *mp)
+@@ -1200,12 +1401,15 @@ media_send_offer(TeamsMediaProc *mp)
  	gchar *offer_q, *legid, *from_id, *from_q, *name_q, *epid_q, *to_q, *loc_q, *lang_q, *pid, *to_pid;
  	gchar *our_ip;
  	int our_port, i;
@@ -986,7 +1213,7 @@ index 23a340f..1a671a3 100644
  	/* a video call with the unbundled engine: the far side's video only, on its own ICE stream */
  	mp->video_offered = mp->camera_wanted && media_engine_unbundled(mp) && mp->our_vssrc &&
  	                    mp->our_vufrag && mp->our_vpwd && mp->our_vcands && mp->our_vcands->len;
-@@ -1213,14 +1365,14 @@ media_send_offer(TeamsMediaProc *mp)
+@@ -1213,14 +1417,14 @@ media_send_offer(TeamsMediaProc *mp)
  	/* A video call's offer names its video as main-video, here and in that section's x-source, as
  	 * the Teams Android app's own offers do (CAPTURED). Without them that app took the call as a
  	 * voice call: it answered our video, but did not show it as video or offer its own camera. */
@@ -1006,16 +1233,22 @@ index 23a340f..1a671a3 100644
  	g_string_append_printf(sdp, "a=ice-ufrag:%s\r\na=ice-pwd:%s\r\n", mp->our_ufrag, mp->our_pwd);
  	g_string_append_printf(sdp, "a=crypto:4 AEAD_AES_256_GCM inline:%s|2^31\r\n", mp->our_txkey);
  	/* Emit UDP candidates only - same as build_answer_sdp(): Teams' NGC parser can reject the
-@@ -1229,7 +1381,7 @@ media_send_offer(TeamsMediaProc *mp)
+@@ -1229,22 +1433,26 @@ media_send_offer(TeamsMediaProc *mp)
  		for (i = 0; cl[i]; i++) if (cl[i][0] && strstr(cl[i], " UDP ")) g_string_append_printf(sdp, "a=%s\r\n", cl[i]);
  		g_strfreev(cl); }
  	g_string_append(sdp, "a=ice-options:trickle\r\n");
 -	if (video) {
+-		append_video_mline(sdp, mp, our_port, our_ip ? our_ip : "0.0.0.0", "1", "sendrecv");
 +	if (video || meet_video) {
- 		append_video_mline(sdp, mp, our_port, our_ip ? our_ip : "0.0.0.0", "1", "sendrecv");
++		append_video_mline(sdp, mp, our_port, our_ip ? our_ip : "0.0.0.0", "1", "sendrecv", 0);
  		g_string_append(sdp, "a=x-source:main-video\r\n");
  	} else if (mp->video_offered) {
-@@ -1241,10 +1393,14 @@ media_send_offer(TeamsMediaProc *mp)
+ 		int vport;
+ 		gchar *vip = host_address_of(mp->our_vcands, &vport);
+ 		mp->video_offered_send = mp->engine_camera;
+ 		append_video_mline(sdp, mp, vport, vip ? vip : (our_ip ? our_ip : "0.0.0.0"), "1",
+-		                   mp->video_offered_send ? "sendrecv" : "recvonly");
++		                   mp->video_offered_send ? "sendrecv" : "recvonly", 0);
  		g_string_append(sdp, "a=x-source:main-video\r\n");
  		g_free(vip);
  	}
@@ -1031,7 +1264,7 @@ index 23a340f..1a671a3 100644
  
  	offer_q = teams_call_json_quote(sdp->str);
  	legid = g_strdup_printf("%08X%08X%08X%08X", g_random_int(), g_random_int(), g_random_int(), g_random_int());
-@@ -1273,8 +1429,11 @@ media_send_offer(TeamsMediaProc *mp)
+@@ -1273,8 +1481,11 @@ media_send_offer(TeamsMediaProc *mp)
  
  	/* conversationRequest holds ONLY {type,subject,suppressDialout,applicationType,roster,properties,links};
  	 * participants/callInvitation/endpoint* are TOP-LEVEL siblings of conversationRequest (not nested). */
@@ -1045,7 +1278,7 @@ index 23a340f..1a671a3 100644
  	{ gchar *r = callagent_path(call, agent, "conversation", "rosterUpdate");
  	  g_string_append_printf(body, "\"roster\":{\"type\":\"Delta\",\"rosterUpdate\":\"%s\"},", r); g_free(r); }
  	g_string_append(body, "\"properties\":{\"allowConversationWithoutHost\":true,"
-@@ -1294,20 +1453,30 @@ media_send_offer(TeamsMediaProc *mp)
+@@ -1294,20 +1505,30 @@ media_send_offer(TeamsMediaProc *mp)
  	g_string_append_printf(body, "\"participants\":{\"from\":{\"id\":%s,\"displayName\":%s,"
  		"\"endpointId\":%s,\"participantId\":\"%s\",\"languageId\":%s},",
  		from_q, name_q, epid_q, pid, lang_q);
@@ -1080,7 +1313,7 @@ index 23a340f..1a671a3 100644
  	g_string_append(body,
  		"\"transferor\":null,\"clientTransferContext\":null,\"customContext\":null,\"links\":{");
  	AGL("call", "progress"); AGL("call", "mediaAnswer"); AGL("call", "acceptance");
-@@ -1319,8 +1488,14 @@ media_send_offer(TeamsMediaProc *mp)
+@@ -1319,8 +1540,14 @@ media_send_offer(TeamsMediaProc *mp)
  	g_string_append(body, "},\"pstnContent\":{\"emergencyCallCountry\":\"\","
  		"\"platformName\":\"" TEAMS_SKYPE_CLIENT "\",\"publicApiCall\":false},\"emergencyContent\":null,");
  	g_string_append_printf(body, "\"mediaContent\":{\"blob\":%s,\"contentType\":\"application/sdp-ngc-1.0\","
@@ -1097,7 +1330,7 @@ index 23a340f..1a671a3 100644
  	g_string_append(body, "\"voicemailSettings\":{},\"locationContent\":null,"
  		"\"networkContent\":null,\"areaContent\":null},");   /* close callInvitation */
  	g_string_append(body, "\"debugContent\":{},\"participantPropertyBag\":{}}");   /* close outer */
-@@ -1334,8 +1509,10 @@ media_send_offer(TeamsMediaProc *mp)
+@@ -1334,8 +1561,10 @@ media_send_offer(TeamsMediaProc *mp)
  		dref->ref.serial = call->serial;
  		dref->endpoint_id = g_strdup(call->our_endpoint_id);
  		dref->participant_id = g_strdup(call->our_participant_id);
@@ -1110,23 +1343,98 @@ index 23a340f..1a671a3 100644
  	}
  
  	g_string_free(sdp, TRUE); g_string_free(body, TRUE);
-@@ -1488,9 +1665,13 @@ reneg_offer_body(TeamsCall *call, const gchar *sdp, const gchar *leg_id, const g
+@@ -1472,9 +1701,72 @@ media_reneg_wait_done(TeamsMediaProc *mp)
+  * are (teams_video_offer_direction). */
+ #define RENEG_OFFER_WAIT_S 15
+ 
++/* How many of the far side's pictures this call shows at once: the engine's (VSLOTS) in a
++ * meeting, where each has a video section of ours; one anywhere else. */
++static guint
++meeting_pictures(TeamsMediaProc *mp)
++{
++	if (!mp || !mp->call || !mp->call->meeting || media_engine_unbundled(mp) || !mp->meeting_video) return 1;
++	return CLAMP(mp->video_slots, 1, TEAMS_MEETING_PICTURES);
++}
++
++/* A meeting shows several cameras, each on a video section of ours: the call's own, and one we
++ * add for every further picture the engine can show. They are added with our own offer, after
++ * the sections the call has (RFC 3264), under mids nothing else has; the meeting's later offers
++ * then name them, and our answers keep them (sdp_declined_mlines). In the SDP they are
++ * a=sendrecv though we only receive on them, which is what their mediaDescriptions entry says.
++ * SEEN (a work account's meeting, 1 January 2027): the same offer with them a=recvonly was
++ * refused and the call ended ("InvalidReinviteOfferMediaDescriptions"); three of them were
++ * taken, after the data section as well as before it. */
++static void
++meeting_video_sections(TeamsMediaProc *mp)
++{
++	guint k, n = meeting_pictures(mp);
++	for (k = 1; k < n; k++) {
++		gchar tag[8];
++		if (!mp->xmid[k - 1]) {
++			guint cand;
++			for (cand = 5; cand < 100; cand++) {
++				gchar *c = g_strdup_printf("%u", cand), *line = g_strdup_printf("a=mid:%s\r\n", c);
++				gboolean used = !g_strcmp0(c, mp->amid) || !g_strcmp0(c, mp->vmid) || !g_strcmp0(c, mp->xmid[0]) ||
++				                !g_strcmp0(c, mp->xmid[1]) || !g_strcmp0(c, mp->xmid[2]) ||
++				                (mp->declined_mlines && strstr(mp->declined_mlines, line));
++				g_free(line);
++				if (!used) { mp->xmid[k - 1] = c; break; }
++				g_free(c);
++			}
++			if (!mp->xmid[k - 1]) return;
++		}
++		g_snprintf(tag, sizeof tag, "@V%u\r\n", k);
++		if (!mp->declined_mlines || !strstr(mp->declined_mlines, tag)) {
++			gchar *t = g_strconcat(mp->declined_mlines ? mp->declined_mlines : "", tag, NULL);
++			g_free(mp->declined_mlines);
++			mp->declined_mlines = t;
++		}
++	}
++}
++
++/* Those sections for an offer's mediaDescriptions, each led by a comma: we receive on them.
++ * NULL: none. g_free() it. */
++static gchar *
++meeting_video_descriptions(TeamsMediaProc *mp)
++{
++	GString *d = g_string_new(NULL);
++	guint k;
++	for (k = 1; k < meeting_pictures(mp); k++) {
++		gchar *q;
++		if (!mp->xmid[k - 1]) continue;
++		q = teams_call_json_quote(mp->xmid[k - 1]);
++		g_string_append_printf(d, ",{\"mid\":%s,\"direction\":\"recvonly\"}", q);
++		g_free(q);
++	}
++	if (!d->len) { g_string_free(d, TRUE); return NULL; }
++	return g_string_free(d, FALSE);
++}
++
+ static gchar *
+ reneg_offer_body(TeamsCall *call, const gchar *sdp, const gchar *leg_id, const gchar *tag,
+-                 gboolean camera)
++                 gboolean camera, const gchar *more)
+ {
+ 	TeamsAccount *sa = call->sa;
+ 	const char *agent = call->callagent_id;
+@@ -1488,9 +1780,14 @@ reneg_offer_body(TeamsCall *call, const gchar *sdp, const gchar *leg_id, const g
  	    "{\"mediaNegotiation\":{\"callModalities\":%s,\"sender\":%s,"
  	      "\"links\":{\"mediaAnswer\":\"%s\",\"rejection\":\"%s\"},"
  	      "\"mediaContent\":{\"blob\":%s,\"contentType\":\"application/sdp-ngc-1.0\","
 -	        "\"requiredFeatures\":\"nonByPass\",\"clientLocation\":%s,\"negotiationTag\":%s,"
-+	        "\"requiredFeatures\":\"nonByPass\",\"clientLocation\":%s,\"negotiationTag\":%s,%s"
++	        "\"requiredFeatures\":\"nonByPass\",\"clientLocation\":%s,\"negotiationTag\":%s,%s%s%s"
  	        "\"mediaLegId\":%s}}}",
 -	    camera ? "[\"Audio\",\"Video\"]" : "[\"Audio\"]", sender, l_ans, l_rej, blob_q, loc_q, tag_q, leg_q);
 +	    camera || call->meeting ? "[\"Audio\",\"Video\"]" : "[\"Audio\"]", sender, l_ans, l_rej, blob_q, loc_q, tag_q,
 +	    !call->meeting ? ""
-+	    : camera ? "\"mediaDescriptions\":{\"descriptions\":[{\"mid\":\"1\",\"direction\":\"sendrecv\"}],\"requestId\":1},"
-+	    : "\"mediaDescriptions\":{\"descriptions\":[{\"mid\":\"1\",\"direction\":\"recvonly\"}],\"requestId\":1},",
++	    : camera ? "\"mediaDescriptions\":{\"descriptions\":[{\"mid\":\"1\",\"direction\":\"sendrecv\"}"
++	    : "\"mediaDescriptions\":{\"descriptions\":[{\"mid\":\"1\",\"direction\":\"recvonly\"}",
++	    !call->meeting ? "" : more ? more : "", !call->meeting ? "" : "],\"requestId\":1},",
 +	    leg_q);
  	g_free(sender); g_free(loc); g_free(loc_q); g_free(blob_q); g_free(leg_q); g_free(tag_q);
  	g_free(l_ans); g_free(l_rej);
  	return body;
-@@ -1511,6 +1692,9 @@ reneg_offer_timeout(gpointer u)
+@@ -1511,6 +1808,9 @@ reneg_offer_timeout(gpointer u)
  	mp->reneg_offer_timer = 0;
  	mp->reneg_offer_pending = FALSE;
  	teams_call_log("renegotiate: no answer to our offer after %d s", RENEG_OFFER_WAIT_S);
@@ -1136,7 +1444,7 @@ index 23a340f..1a671a3 100644
  	return G_SOURCE_REMOVE;
  }
  
-@@ -1532,8 +1716,11 @@ reneg_offer_resp_cb(PurpleHttpConnection *hc, PurpleHttpResponse *resp, gpointer
+@@ -1532,10 +1832,13 @@ reneg_offer_resp_cb(PurpleHttpConnection *hc, PurpleHttpResponse *resp, gpointer
  static gboolean
  send_reneg_offer(TeamsMediaProc *mp, gboolean camera)
  {
@@ -1147,17 +1455,27 @@ index 23a340f..1a671a3 100644
 +	 * web client has it (reneg_offer_body). */
 +	const char *vdir = call->meeting ? "sendrecv" : teams_video_offer_direction(camera);
  	GString *sdp;
- 	gchar *tag, *body, *url, *host;
+-	gchar *tag, *body, *url, *host;
++	gchar *tag, *body, *url, *host, *more;
  	const gchar *leg = call->media_leg_id ? call->media_leg_id : mp->reneg_leg_id;
-@@ -1546,6 +1733,7 @@ send_reneg_offer(TeamsMediaProc *mp, gboolean camera)
+ 	if (!call->link_peer_reneg || !mp->our_ufrag || !mp->our_pwd || !mp->our_txkey || !call->our_participant_id) {
+ 		teams_call_log("renegotiate: cannot offer video %s (link=%d uf=%d pw=%d key=%d pid=%d)",
+@@ -1546,9 +1849,13 @@ send_reneg_offer(TeamsMediaProc *mp, gboolean camera)
  	tag = teams_negotiation_tag(call->our_participant_id, call->reneg_offers + 1);
  	if (!tag) return FALSE;
  	call->reneg_offers++;
 +	mp->video_absent = FALSE;   /* an offer of ours has its video section, whatever the last one answered had */
++	meeting_video_sections(mp);
  	sdp = build_sdp(mp, vdir);
  	sdp_log_shape("renegotiation offer of ours", sdp->str);
- 	body = reneg_offer_body(call, sdp->str, leg, tag, camera);
-@@ -1562,6 +1750,37 @@ send_reneg_offer(TeamsMediaProc *mp, gboolean camera)
+-	body = reneg_offer_body(call, sdp->str, leg, tag, camera);
++	more = meeting_video_descriptions(mp);
++	body = reneg_offer_body(call, sdp->str, leg, tag, camera, more);
++	g_free(more);
+ 	url = teams_calling_via_flightproxy(call->link_peer_reneg);
+ 	host = url_host_for_log(url);
+ 	teams_call_log("renegotiate: offering video %s, v_%u (%d bytes) to %s", vdir, call->reneg_offers,
+@@ -1562,6 +1869,55 @@ send_reneg_offer(TeamsMediaProc *mp, gboolean camera)
  	return TRUE;
  }
  
@@ -1169,44 +1487,72 @@ index 23a340f..1a671a3 100644
 +	if (code < 200 || code >= 300) teams_call_log("meeting: source request answered %d", code);
 +}
 +
-+/* Tell the meeting whose camera our video section is to carry: call->video_source, or nobody's.
-+ * This is what makes it send. SEEN (a work account's meeting, 1 January 2027): a join that had no
-+ * video got it with this request, lost it with the one for nobody and got it back, smaller, with
-+ * one that asked for less; the engine's request in RTCP (VSR) alone brought video in one join of
-+ * three. Nothing is sent before the meeting has given the section its id, which comes with its
-+ * answer to our offer; handle_reneg_offer_answer asks then. */
++/* Tell the meeting whose camera each of our video sections is to carry: call->video_sources, or
++ * nobody's. This is what makes it send. SEEN (a work account's meeting, 1 January 2027): a join
++ * that had no video got it with this request, lost it with the one for nobody and got it back,
++ * smaller, with one that asked for less; the engine's request in RTCP (VSR) alone brought video
++ * in one join of three. And two sections, asked for one camera each, brought two streams.
++ *
++ * A section is asked for when what it is to carry, or how large, is not what it was last asked
++ * for; all that carry or carried something are when again is set (an answer of the meeting's
++ * came: it may have forgotten). The size follows the number of pictures
++ * (teams_meeting_picture_max_fs), so the others are asked anew when one comes or goes. Nothing is
++ * asked of a section before the meeting has given it its id, which comes with its answer to our
++ * offer; handle_reneg_offer_answer asks then. */
 +static void
-+meeting_request_source(TeamsCall *call, TeamsMediaProc *mp)
++meeting_request_sources(TeamsCall *call, TeamsMediaProc *mp, gboolean again)
 +{
-+	gchar *body, *url;
-+	if (!call || !call->meeting || !call->link_apply_params || !call->video_stream || !call->sa) return;
-+	/* 920 macroblocks: the 640x360 the engine publishes */
-+	body = teams_meeting_source_request(call->source_requests + 1, call->video_source, call->video_stream,
-+	                                    mp && mp->vmid ? mp->vmid : "1", 920);
-+	if (!body) return;
-+	call->source_requests++;
-+	url = teams_calling_via_flightproxy(call->link_apply_params);
-+	teams_call_log("meeting: source request %u: %s into our section %u", call->source_requests,
-+	               call->video_source ? "a camera" : "nobody's", call->video_stream);
-+	flightproxy_post_cb(call->sa, url, body, source_request_resp_cb, NULL);
-+	g_free(url); g_free(body);
++	guint i, pictures = 0, fs;
++	if (!call || !call->meeting || !call->link_apply_params || !call->sa) return;
++	for (i = 0; i < G_N_ELEMENTS(call->video_sources); i++)
++		if (call->video_sources[i]) pictures++;
++	fs = teams_meeting_picture_max_fs(pictures);
++	for (i = 0; i < G_N_ELEMENTS(call->video_sources); i++) {
++		guint32 source = call->video_sources[i], stream = call->video_streams[i];
++		const gchar *mid = i == 0 ? (mp && mp->vmid ? mp->vmid : "1") : (mp ? mp->xmid[i - 1] : NULL);
++		gchar *body, *url;
++		if (!stream || !mid) continue;
++		if (!source && !call->sent_fs[i]) continue;                 /* never asked for: nothing to stop */
++		if (!again && call->sent_fs[i] && call->sent_source[i] == source && (!source || call->sent_fs[i] == fs))
++			continue;
++		body = teams_meeting_source_request(call->source_requests + 1, source, stream, mid, fs);
++		if (!body) continue;
++		call->source_requests++;
++		call->sent_source[i] = source;
++		call->sent_fs[i] = fs;
++		url = teams_calling_via_flightproxy(call->link_apply_params);
++		teams_call_log("meeting: source request %u: %s into our section %u, at most %u macroblocks",
++		               call->source_requests, source ? "a camera" : "nobody's", stream, fs);
++		flightproxy_post_cb(call->sa, url, body, source_request_resp_cb, NULL);
++		g_free(url); g_free(body);
++	}
 +}
 +
  /* The far side's answer to our offer (a mediaAnswer frame while one is waiting): acknowledge it
   * and send our camera if it lets us. The credentials stay the call's (see build_sdp); an answer
   * that changes them is logged, not applied. If the camera was toggled while the offer waited,
-@@ -1583,6 +1802,10 @@ handle_reneg_offer_answer(TeamsAccount *sa, TeamsCall *call, TeamsMediaProc *mp,
+@@ -1583,6 +1939,20 @@ handle_reneg_offer_answer(TeamsAccount *sa, TeamsCall *call, TeamsMediaProc *mp,
  		g_free(url);
  	}
  	if (!blob) { teams_call_log("renegotiate: answer to our offer without SDP"); return; }
++	sdp_log_shape("answer to our offer", blob);
 +	if (call->meeting) {
-+		guint32 stream = teams_meeting_sdp_video_stream(blob);
-+		if (stream) call->video_stream = stream;
++		guint k;
++		for (k = 0; k < G_N_ELEMENTS(call->video_streams); k++) {
++			guint32 stream = k == 0 ? teams_meeting_sdp_video_stream(blob, NULL)
++			                 : mp->xmid[k - 1] ? teams_meeting_sdp_video_stream(blob, mp->xmid[k - 1]) : 0;
++			const gchar *kmid = k == 0 ? NULL : mp->xmid[k - 1];
++			guint32 lo = 0, hi = 0;
++			if (stream) call->video_streams[k] = stream;
++			/* with several pictures, the engine is told which streams are which one's */
++			if (mp->video_slots > 1 && (k == 0 || kmid) && teams_meeting_sdp_video_ssrcs(blob, kmid, &lo, &hi))
++				media_send(mp, "VRANGE %u %u %u\n", k, lo, hi);
++		}
 +	}
  	{
  		gchar *uf = sdp_audio_val(blob, "a=ice-ufrag:");
  		gchar *cur = mp->last_restarted_ufrag ? g_strdup(mp->last_restarted_ufrag)
-@@ -1602,14 +1825,19 @@ handle_reneg_offer_answer(TeamsAccount *sa, TeamsCall *call, TeamsMediaProc *mp,
+@@ -1602,14 +1972,19 @@ handle_reneg_offer_answer(TeamsAccount *sa, TeamsCall *call, TeamsMediaProc *mp,
  	peer = teams_sdp_video_direction(blob);
  	mp->video_offer = NULL;
  	mp->video_declined = FALSE;
@@ -1227,11 +1573,28 @@ index 23a340f..1a671a3 100644
  		teams_call_log("video: camera turned %s while our offer waited, offering again",
  		               mp->camera_wanted ? "on" : "off");
  		send_reneg_offer(mp, mp->camera_wanted);
-@@ -2385,10 +2613,12 @@ teams_call_free(TeamsCall *call)
+@@ -1647,6 +2022,7 @@ media_on_output(GIOChannel *ch, GIOCondition cond, gpointer user)
+ 		}
+ 		else if (g_str_has_prefix(line, "SSRC ")) mp->our_ssrc = (guint32) g_ascii_strtoull(line + 5, NULL, 10);
+ 		else if (g_str_has_prefix(line, "VSSRC ")) mp->our_vssrc = (guint32) g_ascii_strtoull(line + 6, NULL, 10);
++		else if (g_str_has_prefix(line, "VSLOTS ")) mp->video_slots = (guint) g_ascii_strtoull(line + 7, NULL, 10);
+ 		else if (g_str_has_prefix(line, "VUFRAG ")) { g_free(mp->our_vufrag); mp->our_vufrag = g_strdup(line + 7); }
+ 		else if (g_str_has_prefix(line, "VPWD ")) { g_free(mp->our_vpwd); mp->our_vpwd = g_strdup(line + 5); }
+ 		else if (g_str_has_prefix(line, "VCAND ")) g_string_append_printf(mp->our_vcands, "%s\n", line + 6);
+@@ -1993,6 +2369,7 @@ teams_media_stop(void)
+ 	g_free(mp->last_restarted_ufrag);
+ 	g_free(mp->declined_mlines);
+ 	g_free(mp->amid); g_free(mp->vmid);
++	g_free(mp->xmid[0]); g_free(mp->xmid[1]); g_free(mp->xmid[2]);
+ 	g_free(mp->reneg_leg_id);
+ 	g_free(mp);
+ 	teams_call_log("media stopped");
+@@ -2385,10 +2762,13 @@ teams_call_free(TeamsCall *call)
  	g_free(call->link_endpoint_state);
  	g_free(call->link_endpoint_metadata);
  	g_free(call->link_peer_reneg);
 +	g_free(call->link_apply_params);
++	if (call->join_roster) json_object_unref(call->join_roster);
  	g_free(call->our_answer_sdp);
  	g_free(call->our_endpoint_id);
  	g_free(call->our_participant_id);
@@ -1240,14 +1603,14 @@ index 23a340f..1a671a3 100644
  	g_free(call->link_acceptance);
  	g_free(call);
  }
-@@ -2547,6 +2777,19 @@ teams_calling_handle_media_answer(TeamsAccount *sa, JsonObject *body_obj)
+@@ -2547,6 +2927,19 @@ teams_calling_handle_media_answer(TeamsAccount *sa, JsonObject *body_obj)
  
  	if (call && mp && mp->call == call && mp->reneg_offer_pending) {
  		handle_reneg_offer_answer(sa, call, mp, body_obj);
 +		/* a meeting: the video this answer gave is asked for anew, the request so far went nowhere */
-+		if (call->meeting && call->video_source && g_mproc == mp) {
-+			media_send(mp, "VSR %u 640 360\n", call->video_source);
-+			meeting_request_source(call, mp);
++		if (call->meeting && g_mproc == mp) {
++			if (call->video_sources[0]) media_send(mp, "VSR %u 640 360\n", call->video_sources[0]);
++			meeting_request_sources(call, mp, TRUE);
 +		}
 +		/* The first offer is said twice. SEEN, a work account's meeting: video never came after
 +		 * the first offer alone. It is not known why, nor that this is what starts it: with our
@@ -1260,7 +1623,7 @@ index 23a340f..1a671a3 100644
  		return;
  	}
  	if (!call || !mp || mp->call != call || !mp->is_caller) {
-@@ -2592,6 +2835,7 @@ teams_calling_handle_media_answer(TeamsAccount *sa, JsonObject *body_obj)
+@@ -2592,6 +2985,7 @@ teams_calling_handle_media_answer(TeamsAccount *sa, JsonObject *body_obj)
  		}
  	}
  	teams_call_log("mediaAnswer: applying peer answer -> ANSWER + RCAND to caller engine");
@@ -1268,7 +1631,7 @@ index 23a340f..1a671a3 100644
  	g_free(mp->answer_ufrag);
  	mp->answer_ufrag = g_strdup(ruf);
  	if (media_engine_unbundled(mp)) {   /* see teams_media_start */
-@@ -2632,6 +2876,13 @@ teams_calling_handle_media_answer(TeamsAccount *sa, JsonObject *body_obj)
+@@ -2632,6 +3026,13 @@ teams_calling_handle_media_answer(TeamsAccount *sa, JsonObject *body_obj)
  		teams_call_log("video: answer %s, so we %s", peer ? peer : "none", mp->video_answer);
  		video_event(mp, teams_video_dir_peer_sends(peer) ? "OFFERED 1" : "OFFERED 0");
  		media_video_apply(mp);
@@ -1282,7 +1645,16 @@ index 23a340f..1a671a3 100644
  	}
  }
  
-@@ -2808,6 +3059,11 @@ teams_calling_handle_trouter(TeamsAccount *sa, JsonObject *body_obj, const gchar
+@@ -2658,7 +3059,7 @@ teams_calling_handle_renegotiation(TeamsAccount *sa, JsonObject *body_obj)
+ 	if (!blob) { teams_call_log("renegotiate: no SDP blob in mediaNegotiation"); return; }
+ 	sdp_log_shape("renegotiation offer", blob);
+ 	g_free(mp->declined_mlines);
+-	mp->declined_mlines = sdp_declined_mlines(blob);
++	mp->declined_mlines = sdp_declined_mlines(mp, blob);
+ 	media_take_mids(mp, blob);
+ 	/* video_offered: a call we placed whose answer declined the video still has the session, which
+ 	 * VRESTART can make over for a later offer that adds the video */
+@@ -2808,6 +3209,11 @@ teams_calling_handle_trouter(TeamsAccount *sa, JsonObject *body_obj, const gchar
  			g_free(cur->link_peer_reneg);
  			cur->link_peer_reneg = g_strdup(sget(links, "mediaRenegotiation"));
  		}
@@ -1294,7 +1666,15 @@ index 23a340f..1a671a3 100644
  		if (blob) {
  			gchar *uf = sdp_line_val(blob, "a=ice-ufrag:");
  			teams_call_log("outgoing: acceptance SDP %s the answer we applied (%s)",
-@@ -2857,6 +3113,14 @@ teams_calling_handle_trouter(TeamsAccount *sa, JsonObject *body_obj, const gchar
+@@ -2827,6 +3233,7 @@ teams_calling_handle_trouter(TeamsAccount *sa, JsonObject *body_obj, const gchar
+ 			}
+ 			cur->state = TEAMS_CALL_ACTIVE;
+ 			push_state(cur, NULL);
++			meeting_join_roster(sa, cur);
+ 		}
+ 		if (ack_url && *ack_url) {
+ 			gchar *url = teams_calling_via_flightproxy(ack_url), *host = url_host_for_log(url);
+@@ -2857,6 +3264,14 @@ teams_calling_handle_trouter(TeamsAccount *sa, JsonObject *body_obj, const gchar
  		               ack && json_object_has_member(ack, "subCode") ? (int) json_object_get_int_member(ack, "subCode") : -1,
  		               ack && sget(ack, "reason") ? sget(ack, "reason") : "-",
  		               ack && sget(ack, "phrase") ? sget(ack, "phrase") : "-");
@@ -1309,7 +1689,7 @@ index 23a340f..1a671a3 100644
  		return;
  	}
  	/* Mid-call renegotiation push on the mediaRenegotiation link we generated in our own accept
-@@ -2913,6 +3177,8 @@ teams_calling_handle_trouter(TeamsAccount *sa, JsonObject *body_obj, const gchar
+@@ -2913,6 +3328,8 @@ teams_calling_handle_trouter(TeamsAccount *sa, JsonObject *body_obj, const gchar
  		gchar *what = g_strdup_printf("conversation frame %s", strstr(request_url, "/conversation/"));
  		log_member_names(what, body_obj);
  		g_free(what);
@@ -1318,7 +1698,7 @@ index 23a340f..1a671a3 100644
  		return;
  	}
  
-@@ -2921,6 +3187,10 @@ teams_calling_handle_trouter(TeamsAccount *sa, JsonObject *body_obj, const gchar
+@@ -2921,6 +3338,10 @@ teams_calling_handle_trouter(TeamsAccount *sa, JsonObject *body_obj, const gchar
  		return;
  
  	/* Incoming/outgoing call setup (callNotification present). */
@@ -1329,7 +1709,7 @@ index 23a340f..1a671a3 100644
  	if (json_object_has_member(body_obj, "callNotification")) {
  		TeamsCall *call = parse_call_notification(sa, body_obj);
  		if (!call) return;
-@@ -3019,8 +3289,90 @@ teams_calling_hangup(TeamsAccount *sa)
+@@ -3019,8 +3440,106 @@ teams_calling_hangup(TeamsAccount *sa)
  	return TRUE;
  }
  
@@ -1378,24 +1758,40 @@ index 23a340f..1a671a3 100644
 +	return TRUE;
 +}
 +
-+/* A roster frame of the meeting we are in: ask the meeting for the camera of somebody who has it
-+ * on, or for nobody's once the one we watched went off. The meeting sends no video unasked. */
++/* A roster frame of the meeting we are in: ask the meeting for the cameras of those who have
++ * theirs on, as many as we show pictures, and for nobody's into the section of one that went
++ * off. The meeting sends no video unasked. */
 +static void
 +meeting_roster(TeamsAccount *sa, JsonObject *roster)
 +{
 +	TeamsCall *call = sa ? (TeamsCall *) sa->active_call : NULL;
 +	TeamsMediaProc *mp = g_mproc && call && g_mproc->call == call ? g_mproc : NULL;
-+	guint32 source;
++	guint changed, i, before = 0, now = 0;
 +
 +	if (!call || !call->meeting || !mp || !media_engine_receives_video(mp) || media_engine_unbundled(mp)) return;
-+	source = teams_meeting_roster_video_source(roster, call->our_participant_id, call->video_source);
-+	if (source == call->video_source) return;
-+	call->video_source = source;
-+	teams_call_log("meeting: video source %s", source ? "asked for" : "none any more");
-+	if (source) media_send(mp, "VSR %u 640 360\n", source);
-+	else media_send(mp, "VSR none 640 360\n");
-+	meeting_request_source(call, mp);
-+	video_event(mp, source ? "OFFERED 1" : "OFFERED 0");
++	for (i = 0; i < G_N_ELEMENTS(call->video_sources); i++) if (call->video_sources[i]) before++;
++	changed = teams_meeting_roster_video_sources(roster, call->our_participant_id, call->video_sources, meeting_pictures(mp));
++	if (!changed) return;
++	for (i = 0; i < G_N_ELEMENTS(call->video_sources); i++) if (call->video_sources[i]) now++;
++	teams_call_log("meeting: %u camera%s asked for", now, now == 1 ? "" : "s");
++	if (changed & 1) {   /* the engine's own request, in RTCP, is the first section's */
++		if (call->video_sources[0]) media_send(mp, "VSR %u 640 360\n", call->video_sources[0]);
++		else media_send(mp, "VSR none 640 360\n");
++	}
++	meeting_request_sources(call, mp, FALSE);
++	if (!before != !now || (changed & 1)) video_event(mp, now ? "OFFERED 1" : "OFFERED 0");
++}
++
++/* The roster the join was answered with (cpconv_resp_cb), once: the cameras that were on before
++ * we came. */
++static void
++meeting_join_roster(TeamsAccount *sa, TeamsCall *call)
++{
++	JsonObject *roster = call ? call->join_roster : NULL;
++	if (!roster) return;
++	call->join_roster = NULL;
++	if (sa && sa->active_call == call) meeting_roster(sa, roster);
++	json_object_unref(roster);
 +}
 +
 +/* What to call the meeting of thread to the user: its chat's topic when the chat is open or in
@@ -1420,7 +1816,7 @@ index 23a340f..1a671a3 100644
  {
  	/* Outgoing (caller): spawn teams_media --caller to gather our ICE + generate the offer's SRTP
  	 * key, then media_send_offer() builds the SDP offer and POSTs the cpconv create request (which
-@@ -3035,22 +3387,26 @@ teams_calling_dial(TeamsAccount *sa, const gchar *peer_mri, gboolean video)
+@@ -3035,22 +3554,26 @@ teams_calling_dial(TeamsAccount *sa, const gchar *peer_mri, gboolean video)
  	call = teams_call_new(sa);
  	call->is_outgoing = TRUE;
  	call->state = TEAMS_CALL_DIALING;
@@ -1452,7 +1848,7 @@ index 23a340f..1a671a3 100644
  	return TRUE;
  }
 diff --git a/teams_calling.h b/teams_calling.h
-index 58305a1..a45c6fb 100644
+index 58305a1..e772bc1 100644
 --- a/teams_calling.h
 +++ b/teams_calling.h
 @@ -24,6 +24,7 @@
@@ -1463,26 +1859,31 @@ index 58305a1..a45c6fb 100644
  
  typedef enum {
  	TEAMS_CALL_IDLE = 0,
-@@ -60,6 +61,9 @@ typedef struct _TeamsCall {
+@@ -60,6 +61,14 @@ typedef struct _TeamsCall {
  	gchar *link_peer_reneg;    /* where our own renegotiation offers go: the far side's mediaRenegotiation
  	                            * link (the callee's callAcceptance, or the acknowledgement of ours) */
  	guint reneg_offers;        /* our renegotiation offers so far (their negotiationTag's v_<n>) */
++	JsonObject *join_roster;   /* a meeting: the roster its answer to the join had, until the call is up */
 +	gchar *link_apply_params;  /* a meeting: where source requests go (the acceptance's applyChannelParameters) */
-+	guint32 video_stream;      /* a meeting: the id it gave our video section (teams_meeting_sdp_video_stream); 0: none yet */
++	guint32 video_streams[4];  /* a meeting: the ids it gave our video sections (teams_meeting_sdp_video_stream);
++	                            * 0: none yet. [0] is the call's first video section, the others the pictures
++	                            * added to it (TeamsMediaProc.xmid) */
++	guint32 sent_source[4];    /* a meeting: the source last asked into each section */
++	guint   sent_fs[4];        /*   and at what size (max-fs); 0: that section was never asked for */
 +	guint source_requests;     /* a meeting: source requests sent so far (their sequenceNumber) */
  
  	/* --- answer flow (incoming): the media controller answer is a two-step handshake -
  	 * POST attach (offer's link_attach) -> parse callInvitation.links.acceptance from the
-@@ -77,6 +81,8 @@ typedef struct _TeamsCall {
+@@ -77,6 +86,8 @@ typedef struct _TeamsCall {
  	gboolean accept_wanted;    /* answered: post the accept as soon as the acceptance link is there */
  	gboolean accept_sent;      /* the accept is posted: never a second one */
  	gboolean answer_applied;   /* outgoing: the callee's media answer is applied (it may come before the pickup) */
 +	TeamsMeetingRef *meeting;  /* joining a meeting: what names it (peer_mri is its thread); NULL: a 1:1 call */
-+	guint32  video_source;     /* a meeting: the roster sourceId of the camera the meeting is asked for; 0: none */
++	guint32  video_sources[4]; /* a meeting: the roster sourceIds of the cameras asked for, one a picture; 0: none */
  } TeamsCall;
  
  /* Called from teams_trouter.c's /NGCallManagerWin handler with the decoded callNotification
-@@ -114,6 +120,13 @@ gboolean teams_calling_reject(TeamsAccount *sa);
+@@ -114,6 +125,13 @@ gboolean teams_calling_reject(TeamsAccount *sa);
  gboolean teams_calling_hangup(TeamsAccount *sa);
  /* video: offer video too and send our camera when the far side's answer lets us. */
  gboolean teams_calling_dial(TeamsAccount *sa, const gchar *peer_mri, gboolean video);
@@ -1496,7 +1897,7 @@ index 58305a1..a45c6fb 100644
  
  /* The account is going away (teams_close): end its call, if any, locally and stop the media
   * engine, so nothing is left pointing at the freed account. Tells the front end last. */
-@@ -131,6 +144,10 @@ void teams_calling_account_connected(TeamsAccount *sa);
+@@ -131,6 +149,10 @@ void teams_calling_account_connected(TeamsAccount *sa);
  
  /* Whether a front end has registered (a state callback is set). */
  gboolean teams_calling_has_frontend(void);
@@ -2125,10 +2526,10 @@ index 0000000..c296f4d
 +#endif
 diff --git a/tests/test_call_meeting.c b/tests/test_call_meeting.c
 new file mode 100644
-index 0000000..94cf8d4
+index 0000000..d2908e8
 --- /dev/null
 +++ b/tests/test_call_meeting.c
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,408 @@
 +/* Unit test for teams_call_meeting.c (GLib only): make check. All ids here are made up. */
 +#include "teams_call_meeting.h"
 +#include <stdio.h>
@@ -2286,8 +2687,12 @@ index 0000000..94cf8d4
 +	JsonParser *parser = json_parser_new();
 +	guint32 r = 0xDEAD;
 +	if (json_parser_load_from_data(parser, json, -1, NULL) && JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
-+		r = teams_meeting_roster_video_source(json_node_get_object(json_parser_get_root(parser)), ours, current);
-+	else
++	{
++		/* one picture: the slot holds what is watched */
++		guint32 slot = current;
++		teams_meeting_roster_video_sources(json_node_get_object(json_parser_get_root(parser)), ours, &slot, 1);
++		r = slot;
++	} else
 +		CHECK(!"the test's JSON parses");
 +	g_object_unref(parser);
 +	return r;
@@ -2325,7 +2730,67 @@ index 0000000..94cf8d4
 +	                    "\"f\":{\"call\":3},\"g\":{\"call\":{\"mediaStreams\":{}}},\"h\":{\"call\":{\"mediaStreams\":"
 +	                    "[4,{\"type\":\"video\",\"label\":\"main-video\",\"sourceId\":\"x\",\"direction\":\"sendrecv\"},"
 +	                    "{\"type\":\"video\",\"label\":\"main-video\",\"sourceId\":-4,\"direction\":\"sendrecv\"}]}}}}}}", "ours", 0) == 0);
-+	CHECK(teams_meeting_roster_video_source(NULL, "ours", 9) == 9);
++	{
++		guint32 slot = 9;
++		CHECK(teams_meeting_roster_video_sources(NULL, "ours", &slot, 1) == 0 && slot == 9);
++	}
++}
++
++/* The roster over several pictures: slots[] before, the frame, slots[] after and what changed. */
++static guint roster_slots(const char *json, guint32 *slots, guint n)
++{
++	JsonParser *parser = json_parser_new();
++	guint changed = 0xDEAD;
++	if (json_parser_load_from_data(parser, json, -1, NULL) && JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
++		changed = teams_meeting_roster_video_sources(json_node_get_object(json_parser_get_root(parser)), "ours", slots, n);
++	else
++		CHECK(!"the test's JSON parses");
++	g_object_unref(parser);
++	return changed;
++}
++
++#define P(n, ep) "\"p" n "\":{\"endpoints\":{\"e" n "\":" ep "}}"
++
++static void test_roster_pictures(void)
++{
++	guint32 s[4] = { 0, 0, 0, 0 }, one[1] = { 0 };
++	const char *two = "{\"participants\":{" P("2", EP("a", "sendrecv", "202")) "," P("3", EP("b", "sendonly", "1021")) "}}";
++
++	/* two cameras on: a picture each, in the frame's order */
++	CHECK(roster_slots(two, s, 4) == 0x3 && s[0] == 202 && s[1] == 1021 && s[2] == 0 && s[3] == 0);
++	CHECK(roster_slots(two, s, 4) == 0);                              /* said again: nothing new */
++	/* the first goes off: its picture is free, the other keeps its own */
++	CHECK(roster_slots("{\"participants\":{" P("2", EP("a", "recvonly", "202")) "}}", s, 4) == 0x1);
++	CHECK(s[0] == 0 && s[1] == 1021);
++	/* a frame is a delta: one that names only a new camera leaves the others be; it takes the free picture */
++	CHECK(roster_slots("{\"participants\":{" P("4", EP("c", "sendrecv", "333")) "}}", s, 4) == 0x1);
++	CHECK(s[0] == 333 && s[1] == 1021 && s[2] == 0);
++	/* one goes off and another comes on in the same frame: the newcomer has its picture */
++	CHECK(roster_slots("{\"participants\":{" P("5", EP("d", "sendrecv", "444")) "," P("3", EP("b", "inactive", "1021")) "}}", s, 4) == 0x2);
++	CHECK(s[0] == 333 && s[1] == 444);
++	/* more cameras than pictures: the first ones, the rest are not shown */
++	s[0] = s[1] = 0;
++	CHECK(roster_slots("{\"participants\":{" P("1", EP("a", "sendrecv", "11")) "," P("2", EP("b", "sendrecv", "12")) ","
++	                   P("3", EP("c", "sendrecv", "13")) "," P("4", EP("d", "sendrecv", "14")) "," P("5", EP("e", "sendrecv", "15")) "}}", s, 4) == 0xF);
++	CHECK(s[0] == 11 && s[1] == 12 && s[2] == 13 && s[3] == 14);
++	/* one picture only takes one */
++	CHECK(roster_slots(two, one, 1) == 0x1 && one[0] == 202);
++	/* our own camera is nobody's picture */
++	s[0] = s[1] = s[2] = s[3] = 0;
++	CHECK(roster_slots("{\"participants\":{" P("1", EP("ours", "sendrecv", "300")) "," P("2", EP("a", "sendrecv", "202")) "}}", s, 4) == 0x1);
++	CHECK(s[0] == 202 && s[1] == 0);
++	/* the same camera named by two endpoints is one picture */
++	s[0] = 0;
++	CHECK(roster_slots("{\"participants\":{" P("1", EP("a", "sendrecv", "202")) "," P("2", EP("a", "sendrecv", "202")) "}}", s, 4) == 0x1);
++	CHECK(s[0] == 202 && s[1] == 0);
++	/* nothing to fill */
++	CHECK(roster_slots(two, NULL, 4) == 0);
++	CHECK(roster_slots(two, s, 0) == 0);
++
++	/* how large: the engine's 640x360 for one and for each of two, a grid's 320x180 beyond */
++	CHECK(teams_meeting_picture_max_fs(0) == 920 && teams_meeting_picture_max_fs(1) == 920);
++	CHECK(teams_meeting_picture_max_fs(2) == 920);
++	CHECK(teams_meeting_picture_max_fs(3) == 240 && teams_meeting_picture_max_fs(4) == 240);
 +}
 +
 +static void test_source_request(void)
@@ -2337,20 +2802,83 @@ index 0000000..94cf8d4
 +	/* the id of our video section: the first one the meeting took */
 +	CHECK(teams_meeting_sdp_video_stream("v=0\r\nm=audio 3480 RTP/SAVP 111\r\na=x-source-streamid:1440\r\n"
 +	      "m=video 3480 RTP/SAVP 107 99\r\na=mid:1\r\na=x-source-streamid:1442\r\n"
-+	      "m=video 3480 RTP/SAVP 107 99\r\na=mid:5\r\na=x-source-streamid:1443\r\n") == 1442);
++	      "m=video 3480 RTP/SAVP 107 99\r\na=mid:5\r\na=x-source-streamid:1443\r\n", NULL) == 1442);
 +	/* a declined section has none that counts, the next one does */
 +	CHECK(teams_meeting_sdp_video_stream("m=video 0 RTP/SAVP 107\r\na=x-source-streamid:7\r\n"
-+	      "m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:8\r\n") == 8);
++	      "m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:8\r\n", NULL) == 8);
 +	/* the audio section's, or the data section's, is not ours to take */
 +	CHECK(teams_meeting_sdp_video_stream("m=audio 3480 RTP/SAVP 111\r\na=x-source-streamid:1440\r\n"
-+	      "m=video 3480 RTP/SAVP 107\r\na=mid:1\r\nm=x-data 3480 RTP/SAVP 127\r\na=x-source-streamid:9\r\n") == 0);
-+	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\na=x-source-streamid:12\n") == 12);   /* bare LF */
-+	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:\r\n") == 0);
-+	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:0\r\n") == 0);
-+	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:99999999999\r\n") == 0);
-+	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:abc\r\n") == 0);
-+	CHECK(teams_meeting_sdp_video_stream("") == 0);
-+	CHECK(teams_meeting_sdp_video_stream(NULL) == 0);
++	      "m=video 3480 RTP/SAVP 107\r\na=mid:1\r\nm=x-data 3480 RTP/SAVP 127\r\na=x-source-streamid:9\r\n", NULL) == 0);
++	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\na=x-source-streamid:12\n", NULL) == 12);   /* bare LF */
++	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:\r\n", NULL) == 0);
++	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:0\r\n", NULL) == 0);
++	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:99999999999\r\n", NULL) == 0);
++	CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:abc\r\n", NULL) == 0);
++	CHECK(teams_meeting_sdp_video_stream("", NULL) == 0);
++	CHECK(teams_meeting_sdp_video_stream(NULL, NULL) == 0);
++	{
++		/* a further section's, by its mid; the data section between them is none of ours */
++		const char *four = "m=audio 3480 RTP/SAVP 111\r\na=mid:0\r\na=x-source-streamid:1440\r\n"
++		      "m=video 3480 RTP/SAVP 107 99\r\na=mid:1\r\na=x-source-streamid:1442\r\n"
++		      "m=x-data 3480 RTP/SAVP 127\r\na=mid:4\r\na=x-source-streamid:1444\r\n"
++		      "m=video 3480 RTP/SAVP 107 99\r\na=x-source-streamid:1445\r\na=mid:5\r\n"     /* id before mid */
++		      "m=video 0 RTP/SAVP 107\r\na=mid:6\r\na=x-source-streamid:1446\r\n"          /* declined */
++		      "m=video 3480 RTP/SAVP 107 99\r\na=mid:57\r\na=x-source-streamid:1447\r\n";
++		CHECK(teams_meeting_sdp_video_stream(four, NULL) == 1442);
++		CHECK(teams_meeting_sdp_video_stream(four, "1") == 1442);
++		CHECK(teams_meeting_sdp_video_stream(four, "5") == 1445);
++		CHECK(teams_meeting_sdp_video_stream(four, "57") == 1447);     /* the last section, and no prefix of it */
++		CHECK(teams_meeting_sdp_video_stream(four, "7") == 0);
++		CHECK(teams_meeting_sdp_video_stream(four, "6") == 0);         /* declined */
++		CHECK(teams_meeting_sdp_video_stream(four, "4") == 0);         /* the data section's */
++		CHECK(teams_meeting_sdp_video_stream(four, "0") == 0);         /* the audio section's */
++		CHECK(teams_meeting_sdp_video_stream(four, "") == 0);
++		/* nor what the one before it had */
++		CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=mid:1\r\na=x-source-streamid:7\r\n"
++		      "m=video 3480 RTP/SAVP 107\r\na=mid:5\r\n", "5") == 0);
++		CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=mid:1\r\na=x-source-streamid:7\r\n"
++		      "m=video 3480 RTP/SAVP 107\r\na=mid:5\r\nm=audio 1 RTP/SAVP 0\r\n", "5") == 0);
++		/* a section that names no id has none, whatever the next one has */
++		CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=mid:5\r\n"
++		      "m=video 3480 RTP/SAVP 107\r\na=mid:6\r\na=x-source-streamid:9\r\n", "5") == 0);
++	}
++
++	{
++		/* the SSRCs a section's video comes under */
++		const char *sdp = "m=audio 3480 RTP/SAVP 111\r\na=mid:0\r\na=x-ssrc-range:10-10\r\n"
++		      "m=video 3480 RTP/SAVP 107 99\r\na=mid:1\r\na=x-ssrc-range:75134-75233\r\n"
++		      "m=x-data 3480 RTP/SAVP 127\r\na=mid:4\r\na=x-ssrc-range:75034-75133\r\n"
++		      "m=video 3480 RTP/SAVP 107 99\r\na=x-ssrc-range:75234-75333\r\na=mid:5\r\n"
++		      "m=video 0 RTP/SAVP 107\r\na=mid:6\r\na=x-ssrc-range:75334-75433\r\n"
++		      "m=video 3480 RTP/SAVP 107 99\r\na=mid:7\r\n";
++		guint32 lo = 1, hi = 2;
++		CHECK(teams_meeting_sdp_video_ssrcs(sdp, NULL, &lo, &hi) && lo == 75134 && hi == 75233);
++		CHECK(teams_meeting_sdp_video_ssrcs(sdp, "5", &lo, &hi) && lo == 75234 && hi == 75333);
++		lo = 1; hi = 2;
++		CHECK(!teams_meeting_sdp_video_ssrcs(sdp, "6", &lo, &hi));     /* declined */
++		CHECK(!teams_meeting_sdp_video_ssrcs(sdp, "7", &lo, &hi));     /* names none */
++		CHECK(!teams_meeting_sdp_video_ssrcs(sdp, "4", &lo, &hi));     /* the data section's */
++		CHECK(!teams_meeting_sdp_video_ssrcs(sdp, "0", &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(NULL, NULL, &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(sdp, NULL, NULL, &hi) && !teams_meeting_sdp_video_ssrcs(sdp, NULL, &lo, NULL));
++#define RANGE(r) "m=video 3480 RTP/SAVP 107\r\na=x-ssrc-range:" r "\r\n"
++		CHECK(teams_meeting_sdp_video_ssrcs(RANGE("1-4294967295"), NULL, &lo, &hi) && lo == 1 && hi == 4294967295u);
++		CHECK(teams_meeting_sdp_video_ssrcs(RANGE("7-7"), NULL, &lo, &hi) && lo == 7 && hi == 7);
++		lo = 1; hi = 2;
++		CHECK(!teams_meeting_sdp_video_ssrcs(RANGE("0-9"), NULL, &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(RANGE("9-8"), NULL, &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(RANGE("1-4294967296"), NULL, &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(RANGE("5"), NULL, &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(RANGE("5-"), NULL, &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(RANGE("-5"), NULL, &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(RANGE("5-6-7"), NULL, &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(RANGE("5-6x"), NULL, &lo, &hi));
++		CHECK(!teams_meeting_sdp_video_ssrcs(RANGE("a-b"), NULL, &lo, &hi));
++		CHECK(lo == 1 && hi == 2);                                     /* a refused one changes nothing */
++#undef RANGE
++		/* an id with something after it is none */
++		CHECK(teams_meeting_sdp_video_stream("m=video 3480 RTP/SAVP 107\r\na=x-source-streamid:12x\r\n", NULL) == 0);
++	}
 +
 +	/* the request: an object whose mediaParameter is itself JSON, in a string */
 +	b = teams_meeting_source_request(3, 202, 1442, "1", 920);
@@ -2400,6 +2928,7 @@ index 0000000..94cf8d4
 +int main(void)
 +{
 +	test_roster();
++	test_roster_pictures();
 +	test_source_request();
 +	test_link();
 +	test_link_variants();
@@ -2426,10 +2955,10 @@ index 307bf40..ce4b56c 100644
  	CHECK(!teams_sdp_video_declined(OFFER_OWN_ICE));
 diff --git a/tests/test_calling_meeting.c b/tests/test_calling_meeting.c
 new file mode 100644
-index 0000000..ccb81d3
+index 0000000..43b0f6b
 --- /dev/null
 +++ b/tests/test_calling_meeting.c
-@@ -0,0 +1,1002 @@
+@@ -0,0 +1,1244 @@
 +/*
 + * Test of teams_calling.c joining a meeting: the requests it makes and what it tells the engine,
 + * from the join to the hang-up (make check-calling). teams_calling.c is compiled as it is and
@@ -2463,6 +2992,13 @@ index 0000000..ccb81d3
 +	"SSRC 1111\nVSSRC 2222\n" \
 +	"CAND candidate:1 1 UDP 2130706431 192.0.2.7 50000 typ host\n" \
 +	"READY\nGATHERED\n"
++/* The same from an engine that shows four of the far side's pictures. */
++#define ENGINE_UP_4 \
++	"UFRAG ourUfrag\nPWD ourPasswordOurPasswordOurPw\n" \
++	"TXKEY T1VSS0VZT1VSS0VZT1VSS0VZT1VSS0VZT1VSS0VZT1VSS0VZT1VSS0U=\n" \
++	"SSRC 1111\nVSSRC 2222\nVSLOTS 4\n" \
++	"CAND candidate:1 1 UDP 2130706431 192.0.2.7 50000 typ host\n" \
++	"READY\nGATHERED\n"
 +/* The same from an engine with no video. */
 +#define ENGINE_UP_VOICE \
 +	"UFRAG ourUfrag\nPWD ourPasswordOurPasswordOurPw\n" \
@@ -2491,6 +3027,13 @@ index 0000000..ccb81d3
 +	"a=fmtp:107 packetization-mode=1;profile-level-id=42C02A;max-fs=8160;max-mbps=244800\\r\\n" \
 +	"a=mid:1\\r\\na=" dir "\\r\\na=x-plaza-msi-range:3000-3099 3100-3199\\r\\na=x-source-streamid:1442\\r\\n" \
 +	"a=rtcp-mux\\r\\na=label:main-video\\r\\n"
++
++/* A further video section as the meeting has it, taken (port) or not (0), with the id it gave it. */
++#define M_PICTURE(port, mid, id) "m=video " port " RTP/SAVP 107 99\\r\\na=mid:" mid "\\r\\na=sendrecv\\r\\n" \
++	"a=x-source-streamid:" id "\\r\\na=x-ssrc-range:7" mid "00-7" mid "99\\r\\na=rtcp-mux\\r\\na=label:main-video\\r\\n"
++/* Its answer to an offer of ours with four video sections, the data section between them. */
++#define SDP_PICTURES SDP_VIDEO_ANSWER("sendrecv") "m=x-data 0 RTP/SAVP 127\\r\\na=mid:2\\r\\n" \
++	M_PICTURE("3480", "5", "1445") M_PICTURE("3480", "6", "1446") M_PICTURE("3480", "7", "1447")
 +
 +/* A roster endpoint (see tests/test_call_meeting.c). */
 +#define EP(pid, dir, src) "{\"participantId\":\"" pid "\",\"call\":{\"mediaStreams\":[" \
@@ -2688,6 +3231,8 @@ index 0000000..ccb81d3
 +
 +/* A meeting whose acceptance has no link for source requests. */
 +static gboolean no_source_link;
++/* The roster the join is answered with (JSON, an object), or none. */
++static const char *join_roster;
 +
 +/* And all the way in: the join answered, the meeting's acceptance with its answer. */
 +static gboolean
@@ -2696,8 +3241,13 @@ index 0000000..ccb81d3
 +	int j = join_request(sa, camera, engine_up);
 +	gchar *acceptance;
 +	if (j < 0) return FALSE;
-+	h_req_answer((guint) j, 201, "{\"conversationController\":\"" CONV "?i=10-0-0-1&e=1\","
-+	             "\"links\":{\"leave\":\"" CONV "/leave?i=10-0-0-1&e=1\"}}");
++	{
++		gchar *answer = g_strconcat("{\"conversationController\":\"" CONV "?i=10-0-0-1&e=1\",",
++		             join_roster ? "\"roster\":" : "", join_roster ? join_roster : "", join_roster ? "," : "",
++		             "\"links\":{\"leave\":\"" CONV "/leave?i=10-0-0-1&e=1\"}}", NULL);
++		h_req_answer((guint) j, 201, answer);
++		g_free(answer);
++	}
 +	acceptance = g_strconcat("{\"callAcceptance\":{\"acceptedBy\":{\"id\":\"" THREAD "\"},"
 +	      "\"links\":{\"acknowledgement\":\"" CC "/acknowledgement\",\"mediaRenegotiation\":\"" CC "/mediaRenegotiation\"",
 +	      no_source_link ? "" : ",\"applyChannelParameters\":\"" CC "/applyChannelParameters\"",
@@ -2932,7 +3482,7 @@ index 0000000..ccb81d3
 +	frame(sa, "conversation/rosterUpdate", ours);
 +	g_free(ours);
 +	CHECK(heard("") && took(video, ""));
-+	CHECK(call->video_source == 0);
++	CHECK(call->video_sources[0] == 0);
 +
 +	frame(sa, "conversation/rosterUpdate", ROSTER(EP("them", "sendrecv", "202")));
 +	CHECK(heard("VSR 202 640 360\n"));
@@ -3216,11 +3766,11 @@ index 0000000..ccb81d3
 +	meeting_renegotiates(sa);
 +	frame(sa, "conversation/rosterUpdate", ROSTER(EP("them", "sendrecv", "202")));
 +	call = teams_calling_current(sa);
-+	CHECK(call->video_source == 202 && call->video_stream == 0);
++	CHECK(call->video_sources[0] == 202 && call->video_streams[0] == 0);
 +	CHECK(SOURCE_REQUESTS(base) == 0);
 +	/* its answer to our offer has the id: asked, on the section's mid, at the engine's size */
 +	ANSWER_OURS(sa, "sendrecv");
-+	CHECK(call->video_stream == 1442);
++	CHECK(call->video_streams[0] == 1442);
 +	CHECK(SOURCE_REQUESTS(base) == 1);
 +	CHECK(strstr(last_source_request(base), "{\"applyChannelParameters\":{\"multiChannelParameter\":{\"mids\":[\"1\"],") != NULL);
 +	CHECK(strstr(last_source_request(base), "\\\"sequenceNumber\\\":1,") != NULL);
@@ -3257,7 +3807,7 @@ index 0000000..ccb81d3
 +	base = h_req_count();
 +	CHECK(in_meeting_with_video(sa));
 +	call = teams_calling_current(sa);
-+	CHECK(call->video_stream == 1442 && call->source_requests == 0);
++	CHECK(call->video_streams[0] == 1442 && call->source_requests == 0);
 +	frame(sa, "conversation/rosterUpdate", ROSTER(EP("them", "sendrecv", "202")));
 +	CHECK(SOURCE_REQUESTS(base) == 1);
 +	CHECK(strstr(last_source_request(base), "\\\"sequenceNumber\\\":1,") != NULL);
@@ -3276,6 +3826,226 @@ index 0000000..ccb81d3
 +	teams_calling_hangup(sa);
 +	wind_down();
 +
++	h_account_free(sa);
++}
++
++/* 7: several cameras, a video section of ours for each. */
++#define ROSTER2(a, b) "{\"participants\":{\"p2\":{\"endpoints\":{\"e2\":" a "}},\"p3\":{\"endpoints\":{\"e3\":" b "}}}}"
++#define ANSWER_PICTURES(sa) frame(sa, "call/mediaAnswer", "{\"mediaAnswer\":{\"mediaContent\":{\"blob\":\"" \
++	SDP_PICTURES "\"},\"links\":{\"mediaAcknowledgement\":\"" CC "/mediaAcknowledgement\"}}}")
++
++static guint
++count_str(const char *hay, const char *needle)
++{
++	guint n = 0;
++	const char *p;
++	for (p = hay ? strstr(hay, needle) : NULL; p; p = strstr(p + 1, needle)) n++;
++	return n;
++}
++
++/* The source request for the section with that mid since `from`, the last one; "" when none. */
++static const char *
++source_request_for(guint from, const char *mid)
++{
++	gchar *want = g_strdup_printf("\"mids\":[\"%s\"]", mid);
++	const char *found = "";
++	guint i;
++	for (i = from; i < h_req_count(); i++)
++		if (strstr(h_req(i)->url, "/call/CALL/applyChannelParameters") && strstr(h_req(i)->body, want))
++			found = h_req(i)->body;
++	g_free(want);
++	return found;
++}
++
++static void
++test_pictures(void)
++{
++	TeamsAccount *sa = h_account_new();
++	TeamsCall *call;
++	JsonObject *root;
++	const gchar *blob;
++	guint base = h_req_count(), mark;
++	int o;
++
++	CHECK(join(sa, FALSE, ENGINE_UP_4));
++	meeting_renegotiates(sa);
++	call = teams_calling_current(sa);
++	/* our offer: the call's video section and three more, after the sections the call had */
++	o = h_req_find(base, "/call/CALL/mediaRenegotiation");
++	CHECK(o >= 0);
++	root = req_json(o);
++	blob = root ? jstr(root, "mediaNegotiation.mediaContent.blob") : NULL;
++	CHECK(blob != NULL);
++	if (blob) {
++		const char *data = strstr(blob, "m=x-data 0 RTP/SAVP 127\r\na=mid:2\r\n");
++		const char *p5 = strstr(blob, "\r\na=mid:5\r\n"), *p6 = strstr(blob, "\r\na=mid:6\r\n"), *p7 = strstr(blob, "\r\na=mid:7\r\n");
++		CHECK(count_str(blob, "m=video 50000 RTP/SAVP 107 99\r\n") == 4);
++		CHECK(count_str(blob, "m=video 0 ") == 0);
++		CHECK(strstr(blob, "a=group:BUNDLE 0 1 5 6 7\r\n") != NULL);
++		CHECK(data && p5 && p6 && p7 && data < p5 && p5 < p6 && p6 < p7);
++		/* each with its own hundred of our SSRCs, and sendrecv: recvonly is refused */
++		CHECK(strstr(blob, "a=x-ssrc-range:2222-2321\r\n") && strstr(blob, "a=x-ssrc-range:2322-2421\r\n"));
++		CHECK(strstr(blob, "a=x-ssrc-range:2422-2521\r\n") && strstr(blob, "a=x-ssrc-range:2522-2621\r\n"));
++		CHECK(count_str(blob, "\r\na=sendrecv\r\n") == 5 && count_str(blob, "a=recvonly") == 0);
++		CHECK(count_str(blob, "a=label:main-video\r\n") == 4);
++	}
++	/* beside it, what we do on each: receive */
++	CHECK(o >= 0 && strstr(h_req((guint) o)->body, "\"descriptions\":[{\"mid\":\"1\",\"direction\":\"recvonly\"},"
++	      "{\"mid\":\"5\",\"direction\":\"recvonly\"},{\"mid\":\"6\",\"direction\":\"recvonly\"},"
++	      "{\"mid\":\"7\",\"direction\":\"recvonly\"}],\"requestId\":1}") != NULL);
++	if (root) json_object_unref(root);
++
++	/* two cameras are on before the meeting gave the sections their ids: nothing to name yet */
++	g_free(h_engine_heard());
++	frame(sa, "conversation/rosterUpdate", ROSTER2(EP("a", "sendrecv", "202"), EP("b", "sendrecv", "1021")));
++	CHECK(call->video_sources[0] == 202 && call->video_sources[1] == 1021 && call->video_sources[2] == 0);
++	CHECK(SOURCE_REQUESTS(base) == 0);
++	CHECK(heard("VSR 202 640 360\n"));             /* the engine's own request names the first */
++	CHECK(took(video, "OFFERED 0;OFFERED 1;"));
++	/* its answer has them: a request a picture, each on its own section, at two pictures' size */
++	ANSWER_PICTURES(sa);
++	/* the engine is told which streams are which picture's; the first section named no range */
++	CHECK(heard("VRANGE 1 7500 7599\nVRANGE 2 7600 7699\nVRANGE 3 7700 7799\nVSR 202 640 360\n"));
++	CHECK(call->video_streams[0] == 1442 && call->video_streams[1] == 1445);
++	CHECK(call->video_streams[2] == 1446 && call->video_streams[3] == 1447);
++	CHECK(SOURCE_REQUESTS(base) == 2);
++	CHECK(strstr(source_request_for(base, "1"), "\\\"sourceId\\\":202,\\\"streamMsid\\\":1442,") != NULL);
++	CHECK(strstr(source_request_for(base, "5"), "\\\"sourceId\\\":1021,\\\"streamMsid\\\":1445,") != NULL);
++	CHECK(strstr(source_request_for(base, "1"), "\\\"max-fs\\\":920,") && strstr(source_request_for(base, "5"), "\\\"max-fs\\\":920,"));
++	CHECK(*source_request_for(base, "6") == 0 && *source_request_for(base, "7") == 0);
++	/* the offer's second answer asks for both again */
++	ANSWER_PICTURES(sa);
++	CHECK(SOURCE_REQUESTS(base) == 4);
++	g_free(h_engine_heard());
++	g_string_truncate(video, 0);
++
++	/* a third camera: its own section, and all three at a grid's size now */
++	mark = h_req_count();
++	frame(sa, "conversation/rosterUpdate", ROSTER(EP("c", "sendonly", "333")));
++	CHECK(call->video_sources[2] == 333);
++	CHECK(SOURCE_REQUESTS(mark) == 3);
++	CHECK(strstr(source_request_for(mark, "6"), "\\\"sourceId\\\":333,\\\"streamMsid\\\":1446,") != NULL);
++	CHECK(strstr(source_request_for(mark, "1"), "\\\"sourceId\\\":202,") && strstr(source_request_for(mark, "1"), "\\\"max-fs\\\":240,"));
++	CHECK(strstr(source_request_for(mark, "5"), "\\\"max-fs\\\":240,") && strstr(source_request_for(mark, "6"), "\\\"max-fs\\\":240,"));
++	CHECK(heard(""));                              /* the first picture's camera is as it was */
++	CHECK(took(video, ""));                        /* and the front end has its video already */
++	/* the same said again asks for nothing */
++	frame(sa, "conversation/rosterUpdate", ROSTER(EP("c", "sendonly", "333")));
++	CHECK(SOURCE_REQUESTS(mark) == 3);
++
++	/* the second goes off: nobody's into its section; the two that stay are large again */
++	mark = h_req_count();
++	frame(sa, "conversation/rosterUpdate", ROSTER(EP("b", "recvonly", "1021")));
++	CHECK(call->video_sources[0] == 202 && call->video_sources[1] == 0 && call->video_sources[2] == 333);
++	CHECK(SOURCE_REQUESTS(mark) == 3);
++	CHECK(strstr(source_request_for(mark, "5"), "\\\"sourceId\\\":-1,\\\"streamMsid\\\":1445,") != NULL);
++	CHECK(strstr(source_request_for(mark, "1"), "\\\"max-fs\\\":920,") && strstr(source_request_for(mark, "6"), "\\\"max-fs\\\":920,"));
++	CHECK(heard("") && took(video, ""));
++	/* the first goes off: the engine's own request says so too; one picture is left, at its size */
++	mark = h_req_count();
++	frame(sa, "conversation/rosterUpdate", ROSTER(EP("a", "recvonly", "202")));
++	CHECK(SOURCE_REQUESTS(mark) == 1);             /* the third's size did not change */
++	CHECK(strstr(source_request_for(mark, "1"), "\\\"sourceId\\\":-1,") != NULL);
++	CHECK(heard("VSR none 640 360\n"));
++	CHECK(took(video, "OFFERED 1;"));              /* still video: the third's */
++	/* the last one goes off */
++	mark = h_req_count();
++	frame(sa, "conversation/rosterUpdate", ROSTER(EP("c", "recvonly", "333")));
++	CHECK(SOURCE_REQUESTS(mark) == 1);
++	CHECK(strstr(source_request_for(mark, "6"), "\\\"sourceId\\\":-1,\\\"streamMsid\\\":1446,") != NULL);
++	CHECK(took(video, "OFFERED 0;"));
++	/* a section that never carried anything was never asked to stop */
++	CHECK(*source_request_for(base, "7") == 0);
++
++	/* an offer of the meeting's names our sections, and one that is none of ours: our answer
++	 * keeps ours and declines the other, in the offer's order */
++	mark = h_req_count();
++	frame(sa, "call/mediaRenegotiation", "{\"mediaNegotiation\":{\"mediaContent\":{\"blob\":\"" SDP_PICTURES
++	      M_PICTURE("3480", "9", "1449") "\",\"mediaLegId\":\"LEG2\"},\"links\":{\"mediaAnswer\":\"" CC "/mediaAnswer\"}}}");
++	h_engine_say("UFRAG ourUfrag3\nPWD ourPasswordOurPasswordOurP3\nRESTARTED\n");
++	o = h_req_find(mark, "/call/CALL/mediaAnswer");
++	CHECK(o >= 0);
++	root = req_json(o);
++	blob = root ? jstr(root, "mediaAnswer.mediaContent.blob") : NULL;
++	CHECK(blob != NULL);
++	if (blob) {
++		const char *p7 = strstr(blob, "\r\na=mid:7\r\n"), *p9 = strstr(blob, "m=video 0 RTP/SAVP 107\r\na=mid:9\r\n");
++		CHECK(count_str(blob, "m=video 50000 RTP/SAVP 107 99\r\n") == 4);
++		CHECK(strstr(blob, "a=group:BUNDLE 0 1 5 6 7\r\n") != NULL);
++		CHECK(strstr(blob, "m=x-data 0 RTP/SAVP 127\r\na=mid:2\r\n") != NULL);
++		CHECK(p7 && p9 && p7 < p9);
++	}
++	if (root) json_object_unref(root);
++	teams_calling_hangup(sa);
++	wind_down();
++
++	/* the next call starts with no picture asked for */
++	base = h_req_count();
++	CHECK(join(sa, FALSE, ENGINE_UP_4));
++	call = teams_calling_current(sa);
++	CHECK(call->video_sources[0] == 0 && call->video_sources[2] == 0 && call->video_streams[1] == 0);
++	teams_calling_hangup(sa);
++	wind_down();
++
++	/* cameras that were on before we came are in the join's answer, not in the frames after it */
++	join_roster = ROSTER2(EP("a", "sendrecv", "202"), EP("b", "sendrecv", "1021"));
++	base = h_req_count();
++	CHECK(join(sa, FALSE, ENGINE_UP_4));
++	call = teams_calling_current(sa);
++	CHECK(call->video_sources[0] == 202 && call->video_sources[1] == 1021 && call->join_roster == NULL);
++	CHECK(took(video, "OFFERED 1;"));
++	frame(sa, "conversation/rosterUpdate", ROSTER(EP("ours", "recvonly", "1442")));   /* the first frame: us alone */
++	CHECK(call->video_sources[0] == 202 && call->video_sources[1] == 1021);
++	meeting_renegotiates(sa);
++	ANSWER_PICTURES(sa);
++	CHECK(SOURCE_REQUESTS(base) == 2);
++	CHECK(strstr(source_request_for(base, "5"), "\\\"sourceId\\\":1021,\\\"streamMsid\\\":1445,") != NULL);
++	teams_calling_hangup(sa);
++	wind_down();
++	/* a call hung up before it was up leaves that roster behind with nothing: the join not yet
++	 * answered, and answered with the meeting's acceptance still to come */
++	CHECK(join_request(sa, FALSE, ENGINE_UP_4) >= 0);
++	teams_calling_hangup(sa);
++	wind_down();
++	o = join_request(sa, FALSE, ENGINE_UP_4);
++	CHECK(o >= 0);
++	if (o >= 0) h_req_answer((guint) o, 201, "{\"conversationController\":\"" CONV "?i=10-0-0-1&e=1\",\"roster\":"
++	                         ROSTER(EP("a", "sendrecv", "202")) ",\"links\":{\"leave\":\"" CONV "/leave?i=10-0-0-1&e=1\"}}");
++	call = teams_calling_current(sa);
++	CHECK(call && call->join_roster != NULL && call->video_sources[0] == 0);   /* kept, not taken yet */
++	teams_calling_hangup(sa);
++	wind_down();
++	/* and one that is no object is not a roster */
++	join_roster = "[1,2]";
++	CHECK(join(sa, FALSE, ENGINE_UP_4));
++	call = teams_calling_current(sa);
++	CHECK(call->join_roster == NULL && call->video_sources[0] == 0);
++	teams_calling_hangup(sa);
++	wind_down();
++	join_roster = NULL;
++
++	/* an engine that shows one picture has the one section, and the one request */
++	base = h_req_count();
++	CHECK(join(sa, FALSE, ENGINE_UP));
++	meeting_renegotiates(sa);
++	call = teams_calling_current(sa);
++	o = h_req_find(base, "/call/CALL/mediaRenegotiation");
++	root = req_json(o);
++	blob = root ? jstr(root, "mediaNegotiation.mediaContent.blob") : NULL;
++	CHECK(blob && count_str(blob, "m=video ") == 1 && strstr(blob, "a=group:BUNDLE 0 1\r\n"));
++	CHECK(o >= 0 && strstr(h_req((guint) o)->body, "\"descriptions\":[{\"mid\":\"1\",\"direction\":\"recvonly\"}],\"requestId\":1}") != NULL);
++	if (root) json_object_unref(root);
++	frame(sa, "conversation/rosterUpdate", ROSTER2(EP("a", "sendrecv", "202"), EP("b", "sendrecv", "1021")));
++	CHECK(call->video_sources[0] == 202 && call->video_sources[1] == 0);
++	g_free(h_engine_heard());
++	ANSWER_PICTURES(sa);                           /* whatever the answer names */
++	CHECK(heard("VSR 202 640 360\n"));             /* and no range: that engine knows none */
++	CHECK(SOURCE_REQUESTS(base) == 1);
++	CHECK(strstr(source_request_for(base, "1"), "\\\"sourceId\\\":202,") != NULL);
++	teams_calling_hangup(sa);
++	wind_down();
++
++	teams_calling_close(sa);
 +	h_account_free(sa);
 +}
 +
@@ -3423,6 +4193,7 @@ index 0000000..ccb81d3
 +	test_camera();
 +	test_camera_presses();
 +	test_source_requests();
++	test_pictures();
 +	test_end_and_again();
 +
 +	g_string_free(states, TRUE);
