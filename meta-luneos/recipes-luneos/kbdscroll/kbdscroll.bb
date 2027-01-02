@@ -17,7 +17,7 @@ PE = "1"
 PV = "1.0+git"
 
 # Pinned, never AUTOREV: see org.webosports.service.torch.bb.
-SRCREV = "a2cd1eaaa57d535ea1fd907048cf503ec718f002"
+SRCREV = "5838cdd4ea6aa38dfa70a6faf19207125b7cb2e5"
 WEBOS_GIT_PARAM_BRANCH = "main"
 
 inherit webos_ports_repo

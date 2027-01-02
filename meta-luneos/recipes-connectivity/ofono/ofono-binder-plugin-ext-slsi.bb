@@ -17,7 +17,7 @@ inherit pkgconfig
 COMPATIBLE_MACHINE = "^halium$"
 
 SRC_URI = "git://github.com/webOS-ports/ofono-binder-plugin-ext-slsi.git;protocol=https;branch=master"
-SRCREV = "82f91f7a172ebedafeb27d7e9aa13cfabea21672"
+SRCREV = "57c7bf19d3bb59b8bec751a52d5c6380c8d3c1f5"
 
 PE = "1"
 PV = "0.1+git"

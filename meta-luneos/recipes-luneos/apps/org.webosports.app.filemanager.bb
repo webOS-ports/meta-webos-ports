@@ -13,7 +13,7 @@ inherit webos_app
 SERVICE_NAME = "org.webosports.service.filemanager"
 
 PV = "1.0.0+git"
-SRCREV = "3ce3cda248556217a7d2cb7a4970e04f897268f3"
+SRCREV = "17d45b8faf28c78b95642f84d1b9c95f647d70ec"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 

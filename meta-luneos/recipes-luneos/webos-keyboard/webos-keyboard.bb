@@ -6,7 +6,7 @@ LIC_FILES_CHKSUM = " \
     file://COPYING.BSD;md5=9b2310382ed07cfdae9c4953c8d29078 \
     file://COPYING.Apache-2.0;beginline=37;endline=212;md5=0c4ad33a0fa7b32f42fd54ed3710d7eb \
     file://COPYING.CC-BY;md5=c14dd4d440694f070fc6520d9c9a65eb \
-    file://plugins/CORPORA.md;md5=a6c8dc2742b00f66707c53ed5c95bb34 \
+    file://plugins/CORPORA.md;md5=cb6e8ee872a09934a4dc86e846a735a6 \
 "
 # The Pre keyboard data (Unicode-3.0) is on herrie/pre-keyboard, not yet on
 # master; enable these once it is merged.

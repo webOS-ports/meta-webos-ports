@@ -48,7 +48,7 @@ ASK = "${UNPACKDIR}/anysoftkeyboard"
 # at the same SRCREV.
 LIC_FILES_CHKSUM = " \
     file://COPYING.CC-BY;md5=c14dd4d440694f070fc6520d9c9a65eb \
-    file://plugins/CORPORA.md;md5=a6c8dc2742b00f66707c53ed5c95bb34 \
+    file://plugins/CORPORA.md;md5=cb6e8ee872a09934a4dc86e846a735a6 \
     file://${ASK}/anysoftkeyboard-${ASK_REV}-LICENSE;md5=63293526f4919588612f13baf8f9352d \
     file://${DICTIONARIES}/cs/license;md5=e0496d626a53ad31addea1869c1bed53 \
     file://${DICTIONARIES}/da/license;md5=b7678b3e997999043be3503dc717d96d \

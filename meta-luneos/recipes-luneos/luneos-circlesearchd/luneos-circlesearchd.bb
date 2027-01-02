@@ -9,14 +9,17 @@ SECTION = "webos/services"
 LICENSE = "GPL-2.0-only"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171dd6425610833a22dbe6"
 
-DEPENDS = "luna-service2 glib-2.0 opencv tesseract leptonica curl openssl nlohmann-json"
+DEPENDS = "luna-service2 glib-2.0 opencv tesseract leptonica curl openssl nlohmann-json hunspell"
 
 RDEPENDS:${PN} += "tesseract-lang-eng"
 RRECOMMENDS:${PN} += "tesseract-lang-osd"
+# knownWords tells a word's language by the spelling dictionaries in
+# /usr/share/hunspell; without one for a language it answers no.
+RRECOMMENDS:${PN} += "hunspell-dictionaries"
 
 PV = "0.1.0-1+git"
 
-SRCREV = "cf1c38d4c8186a730b9f6adc33ee2302bb306092"
+SRCREV = "aa96fcc84893cd5bf00f752953b08fbbab0ced83"
 
 inherit webos_ports_repo
 WEBOS_GIT_PARAM_BRANCH = "main"
@@ -81,3 +84,6 @@ do_install[postfuncs] += "write_vision_config"
 # user-editable conffiles.
 FILES:${PN} += "${sysconfdir}/circlesearch/translate.json \
                 ${sysconfdir}/circlesearch/vision.json"
+
+# translate-app/, the Circle Search Translator app the service comes with.
+FILES:${PN} += "${webos_applicationsdir}/org.webosports.circlesearch.translate"

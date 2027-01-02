@@ -10,7 +10,7 @@ inherit webos_filesystem_paths
 
 PE = "4"
 PV = "0.1.0+git"
-SRCREV = "8742d103c121f000d1e5300f04ce07f20e241674"
+SRCREV = "886eaf449756ecbebc664b5c25e26cfc737aea5d"
 
 WEBOS_REPO_NAME = "org.webosports.messaging"
 

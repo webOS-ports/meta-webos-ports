@@ -19,11 +19,11 @@ RDEPENDS:${PN} = "${VIRTUAL-RUNTIME_init_manager} ${VIRTUAL-RUNTIME_bash} python
 PROVIDES = "initscripts"
 RPROVIDES:${PN} = "initscripts initd-functions"
 
-SRCREV = "43b2624d370c425c922c44d78804b1df18772bce"
+SRCREV = "a64a3d92ec7754d02e38581c7f0986022fb1d0ef"
 
 PV = "3.0.0-103"
 
-PR = "r23"
+PR = "r24"
 
 inherit webos_component
 inherit webos_ports_ose_repo

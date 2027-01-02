@@ -12,7 +12,7 @@ inherit webos_app
 
 PE = "1"
 PV = "0.0.1+git"
-SRCREV = "cdaf55e41ae153a10506d188289de1e4c82a5c1f"
+SRCREV = "791b2a2b768548303a4a8ae57e18457f3142ed75"
 
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 

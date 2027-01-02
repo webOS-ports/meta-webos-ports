@@ -15,10 +15,8 @@ inherit webos_system_bus
 
 PV = "1.0.0+git"
 PE = "1"
-SRCREV = "0aa31fef5ec67c91b186b43d2c8afc7bcaa79d6d"
-# codepoet80's no-device-id-no-account until
-# https://github.com/webOS-ports/org.webosports.service.communityaccount/pull/3 is merged
-SRC_URI = "git://github.com/codepoet80/org.webosports.service.communityaccount.git;protocol=https;branch=no-device-id-no-account"
+SRCREV = "75513a8dc7a7dbac189834640e1608e9168e17e5"
+SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 CLEANBROKEN = "1"
 

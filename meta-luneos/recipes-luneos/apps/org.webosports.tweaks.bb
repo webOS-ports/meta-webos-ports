@@ -15,7 +15,7 @@ inherit webos_system_bus
 inherit webos_app
 
 PV = "3.0.3+git"
-SRCREV = "496207667753479dc1e7efe27f8425562e6ad729"
+SRCREV = "743baaf496850890e9f7203a9be6a9c8201db980"
 
 SERVICE_NAME = "org.webosports.service.tweaks.prefs"
 APP_NAME = "org.webosports.app.tweaks"

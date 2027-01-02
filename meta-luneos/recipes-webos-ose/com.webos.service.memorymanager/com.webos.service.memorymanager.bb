@@ -9,24 +9,22 @@ LIC_FILES_CHKSUM = " \
     file://oss-pkg-info.yaml;md5=2bdfe040dcf81b4038370ae96036c519 \
 "
 
-DEPENDS = "glib-2.0 glib-2.0-native luna-service2 libpbnjson pmloglib python3-packaging-native"
+DEPENDS = "glib-2.0 glib-2.0-native luna-service2 libpbnjson pmloglib pulseaudio python3-packaging-native"
 
-WEBOS_VERSION = "1.0.0-65_701456ce1ba2d761b244dd106f496a5e059ee6d6"
-PR = "r15"
+SRCREV = "e6609ffdc4ecc5f947ae96be56f55741c7e5f8f9"
+
+PV = "1.0.0-65"
+
+PR = "r16"
 
 inherit webos_component
 inherit webos_cmake
-inherit webos_enhanced_submissions
 inherit webos_daemon
 inherit webos_system_bus
-inherit webos_public_repo
+inherit webos_ports_ose_repo
 inherit python3native
 
-SRC_URI = " \
-    ${WEBOSOSE_GIT_REPO_COMPLETE} \
-    file://0001-com.webos.service.memorymanager-Fix-outbound-permiss.patch \
-    file://0002-memorymanager-scale-the-memory-levels-with-the-device-s-RAM.patch \
-"
+SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
 
 inherit webos_systemd
 WEBOS_SYSTEMD_SERVICE = "memorymanager.service.in"

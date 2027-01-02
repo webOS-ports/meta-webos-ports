@@ -11,7 +11,7 @@ DEPENDS = "nyx-lib luna-service2 json-c glib-2.0"
 
 PV = "1.0.0-1+git"
 PR = "r8"
-SRCREV = "14f1213c3d6d789de6ba7e14795633802a94edc9"
+SRCREV = "ed99e6906b0c449788f142762c18d15df3f656c5"
 
 inherit webos_ports_fork_repo
 inherit webos_cmake
