@@ -3,7 +3,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
 # oe-core's connman_2.0.bb sets no PR. Without one here, a rebuilt package
 # carries the same version as the installed one and opkg won't upgrade it.
 # Bump it whenever the patches below change what is built.
-PR = "r13"
+PR = "r14"
 
 SRC_URI += "file://0001-connman.service.in-start-after-android-system.servic.patch"
 
@@ -205,6 +205,17 @@ SRC_URI += " \
 SRC_URI += " \
     file://0043-device-name-a-device-after-its-MAC-address-once-the-.patch \
     file://0044-wifi-read-the-hardware-address-once-the-interface-ha.patch \
+"
+
+# Captive portals. Two agents register with connmand, the shell's and
+# webos-connman-adapter's, and only the second one reports a portal; connmand
+# asked just the one that registered first (0045). A portal whose login page
+# connmand cannot fetch itself (https, mostly) counted as a failed online
+# check and not as a portal, and once a browser had been asked for the check
+# never ran again, so the service stayed in "ready" after the login (0046).
+SRC_URI += " \
+    file://0045-agent-ask-the-other-agents-for-a-browser-when-one-ha.patch \
+    file://0046-wispr-a-redirect-is-a-captive-portal-even-if-its-pag.patch \
 "
 
 # See connman-vpn.service.d/luneos-caps.conf for why: upstream's

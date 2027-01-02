@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 2 Jan 2027 07:07:36 +0100
+Subject: [PATCH] wispr: a redirect is a captive portal even if its page cannot
+ be fetched
+
+The online check follows a redirect and fetches the page it leads to
+itself, and asks the agent for a browser only when that page comes back
+with a 200. A captive portal's login page is made for a browser: it is
+usually https, and gweb then ends with "Input/output error" from its TLS
+or with a 400 from the server, or the page's host does not resolve
+outside the portal. Each of those was counted as a failed online check.
+After six of them the service had Error=online-check-failed, stayed in
+"ready", and nobody was told there was a login page ("Wifi wouldn't
+connect to internet" on open networks on the road, a Zinwa Q25, 1 Jan
+2027; reproduced with a local portal redirecting to an https page, to
+https://example.com/ and to a host that does not resolve).
+
+Once the probe has been redirected, ask for a browser on the page it was
+sent to when fetching that page fails, whatever the failure.
+
+And complete the check once the agent has answered. It was left open:
+wispr_portal_browser_reply_cb() called __connman_service_wispr_start(),
+which answers -EALREADY as long as the check that found the portal is
+not completed, so nothing looked again and the service stayed in "ready"
+after the user had logged in, until the network was joined again. The
+check now completes as failed, and in the continuous mode the next one
+is scheduled from there: with the portal open again the service was
+online within a minute.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ src/wispr.c | 64 ++++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 56 insertions(+), 8 deletions(-)
+
+diff --git a/src/wispr.c b/src/wispr.c
+index 8d3ffa1..81b7f48 100644
+--- a/src/wispr.c
++++ b/src/wispr.c
+@@ -888,12 +888,21 @@ static void wispr_portal_browser_reply_cb(struct connman_service *service,
+ 	if (!authentication_done) {
+ 		free_wispr_routes(wp_context);
+ 		wispr_portal_error(wp_context);
+-		wispr_portal_context_unref(wp_context);
+-		return;
+ 	}
+ 
+-	/* Restarting the test */
+-	__connman_service_wispr_start(service, wp_context->type);
++	/*
++	 * The check that found the portal has not been completed yet, and
++	 * as long as it is not, the service counts as being checked:
++	 * __connman_service_wispr_start() answers -EALREADY and nothing
++	 * looks again, so the service stayed in "ready" for good, also
++	 * after the user had logged in. Complete it as failed, which it is
++	 * until a later check gets through; in the continuous mode the next
++	 * one is scheduled from there. An agent that answers at once has
++	 * not logged anybody in yet, and one that turned the request down
++	 * leaves the portal where it was.
++	 */
++	portal_manage_failure_status(wp_context, 0,
++			"a captive portal wants a login in a browser");
+ 	wispr_portal_context_unref(wp_context);
+ }
+ 
+@@ -1008,6 +1017,36 @@ static bool wispr_manage_message(GWebResult *result,
+ 	return false;
+ }
+ 
++/*
++ * The probe was answered with a redirect, so a captive portal is in the
++ * way, whatever becomes of fetching the page it points to. That page is
++ * the portal's login page and is meant for a browser: it is usually
++ * https, and gweb gets an I/O error from its TLS or a 400 for the request
++ * it sends, or the host only resolves for a browser that follows more
++ * redirects. Counting that as a failed online check left the service in
++ * "ready" with "online-check-failed" and nobody was told to log in.
++ *
++ * Ask the agent for a browser on the page the portal redirected to.
++ * False when there was no redirect, or no agent to ask.
++ */
++static bool wispr_portal_redirect_needs_browser(
++		struct connman_wispr_portal_context *wp_context)
++{
++	if (!wp_context->redirect_url)
++		return false;
++
++	wispr_portal_context_ref(wp_context);
++
++	if (__connman_agent_request_browser(wp_context->service,
++			wispr_portal_browser_reply_cb,
++			wp_context->redirect_url, wp_context) == -EINPROGRESS)
++		return true;
++
++	wispr_portal_context_unref(wp_context);
++
++	return false;
++}
++
+ /**
+  *  @brief
+  *    Handle closure and finalization of a web request associated with
+@@ -1034,7 +1073,8 @@ static void wispr_portal_web_result_failure(const GError *error,
+ 		GWebResult *result,
+ 		struct connman_wispr_portal_context *wp_context)
+ {
+-	portal_manage_failure_status(wp_context, 0, error->message);
++	if (!wispr_portal_redirect_needs_browser(wp_context))
++		portal_manage_failure_status(wp_context, 0, error->message);
+ 
+ 	free_wispr_routes(wp_context);
+ 	wp_context->request_id = 0;
+@@ -1120,15 +1160,21 @@ static void wispr_portal_web_result_success(GWebResult *result,
+ 
+ 		return;
+ 	case GWEB_HTTP_STATUS_CODE_BAD_REQUEST:
+-		portal_manage_failure_status(wp_context, 0, "bad request");
++		if (!wispr_portal_redirect_needs_browser(wp_context))
++			portal_manage_failure_status(wp_context, 0,
++							"bad request");
+ 		break;
+ 
+ 	case GWEB_HTTP_STATUS_CODE_NOT_FOUND:
+-		portal_manage_failure_status(wp_context, 0, "resource not found");
++		if (!wispr_portal_redirect_needs_browser(wp_context))
++			portal_manage_failure_status(wp_context, 0,
++							"resource not found");
+ 		break;
+ 
+ 	case GWEB_HTTP_STATUS_CODE_REQUEST_TIMEOUT:
+-		portal_manage_failure_status(wp_context, 0, "request timeout");
++		if (!wispr_portal_redirect_needs_browser(wp_context))
++			portal_manage_failure_status(wp_context, 0,
++							"request timeout");
+ 		break;
+ 
+ 	case GWEB_HTTP_STATUS_CODE_HTTP_VERSION_NOT_SUPPORTED:
+@@ -1157,6 +1203,8 @@ static void wispr_portal_web_result_success(GWebResult *result,
+ 				true, 0, NULL);
+ 		break;
+ 	default:
++		/* 403, 5xx and the like from the page a portal redirected to. */
++		wispr_portal_redirect_needs_browser(wp_context);
+ 		break;
+ 	}
+ 

@@ -96,6 +96,8 @@ Over adb, through connmanctl only (nothing is tapped on screen):
 | 0025 technology: leaving offline mode | `test-offlinemode` | `offline` (Wi-Fi off case) |
 | 0029 iptables: jumps after a flushed or deleted chain | `test-iptables /iptables/test_remove_chain_before_jumped_chain`, `/iptables/test_flush_and_delete_chain_one_by_one` | `tether` |
 | 0030 iptables: forget a refused commit | `test-iptables /iptables/test_refused_commit_is_forgotten` | none |
+| 0045 agent: RequestBrowser goes on to the next agent | `test-agent` | none (by hand: a local portal, with the shell's agent registered first) |
+| 0046 wispr: a portal whose login page cannot be fetched; the check goes on after a browser was asked for | none (wispr.c needs gnutls and a web server) | none (by hand: a local portal with an https login page) |
 
 Every unit test above was checked against the code before its fix and
 fails there.
