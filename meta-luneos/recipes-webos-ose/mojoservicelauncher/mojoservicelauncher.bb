@@ -17,7 +17,7 @@ RDEPENDS:${PN} += "nodejs-module-webos-dynaload nodejs-module-webos-pmlog nodejs
 
 WEBOS_VERSION = "3.0.2-8_16771a22ae39002f867e60bb0726c66c0f5a532c"
 
-PR = "r12"
+PR = "r13"
 
 inherit webos_component
 inherit webos_public_repo
@@ -29,6 +29,7 @@ SRC_URI = "${WEBOSOSE_GIT_REPO_COMPLETE} \
     file://0001-Revert-Remove-dynaload-dependency.patch \
     file://0002-Revert-Remove-pmloglib-dependency.patch \
     file://0003-bootstrap-node-go-on-when-the-legacy-role-cannot-be-pushed.patch \
+    file://0004-bootstrap-write-a-service-s-console-lines-once-to-Pm.patch \
 "
 
 PACKAGECONFIG:append = " ${@bb.utils.filter('DISTRO_FEATURES', 'smack', d)}"

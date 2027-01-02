@@ -1,0 +1,107 @@
+From 26e1f09e2d2966e7ec862884cc5759b39e3fe7d6 Mon Sep 17 00:00:00 2001
+From: Herman van Hazendonk <github.com@herrie.org>
+Date: Sat, 2 Jan 2027 06:49:55 +0100
+Subject: [PATCH] bootstrap: write a service's console lines once, to PmLog
+
+pmlog.Console (nodejs-module-webos-pmlog) writes every console line to
+PmLog under the service's name and to the process' own stdout or stderr
+as well. A service that ls-hubd starts through run-js-service inherits
+the hub's stdout, which is the journal, so each line was stored twice:
+
+  ports.service.tweaks.prefs[46193]: [] [pmlog] legacy-log  <text>
+  ls-hubd[46193]: <text>
+
+On a Zinwa Q25 that was 22,079 duplicated lines, 3.2 MB, in 11.75 hours.
+
+When neither stdout nor stderr is a terminal, keep the PmLog copy only.
+It is the one that carries the service's name and the level. Make it
+say what the other copy said: format the arguments as node's console
+does (PmLog got "[object Object]" for an object), and send text longer
+than the 1023 bytes PmLogLib keeps in pieces instead of losing its end.
+
+On a terminal, where somebody runs a service by hand to watch it,
+nothing changes. What does not go through console (node's own warnings
+and uncaught exceptions, native code writing to stderr) still reaches
+the journal through the inherited stderr, and services that are not
+Node.js are not touched.
+
+Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
+Upstream-Status: Pending
+---
+ bootstrap.js | 55 +++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 54 insertions(+), 1 deletion(-)
+
+diff --git a/bootstrap.js b/bootstrap.js
+index b25643f..743927b 100644
+--- a/bootstrap.js
++++ b/bootstrap.js
+@@ -126,12 +126,65 @@ function getConsoleName(fullName) {
+ 	return cname;
+ }
+ 
++// PmLogLib cuts a message at 1023 bytes. Longer text goes out in pieces, so
++// that none of it is lost.
++var PMLOG_MAX_BYTES = 1000;
++
++function splitForPmLog(text) {
++	var pieces = [];
++	var count;
++	while (Buffer.byteLength(text, 'utf8') > PMLOG_MAX_BYTES) {
++		count = Math.min(text.length, PMLOG_MAX_BYTES);
++		while (Buffer.byteLength(text.slice(0, count), 'utf8') > PMLOG_MAX_BYTES) {
++			count = Math.floor(count * 3 / 4);
++		}
++		pieces.push(text.slice(0, count));
++		text = text.slice(count);
++	}
++	pieces.push(text);
++	return pieces;
++}
++
++// pmlog.Console writes every line twice: to PmLog under the service's own
++// name, and to the process' stdout or stderr. A service the hub starts
++// inherits the hub's stdout, which is the journal, so there each line was
++// stored a second time, as "ls-hubd[<pid of the service>]". Keep the PmLog
++// copy only, and make it say what the other one said: formatted as node's
++// console formats (objects were "[object Object]") and not cut short.
++// On a terminal, where somebody runs the service by hand to watch it,
++// nothing changes.
++function pmlogOnly(pmlog, cname) {
++	var util = require('util');
++	var quiet = new pmlog.Console(cname);
++	['error', 'warn', 'info', 'log'].forEach(function(method) {
++		quiet[method] = function() {
++			var text = util.format.apply(util, arguments);
++			splitForPmLog(text).forEach(function(piece) {
++				pmlog.name = cname;
++				// pmlog expands % sequences itself, and it is done already.
++				pmlog[method](piece.replace(/%/g, '%%'));
++			});
++		};
++	});
++	return quiet;
++}
++
++function writesToTerminal() {
++	try {
++		return !!(process.stdout.isTTY || process.stderr.isTTY);
++	} catch (e) {
++		return false;
++	}
++}
++
++exports.splitForPmLog = splitForPmLog;
++
+ exports.setConsole = function(consoleName) {
+ 	var cname = getConsoleName(consoleName);
+ 	var pmlog = global['pmloglib'] ? global['pmloglib'] : require('pmloglib');
+ 	if (pmlog.dir) {
+ 		delete console;
+-		console = new pmlog.Console(cname);
++		console = writesToTerminal() ? new pmlog.Console(cname) : pmlogOnly(pmlog, cname);
+ 	} else {
+ 		console = pmlog;
+ 		console.name = cname;
+-- 
+2.53.0
+
