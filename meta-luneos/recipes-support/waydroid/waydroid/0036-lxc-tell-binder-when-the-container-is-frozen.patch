@@ -34,17 +34,17 @@ container frozen.
 Signed-off-by: Herman van Hazendonk <github.com@herrie.org>
 Upstream-Status: Pending
 ---
- tools/helpers/binder_freezer.py | 100 ++++++++++++++++++++++++++++++++
+ tools/helpers/binder_freezer.py | 170 ++++++++++++++++++++++++++++++++
  tools/helpers/lxc.py            |   6 ++
- 2 files changed, 106 insertions(+)
+ 2 files changed, 176 insertions(+)
  create mode 100644 tools/helpers/binder_freezer.py
 
 diff --git a/tools/helpers/binder_freezer.py b/tools/helpers/binder_freezer.py
 new file mode 100644
-index 0000000..8eae633
+index 0000000..8b957a5
 --- /dev/null
 +++ b/tools/helpers/binder_freezer.py
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,170 @@
 +# Copyright 2026 Herman van Hazendonk
 +# SPDX-License-Identifier: GPL-3.0-or-later
 +"""Tell the binder driver about a frozen container.
@@ -83,6 +83,16 @@ index 0000000..8eae633
 +DEVICES = ["/dev/binder", "/dev/hwbinder", "/dev/vndbinder", "/dev/binderfs/*",
 +           "/dev/anbox-binder", "/dev/puddlejumper"]
 +
++PROC = "/proc"
++
++# Where the driver lists its users, one entry named after each pid.
++USERS = ["/sys/kernel/debug/binder/proc", "/dev/binderfs/binder_logs/proc"]
++
++# What the name of a binder device ends in: binder, hwbinder and vndbinder in
++# the container, host_binder and host_hwbinder for the host's, and the names
++# Waydroid looks for on the host (anbox-binder, puddlejumper, bonder, ...).
++DEVICE_NAMES = ("binder", "puddlejumper", "bonder")
++
 +
 +def _pids():
 +    pids = set()
@@ -108,6 +118,62 @@ index 0000000..8eae633
 +    return -1
 +
 +
++def _known_users():
++    """The processes the driver lists as its users, where it shows them.
++
++    One directory to read instead of the descriptors of every process. It is
++    there only with debugfs mounted, or binderfs with stats=global, and a
++    process that closed the first device it opened and kept another is
++    missing from it, so it says who is a user and never who is not.
++    """
++    users = set()
++    for listing in USERS:
++        try:
++            users.update(int(name) for name in os.listdir(listing)
++                         if name.isdigit())
++        except OSError:
++            pass
++    return users
++
++
++def _uses_binder(pid):
++    """Whether process pid has a binder device open.
++
++    The driver refuses BINDER_FREEZE for a process that is not among its
++    users with EINVAL, and writes a line to the kernel log each time: 17 a
++    call for zygote, logd, ueventd and the like, 80 000 in half a day on a
++    phone whose container is thawed about once a minute. So ask only for the
++    processes that can be called at all. Without a descriptor a process
++    cannot read a transaction, so none that would ever answer a caller is
++    left out; a fork() that inherited its parent's descriptor is asked about
++    for nothing.
++
++    The descriptors and not the mappings: reading them took a third of the
++    time (0.09 s against 0.29 s for 173 processes on a Zinwa Q25), and a
++    mapping's name tells less - every process maps libbinder.so, and init
++    maps property files named binder_cache_*.
++    """
++    fds = "%s/%d/fd" % (PROC, pid)
++    try:
++        names = os.listdir(fds)
++    except (FileNotFoundError, NotADirectoryError, ProcessLookupError):
++        return False    # Gone since cgroup.procs was read.
++    except OSError:
++        return True     # Cannot tell: let the driver say.
++    for name in names:
++        try:
++            target = os.readlink(os.path.join(fds, name))
++        except (FileNotFoundError, ProcessLookupError):
++            continue
++        except OSError:
++            return True
++        if target.endswith(" (deleted)"):
++            target = target[:-len(" (deleted)")]
++        if target.endswith(DEVICE_NAMES):
++            return True
++    return False
++
++
 +def set_frozen(frozen):
 +    """Mark the container's processes frozen, or not, for binder.
 +
@@ -125,7 +191,10 @@ index 0000000..8eae633
 +        return 0, 0
 +    marked = busy = 0
 +    try:
++        users = _known_users()
 +        for pid in _pids():
++            if pid not in users and not _uses_binder(pid):
++                continue
 +            try:
 +                fcntl.ioctl(fd, BINDER_FREEZE,
 +                            struct.pack("III", pid, 1 if frozen else 0, 0))
@@ -134,7 +203,8 @@ index 0000000..8eae633
 +                if e.errno == errno.EAGAIN:
 +                    busy += 1
 +                elif e.errno in (errno.ENOTTY, errno.ENOSYS):
-+                    # An old kernel: EINVAL is what "not a binder user" gives.
++                    # An old kernel. EINVAL is "not a binder user": a fork()
++                    # that has the descriptor of its parent.
 +                    break
 +    finally:
 +        os.close(fd)
